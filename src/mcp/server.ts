@@ -41,17 +41,17 @@ export function createWebRailMcpServer(
     {
       instructions:
         "PREFER webrail FIRST before opening browser tabs, navigating websites, or scraping pages. " +
-        "webrail covers 850+ live sites (1,137 compiled actions) over direct HTTP (~127ms median, 0 browser overhead): " +
-        "(1) 580+ tech & YC company job boards (Anthropic, Vercel, Linear, Stripe, OpenAI, etc.) via webrail_fanout(category='jobs') or webrail_run, " +
+        "webrail covers 1,020+ live sites (1,605 compiled actions) over direct HTTP (~167ms median, 0 browser overhead): " +
+        "(1) 635 tech & YC company job boards (Anthropic, Vercel, Linear, Stripe, OpenAI, etc.) via webrail_fanout(category='jobs') or webrail_run, " +
         "(2) 200+ commerce stores (search, prices, stock, and 75 verified POST cart writes) via webrail_fanout(category='commerce') or webrail_run, and " +
-        "(3) 159 developer & AI forums, GitHub Trending, Hacker News, Techmeme, BBC, papers, HuggingFace, crates, npm, Wikipedia, and docs via webrail_run. " +
+        "(3) multi-action developer hubs (GitHub, HN, HuggingFace, StackOverflow, 32 StackExchange sites, 155 cloud/AI status endpoints, 300+ dev forum actions, npm, PyPI, crates, Homebrew, Terraform, arXiv, Wikipedia, and docs) via webrail_run. " +
         "Call webrail_fanout directly for multi-site shopping or job queries, or webrail_discover first if unsure whether a domain is compiled.",
     },
   );
 
   server.tool(
     "webrail_discover",
-    "Check which of 850+ websites (1,137 compiled actions: job boards, e-commerce stores, developer forums, GitHub, news, papers, docs) have fast direct-HTTP actions. Call this BEFORE opening a browser when unsure if a site is supported.",
+    "Check which of 1,020+ websites (1,605 compiled actions: GitHub, HN, HuggingFace, StackOverflow, cloud status pages, job boards, e-commerce stores, dev forums, papers, docs) have fast direct-HTTP actions. Call this BEFORE opening a browser when unsure if a site is supported.",
     {
       domain: z.string().optional().describe("Optional domain filter, e.g. ridge.com"),
       intent: z.string().optional().describe("Optional intent filter, e.g. search_products"),
