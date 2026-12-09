@@ -9,8 +9,10 @@ Website: https://webrail.dev · Hosted API & Remote MCP: https://api.webrail.dev
 ## Quick Start (30 seconds)
 
 ```bash
-# 1. Provision a free API key (1,000 monthly credits, stored 0600 in ~/.webrail/config.json)
+# 1. Provision a free API key (5,000 monthly credits, stored 0600 in ~/.webrail/config.json)
 npx webrail init
+# Or connect an existing / upgraded key:
+# npx webrail init --key <your-api-key>
 
 # 2. Discover 1,055 live websites (2,126 compiled multi-layer read & write actions)
 npx webrail discover

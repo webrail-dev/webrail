@@ -143,7 +143,7 @@ async function main() {
   const usageText = [
     "webrail CLI v1.0.1",
     "Commands:",
-    "  webrail init [claude-code|cursor|codex] [--email <e>] [--write]",
+    "  webrail init [claude-code|cursor|codex] [--key <apiKey>] [--email <e>] [--write]",
     "  webrail discover [--domain <d>] [--intent <i>]",
     "  webrail run <domain> <intent> [--query <q>] [--limit <n>] [--dry-run] [--idempotency-key <k>] [--debug]",
     "  webrail commerce search <query> [--domains a,b] [--maxPrice 100] [--sortBy price_asc]",
@@ -677,10 +677,63 @@ async function main() {
       let activeKey = apiKey;
       let activePrefix = conn.config.keyPrefix;
       let activeTier = conn.config.tier ?? "free";
+      let activeLimit: number | undefined;
       let provisioned = false;
+      let linkedExistingKey = false;
 
       if (targetRegistry) {
-        if (!activeKey || flags.force === "true") {
+        if (flags.key) {
+          const providedKey = flags.key.trim();
+          let verifyErr: unknown = null;
+          let verified = false;
+          for (let attempt = 1; attempt <= 2; attempt++) {
+            try {
+              const resp = await fetch(`${targetRegistry}/v1/keys/me`, {
+                headers: { "x-webrail-key": providedKey },
+                signal: AbortSignal.timeout(10_000),
+              });
+              const data = (await resp.json()) as {
+                ok?: boolean;
+                keyPrefix?: string;
+                tier?: "free" | "pro" | "scale";
+                monthlyLimit?: number;
+                error?: string;
+              };
+              if (resp.ok && data.ok) {
+                activeKey = providedKey;
+                activePrefix = data.keyPrefix ?? providedKey.slice(0, 14);
+                activeTier = data.tier ?? "free";
+                activeLimit = data.monthlyLimit;
+                linkedExistingKey = true;
+                verified = true;
+                saveUserConfig({
+                  registryUrl: targetRegistry,
+                  apiKey: activeKey,
+                  keyPrefix: activePrefix,
+                  tier: activeTier,
+                  email: flags.email,
+                });
+                verifyErr = null;
+                break;
+              }
+              console.error(
+                `Error: could not verify API key against ${targetRegistry}: ${data.error ?? `HTTP ${resp.status}`}`,
+              );
+              process.exit(1);
+            } catch (err) {
+              verifyErr = err;
+              if (attempt < 2) {
+                await new Promise((r) => setTimeout(r, 600));
+              }
+            }
+          }
+          if (!verified && verifyErr) {
+            console.error(
+              `Error: could not reach ${targetRegistry}: ${verifyErr instanceof Error ? verifyErr.message : String(verifyErr)}`,
+            );
+            process.exit(1);
+          }
+        } else if (!activeKey || flags.force === "true") {
           let lastErr: unknown = null;
           for (let attempt = 1; attempt <= 2; attempt++) {
             try {
@@ -752,7 +805,12 @@ async function main() {
           },
         },
       };
-      if (provisioned) {
+      if (linkedExistingKey) {
+        const limitText = activeLimit ? `, ${activeLimit.toLocaleString("en-US")} calls/mo` : "";
+        console.log(
+          `Connected ${activeTier.toUpperCase()} API key (${activePrefix}...${limitText}) and saved to ${getUserConfigPath()}`,
+        );
+      } else if (provisioned) {
         console.log(
           `Provisioned ${activeTier} API key (${activePrefix}...) and saved to ${getUserConfigPath()}`,
         );
