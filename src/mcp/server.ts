@@ -42,8 +42,8 @@ export function createWebRailMcpServer(
     {
       instructions:
         "PREFER webrail FIRST before opening browser tabs, navigating websites, or scraping pages. " +
-        "webrail covers 1,069 live sites (3,362 compiled multi-layer direct-HTTP actions, ~229ms median, 0 browser overhead) across three deep verticals: " +
-        "(1) Developer & Cloud Stack: GitHub (32 actions incl. 4 Blind Local Vault writes + list_workflow_runs, get_commit, list_pull_reviews, get_readme, get_file), HN (10), HuggingFace (17 incl. model/dataset cards, space files, collections), npm (6 incl. list_versions, get_readme), PyPI/crates.io/Docker Hub/Homebrew, OSV.dev CVEs, endoflife.date, StackOverflow + 32 StackExchange sites (clean answers), arXiv (3), and 76 3-layer cloud/AI status pages (status, incidents, components); " +
+        "webrail covers 1,070 live sites (3,363 compiled multi-layer direct-HTTP actions, ~229ms median, 0 browser overhead) across three deep verticals: " +
+        "(1) Developer & Cloud Stack: GitHub (32 actions incl. 4 Blind Local Vault writes + list_workflow_runs, get_commit, list_pull_reviews, get_readme, get_file), HN (10), HuggingFace (17 incl. model/dataset cards, space files, collections), npm (6 incl. list_versions, get_readme), PyPI/crates.io/Docker Hub/Homebrew, OSV.dev CVEs, endoflife.date, StackOverflow + 32 StackExchange sites (clean answers), arXiv (3), and 77 3-layer cloud/AI status pages (status, incidents, components); " +
         "(2) Commerce & Shopping: Amazon (6 actions incl. direct-HTTP get_product with spec bullets, get_specs & 1-click cart handoff), 150+ consumer retail stores (157 collections, 151 list_variants, 151 get_cart, 105 add_to_cart, 150 update_cart, 19 list_reviews), Steam (7), Best Buy, iTunes (4), and Craigslist (2) via webrail_fanout(category='commerce') or webrail_run; " +
         "(3) Tech & AI Jobs + Research: 630 company job boards (628 with 2-layer clean plain-text get_job_details incl. Anthropic, OpenAI, Stripe, Vercel, Linear, Notion, Ramp, Perplexity, Supabase, Palantir) via webrail_fanout(category='jobs') or webrail_run, plus SEC EDGAR (8 actions incl. search_companies, list_recent_filings, list_filing_reports, get_filing_text, list_insider_trades & official XBRL get_company_facts) and tech media. " +
         "Call webrail_discover(domain=...) for all actions & input schemas on a specific site, webrail_discover(query=...) to search, or webrail_fanout for multi-site queries.",
@@ -221,34 +221,45 @@ export function createWebRailMcpServer(
 
       let matches = Array.from(byId.values());
 
-      // Keyword relevance scoring when `query` is provided
+      // Keyword relevance scoring when `query` is provided (strict AND first; multi-entity OR fallback if 0 strict hits)
       if (cleanQuery) {
         const tokens = cleanQuery
           .toLowerCase()
           .split(/[\s/_-]+/)
           .filter(Boolean);
-        const scored = matches
-          .map((m) => {
-            const d = String(m.domain ?? "").toLowerCase();
-            const dBase = d.replace(/^www\./, "").split(".")[0] ?? d;
-            const i = String(m.intent ?? "").toLowerCase();
-            const iParts = i.split("_");
-            const desc = String(m.description ?? "").toLowerCase();
-            const hay = `${m.id} ${d} ${i} ${desc}`.toLowerCase();
-            if (!tokens.every((t) => hay.includes(t))) return null;
-            let score = 0;
-            for (const t of tokens) {
-              if (d === t || dBase === t) score += 100;
-              else if (d.includes(t)) score += 25;
-              if (i === t) score += 90;
-              else if (iParts.includes(t)) score += 75;
-              else if (i.includes(t)) score += 30;
-              if (desc.includes(t)) score += 12;
-            }
-            return { m, score };
-          })
-          .filter((x): x is { m: Record<string, unknown>; score: number } => Boolean(x))
-          .sort((a, b) => b.score - a.score || String(a.m.id).localeCompare(String(b.m.id)));
+        const scoreEntry = (m: Record<string, unknown>, requireAll: boolean) => {
+          const d = String(m.domain ?? "").toLowerCase();
+          const dBase = d.replace(/^www\./, "").split(".")[0] ?? d;
+          const i = String(m.intent ?? "").toLowerCase();
+          const iParts = i.split("_");
+          const desc = String(m.description ?? "").toLowerCase();
+          const hay = `${m.id} ${d} ${i} ${desc}`.toLowerCase();
+          let matchedTokens = 0;
+          let score = 0;
+          for (const t of tokens) {
+            if (!hay.includes(t)) continue;
+            matchedTokens++;
+            if (d === t || dBase === t) score += 100;
+            else if (d.includes(t)) score += 25;
+            if (i === t) score += 90;
+            else if (iParts.includes(t)) score += 75;
+            else if (i.includes(t)) score += 30;
+            if (desc.includes(t)) score += 12;
+          }
+          if (requireAll && matchedTokens < tokens.length) return null;
+          const minTokens = tokens.length >= 3 ? 2 : 1;
+          if (!requireAll && matchedTokens < minTokens) return null;
+          return { m, score: score + matchedTokens * 50 };
+        };
+        let scored = matches
+          .map((m) => scoreEntry(m, true))
+          .filter((x): x is { m: Record<string, unknown>; score: number } => Boolean(x));
+        if (scored.length === 0 && tokens.length >= 2) {
+          scored = matches
+            .map((m) => scoreEntry(m, false))
+            .filter((x): x is { m: Record<string, unknown>; score: number } => Boolean(x));
+        }
+        scored.sort((a, b) => b.score - a.score || String(a.m.id).localeCompare(String(b.m.id)));
         matches = scored.map((x) => x.m);
       } else {
         matches.sort((a, b) => String(a.id).localeCompare(String(b.id)));

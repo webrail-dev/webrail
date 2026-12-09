@@ -778,6 +778,22 @@ export class WebRailRunner {
             latencyMs,
             itemCount: 1,
           });
+          let dryVaultHost = normalizeDomain(bp.domain);
+          try {
+            dryVaultHost = new URL(previewUrl).hostname;
+          } catch {
+            // Keep normalized domain
+          }
+          const activeVault = opts.vault ?? this.defaultVault;
+          const storedRefs = new Set(activeVault.list().map((e) => e.ref));
+          const vaultBindings = bp.tier1_http.vaultBindings ?? [];
+          const missingVaultCmds = vaultBindings
+            .filter((vb) => !storedRefs.has(vb.vaultRef))
+            .map((vb) => `npx webrail vault set ${vb.vaultRef} --host ${dryVaultHost}`);
+          const dryRecoveryHint =
+            missingVaultCmds.length > 0
+              ? `Before running without dryRun, store required local credential(s) in Blind Local Vault (encrypted on your machine, never sent to LLMs or servers): ${missingVaultCmds.join(" && ")}`
+              : undefined;
           return {
             ok: true,
             blueprintId: bp.id,
@@ -787,6 +803,7 @@ export class WebRailRunner {
             healed: false,
             dryRun: true,
             ...(handoffUrl ? { checkoutHandoffUrl: handoffUrl } : {}),
+            ...(dryRecoveryHint ? { recoveryHint: dryRecoveryHint } : {}),
             confidence: 0.99,
             freshnessMs: 0,
             latencyMs,
@@ -798,6 +815,15 @@ export class WebRailRunner {
                 method: bp.tier1_http.method,
                 targetUrl: previewUrl,
                 ...(handoffUrl ? { checkoutHandoffUrl: handoffUrl } : {}),
+                ...(vaultBindings.length > 0
+                  ? {
+                      vaultRefs: vaultBindings.map((vb) => vb.vaultRef).join(", "),
+                      vaultConfigured: missingVaultCmds.length === 0,
+                      ...(missingVaultCmds.length > 0
+                        ? { vaultSetupCommand: missingVaultCmds.join(" && ") }
+                        : {}),
+                    }
+                  : {}),
               },
             ],
             availableFollowUps: followUps,

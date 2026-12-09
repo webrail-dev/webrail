@@ -1,7 +1,7 @@
 # Connect webrail MCP to Your Agent
 
 `webrail` exposes **4 lean MCP tools** (`~1,088` schema tokens total):
-- `webrail_discover` : inspect or search available direct-HTTP actions across 1,069 sites (3,362 live-verified multi-layer actions; compact directory when unfiltered, full schemas per domain)
+- `webrail_discover` : inspect or search available direct-HTTP actions across 1,070 sites (3,363 live-verified multi-layer actions; compact directory when unfiltered, full schemas per domain)
 - `webrail_run` : execute a single site action (~300ms, 10k-item local filter/ranking, `dryRun` & `idempotencyKey` write guardrails)
 - `webrail_fanout` : query multiple stores or job boards in parallel in one tool call with adaptive straggler cutoff
 - `webrail_learn` : compile a new website URL into a reusable declarative blueprint
