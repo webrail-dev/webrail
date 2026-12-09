@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import crypto from "node:crypto";
 import { BlueprintRegistry, normalizeDomain } from "./store.js";
 import {
   BlueprintSchema,
@@ -42,6 +43,38 @@ export interface AuditLogInput {
   ok: boolean;
   latencyMs: number;
   errorCode?: string;
+  createdAt?: string;
+}
+
+export interface OrgPolicy {
+  orgId: string;
+  dailyWriteLimit: number;
+  approvalThresholdUsd: number;
+  approvalWebhookUrl?: string;
+  updatedAt: string;
+}
+
+export interface WriteApprovalRecord {
+  id: string;
+  orgId: string;
+  blueprintId: string;
+  estimatedUsd: number;
+  summary: string;
+  params: Record<string, unknown>;
+  status: "awaiting_approval" | "approved" | "rejected";
+  requestedBy?: string;
+  decidedBy?: string;
+  createdAt: string;
+  decidedAt?: string;
+}
+
+export interface CreateApprovalInput {
+  orgId: string;
+  blueprintId: string;
+  estimatedUsd: number;
+  summary: string;
+  params?: Record<string, unknown>;
+  requestedBy?: string;
 }
 
 export interface ReputationEventInput {
@@ -97,11 +130,26 @@ export interface BlueprintStorageAdapter {
   ): Promise<StoredMissSummary>;
   topMisses(limit?: number): Promise<StoredMissSummary[]>;
   recordAuditLog(entry: AuditLogInput): Promise<void>;
-  listAuditLogs(orgId?: string, limit?: number): Promise<AuditLogInput[]>;
+  listAuditLogs(orgId?: string, limit?: number, sinceIso?: string): Promise<AuditLogInput[]>;
+  countOrgWritesToday?(orgId: string): Promise<number>;
   recordReputation(entry: ReputationEventInput): Promise<number>;
   getReputationScore(agentId: string): Promise<number>;
   recordDrift(entry: DriftHistoryInput): Promise<void>;
   upsertMaintainer(entry: MaintainerAttributionInput): Promise<void>;
+  deletePrivate?(orgId: string, domain: string, intent: string): Promise<boolean>;
+  getOrgPolicy?(orgId: string): Promise<OrgPolicy>;
+  saveOrgPolicy?(
+    orgId: string,
+    patch: Partial<Pick<OrgPolicy, "dailyWriteLimit" | "approvalThresholdUsd" | "approvalWebhookUrl">>,
+  ): Promise<OrgPolicy>;
+  createApproval?(input: CreateApprovalInput): Promise<WriteApprovalRecord>;
+  listApprovals?(orgId: string, limit?: number): Promise<WriteApprovalRecord[]>;
+  decideApproval?(
+    orgId: string,
+    approvalId: string,
+    decision: "approved" | "rejected",
+    decidedBy: string,
+  ): Promise<WriteApprovalRecord | null>;
   close(): Promise<void>;
 }
 
@@ -353,15 +401,31 @@ export class FileBlueprintStore implements BlueprintStorageAdapter {
 
   async recordAuditLog(entry: AuditLogInput): Promise<void> {
     const list = this.readJsonFile<AuditLogInput[]>("audit-logs.json", []);
-    list.unshift(entry);
+    list.unshift({ ...entry, createdAt: entry.createdAt ?? new Date().toISOString() });
     if (list.length > 500) list.length = 500;
     this.writeJsonFile("audit-logs.json", list);
   }
 
-  async listAuditLogs(orgId?: string, limit = 50): Promise<AuditLogInput[]> {
+  async listAuditLogs(orgId?: string, limit = 50, sinceIso?: string): Promise<AuditLogInput[]> {
     const list = this.readJsonFile<AuditLogInput[]>("audit-logs.json", []);
-    const filtered = orgId ? list.filter((e) => e.orgId === orgId) : list;
+    let filtered = orgId ? list.filter((e) => e.orgId === orgId) : list;
+    if (sinceIso) {
+      const cutoff = Date.parse(sinceIso);
+      if (Number.isFinite(cutoff)) {
+        filtered = filtered.filter((e) => {
+          const ts = e.createdAt ? Date.parse(e.createdAt) : Date.now();
+          return Number.isFinite(ts) && ts >= cutoff;
+        });
+      }
+    }
     return filtered.slice(0, limit);
+  }
+
+  async countOrgWritesToday(orgId: string): Promise<number> {
+    const dayStart = new Date();
+    dayStart.setUTCHours(0, 0, 0, 0);
+    const logs = await this.listAuditLogs(orgId, 1000, dayStart.toISOString());
+    return logs.filter((l) => l.actionKind === "write" && l.mode !== "approval_rejected").length;
   }
 
   async recordReputation(entry: ReputationEventInput): Promise<number> {
@@ -416,6 +480,101 @@ export class FileBlueprintStore implements BlueprintStorageAdapter {
       updatedAt: new Date().toISOString(),
     };
     this.writeJsonFile("maintainers.json", map);
+  }
+
+  async deletePrivate(orgId: string, domain: string, intent: string): Promise<boolean> {
+    const fp = this.privateFilePath(orgId, domain, intent);
+    if (!fs.existsSync(fp)) return false;
+    try {
+      const bp = this.readPrivate(orgId, domain, intent);
+      if (!bp || bp.orgId !== orgId) return false;
+      fs.unlinkSync(fp);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  async getOrgPolicy(orgId: string): Promise<OrgPolicy> {
+    const map = this.readJsonFile<Record<string, OrgPolicy>>("org-policies.json", {});
+    return (
+      map[orgId] ?? {
+        orgId,
+        dailyWriteLimit: 50,
+        approvalThresholdUsd: 0,
+        updatedAt: new Date().toISOString(),
+      }
+    );
+  }
+
+  async saveOrgPolicy(
+    orgId: string,
+    patch: Partial<Pick<OrgPolicy, "dailyWriteLimit" | "approvalThresholdUsd" | "approvalWebhookUrl">>,
+  ): Promise<OrgPolicy> {
+    const map = this.readJsonFile<Record<string, OrgPolicy>>("org-policies.json", {});
+    const prev = await this.getOrgPolicy(orgId);
+    const next: OrgPolicy = {
+      orgId,
+      dailyWriteLimit:
+        typeof patch.dailyWriteLimit === "number" && Number.isFinite(patch.dailyWriteLimit)
+          ? Math.max(1, Math.min(10_000, Math.round(patch.dailyWriteLimit)))
+          : prev.dailyWriteLimit,
+      approvalThresholdUsd:
+        typeof patch.approvalThresholdUsd === "number" && Number.isFinite(patch.approvalThresholdUsd)
+          ? Math.max(0, Math.min(1_000_000, Number(patch.approvalThresholdUsd.toFixed(2))))
+          : prev.approvalThresholdUsd,
+      approvalWebhookUrl:
+        patch.approvalWebhookUrl !== undefined
+          ? patch.approvalWebhookUrl.trim() || undefined
+          : prev.approvalWebhookUrl,
+      updatedAt: new Date().toISOString(),
+    };
+    map[orgId] = next;
+    this.writeJsonFile("org-policies.json", map);
+    return next;
+  }
+
+  async createApproval(input: CreateApprovalInput): Promise<WriteApprovalRecord> {
+    const list = this.readJsonFile<WriteApprovalRecord[]>("write-approvals.json", []);
+    const rec: WriteApprovalRecord = {
+      id: `apr_${crypto.randomBytes(8).toString("hex")}`,
+      orgId: input.orgId,
+      blueprintId: input.blueprintId,
+      estimatedUsd: Number(input.estimatedUsd || 0),
+      summary: input.summary.slice(0, 400),
+      params: input.params ?? {},
+      status: "awaiting_approval",
+      requestedBy: input.requestedBy,
+      createdAt: new Date().toISOString(),
+    };
+    list.unshift(rec);
+    if (list.length > 500) list.length = 500;
+    this.writeJsonFile("write-approvals.json", list);
+    return rec;
+  }
+
+  async listApprovals(orgId: string, limit = 50): Promise<WriteApprovalRecord[]> {
+    const list = this.readJsonFile<WriteApprovalRecord[]>("write-approvals.json", []);
+    return list.filter((a) => a.orgId === orgId).slice(0, limit);
+  }
+
+  async decideApproval(
+    orgId: string,
+    approvalId: string,
+    decision: "approved" | "rejected",
+    decidedBy: string,
+  ): Promise<WriteApprovalRecord | null> {
+    const list = this.readJsonFile<WriteApprovalRecord[]>("write-approvals.json", []);
+    const idx = list.findIndex(
+      (a) => a.id === approvalId && a.orgId === orgId && a.status === "awaiting_approval",
+    );
+    if (idx < 0) return null;
+    const item = list[idx]!;
+    item.status = decision;
+    item.decidedBy = decidedBy;
+    item.decidedAt = new Date().toISOString();
+    this.writeJsonFile("write-approvals.json", list);
+    return item;
   }
 
   async close(): Promise<void> {

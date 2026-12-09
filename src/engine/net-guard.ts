@@ -5,10 +5,41 @@ import net from "node:net";
  * Shared SSRF / Egress Network Guard used across Direct HTTP execution,
  * Server-Side Canary verification, Blueprint proposal validation, and Playwright learning.
  */
+function parseIpv6Hextets(raw: string): number[] | null {
+  const noZone = raw.split("%")[0]!.toLowerCase();
+  // Expand trailing embedded IPv4 (e.g. ::ffff:169.254.169.254 or ::169.254.169.254)
+  let normalized = noZone;
+  const lastColon = noZone.lastIndexOf(":");
+  const tail = lastColon >= 0 ? noZone.slice(lastColon + 1) : "";
+  if (tail.includes(".")) {
+    if (!net.isIPv4(tail)) return null;
+    const octs = tail.split(".").map(Number);
+    const hi = ((octs[0]! << 8) | octs[1]!).toString(16);
+    const lo = ((octs[2]! << 8) | octs[3]!).toString(16);
+    normalized = `${noZone.slice(0, lastColon + 1)}${hi}:${lo}`;
+  }
+  const halves = normalized.split("::");
+  if (halves.length > 2) return null;
+  const left = halves[0] ? halves[0].split(":").filter(Boolean) : [];
+  const right = halves.length === 2 && halves[1] ? halves[1].split(":").filter(Boolean) : [];
+  if (halves.length === 1 && left.length !== 8) return null;
+  if (halves.length === 2 && left.length + right.length >= 8) return null;
+  const missing = halves.length === 2 ? 8 - (left.length + right.length) : 0;
+  const full = [...left, ...Array<string>(missing).fill("0"), ...right];
+  if (full.length !== 8) return null;
+  const out: number[] = [];
+  for (const part of full) {
+    if (!/^[0-9a-f]{1,4}$/.test(part)) return null;
+    out.push(parseInt(part, 16));
+  }
+  return out;
+}
+
 export function isPrivateOrReservedIp(ip: string): boolean {
-  const cleaned = ip.toLowerCase().replace(/^::ffff:/, "");
-  if (net.isIPv4(cleaned)) {
-    const [a, b] = cleaned.split(".").map(Number);
+  const stripped = ip.trim().toLowerCase().replace(/^\[|\]$/g, "");
+  const ipv4Candidate = stripped.replace(/^::ffff:/, "");
+  if (net.isIPv4(ipv4Candidate)) {
+    const [a, b] = ipv4Candidate.split(".").map(Number);
     if (a === 0 || a === 10 || a === 127) return true;
     if (a === 169 && b === 254) return true; // Cloud metadata & link-local
     if (a === 172 && b >= 16 && b <= 31) return true;
@@ -17,9 +48,34 @@ export function isPrivateOrReservedIp(ip: string): boolean {
     if (a >= 224) return true; // Multicast / reserved
     return false;
   }
-  if (net.isIPv6(cleaned)) {
-    if (cleaned === "::1" || cleaned === "::") return true;
-    if (/^(fc|fd|fe8|fe9|fea|feb)/i.test(cleaned)) return true; // ULA / link-local
+  if (net.isIPv6(stripped.split("%")[0]!)) {
+    const h = parseIpv6Hextets(stripped);
+    if (!h) return true;
+    const [h0, h1, h2, h3, h4, h5, h6, h7] = h as [
+      number,
+      number,
+      number,
+      number,
+      number,
+      number,
+      number,
+      number,
+    ];
+    // Handle IPv4-mapped (::ffff:a.b.c.d) & IPv4-compatible (::a.b.c.d) explicitly
+    if (h0 === 0 && h1 === 0 && h2 === 0 && h3 === 0 && h4 === 0 && (h5 === 0xffff || h5 === 0)) {
+      // :: and ::1 are always reserved; ::a.b.c.d and ::ffff:a.b.c.d must never reach private/metadata IPv4
+      if (h5 === 0) return true; // Block deprecated IPv4-compatible ::/96 entirely (incl. ::a9fe:a9fe, ::1, ::)
+      const v4 = `${(h6 >> 8) & 0xff}.${h6 & 0xff}.${(h7 >> 8) & 0xff}.${h7 & 0xff}`;
+      return isPrivateOrReservedIp(v4);
+    }
+    // Fail-closed: allow ONLY true Global Unicast 2000::/3 minus reserved/transition/doc prefixes
+    if ((h0 & 0xe000) !== 0x2000) return true; // Blocks fc00::/7, fe80::/10, ff00::/8, 64:ff9b::/96, 100::/64, etc.
+    if (h0 === 0x2001 && h1 === 0x0000) return true; // Teredo 2001::/32
+    if (h0 === 0x2001 && h1 === 0x0002 && h2 === 0x0000) return true; // Benchmarking
+    if (h0 === 0x2001 && (h1 & 0xfff0) === 0x0010) return true; // ORCHID
+    if (h0 === 0x2001 && h1 === 0x0db8) return true; // Documentation 2001:db8::/32
+    if (h0 === 0x2002) return true; // 6to4 (embeds arbitrary IPv4)
+    if (h0 === 0x3fff && (h1 & 0xf000) === 0x0000) return true; // Documentation RFC 9637
     return false;
   }
   return true;
@@ -37,7 +93,7 @@ function isLoopbackHost(host: string): boolean {
 }
 
 function isAlwaysBlockedHost(host: string): boolean {
-  const h = host.toLowerCase().replace(/^\[|\]$/g, "");
+  const h = host.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.+$/, "");
   return (
     h === "metadata.google.internal" ||
     h === "metadata.goog" ||

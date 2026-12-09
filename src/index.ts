@@ -12,6 +12,7 @@ export * from "./engine/runner.js";
 export * from "./vault/local-vault.js";
 export * from "./canonical/interfaces.js";
 export * from "./lockfile/lock-and-codegen.js";
+export * from "./lockfile/typed-client.js";
 export * from "./config/local-stats.js";
 export * from "./compiler/diff-infer.js";
 export * from "./compiler/html-infer.js";

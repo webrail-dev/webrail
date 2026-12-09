@@ -689,11 +689,17 @@ export class WebRailRunner {
           params,
         );
         const handoffUrl = bp.tier1_http.checkoutHandoffUrlTemplate
-          ? interpolateTemplate(bp.tier1_http.checkoutHandoffUrlTemplate, {
-              ...params,
-              domain: bp.domain,
-            }, false)
-          : `https://${bp.domain}/cart`;
+          ? interpolateTemplate(
+              bp.tier1_http.checkoutHandoffUrlTemplate,
+              {
+                ...params,
+                domain: bp.domain,
+              },
+              false,
+            )
+          : bp.intent === "add_to_cart"
+            ? `https://${bp.domain}/cart`
+            : undefined;
         const latencyMs = Math.round(performance.now() - start);
         this.ledger.recordTrace({
           blueprintId: bp.id,
@@ -716,7 +722,7 @@ export class WebRailRunner {
           mode: "direct",
           healed: false,
           dryRun: true,
-          checkoutHandoffUrl: handoffUrl,
+          ...(handoffUrl ? { checkoutHandoffUrl: handoffUrl } : {}),
           confidence: 0.99,
           freshnessMs: 0,
           latencyMs,
@@ -727,7 +733,7 @@ export class WebRailRunner {
               dryRun: true,
               method: bp.tier1_http.method,
               targetUrl: previewUrl,
-              checkoutHandoffUrl: handoffUrl,
+              ...(handoffUrl ? { checkoutHandoffUrl: handoffUrl } : {}),
             },
           ],
           availableFollowUps: followUps,
@@ -789,6 +795,7 @@ export class WebRailRunner {
         DIRECT_REPROBE_INTERVAL_MS;
 
     let directFailed = false;
+    let directAuthRequired = false;
 
     // 1) Try Direct HTTP Wire (0 browser RAM, 0 LLM tokens)
     if (bp.tier1_http && !shouldSkipDirect) {
@@ -894,12 +901,22 @@ export class WebRailRunner {
       }
       directFailed = true;
       diagnostics.push(`direct skipped/failed: ${directRes.reason}`);
-      let directAuthRequired = false;
       if (directRes.code === "AUTH_REQUIRED") {
         directAuthRequired = true;
       }
       if (directRes.code === "VAULT_SECRET_MISSING" || directRes.code === "VAULT_HOST_BLOCKED") {
         const latencyMs = Math.round(performance.now() - start);
+        const firstRef = bp.tier1_http?.vaultBindings?.[0]?.vaultRef ?? "<ref>";
+        let vaultHost = normalizeDomain(bp.domain);
+        try {
+          if (bp.tier1_http?.urlTemplate) {
+            vaultHost = new URL(
+              bp.tier1_http.urlTemplate.replace(/\{\{[^}]+\}\}/g, "placeholder"),
+            ).hostname.toLowerCase();
+          }
+        } catch {
+          // keep domain fallback
+        }
         this.ledger.recordTrace({
           blueprintId: bp.id,
           domain: bp.domain,
@@ -928,8 +945,8 @@ export class WebRailRunner {
           error: directRes.reason,
           recoveryHint:
             directRes.code === "VAULT_HOST_BLOCKED"
-              ? `Inspect blueprint URLs or explicitly scope vault secret via: webrail vault set <ref> --host <domain>`
-              : `Store the required local secret via: webrail vault set <ref> <value> --host <domain>`,
+              ? `Inspect blueprint URLs or explicitly scope vault secret via: npx webrail vault set ${firstRef} --host ${vaultHost}`
+              : `Store the required local secret via: npx webrail vault set ${firstRef} --host ${vaultHost}`,
           ...(debug ? { diagnostics } : {}),
         };
       }
@@ -1022,66 +1039,85 @@ export class WebRailRunner {
     }
 
     // 3) Automatic Self-Healing (1 Playwright trace -> re-compile -> verify -> promote v+1)
-    if (autoHeal) {
+    // Never trigger unauthenticated browser self-heal on auth failures (401/403) or write actions.
+    if (autoHeal && !directAuthRequired && bp.actionKind !== "write") {
       diagnostics.push("triggering automatic self-healing compiler...");
       const healer = await loadHealer();
       if (!healer) {
         diagnostics.push("auto-heal skipped; run `npx webrail compile <url> <intent>` to refresh this blueprint");
       } else {
-        const healed = await healer(bp, params, limit);
-        if (healed.ok && healed.repairedBlueprint) {
-          const saved = this.registry.save(healed.repairedBlueprint);
-          const latencyMs = Math.round(performance.now() - start);
-          this.registry.recordTelemetry(saved, {
-            mode: "healed",
-            latencyMs,
-            healed: true,
-          });
-          if (this.sync?.push && saved.visibility !== "private") {
-            const pushed = await this.sync
-              .push(scrubBlueprintForPublicShare(saved), healed.items)
-              .catch(() => false);
-            diagnostics.push(`shared registry heal push: ${pushed ? "accepted" : "skipped"}`);
+        try {
+          const healed = await healer(bp, params, limit);
+          if (healed.ok && healed.repairedBlueprint) {
+            const saved = this.registry.save(healed.repairedBlueprint);
+            const latencyMs = Math.round(performance.now() - start);
+            this.registry.recordTelemetry(saved, {
+              mode: "healed",
+              latencyMs,
+              healed: true,
+            });
+            if (this.sync?.push && saved.visibility !== "private") {
+              const pushed = await this.sync
+                .push(scrubBlueprintForPublicShare(saved), healed.items)
+                .catch(() => false);
+              diagnostics.push(`shared registry heal push: ${pushed ? "accepted" : "skipped"}`);
+            }
+            const outItems = opts.compactForLlm
+              ? compactItemsForLlm(healed.items)
+              : healed.items;
+            diagnostics.push(`promoted v${saved.version}: ${healed.summary}`);
+            this.ledger.recordTrace({
+              blueprintId: saved.id,
+              domain: saved.domain,
+              intent: saved.intent,
+              actionKind: saved.actionKind,
+              mode: "healed",
+              ok: true,
+              healed: true,
+              latencyMs,
+              itemCount: outItems.length,
+              diagnostics: debug ? diagnostics : undefined,
+            });
+            return {
+              ok: true,
+              blueprintId: saved.id,
+              version: saved.version,
+              actionKind: saved.actionKind,
+              mode: "healed",
+              healed: true,
+              confidence: computeConfidence(outItems, saved.outputContract.requiredFields),
+              freshnessMs: 0,
+              latencyMs,
+              llmTokensUsed: healed.llmTokensUsed,
+              estimatedCostUsd: 0.005,
+              items: outItems,
+              availableFollowUps: followUps,
+              ...(debug ? { diagnostics } : {}),
+            };
           }
-          const outItems = opts.compactForLlm
-            ? compactItemsForLlm(healed.items)
-            : healed.items;
-          diagnostics.push(`promoted v${saved.version}: ${healed.summary}`);
-          this.ledger.recordTrace({
-            blueprintId: saved.id,
-            domain: saved.domain,
-            intent: saved.intent,
-            actionKind: saved.actionKind,
-            mode: "healed",
-            ok: true,
-            healed: true,
-            latencyMs,
-            itemCount: outItems.length,
-            diagnostics: debug ? diagnostics : undefined,
-          });
-          return {
-            ok: true,
-            blueprintId: saved.id,
-            version: saved.version,
-            actionKind: saved.actionKind,
-            mode: "healed",
-            healed: true,
-            confidence: computeConfidence(outItems, saved.outputContract.requiredFields),
-            freshnessMs: 0,
-            latencyMs,
-            llmTokensUsed: healed.llmTokensUsed,
-            estimatedCostUsd: 0.005,
-            items: outItems,
-            availableFollowUps: followUps,
-            ...(debug ? { diagnostics } : {}),
-          };
+          diagnostics.push(`self-heal failed: ${healed.summary}`);
+        } catch (err) {
+          diagnostics.push(
+            `self-heal threw: ${err instanceof Error ? err.message : String(err)}`,
+          );
         }
-        diagnostics.push(`self-heal failed: ${healed.summary}`);
       }
     }
 
     const latencyMs = Math.round(performance.now() - start);
     const authSlug = bp.domain.replace(/[^a-zA-Z0-9]+/g, "_").replace(/^_+|_+$/g, "").toLowerCase();
+    const hasVaultBindings = Boolean(bp.tier1_http?.vaultBindings && bp.tier1_http.vaultBindings.length > 0);
+    const authVaultRef = bp.tier1_http?.vaultBindings?.[0]?.vaultRef ?? `${authSlug}_auth`;
+    let authVaultHost = normalizeDomain(bp.domain);
+    if (hasVaultBindings && bp.tier1_http?.urlTemplate) {
+      try {
+        authVaultHost = new URL(
+          bp.tier1_http.urlTemplate.replace(/\{\{[^}]+\}\}/g, "placeholder"),
+        ).hostname.toLowerCase();
+      } catch {
+        // keep domain fallback
+      }
+    }
     const isAuthBlocked =
       diagnostics.some((d) => /HTTP 401\b/i.test(d)) ||
       (diagnostics.some((d) => /HTTP 403\b/i.test(d)) &&
@@ -1091,7 +1127,7 @@ export class WebRailRunner {
       ? `Authentication required by ${bp.domain} (HTTP 401/403).`
       : "Action failed verification across all execution modes.";
     const finalHint = isAuthBlocked
-      ? `Bind your credential locally (encrypted on your machine, never sent to LLMs or webrail servers): npx webrail vault set ${authSlug}_auth --host ${bp.domain}`
+      ? `Bind your credential locally (encrypted on your machine, never sent to LLMs or webrail servers): npx webrail vault set ${authVaultRef} --host ${authVaultHost}`
       : "Re-run with debug: true to inspect transport/schema diagnostics, or re-compile via webrail_learn.";
 
     this.ledger.recordTrace({
@@ -1342,7 +1378,9 @@ export class WebRailRunner {
         }
 
         let items: ExtractedItem[];
-        if (t1.responseType === "json") {
+        if (resp.status === 204 || (resp.ok && resp.body.trim().length === 0)) {
+          items = [{ status: "ok", httpStatus: resp.status }];
+        } else if (t1.responseType === "json") {
           items = extractFromJson(
             resp.body,
             t1.itemsPath,

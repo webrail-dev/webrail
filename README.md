@@ -14,7 +14,7 @@ npx webrail init
 # Or connect an existing / upgraded key:
 # npx webrail init --key <your-api-key>
 
-# 2. Discover 1,069 live websites (3,027 compiled multi-layer read & write actions)
+# 2. Discover 1,069 live websites (3,362 compiled multi-layer read & write actions)
 npx webrail discover
 
 # 3. Run direct 0-browser HTTP actions (~200ms median)
@@ -34,7 +34,7 @@ npx webrail compile https://modrinth.com/mods search_mods --actionKind read
 
 Connect `webrail` with 4 slim tools (~1,088 schema tokens):
 
-- `webrail_discover`: List or search compiled direct-HTTP actions across 1,069 sites (3,027 live-verified multi-layer actions; compact directory when unfiltered, full input schemas per domain)
+- `webrail_discover`: List or search compiled direct-HTTP actions across 1,069 sites (3,362 live-verified multi-layer actions; compact directory when unfiltered, full input schemas per domain)
 - `webrail_run`: Run a compiled read or verified write (`filter`, `offset`, `sortBy`, `dryRun`, `idempotencyKey`)
 - `webrail_fanout`: Query multiple stores or company job boards in parallel in one ~400ms call with BM25-lite IDF relevance ranking and diversity
 - `webrail_learn`: Compile a public URL locally into a reusable zero-eval declarative blueprint
@@ -78,6 +78,7 @@ See runnable framework examples on GitHub ([`examples/`](https://github.com/webr
 - **Zero-Eval Blueprints**: Blueprints are pure declarative JSON schemas. No untrusted JavaScript is ever executed.
 - **Blind Local Vault**: Credentials stay AES-256-GCM encrypted on your machine (`~/.webrail/vault.enc.json`), support host-scoped bindings, and are stripped from every shared schema.
 - **Write Guardrails**: Supports `--dry-run`, `--idempotency-key` deduplication, spend/write limits, and post-action verification.
+- **Respects Bot Walls (No Bypass)**: Never uses CAPTCHA-solving farms or anti-bot bypasses. Verified non-bypassed boundaries include Amazon `/product-reviews` (login-gated), Best Buy `/product/*` (Akamai HTTP/2 block; search works cleanly), and Reddit search (human verification challenge).
 - **Data Policy**: Anonymous public schemas help improve webrail. Authenticated, internal, and private sites stay strictly isolated to your org.
 
 ## License

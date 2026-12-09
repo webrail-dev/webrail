@@ -15,6 +15,8 @@ import { resolveDefaultBlueprintsDir } from "./adapter/playwright-dropin.js";
 import { LocalBlindVault } from "./vault/local-vault.js";
 import {
   checkLockfile,
+  formatLockCheckMarkdown,
+  generateGithubActionsWorkflow,
   pinBlueprintsInProject,
   writeCodegenTypes,
   writeLockfile,
@@ -152,7 +154,8 @@ async function main() {
     "  webrail compile <url> <intent> [--actionKind read|write] [--private] [--no-lock] [--headless]",
     "  webrail codegen [--domains a,b] [--lock webrail.lock] [--out .webrail/generated.d.ts]",
     "  webrail snapshot <domain> <intent> [--query <q>] [--fixtures .webrail/fixtures]",
-    "  webrail check [--lock webrail.lock] [--offline] [--live]",
+    "  webrail init-ci [--out .github/workflows/webrail-check.yml] [--force]",
+    "  webrail check [--lock webrail.lock] [--offline] [--live] [--format json|markdown]",
     "  webrail vault <set|list|delete> ...",
     "  webrail stats [--json] [--reset]",
     "  webrail whoami",
@@ -585,6 +588,40 @@ async function main() {
       return;
     }
 
+    if (cmd === "init-ci") {
+      const flags = parseFlags(rest);
+      const outPath = path.resolve(flags.out ?? ".github/workflows/webrail-check.yml");
+      if (fs.existsSync(outPath) && flags.force !== "true") {
+        console.log(
+          JSON.stringify(
+            {
+              ok: true,
+              skipped: true,
+              workflowPath: outPath,
+              hint: "Workflow already exists. Pass --force to overwrite.",
+            },
+            null,
+            2,
+          ),
+        );
+        return;
+      }
+      fs.mkdirSync(path.dirname(outPath), { recursive: true });
+      fs.writeFileSync(outPath, generateGithubActionsWorkflow(), "utf-8");
+      console.log(
+        JSON.stringify(
+          {
+            ok: true,
+            workflowPath: outPath,
+            hint: "Commit webrail.lock, .webrail/fixtures/, and this workflow to run 0-network contract checks on every PR.",
+          },
+          null,
+          2,
+        ),
+      );
+      return;
+    }
+
     if (cmd === "check") {
       const flags = parseFlags(rest);
       const lockPath = path.resolve(flags.lock ?? "webrail.lock");
@@ -595,7 +632,11 @@ async function main() {
         runner,
         syncHooks,
       });
-      console.log(JSON.stringify(res, null, 2));
+      if (flags.format === "markdown" || flags.format === "md") {
+        process.stdout.write(formatLockCheckMarkdown(res));
+      } else {
+        console.log(JSON.stringify(res, null, 2));
+      }
       process.exitCode = res.ok ? 0 : 1;
       return;
     }

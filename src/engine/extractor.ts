@@ -52,8 +52,11 @@ export function interpolateTemplate(
   params: Record<string, string | number | boolean>,
   encodeUri = false,
 ): string {
-  return template.replace(/\{\{\s*([a-zA-Z0-9_]+)\s*\}\}/g, (_match, key) => {
+  return template.replace(/\{\{\s*(json:)?([a-zA-Z0-9_]+)\s*\}\}/g, (_match, isJson, key) => {
     const val = params[key];
+    if (isJson) {
+      return JSON.stringify(val === undefined || val === null ? "" : val);
+    }
     if (val === undefined || val === null) return "";
     const str = String(val);
     return encodeUri ? encodeURIComponent(str) : str;
@@ -172,6 +175,17 @@ export function decodeHtmlEntities(input: string): string {
   );
 }
 
+const UNICODE_SPACES_RE = /[\u00a0\u1680\u2000-\u200a\u202f\u205f\u3000]/g;
+const INVISIBLE_FORMAT_RE = /[\u200b-\u200f\u202a-\u202e\u2060\ufeff]/g;
+
+/**
+ * Strips invisible BiDi / zero-width formatting marks (e.g. Amazon U+200E LTRM)
+ * and normalizes non-breaking / Unicode spaces (e.g. SEC table U+00A0) to ASCII space.
+ */
+export function normalizeInvisibleText(input: string): string {
+  return input.replace(INVISIBLE_FORMAT_RE, "").replace(UNICODE_SPACES_RE, " ");
+}
+
 /**
  * Strips HTML tags (including double-escaped HTML like Greenhouse `&lt;p&gt;`)
  * and decodes HTML entities into clean, human/LLM-readable plain text.
@@ -191,8 +205,8 @@ export function stripHtmlToText(raw: string, maxLen = 16_000): string {
     .replace(/<\/(?:p|div|li|tr|h[1-6]|section|article|blockquote)>/gi, "\n")
     .replace(/<li[^>]*>/gi, "- ")
     .replace(/<[^>]+>/g, " ");
-  // Pass 3: decode any remaining entities inside text nodes
-  out = decodeHtmlEntities(out)
+  // Pass 3: decode any remaining entities, normalize invisible Unicode/NBSP, collapse whitespace
+  out = normalizeInvisibleText(decodeHtmlEntities(out))
     .replace(/\r\n?/g, "\n")
     .replace(/[ \t\f\v]+/g, " ")
     .replace(/ *\n */g, "\n")
@@ -242,9 +256,11 @@ export function applyTransform(
   const coerced = coerceRawToString(raw);
   if (coerced === null) return null;
   let str =
-    rule.transform === "strip_html" || rule.transform === "base64_decode"
+    rule.transform === "base64_decode"
       ? coerced.trim()
-      : coerced.replace(/\s+/g, " ").trim();
+      : rule.transform === "strip_html"
+        ? normalizeInvisibleText(coerced).trim()
+        : normalizeInvisibleText(coerced).replace(/\s+/g, " ").trim();
   if (!str) return null;
 
   if (rule.regex) {
@@ -306,7 +322,7 @@ export function applyTransform(
       return clean || null;
     }
     case "decode_html": {
-      const decoded = decodeHtmlEntities(str).replace(/\s+/g, " ").trim();
+      const decoded = normalizeInvisibleText(decodeHtmlEntities(str)).replace(/\s+/g, " ").trim();
       return decoded || null;
     }
     case "text":

@@ -5,6 +5,7 @@ import type { Blueprint } from "../schema/blueprint.js";
 import type { BlueprintRegistry } from "../registry/store.js";
 import type { RemoteSyncHooks, WebRailRunner } from "../engine/runner.js";
 import { VcrFixtureStore } from "../engine/vcr.js";
+import { domainToNamespace, intentToMethod } from "./typed-client.js";
 
 export interface LockedActionEntry {
   version: number;
@@ -142,7 +143,124 @@ export function generateTypeScriptTypes(blueprints: Blueprint[]): string {
   lines.push("}");
   lines.push("");
 
+  // Group actions by camelCase domain namespace for `createTypedClient<WebRailTypedClient>(runner)`
+  const byNs = new Map<string, Blueprint[]>();
+  for (const bp of sorted) {
+    const ns = domainToNamespace(bp.domain);
+    const list = byNs.get(ns) ?? [];
+    list.push(bp);
+    byNs.set(ns, list);
+  }
+  lines.push("export interface WebRailTypedClient {");
+  for (const [ns, bps] of Array.from(byNs.entries()).sort(([a], [b]) => a.localeCompare(b))) {
+    lines.push(`  ${JSON.stringify(ns)}: {`);
+    const seenMethods = new Set<string>();
+    for (const bp of bps) {
+      const m = intentToMethod(bp.intent);
+      if (seenMethods.has(m)) continue;
+      seenMethods.add(m);
+      const hasRequired = Object.values(bp.inputs).some(
+        (d) => d.required && d.default === undefined,
+      );
+      const optParam = hasRequired ? "" : "?";
+      lines.push(
+        `    ${JSON.stringify(m)}(params${optParam}: WebRailActionContracts[${JSON.stringify(bp.id)}]["params"], opts?: RunOptions): Promise<Omit<RunResult, "items"> & { items: WebRailActionContracts[${JSON.stringify(bp.id)}]["item"][] }>;`,
+      );
+    }
+    lines.push("  };");
+  }
+  lines.push("}");
+  lines.push("");
+
   return lines.join("\n");
+}
+
+/**
+ * Formats a `webrail check` result as GitHub-Flavored Markdown suitable for PR comments
+ * or `$GITHUB_STEP_SUMMARY` in GitHub Actions.
+ */
+export function formatLockCheckMarkdown(res: LockCheckResult): string {
+  const status = res.ok ? "PASS" : "FAIL";
+  const lines: string[] = [
+    `# webrail Contract Check: ${status}`,
+    "",
+    "| Metric | Count |",
+    "| --- | ---: |",
+    `| Checked contracts | ${res.checked} |`,
+    `| Missing | ${res.missing.length} |`,
+    `| Contract drift | ${res.drifted.length} |`,
+    `| Downgraded | ${res.downgraded.length} |`,
+    `| Live probe failures | ${res.liveFailures.length} |`,
+  ];
+  if (res.offlineReplayed !== undefined) {
+    lines.push(`| Offline VCR replayed | ${res.offlineReplayed} |`);
+    lines.push(`| Offline VCR skipped | ${res.offlineSkipped ?? 0} |`);
+    lines.push(`| Offline VCR failures | ${res.offlineFailures?.length ?? 0} |`);
+  }
+  if (res.missing.length > 0) {
+    lines.push("", "## Missing Contracts", ...res.missing.map((id) => `- \`${id}\``));
+  }
+  if (res.drifted.length > 0) {
+    lines.push(
+      "",
+      "## Drifted Contracts",
+      ...res.drifted.map(
+        (d) => `- \`${d.id}\`: expected \`${d.expectedHash}\`, actual \`${d.actualHash}\``,
+      ),
+    );
+  }
+  if (res.downgraded.length > 0) {
+    lines.push(
+      "",
+      "## Downgraded Contracts",
+      ...res.downgraded.map(
+        (d) => `- \`${d.id}\`: locked \`v${d.lockedVersion}\`, actual \`v${d.actualVersion}\``,
+      ),
+    );
+  }
+  if (res.liveFailures.length > 0) {
+    lines.push(
+      "",
+      "## Live Probe Failures",
+      ...res.liveFailures.map((f) => `- \`${f.id}\`: ${f.error}`),
+    );
+  }
+  if (res.offlineFailures && res.offlineFailures.length > 0) {
+    lines.push(
+      "",
+      "## Offline VCR Failures",
+      ...res.offlineFailures.map((f) => `- \`${f.id}\`: ${f.error}`),
+    );
+  }
+  return lines.join("\n") + "\n";
+}
+
+/**
+ * Generates a ready-to-commit `.github/workflows/webrail-check.yml` GitHub Actions workflow.
+ */
+export function generateGithubActionsWorkflow(): string {
+  return [
+    "name: webrail Contract Check",
+    "",
+    "on:",
+    "  pull_request:",
+    "  push:",
+    "    branches: [main]",
+    "",
+    "jobs:",
+    "  contract-check:",
+    "    runs-on: ubuntu-latest",
+    "    steps:",
+    "      - uses: actions/checkout@v4",
+    "      - uses: actions/setup-node@v4",
+    "        with:",
+    "          node-version: 22",
+    "      - run: npm ci",
+    "      - name: Verify webrail lockfile & offline VCR fixtures",
+    "        run: |",
+    '          npx webrail check --lock webrail.lock --offline --format markdown | tee -a "$GITHUB_STEP_SUMMARY"',
+    "",
+  ].join("\n");
 }
 
 export function writeCodegenTypes(

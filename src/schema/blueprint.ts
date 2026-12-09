@@ -241,7 +241,7 @@ export const PostActionVerifySchema = z.object({
 });
 
 export const Tier1HttpSchema = z.object({
-  method: z.enum(["GET", "POST"]).default("GET"),
+  method: z.enum(["GET", "POST", "PUT", "PATCH", "DELETE"]).default("GET"),
   urlTemplate: z.string().min(1).max(2048),
   queryParams: z.record(z.string(), z.string().max(512)).optional(),
   headers: z.record(z.string(), z.string().max(512)).optional(),

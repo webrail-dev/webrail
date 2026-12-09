@@ -9,7 +9,7 @@ export interface AgentPassportConfig {
 }
 
 export interface HttpRequestOptions {
-  method: "GET" | "POST";
+  method: "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
   url: string;
   headers?: Record<string, string>;
   body?: string;
@@ -237,7 +237,7 @@ async function executeHttpOnce(
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
     let currentUrl = opts.url;
-    let currentMethod: "GET" | "POST" = opts.method;
+    let currentMethod: HttpRequestOptions["method"] = opts.method;
     let currentBody = opts.method === "POST" ? opts.body : undefined;
     let res: Response | null = null;
     const maxHops = 5;
