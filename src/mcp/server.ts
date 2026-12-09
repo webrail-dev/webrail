@@ -434,7 +434,9 @@ export function createWebRailMcpServer(
 }
 
 if (import.meta.url === `file://${process.argv[1]}`) {
-  const server = createWebRailMcpServer();
-  const transport = new StdioServerTransport();
-  await server.connect(transport);
+  void (async () => {
+    const server = createWebRailMcpServer();
+    const transport = new StdioServerTransport();
+    await server.connect(transport);
+  })();
 }

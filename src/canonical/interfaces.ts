@@ -164,7 +164,7 @@ export async function fanoutRun(
     : 3500;
   const budgetMs = opts.budgetMs ?? adaptiveDefaultBudget;
   const quorumRatio = Math.min(1, Math.max(0.5, opts.quorumRatio ?? 0.8));
-  const quorumGraceMs = opts.quorumGraceMs ?? 450;
+  const quorumGraceMs = opts.quorumGraceMs ?? 1200;
   const quorumTargetCount = Math.max(1, Math.ceil(targets.length * quorumRatio));
 
   const completedDomains: string[] = [];
