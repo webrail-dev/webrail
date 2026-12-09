@@ -392,10 +392,25 @@ export class WebRailRunner {
         void this.sync.reportMiss(domain, intent, "blueprint_not_found").catch(() => {});
       }
       const latencyMs = Math.round(performance.now() - start);
-      const sibling = this.registry.list({ domain })[0];
-      const recoveryHint = sibling
-        ? `Blueprint "${domain}/${intent}" not found. Available on ${domain}: ${sibling.intent}. Or call webrail_learn to compile a new action.`
-        : `No blueprint found for ${domain}/${intent}. Call webrail_discover or webrail_learn to compile this domain.`;
+      const localSiblings = this.registry.list({ domain });
+      const siblingIntents = new Set<string>(localSiblings.map((s) => s.intent));
+      if (this.sync?.list) {
+        const remoteSiblings = await Promise.race([
+          this.sync.list({ domain }).catch(() => []),
+          new Promise<RemoteActionSummary[]>((r) => setTimeout(() => r([]), 2500)),
+        ]);
+        for (const rs of remoteSiblings) {
+          if (normalizeDomain(rs.domain) === normalizeDomain(domain)) {
+            siblingIntents.add(rs.intent);
+          }
+        }
+      }
+      const availableIntents = Array.from(siblingIntents).sort();
+      const firstIntent = availableIntents[0];
+      const recoveryHint =
+        availableIntents.length > 0
+          ? `Blueprint "${domain}/${intent}" not found. Available on ${domain}: ${availableIntents.slice(0, 10).join(", ")}. Or call webrail_learn to compile a new action.`
+          : `No blueprint found for ${domain}/${intent}. Call webrail_discover or webrail_learn to compile this domain.`;
       this.ledger.recordTrace({
         blueprintId: `${domain}/${intent}`,
         domain,
@@ -424,12 +439,12 @@ export class WebRailRunner {
         errorCode: "BLUEPRINT_NOT_FOUND",
         error: `No blueprint found for ${domain}/${intent}. Run \`npx webrail compile <url> <intent>\` or call \`webrail_learn\` to compile this site.`,
         recoveryHint,
-        ...(sibling
+        ...(firstIntent
           ? {
               suggestedNextCall: {
-                domain: sibling.domain,
-                intent: sibling.intent,
-                reason: `Try available compiled intent "${sibling.intent}" on ${sibling.domain}`,
+                domain: normalizeDomain(domain),
+                intent: firstIntent,
+                reason: `Try available compiled intent "${firstIntent}" on ${normalizeDomain(domain)}`,
               },
             }
           : {}),

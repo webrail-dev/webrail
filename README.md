@@ -24,7 +24,7 @@ npx webrail run anthropic.com list_jobs --limit 5
 npx webrail compile https://modrinth.com/mods search_mods --actionKind read
 ```
 
-## MCP Server (Claude Code, Codex, Cursor, Windsurf, Aside)
+## MCP Server (Claude Code, Codex, Cursor, Windsurf, ChatGPT / Remote MCP)
 
 Connect `webrail` with 4 slim tools (~1,088 schema tokens):
 
@@ -41,7 +41,7 @@ npx -y webrail mcp
 # https://api.webrail.dev/mcp  (Authorization: Bearer <your-api-key>)
 ```
 
-See [docs/MCP_SETUP.md](./docs/MCP_SETUP.md) for copy-paste configs for Claude Code, Claude Desktop, Cursor, Codex, Windsurf, and Aside.
+See [docs/MCP_SETUP.md](https://github.com/webrail-dev/webrail/blob/main/docs/MCP_SETUP.md) for copy-paste configs for Claude Code, Claude Desktop, Cursor, Codex, Windsurf, and Remote Streamable HTTP MCP clients.
 
 ## 1-Line Playwright Accelerator
 
@@ -61,11 +61,11 @@ const safe = await fast.runOrFallback("example.com", "custom_action", {}, async 
 });
 ```
 
-See runnable framework examples in `examples/`:
-- `examples/playwright-accelerate.ts`
-- `examples/vercel-ai-sdk.ts`
-- `examples/openai-agents-sdk.ts`
-- `examples/langgraph-agent.ts`
+See runnable framework examples on GitHub ([`examples/`](https://github.com/webrail-dev/webrail/tree/main/examples)):
+- [`examples/playwright-accelerate.ts`](https://github.com/webrail-dev/webrail/blob/main/examples/playwright-accelerate.ts)
+- [`examples/vercel-ai-sdk.ts`](https://github.com/webrail-dev/webrail/blob/main/examples/vercel-ai-sdk.ts)
+- [`examples/openai-agents-sdk.ts`](https://github.com/webrail-dev/webrail/blob/main/examples/openai-agents-sdk.ts)
+- [`examples/langgraph-agent.ts`](https://github.com/webrail-dev/webrail/blob/main/examples/langgraph-agent.ts)
 
 ## Security & Privacy
 

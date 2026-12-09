@@ -221,10 +221,66 @@ async function main() {
           }
         }
       }
-      for (const item of Array.from(seen.values()).sort((a, b) => a.id.localeCompare(b.id))) {
+      const allItems = Array.from(seen.values()).sort((a, b) => a.id.localeCompare(b.id));
+      const formatLine = (item: (typeof allItems)[number]) => {
+        const meta = [
+          `v${item.version}`,
+          item.actionKind,
+          item.tiers,
+          ...(item.avgDirectMs > 0 ? [`avg=${item.avgDirectMs}ms`] : []),
+        ].join(", ");
+        return `${item.id} (${meta}) - ${item.description}`;
+      };
+
+      const isUnfiltered = !flags.domain && !flags.intent && flags.all !== "true";
+      if (isUnfiltered && process.stdout.isTTY && allItems.length > 30) {
+        const uniqueDomains = new Set(allItems.map((x) => x.id.split("/")[0])).size;
+        const featuredIds = [
+          "github.com/get_repository",
+          "github.com/get_readme",
+          "github.com/list_files",
+          "news.ycombinator.com/frontpage_stories",
+          "news.ycombinator.com/get_comments",
+          "huggingface.co/search_models",
+          "stackoverflow.com/top_questions",
+          "stackoverflow.com/get_answers",
+          "status.openai.com/get_status",
+          "anthropic.com/list_jobs",
+          "openai.com/list_jobs",
+          "stripe.com/list_jobs",
+          "ridge.com/search_products",
+          "ridge.com/add_to_cart",
+          "espn.com/nba_scoreboard",
+          "store.steampowered.com/featured_deals",
+          "world.openfoodfacts.org/get_barcode",
+          "open-meteo.com/get_forecast",
+          "en.wikipedia.org/search_articles",
+          "npmjs.com/search_packages",
+        ];
+        const byIdMap = new Map(allItems.map((i) => [i.id, i]));
+        const featured = featuredIds
+          .map((id) => byIdMap.get(id))
+          .filter((x): x is (typeof allItems)[number] => Boolean(x));
+        const sample = featured.length >= 10 ? featured : allItems.slice(0, 20);
         console.log(
-          `${item.id} (v${item.version}, ${item.actionKind}, ${item.tiers}, avg=${item.avgDirectMs}ms) - ${item.description}`,
+          `webrail catalog: ${allItems.length.toLocaleString("en-US")} live actions across ${uniqueDomains.toLocaleString("en-US")} sites\n`,
         );
+        console.log("Popular actions:");
+        for (const item of sample) {
+          console.log(`  ${formatLine(item)}`);
+        }
+        const remaining = Math.max(0, allItems.length - sample.length);
+        console.log(
+          `\n... and ${remaining.toLocaleString("en-US")} more actions.`,
+        );
+        console.log(
+          "Filter with `--domain <site>` or `--intent <name>`, or pass `--all` to print every line.",
+        );
+        return;
+      }
+
+      for (const item of allItems) {
+        console.log(formatLine(item));
       }
       return;
     }
@@ -625,42 +681,56 @@ async function main() {
 
       if (targetRegistry) {
         if (!activeKey || flags.force === "true") {
-          try {
-            const resp = await fetch(`${targetRegistry}/v1/keys/signup`, {
-              method: "POST",
-              headers: { "content-type": "application/json" },
-              body: JSON.stringify({
-                label: flags.label ?? `${target}-cli`,
-                email: flags.email,
-              }),
-            });
-            const data = (await resp.json()) as {
-              ok?: boolean;
-              apiKey?: string;
-              keyPrefix?: string;
-              tier?: "free" | "pro" | "scale";
-              error?: string;
-            };
-            if (resp.ok && data.ok && data.apiKey) {
-              activeKey = data.apiKey;
-              activePrefix = data.keyPrefix;
-              activeTier = data.tier ?? "free";
-              provisioned = true;
-              saveUserConfig({
-                registryUrl: targetRegistry,
-                apiKey: activeKey,
-                keyPrefix: activePrefix,
-                tier: activeTier,
-                email: flags.email,
+          let lastErr: unknown = null;
+          for (let attempt = 1; attempt <= 2; attempt++) {
+            try {
+              const resp = await fetch(`${targetRegistry}/v1/keys/signup`, {
+                method: "POST",
+                headers: { "content-type": "application/json" },
+                body: JSON.stringify({
+                  label: flags.label ?? `${target}-cli`,
+                  email: flags.email,
+                }),
+                signal: AbortSignal.timeout(10_000),
               });
-            } else {
-              console.error(
-                `Warning: could not provision free key from ${targetRegistry}: ${data.error ?? `HTTP ${resp.status}`}`,
-              );
+              const data = (await resp.json()) as {
+                ok?: boolean;
+                apiKey?: string;
+                keyPrefix?: string;
+                tier?: "free" | "pro" | "scale";
+                error?: string;
+              };
+              if (resp.ok && data.ok && data.apiKey) {
+                activeKey = data.apiKey;
+                activePrefix = data.keyPrefix;
+                activeTier = data.tier ?? "free";
+                provisioned = true;
+                saveUserConfig({
+                  registryUrl: targetRegistry,
+                  apiKey: activeKey,
+                  keyPrefix: activePrefix,
+                  tier: activeTier,
+                  email: flags.email,
+                });
+                lastErr = null;
+                break;
+              } else {
+                console.error(
+                  `Warning: could not provision free key from ${targetRegistry}: ${data.error ?? `HTTP ${resp.status}`}`,
+                );
+                lastErr = null;
+                break;
+              }
+            } catch (err) {
+              lastErr = err;
+              if (attempt < 2) {
+                await new Promise((r) => setTimeout(r, 600));
+              }
             }
-          } catch (err) {
+          }
+          if (lastErr) {
             console.error(
-              `Warning: could not reach ${targetRegistry}: ${err instanceof Error ? err.message : String(err)}`,
+              `Warning: could not reach ${targetRegistry}: ${lastErr instanceof Error ? lastErr.message : String(lastErr)}`,
             );
           }
         } else {
@@ -714,7 +784,7 @@ async function main() {
         console.log("#   Codex       : codex mcp add webrail -- npx -y webrail mcp");
         console.log("#   Cursor      : npx -y webrail init cursor");
         console.log("#   Remote MCP  : https://api.webrail.dev/mcp (ChatGPT / remote MCP hosts)");
-        console.log(`# Or add this JSON manually to your ${target} MCP config:`);
+        console.log(`# Or add this JSON manually to your ${explicitTarget ?? "MCP client"} config:`);
         console.log(JSON.stringify(snippet, null, 2));
       }
       console.log("");

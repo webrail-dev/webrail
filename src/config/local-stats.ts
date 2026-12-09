@@ -178,12 +178,12 @@ export function formatDurationCompact(ms: number): string {
 }
 
 export function formatSavingsReceipt(stats: LocalUsageStats): string {
-  if (stats.totalCalls === 0) {
-    return [
-      "webrail local stats: no calls recorded yet.",
-      'Try: npx webrail run huggingface.co search_models --query "llama" --limit 3',
-    ].join("\n");
-  }
+    if (stats.totalCalls === 0) {
+      return [
+        "webrail local stats: no calls accelerated yet.",
+        'Try: npx webrail run github.com get_repository --owner anthropics --repo claude-code',
+      ].join("\n");
+    }
   const avgMs = Math.round(stats.totalLatencyMs / Math.max(1, stats.totalCalls));
   const tokensK =
     stats.estimatedTokensSaved >= 1_000_000

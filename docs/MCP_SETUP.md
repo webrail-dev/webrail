@@ -67,17 +67,17 @@ command = "npx"
 args = ["-y", "webrail", "mcp"]
 ```
 
-## 5. Aside / Remote Streamable HTTP Connectors
+## 5. Remote Streamable HTTP Connectors (ChatGPT & Remote MCP Hosts)
 
 `webrail` also serves a stateless **Streamable HTTP** MCP endpoint at `https://api.webrail.dev/mcp`.
 
-In **Aside** (`Settings -> MCP Servers -> Add`):
+In any remote MCP host (`Settings -> MCP Servers -> Add`):
 - **Transport**: `Streamable HTTP`
 - **Name**: `webrail`
 - **URL**: `https://api.webrail.dev/mcp`
 - **Authentication**: `Bearer` with your API key (run `npx webrail init` to get a free key)
 
-**Recommended 1-line Custom Instruction for browser-first agents (such as Aside):**
+**Recommended 1-line Custom Instruction for browser-first agents:**
 Because browser-native agents default to opening web pages directly, add this line to your agent's Custom Instructions / Rules so it automatically routes supported lookups through `webrail` first:
 
 > For product searches, prices, job boards, GitHub trending, Hacker News, or tech news, always call `webrail_fanout` or `webrail_run` first before opening browser tabs.
