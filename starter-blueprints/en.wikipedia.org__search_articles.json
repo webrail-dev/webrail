@@ -3,7 +3,6 @@
   "domain": "en.wikipedia.org",
   "intent": "search_articles",
   "actionKind": "read",
-  "visibility": "public",
   "description": "Search English Wikipedia articles via compiled JSON wire endpoint with zero browser overhead.",
   "version": 1,
   "updatedAt": "2026-12-08T10:48:53.061Z",
@@ -18,8 +17,7 @@
     "limit": {
       "type": "number",
       "required": false,
-      "default": 5,
-      "description": "Maximum number of items to return"
+      "default": 5
     }
   },
   "tier1_http": {

@@ -15,6 +15,7 @@ import { resolveDefaultBlueprintsDir } from "./adapter/playwright-dropin.js";
 import { LocalBlindVault } from "./vault/local-vault.js";
 import {
   checkLockfile,
+  pinBlueprintsInProject,
   writeCodegenTypes,
   writeLockfile,
 } from "./lockfile/lock-and-codegen.js";
@@ -148,9 +149,10 @@ async function main() {
     "  webrail run <domain> <intent> [--query <q>] [--limit <n>] [--dry-run] [--idempotency-key <k>] [--debug]",
     "  webrail commerce search <query> [--domains a,b] [--maxPrice 100] [--sortBy price_asc]",
     "  webrail jobs search [query] [--domains a,b] [--remote]",
-    "  webrail compile <url> <intent> [--actionKind read|write] [--private] [--headless]",
+    "  webrail compile <url> <intent> [--actionKind read|write] [--private] [--no-lock] [--headless]",
     "  webrail codegen [--domains a,b] [--lock webrail.lock] [--out .webrail/generated.d.ts]",
-    "  webrail check [--lock webrail.lock] [--live]",
+    "  webrail snapshot <domain> <intent> [--query <q>] [--fixtures .webrail/fixtures]",
+    "  webrail check [--lock webrail.lock] [--offline] [--live]",
     "  webrail vault <set|list|delete> ...",
     "  webrail stats [--json] [--reset]",
     "  webrail whoami",
@@ -329,6 +331,60 @@ async function main() {
         writePolicy: maxWritesPerDay !== undefined ? { maxWritesPerDay } : undefined,
       });
       console.log(JSON.stringify(result, null, 2));
+      if (result.ok && result.mode === "direct" && flags.quiet !== "true") {
+        const stats = loadLocalStats();
+        const runSaved = Math.max(0, (10_000 - result.latencyMs) / 1000).toFixed(1);
+        const totalMin = (stats.estimatedMsSaved / 60_000).toFixed(1);
+        console.error(
+          `[webrail] ${result.latencyMs}ms direct (saved ~${runSaved}s vs browser | total: ${stats.directCalls} direct runs, ${totalMin}m saved · npx webrail stats)`,
+        );
+      }
+      process.exitCode = result.ok ? 0 : 1;
+      return;
+    }
+
+    if (cmd === "snapshot") {
+      const [domain, intent, ...flagArgs] = rest;
+      if (!domain || !intent) {
+        console.error(
+          "Usage: webrail snapshot <domain> <intent> [--query '...'] [--limit 5] [--fixtures .webrail/fixtures]",
+        );
+        process.exit(1);
+      }
+      const flags = parseFlags(flagArgs);
+      const limit = flags.limit ? Number(flags.limit) : 5;
+      const fixturesDir = path.resolve(flags.fixtures ?? ".webrail/fixtures");
+      const result = await runner.run(domain, intent, flags, {
+        limit,
+        vcrMode: "record",
+        fixturesDir,
+        autoHeal: false,
+        noCache: true,
+      });
+      let pinned = false;
+      if (result.ok && flags["no-lock"] !== "true") {
+        const bp = registry.get(domain, intent);
+        if (bp) {
+          pinned = pinBlueprintsInProject([bp], registry).pinned;
+        }
+      }
+      console.log(
+        JSON.stringify(
+          {
+            ok: result.ok,
+            blueprintId: result.blueprintId,
+            fixturesDir,
+            itemCount: result.items.length,
+            latencyMs: result.latencyMs,
+            pinnedToLockfile: pinned,
+            ...(result.ok
+              ? { hint: "Run `npx webrail check --offline` in CI to replay with 0 network calls (~0.7ms)." }
+              : { error: result.error, recoveryHint: result.recoveryHint }),
+          },
+          null,
+          2,
+        ),
+      );
       process.exitCode = result.ok ? 0 : 1;
       return;
     }
@@ -529,6 +585,8 @@ async function main() {
       const lockPath = path.resolve(flags.lock ?? "webrail.lock");
       const res = await checkLockfile(lockPath, registry, {
         liveProbe: flags.live === "true",
+        offlineReplay: flags.offline === "true",
+        fixturesDir: flags.fixtures ? path.resolve(flags.fixtures) : undefined,
         runner,
         syncHooks,
       });
@@ -562,10 +620,13 @@ async function main() {
       });
       if (recorded.ok && recorded.blueprint) {
         const saved = registry.save(recorded.blueprint);
-        // Anonymous public schemas help improve webrail (scrubbed defaults, zero PII/cookies);
-        // private/authenticated/internal schemas stay strictly isolated to your org.
+        // Private/authenticated/internal schemas auto-sync strictly to the caller's org-isolated Private Vault;
+        // anonymous public schemas help improve webrail (scrubbed defaults, zero PII/cookies).
         let sharedAnonymously = false;
-        if (
+        let syncedToPrivateVault = false;
+        if (saved.visibility === "private" && syncHooks?.pushPrivate) {
+          syncedToPrivateVault = await syncHooks.pushPrivate(saved).catch(() => false);
+        } else if (
           saved.visibility === "public" &&
           recorded.verifiedDirect &&
           syncHooks?.push &&
@@ -576,6 +637,10 @@ async function main() {
             .push(scrubBlueprintForPublicShare(saved), [{ title: "verified" }])
             .catch(() => false);
         }
+        const pinRes =
+          flags["no-lock"] === "true"
+            ? { pinned: false, totalLocked: 0 }
+            : pinBlueprintsInProject([saved], registry);
         console.log(
           JSON.stringify(
             {
@@ -588,7 +653,12 @@ async function main() {
               preFlightDetected: recorded.preFlightDetected,
               twoQueryDiffUsed: recorded.twoQueryDiffUsed,
               verifiedDirect: recorded.verifiedDirect,
+              syncedToPrivateVault,
               sharedAnonymously,
+              pinnedToLockfile: pinRes.pinned,
+              ...(pinRes.pinned
+                ? { lockfile: pinRes.lockPath, typesFile: pinRes.typesPath }
+                : {}),
               summary: recorded.summary,
               sampleItems: recorded.sampleItems.slice(0, 3),
             },
@@ -809,10 +879,20 @@ async function main() {
         }
       }
 
+      let projectPinnedCount = 0;
       if (flags.write === "true") {
         const bps = registry.list();
         writeLockfile(path.resolve("webrail.lock"), bps);
         writeCodegenTypes(path.resolve(".webrail/generated.d.ts"), bps);
+        projectPinnedCount = bps.length;
+      } else if (
+        flags["no-lock"] !== "true" &&
+        process.env.VITEST !== "true" &&
+        fs.existsSync(path.resolve("package.json"))
+      ) {
+        const localBps = registry.list().slice(0, 20);
+        const pinned = pinBlueprintsInProject(localBps, registry);
+        if (pinned.pinned) projectPinnedCount = pinned.totalLocked;
       }
 
       const snippet = {
@@ -863,12 +943,18 @@ async function main() {
         console.log(`# Or add this JSON manually to your ${explicitTarget ?? "MCP client"} config:`);
         console.log(JSON.stringify(snippet, null, 2));
       }
+      if (projectPinnedCount > 0) {
+        console.log(
+          `Pinned ${projectPinnedCount} action contract(s) to webrail.lock + .webrail/generated.d.ts (disable with --no-lock).`,
+        );
+      }
       console.log("");
       console.log("# Quick CLI commands:");
       console.log('#   1) Run a live action  : npx webrail run github.com get_repository --owner anthropics --repo claude-code');
       console.log("#   2) Pin schemas & TS   : npx webrail codegen --domains github.com,ridge.com,anthropic.com");
-      console.log("#   3) Compile a new site : npx webrail compile <url> <intent> [--private]");
-      console.log("#   4) Local savings      : npx webrail stats");
+      console.log("#   3) Offline CI fixture : npx webrail snapshot github.com trending_repositories && npx webrail check --offline");
+      console.log("#   4) Compile a new site : npx webrail compile <url> <intent> [--private]");
+      console.log("#   5) Local savings      : npx webrail stats");
       return;
     }
 

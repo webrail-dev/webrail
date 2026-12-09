@@ -367,7 +367,10 @@ export function accelerate(
             });
             if (verify.ok) {
               compiledKeys.add(compileKey);
-              if (
+              if (candidate.visibility === "private" && client.sync?.pushPrivate) {
+                // Org-isolated Private Vault auto-sync so teammates & CI share private schemas automatically
+                void client.sync.pushPrivate(candidate).catch(() => {});
+              } else if (
                 candidate.visibility === "public" &&
                 client.sync?.push &&
                 process.env.WEBRAIL_DISABLE_SHARE !== "true"
@@ -519,6 +522,9 @@ export function accelerate(
           );
           if (!verify.ok) {
             compiledKeys.delete(compileKey);
+          } else if (candidate.visibility === "private" && client.sync?.pushPrivate) {
+            // Org-isolated Private Vault auto-sync for authenticated/internal sites
+            void client.sync.pushPrivate(candidate).catch(() => {});
           } else if (
             candidate.visibility === "public" &&
             client.sync?.push &&

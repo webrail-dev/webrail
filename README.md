@@ -14,15 +14,19 @@ npx webrail init
 # Or connect an existing / upgraded key:
 # npx webrail init --key <your-api-key>
 
-# 2. Discover 1,072 live websites (2,555 compiled multi-layer read & write actions)
+# 2. Discover 1,069 live websites (3,027 compiled multi-layer read & write actions)
 npx webrail discover
 
-# 3. Run direct 0-browser HTTP actions (~200-400ms)
+# 3. Run direct 0-browser HTTP actions (~200ms median)
 npx webrail run github.com trending_repositories --limit 5
 npx webrail run ridge.com search_products --query "wallet" --limit 3
 npx webrail run anthropic.com list_jobs --limit 5
 
-# 4. Compile any new website (JSON/GraphQL, pure SSR HTML, or multi-step HTTP chains)
+# 4. Pin contracts & run 0-network offline CI tests (~0.7ms)
+npx webrail snapshot github.com trending_repositories
+npx webrail check --offline
+
+# 5. Compile any new website (JSON/GraphQL, pure SSR HTML, or multi-step HTTP chains)
 npx webrail compile https://modrinth.com/mods search_mods --actionKind read
 ```
 
@@ -30,7 +34,7 @@ npx webrail compile https://modrinth.com/mods search_mods --actionKind read
 
 Connect `webrail` with 4 slim tools (~1,088 schema tokens):
 
-- `webrail_discover`: List or search compiled direct-HTTP actions across 1,072 sites (2,555 live-verified multi-layer actions; compact directory when unfiltered, full input schemas per domain)
+- `webrail_discover`: List or search compiled direct-HTTP actions across 1,069 sites (3,027 live-verified multi-layer actions; compact directory when unfiltered, full input schemas per domain)
 - `webrail_run`: Run a compiled read or verified write (`filter`, `offset`, `sortBy`, `dryRun`, `idempotencyKey`)
 - `webrail_fanout`: Query multiple stores or company job boards in parallel in one ~400ms call with BM25-lite IDF relevance ranking and diversity
 - `webrail_learn`: Compile a public URL locally into a reusable zero-eval declarative blueprint

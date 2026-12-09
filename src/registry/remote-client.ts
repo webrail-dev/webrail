@@ -155,6 +155,25 @@ export function createRemoteSyncHooks(
       return body.accepted === true;
     },
 
+    async pushPrivate(bp: Blueprint): Promise<boolean> {
+      if (!apiKey) return false;
+      const url = `${base}/v1/actions/private`;
+      const res = await fetch(url, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          accept: "application/json",
+          ...authHeaders,
+        },
+        redirect: "manual",
+        body: JSON.stringify({ blueprint: { ...bp, visibility: "private" } }),
+        signal: AbortSignal.timeout(8000),
+      });
+      if (!res.ok) return false;
+      const body = (await res.json()) as { ok?: boolean };
+      return body.ok === true;
+    },
+
     async reportMiss(
       domain: string,
       intent: string,

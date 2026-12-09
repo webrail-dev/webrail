@@ -105,6 +105,8 @@ export interface RemoteSyncHooks {
   }) => Promise<RemoteActionSummary[]>;
   summary?: () => Promise<RemoteCatalogSummary | null>;
   push?: (bp: Blueprint, sampleItems: ExtractedItem[]) => Promise<boolean>;
+  /** Syncs a private/authenticated blueprint strictly to the caller's org-isolated Private Vault. */
+  pushPrivate?: (bp: Blueprint) => Promise<boolean>;
   reportMiss?: (domain: string, intent: string, reason?: string) => Promise<void>;
 }
 
@@ -892,6 +894,10 @@ export class WebRailRunner {
       }
       directFailed = true;
       diagnostics.push(`direct skipped/failed: ${directRes.reason}`);
+      let directAuthRequired = false;
+      if (directRes.code === "AUTH_REQUIRED") {
+        directAuthRequired = true;
+      }
       if (directRes.code === "VAULT_SECRET_MISSING" || directRes.code === "VAULT_HOST_BLOCKED") {
         const latencyMs = Math.round(performance.now() - start);
         this.ledger.recordTrace({
@@ -1075,6 +1081,19 @@ export class WebRailRunner {
     }
 
     const latencyMs = Math.round(performance.now() - start);
+    const authSlug = bp.domain.replace(/[^a-zA-Z0-9]+/g, "_").replace(/^_+|_+$/g, "").toLowerCase();
+    const isAuthBlocked =
+      diagnostics.some((d) => /HTTP 401\b/i.test(d)) ||
+      (diagnostics.some((d) => /HTTP 403\b/i.test(d)) &&
+        !diagnostics.some((d) => /anti-bot|captcha|Just a moment/i.test(d)));
+    const finalCode = isAuthBlocked ? "AUTH_REQUIRED" : "EXECUTION_FAILED";
+    const finalError = isAuthBlocked
+      ? `Authentication required by ${bp.domain} (HTTP 401/403).`
+      : "Action failed verification across all execution modes.";
+    const finalHint = isAuthBlocked
+      ? `Bind your credential locally (encrypted on your machine, never sent to LLMs or webrail servers): npx webrail vault set ${authSlug}_auth --host ${bp.domain}`
+      : "Re-run with debug: true to inspect transport/schema diagnostics, or re-compile via webrail_learn.";
+
     this.ledger.recordTrace({
       blueprintId: bp.id,
       domain: bp.domain,
@@ -1085,8 +1104,8 @@ export class WebRailRunner {
       healed: false,
       latencyMs,
       itemCount: 0,
-      errorCode: "EXECUTION_FAILED",
-      error: "Action failed verification across all execution modes.",
+      errorCode: finalCode,
+      error: finalError,
       diagnostics,
     });
 
@@ -1101,10 +1120,9 @@ export class WebRailRunner {
       llmTokensUsed: 0,
       estimatedCostUsd: 0,
       items: [],
-      errorCode: "EXECUTION_FAILED",
-      error: "Action failed verification across all execution modes.",
-      recoveryHint:
-        "Re-run with debug: true to inspect transport/schema diagnostics, or re-compile via webrail_learn.",
+      errorCode: finalCode,
+      error: finalError,
+      recoveryHint: finalHint,
       availableFollowUps: followUps,
       ...(debug ? { diagnostics } : {}),
     };
@@ -1308,7 +1326,19 @@ export class WebRailRunner {
 
         const blockReason = detectBlock(resp.status, resp.body, t1.blockIndicators);
         if (blockReason) {
-          return { ok: false as const, reason: `${blockReason} (${resp.latencyMs}ms)` };
+          const isAuth =
+            resp.status === 401 ||
+            (resp.status === 403 &&
+              !/Just a moment|cf-challenge|captcha|Robot Check|Access Denied/i.test(
+                resp.body.slice(0, 8000),
+              ));
+          return {
+            ok: false as const,
+            code: isAuth ? ("AUTH_REQUIRED" as const) : undefined,
+            reason: isAuth
+              ? `HTTP ${resp.status} authentication required (${resp.latencyMs}ms)`
+              : `${blockReason} (${resp.latencyMs}ms)`,
+          };
         }
 
         let items: ExtractedItem[];
@@ -1357,7 +1387,11 @@ export class WebRailRunner {
 
       const firstPage = await fetchPage(effectiveParams, limit);
       if (!firstPage.ok) {
-        return { ok: false, reason: redactSecrets(firstPage.reason, redactionValues) };
+        return {
+          ok: false,
+          code: firstPage.code,
+          reason: redactSecrets(firstPage.reason, redactionValues),
+        };
       }
 
       let allItems = [...firstPage.items];

@@ -214,7 +214,7 @@ function coerceRawToString(raw: unknown): string | null {
       } else if (el && typeof el === "object") {
         const rec = el as Record<string, unknown>;
         const candidate =
-          rec.rendered ?? rec.name ?? rec.title ?? rec.label ?? rec.text ?? rec.value ?? rec.description;
+          rec.rendered ?? rec.name ?? rec.title ?? rec.label ?? rec.text ?? rec.value ?? rec.filename ?? rec.description;
         if (typeof candidate === "string" && candidate.trim()) {
           parts.push(candidate.trim());
         }
@@ -225,7 +225,7 @@ function coerceRawToString(raw: unknown): string | null {
   if (typeof raw === "object") {
     const rec = raw as Record<string, unknown>;
     const candidate =
-      rec.rendered ?? rec.name ?? rec.title ?? rec.label ?? rec.text ?? rec.value ?? rec.description;
+      rec.rendered ?? rec.name ?? rec.title ?? rec.label ?? rec.text ?? rec.value ?? rec.filename ?? rec.description;
     if (typeof candidate === "string" || typeof candidate === "number") {
       return String(candidate);
     }
@@ -522,6 +522,22 @@ export function extractFromHtml(
       for (const sel of selectors) {
         if (sel !== "@self" && !isSafeCssSelector(sel)) {
           throw new Error("Rejected unsafe blueprint CSS field selector (DoS guard)");
+        }
+        if (rule.joinAll && sel !== "@self") {
+          const allTargets = $el.find(sel);
+          if (allTargets.length === 0) continue;
+          const parts: string[] = [];
+          allTargets.each((_j, node) => {
+            if (parts.length >= 12) return false;
+            const txt = (rule.attr ? $(node).attr(rule.attr) : $(node).text())
+              ?.replace(/\s+/g, " ")
+              .trim();
+            if (txt && txt.length > 1) parts.push(txt);
+            return undefined;
+          });
+          raw = parts.join(" | ");
+          if (raw) break;
+          continue;
         }
         const target = sel === "@self" ? $el : $el.find(sel).first();
         if (target.length === 0) continue;

@@ -3,7 +3,6 @@
   "domain": "github.com",
   "intent": "trending_repositories",
   "actionKind": "read",
-  "visibility": "public",
   "description": "Extract GitHub Trending repositories directly from HTML (GitHub provides no official Trending REST API).",
   "version": 1,
   "updatedAt": "2026-12-08T10:52:39.505Z",
@@ -12,8 +11,7 @@
     "limit": {
       "type": "number",
       "required": false,
-      "default": 10,
-      "description": "Maximum number of items to return"
+      "default": 10
     }
   },
   "tier1_http": {

@@ -160,6 +160,8 @@ export const FieldExtractRuleSchema = z.object({
     .max(5)
     .optional(),
   attr: z.string().optional(),
+  /** When true on HTML selectors, joins text from all matching child elements cleanly. */
+  joinAll: z.boolean().optional(),
   // Deterministic post-processing (strictly zero-eval)
   transform: z
     .enum([

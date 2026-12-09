@@ -161,18 +161,71 @@ export interface LockCheckResult {
   drifted: Array<{ id: string; expectedHash: string; actualHash: string }>;
   downgraded: Array<{ id: string; lockedVersion: number; actualVersion: number }>;
   liveFailures: Array<{ id: string; error: string }>;
+  offlineReplayed?: number;
+  offlineFailures?: Array<{ id: string; error: string }>;
+}
+
+/**
+ * Merges one or more newly compiled blueprints into the project's `webrail.lock`
+ * and regenerates `.webrail/generated.d.ts` cleanly (only when inside a project dir).
+ */
+export function pinBlueprintsInProject(
+  blueprints: Blueprint[],
+  registry: BlueprintRegistry,
+  cwd = process.cwd(),
+): { pinned: boolean; lockPath?: string; typesPath?: string; totalLocked: number } {
+  const lockPath = path.resolve(cwd, "webrail.lock");
+  const pkgPath = path.resolve(cwd, "package.json");
+  if (!fs.existsSync(pkgPath) && !fs.existsSync(lockPath)) {
+    return { pinned: false, totalLocked: 0 };
+  }
+
+  const byId = new Map<string, Blueprint>();
+  if (fs.existsSync(lockPath)) {
+    try {
+      const existing = JSON.parse(fs.readFileSync(lockPath, "utf-8")) as WebRailLockfile;
+      for (const id of Object.keys(existing.actions ?? {})) {
+        const slash = id.indexOf("/");
+        if (slash > 0) {
+          const found = registry.get(id.slice(0, slash), id.slice(slash + 1));
+          if (found) byId.set(found.id, found);
+        }
+      }
+    } catch {
+      // ignore corrupted lockfile and rebuild from active blueprints
+    }
+  }
+  for (const bp of blueprints) {
+    byId.set(bp.id, bp);
+  }
+  const merged = Array.from(byId.values());
+  if (merged.length === 0) {
+    return { pinned: false, totalLocked: 0 };
+  }
+  const lock = writeLockfile(lockPath, merged);
+  const typesPath = path.resolve(cwd, ".webrail", "generated.d.ts");
+  writeCodegenTypes(typesPath, merged);
+  return {
+    pinned: true,
+    lockPath,
+    typesPath,
+    totalLocked: Object.keys(lock.actions).length,
+  };
 }
 
 /**
  * CI Contract Guard (`webrail check`):
- * Verifies every action pinned in `webrail.lock` against the registry contract hashes
- * and optionally executes live read-only smoke probes.
+ * Verifies every action pinned in `webrail.lock` against the registry contract hashes,
+ * optionally runs offline VCR replay checks (`--offline`, 0 network calls),
+ * or executes live read-only smoke probes (`--live`).
  */
 export async function checkLockfile(
   lockfilePath: string,
   registry: BlueprintRegistry,
   opts?: {
     liveProbe?: boolean;
+    offlineReplay?: boolean;
+    fixturesDir?: string;
     runner?: WebRailRunner;
     maxLiveProbes?: number;
     syncHooks?: RemoteSyncHooks;
@@ -189,6 +242,8 @@ export async function checkLockfile(
   const drifted: Array<{ id: string; expectedHash: string; actualHash: string }> = [];
   const downgraded: Array<{ id: string; lockedVersion: number; actualVersion: number }> = [];
   const liveFailures: Array<{ id: string; error: string }> = [];
+  const offlineFailures: Array<{ id: string; error: string }> = [];
+  let offlineReplayed = 0;
 
   const entries = Object.entries(lock.actions);
   let liveProbed = 0;
@@ -255,6 +310,36 @@ export async function checkLockfile(
       });
     }
 
+    if (opts?.offlineReplay && opts.runner) {
+      const defaultParams: Record<string, string | number | boolean> = {};
+      for (const [k, def] of Object.entries(bp.inputs)) {
+        if (def.default !== undefined) defaultParams[k] = def.default;
+      }
+      const replayRes = await opts.runner.run(
+        bp.domain,
+        bp.intent,
+        defaultParams,
+        {
+          limit: 5,
+          vcrMode: "replay",
+          fixturesDir: opts.fixturesDir ?? path.resolve(".webrail/fixtures"),
+          allowBrowserFallback: false,
+          autoHeal: false,
+          noCache: true,
+        },
+      );
+      if (replayRes.ok) {
+        offlineReplayed++;
+      } else {
+        offlineFailures.push({
+          id,
+          error:
+            replayRes.error ??
+            `Missing offline fixture. Run \`npx webrail snapshot ${bp.domain} ${bp.intent}\` first.`,
+        });
+      }
+    }
+
     if (
       opts?.liveProbe &&
       opts.runner &&
@@ -279,11 +364,13 @@ export async function checkLockfile(
       missing.length === 0 &&
       drifted.length === 0 &&
       downgraded.length === 0 &&
-      liveFailures.length === 0,
+      liveFailures.length === 0 &&
+      offlineFailures.length === 0,
     checked: entries.length,
     missing,
     drifted,
     downgraded,
     liveFailures,
+    ...(opts?.offlineReplay ? { offlineReplayed, offlineFailures } : {}),
   };
 }
