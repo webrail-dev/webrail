@@ -4,6 +4,7 @@ import crypto from "node:crypto";
 import type { Blueprint } from "../schema/blueprint.js";
 import type { BlueprintRegistry } from "../registry/store.js";
 import type { RemoteSyncHooks, WebRailRunner } from "../engine/runner.js";
+import { VcrFixtureStore } from "../engine/vcr.js";
 
 export interface LockedActionEntry {
   version: number;
@@ -162,6 +163,7 @@ export interface LockCheckResult {
   downgraded: Array<{ id: string; lockedVersion: number; actualVersion: number }>;
   liveFailures: Array<{ id: string; error: string }>;
   offlineReplayed?: number;
+  offlineSkipped?: number;
   offlineFailures?: Array<{ id: string; error: string }>;
 }
 
@@ -244,6 +246,9 @@ export async function checkLockfile(
   const liveFailures: Array<{ id: string; error: string }> = [];
   const offlineFailures: Array<{ id: string; error: string }> = [];
   let offlineReplayed = 0;
+  let offlineSkipped = 0;
+  const resolvedFixturesDir = opts?.fixturesDir ?? path.resolve(".webrail/fixtures");
+  const vcrStore = opts?.offlineReplay ? new VcrFixtureStore(resolvedFixturesDir) : undefined;
 
   const entries = Object.entries(lock.actions);
   let liveProbed = 0;
@@ -310,33 +315,43 @@ export async function checkLockfile(
       });
     }
 
-    if (opts?.offlineReplay && opts.runner) {
-      const defaultParams: Record<string, string | number | boolean> = {};
-      for (const [k, def] of Object.entries(bp.inputs)) {
-        if (def.default !== undefined) defaultParams[k] = def.default;
-      }
-      const replayRes = await opts.runner.run(
-        bp.domain,
-        bp.intent,
-        defaultParams,
-        {
-          limit: 5,
-          vcrMode: "replay",
-          fixturesDir: opts.fixturesDir ?? path.resolve(".webrail/fixtures"),
-          allowBrowserFallback: false,
-          autoHeal: false,
-          noCache: true,
-        },
-      );
-      if (replayRes.ok) {
-        offlineReplayed++;
+    if (opts?.offlineReplay && opts.runner && vcrStore) {
+      const fixtures = vcrStore.listForAction(bp.domain, bp.intent);
+      if (fixtures.length === 0) {
+        offlineSkipped++;
       } else {
-        offlineFailures.push({
-          id,
-          error:
-            replayRes.error ??
-            `Missing offline fixture. Run \`npx webrail snapshot ${bp.domain} ${bp.intent}\` first.`,
-        });
+        for (const fix of fixtures) {
+          const replayParams = fix.params ?? (() => {
+            const defaults: Record<string, string | number | boolean> = {};
+            for (const [k, def] of Object.entries(bp.inputs)) {
+              if (def.default !== undefined) defaults[k] = def.default;
+            }
+            return defaults;
+          })();
+          const replayRes = await opts.runner.run(
+            bp.domain,
+            bp.intent,
+            replayParams,
+            {
+              limit: fix.limit || 5,
+              vcrMode: "replay",
+              fixturesDir: resolvedFixturesDir,
+              allowBrowserFallback: false,
+              autoHeal: false,
+              noCache: true,
+            },
+          );
+          if (replayRes.ok) {
+            offlineReplayed++;
+          } else {
+            offlineFailures.push({
+              id,
+              error:
+                replayRes.error ??
+                `Offline fixture replay failed for ${bp.id}. Re-capture with \`npx webrail snapshot ${bp.domain} ${bp.intent}\`.`,
+            });
+          }
+        }
       }
     }
 
@@ -359,6 +374,13 @@ export async function checkLockfile(
     }
   }
 
+  if (opts?.offlineReplay && offlineReplayed === 0 && offlineFailures.length === 0) {
+    offlineFailures.push({
+      id: "*",
+      error: `No offline VCR fixtures found in ${resolvedFixturesDir}. Run \`npx webrail snapshot <domain> <intent>\` first.`,
+    });
+  }
+
   return {
     ok:
       missing.length === 0 &&
@@ -371,6 +393,6 @@ export async function checkLockfile(
     drifted,
     downgraded,
     liveFailures,
-    ...(opts?.offlineReplay ? { offlineReplayed, offlineFailures } : {}),
+    ...(opts?.offlineReplay ? { offlineReplayed, offlineSkipped, offlineFailures } : {}),
   };
 }

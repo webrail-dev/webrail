@@ -12,6 +12,7 @@ export interface VcrFixture {
   version: number;
   actionKind: "read" | "write";
   paramsHash: string;
+  params?: ParamsMap;
   limit: number;
   postActionVerified?: boolean;
   checkoutHandoffUrl?: string;
@@ -78,12 +79,33 @@ export class VcrFixtureStore {
     }
   }
 
+  listForAction(domain: string, intent: string): VcrFixture[] {
+    if (!fs.existsSync(this.dir)) return [];
+    const safePrefix = `${normalizeDomain(domain)}__${intent}`.replace(
+      /[^a-zA-Z0-9._-]/g,
+      "_",
+    ) + "__";
+    const fixtures: VcrFixture[] = [];
+    for (const file of fs.readdirSync(this.dir)) {
+      if (!file.startsWith(safePrefix) || !file.endsWith(".json")) continue;
+      try {
+        const parsed = JSON.parse(
+          fs.readFileSync(path.join(this.dir, file), "utf-8"),
+        ) as VcrFixture;
+        if (parsed && Array.isArray(parsed.items)) fixtures.push(parsed);
+      } catch {
+        // skip corrupted fixture file
+      }
+    }
+    return fixtures;
+  }
+
   save(
     domain: string,
     intent: string,
     params: ParamsMap,
     limit: number,
-    fixture: Omit<VcrFixture, "recordedAt" | "paramsHash" | "limit">,
+    fixture: Omit<VcrFixture, "recordedAt" | "paramsHash" | "limit" | "params">,
   ): string {
     const { fullPath, hash } = this.filePath(domain, intent, params, limit);
     fs.mkdirSync(this.dir, { recursive: true });
@@ -91,6 +113,7 @@ export class VcrFixtureStore {
       ...fixture,
       recordedAt: new Date().toISOString(),
       paramsHash: hash,
+      params,
       limit,
     };
     fs.writeFileSync(fullPath, JSON.stringify(record, null, 2) + "\n", "utf-8");

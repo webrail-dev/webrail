@@ -354,7 +354,12 @@ async function main() {
       const flags = parseFlags(flagArgs);
       const limit = flags.limit ? Number(flags.limit) : 5;
       const fixturesDir = path.resolve(flags.fixtures ?? ".webrail/fixtures");
-      const result = await runner.run(domain, intent, flags, {
+      const snapParams: Record<string, string | number | boolean> = {};
+      for (const [k, v] of Object.entries(flags)) {
+        if (["limit", "fixtures", "no-lock", "lock"].includes(k)) continue;
+        snapParams[k] = v;
+      }
+      const result = await runner.run(domain, intent, snapParams, {
         limit,
         vcrMode: "record",
         fixturesDir,
