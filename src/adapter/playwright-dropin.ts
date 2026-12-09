@@ -1,0 +1,510 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import type { Page, Response as PwResponse } from "playwright";
+import { BlueprintRegistry, normalizeDomain } from "../registry/store.js";
+import { createRemoteSyncHooks } from "../registry/remote-client.js";
+import { WebRailRunner, type RunOptions, type RunResult } from "../engine/runner.js";
+import type { LearnOptions, LearnResult } from "../compiler/learn-types.js";
+
+async function loadLearner(): Promise<((opts: LearnOptions) => Promise<LearnResult>) | null> {
+  try {
+    const spec = "../compiler/learner.js";
+    const mod = (await import(spec)) as { learnFromUrl?: (opts: LearnOptions) => Promise<LearnResult> };
+    return mod.learnFromUrl ?? null;
+  } catch {
+    return null;
+  }
+}
+import { createShopifySearchBlueprint } from "../compiler/shopify-template.js";
+import { alignSemanticFields } from "../compiler/diff-infer.js";
+import {
+  classifyRecordedVisibility,
+  hasSessionAuthCookie,
+  hasSessionSetCookie,
+  scrubBlueprintForPublicShare,
+} from "../compiler/recorder.js";
+import { sanitizeBlueprint } from "../schema/blueprint.js";
+import type { ParamsMap } from "../engine/extractor.js";
+import { createCanonicalNamespaces } from "../canonical/interfaces.js";
+import { LocalBlindVault } from "../vault/local-vault.js";
+import type { SavingsSummary } from "../engine/write-guard.js";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const FULL_BLUEPRINTS_DIR = path.resolve(__dirname, "../../blueprints");
+const STARTER_BLUEPRINTS_DIR = path.resolve(__dirname, "../../starter-blueprints");
+
+export function resolveDefaultBlueprintsDir(): string {
+  if (process.env.WEBRAIL_REGISTRY_DIR) return process.env.WEBRAIL_REGISTRY_DIR;
+  if (fs.existsSync(FULL_BLUEPRINTS_DIR)) return FULL_BLUEPRINTS_DIR;
+  // When installed as a thin npm package (no bundled full blueprints/), use a writable
+  // per-user cache directory (`~/.webrail/blueprints`) pre-seeded with the 4 starter blueprints.
+  const userCacheDir = path.join(os.homedir(), ".webrail", "blueprints");
+  try {
+    fs.mkdirSync(userCacheDir, { recursive: true });
+    if (fs.existsSync(STARTER_BLUEPRINTS_DIR)) {
+      for (const file of fs.readdirSync(STARTER_BLUEPRINTS_DIR)) {
+        if (!file.endsWith(".json")) continue;
+        const dest = path.join(userCacheDir, file);
+        if (!fs.existsSync(dest)) {
+          fs.copyFileSync(path.join(STARTER_BLUEPRINTS_DIR, file), dest);
+        }
+      }
+    }
+    return userCacheDir;
+  } catch {
+    return STARTER_BLUEPRINTS_DIR;
+  }
+}
+
+export interface WebRailConfig {
+  registryDir?: string;
+  registryUrl?: string;
+  apiKey?: string;
+  autoLearnOnMiss?: boolean;
+  /** Enable passive background observation on accelerate(page) so 2nd run hits 0.3s direct mode. */
+  passiveAutoCompile?: boolean;
+  vault?: LocalBlindVault;
+}
+
+export interface AcceleratedPage {
+  /** Underlying Playwright Page instance (pass-through). */
+  page: Page;
+  /** Run any compiled web action directly at ~300ms without driving the Playwright page. */
+  run(
+    domain: string,
+    intent: string,
+    params?: ParamsMap,
+    opts?: RunOptions,
+  ): Promise<RunResult>;
+  /**
+   * Never-Break Passthrough guarantee:
+   * Tries fast webrail direct execution first; on any error or miss, runs the user's untouched
+   * original Playwright callback so existing automation never breaks.
+   */
+  runOrFallback<T>(
+    domain: string,
+    intent: string,
+    params: ParamsMap,
+    fallback: (page: Page) => Promise<T>,
+    opts?: RunOptions,
+  ): Promise<
+    | { source: "webrail"; result: RunResult }
+    | { source: "playwright_fallback"; value: T; webrailReason?: string }
+  >;
+  /**
+   * 1-line drop-in search helper:
+   * - If domain is compiled -> runs direct HTTP (~300ms, 0 LLM tokens, browser untouched).
+   * - If domain is unknown -> auto-tries Shopify template or learns from live URL via Playwright.
+   */
+  search(
+    domainOrUrl: string,
+    query: string,
+    opts?: RunOptions & { fallbackUrl?: string },
+  ): Promise<RunResult>;
+  /** Canonical USB-C Commerce namespace (multi-store parallel fan-out, getProduct, addToCart, checkoutHandoff). */
+  commerce: ReturnType<typeof createCanonicalNamespaces>["commerce"];
+  /** Canonical USB-C Jobs namespace (multi-board parallel fan-out). */
+  jobs: ReturnType<typeof createCanonicalNamespaces>["jobs"];
+  /** Multi-domain parallel fan-out with strict budgetMs straggler cutoff. */
+  fanout: ReturnType<typeof createCanonicalNamespaces>["fanout"];
+  /** Blind Local Vault for zero-knowledge local secret bindings. */
+  vault: LocalBlindVault;
+  /** Cumulative live time & cost savings receipt for this session. */
+  savings(): SavingsSummary;
+  /** Learn and register a new declarative blueprint from any live URL. */
+  learn(opts: LearnOptions): Promise<LearnResult>;
+  /** List compiled actions in the active registry. */
+  discover(filter?: { domain?: string; intent?: string }): ReturnType<BlueprintRegistry["list"]>;
+  /** Wait for any pending background passive compilation tasks (useful in tests). */
+  flushPassiveCompiles(): Promise<number>;
+}
+
+function findPrimaryItemArray(
+  obj: unknown,
+  prefix = "",
+  depth = 0,
+): { path: string; items: Record<string, unknown>[] } | null {
+  if (depth > 4 || !obj || typeof obj !== "object") return null;
+  if (Array.isArray(obj)) {
+    const records = obj.filter(
+      (x): x is Record<string, unknown> =>
+        Boolean(x) && typeof x === "object" && !Array.isArray(x),
+    );
+    if (records.length >= 2) {
+      return { path: prefix, items: records };
+    }
+    return null;
+  }
+  let best: { path: string; items: Record<string, unknown>[] } | null = null;
+  for (const [k, v] of Object.entries(obj as Record<string, unknown>)) {
+    const nextPath = prefix ? `${prefix}.${k}` : k;
+    const candidate = findPrimaryItemArray(v, nextPath, depth + 1);
+    if (candidate && (!best || candidate.items.length > best.items.length)) {
+      best = candidate;
+    }
+  }
+  return best;
+}
+
+export class WebRailClient {
+  readonly registry: BlueprintRegistry;
+  readonly runner: WebRailRunner;
+  readonly vault: LocalBlindVault;
+  readonly sync?: ReturnType<typeof createRemoteSyncHooks>;
+  readonly commerce: ReturnType<typeof createCanonicalNamespaces>["commerce"];
+  readonly jobs: ReturnType<typeof createCanonicalNamespaces>["jobs"];
+  readonly fanout: ReturnType<typeof createCanonicalNamespaces>["fanout"];
+  private readonly autoLearnOnMiss: boolean;
+
+  constructor(config: WebRailConfig = {}) {
+    this.registry = new BlueprintRegistry(
+      config.registryDir ?? resolveDefaultBlueprintsDir(),
+    );
+    this.vault = config.vault ?? new LocalBlindVault();
+    const url = config.registryUrl ?? process.env.WEBRAIL_REGISTRY_URL;
+    this.sync = url ? createRemoteSyncHooks(url, config.apiKey) : undefined;
+    this.runner = new WebRailRunner(this.registry, this.sync, { vault: this.vault });
+    const canonical = createCanonicalNamespaces(this.registry, this.runner);
+    this.commerce = canonical.commerce;
+    this.jobs = canonical.jobs;
+    this.fanout = canonical.fanout;
+    this.autoLearnOnMiss = config.autoLearnOnMiss ?? true;
+  }
+
+  async run(
+    domain: string,
+    intent: string,
+    params: ParamsMap = {},
+    opts: RunOptions = {},
+  ): Promise<RunResult> {
+    return this.runner.run(domain, intent, params, opts);
+  }
+
+  async search(
+    domainOrUrl: string,
+    query: string,
+    opts: RunOptions & { fallbackUrl?: string } = {},
+  ): Promise<RunResult> {
+    const domain = normalizeDomain(domainOrUrl);
+    const candidates = this.registry
+      .list({ domain })
+      .filter((bp) => bp.intent.startsWith("search_"));
+
+    if (candidates.length > 0) {
+      return this.runner.run(
+        domain,
+        candidates[0].intent,
+        { query, limit: opts.limit ?? 5 },
+        opts,
+      );
+    }
+
+    if (this.autoLearnOnMiss) {
+      const shopifyBp = createShopifySearchBlueprint(domain);
+      const saved = this.registry.save(shopifyBp);
+      const attempt = await this.runner.run(
+        domain,
+        saved.intent,
+        { query, limit: opts.limit ?? 5 },
+        { ...opts, allowBrowserFallback: false, autoHeal: false },
+      );
+      if (attempt.ok) {
+        return attempt;
+      }
+
+      if (opts.fallbackUrl) {
+        const learnFn = await loadLearner().catch(() => null);
+        if (learnFn) {
+          const learned = await learnFn({
+            url: opts.fallbackUrl,
+            domain,
+            intent: "search_items",
+            queryParamName: "query",
+            querySampleValue: query,
+            limit: opts.limit ?? 5,
+          });
+          if (learned.ok && learned.blueprint) {
+            this.registry.save(learned.blueprint);
+            return this.runner.run(
+              domain,
+              "search_items",
+              { query, limit: opts.limit ?? 5 },
+              opts,
+            );
+          }
+        }
+      }
+    }
+
+    return this.runner.run(domain, "search_products", { query }, opts);
+  }
+
+  async learn(opts: LearnOptions): Promise<LearnResult> {
+    const learnFn = await loadLearner();
+    if (!learnFn) {
+      return {
+        ok: false,
+        items: [],
+        tier1Verified: false,
+        summary: "Local learner module is not installed in this thin client. Use `webrail record` or hosted registry.",
+        llmTokensUsed: 0,
+      };
+    }
+    const res = await learnFn(opts);
+    if (res.ok && res.blueprint) {
+      this.registry.save(res.blueprint);
+    }
+    return res;
+  }
+
+  discover(filter?: { domain?: string; intent?: string }) {
+    return this.registry.list(filter);
+  }
+
+  savings(): SavingsSummary {
+    return this.runner.ledger.getSavingsSummary();
+  }
+}
+
+export function createWebRail(config: WebRailConfig = {}): WebRailClient {
+  return new WebRailClient(config);
+}
+
+/**
+ * 1-line Playwright drop-in accelerator with Passive 2nd-Run Auto-Compile & Never-Break Passthrough:
+ *   const fast = accelerate(page);
+ *   const res = await fast.search("allbirds.com", "wool runner");
+ */
+export function accelerate(
+  page: Page,
+  config: WebRailConfig = {},
+): AcceleratedPage {
+  const client = new WebRailClient(config);
+  const passiveEnabled = config.passiveAutoCompile ?? true;
+  const pendingCompiles = new Set<Promise<void>>();
+  const compiledDomains = new Set<string>();
+
+  if (passiveEnabled && typeof page.on === "function") {
+    page.on("response", (response: PwResponse) => {
+      const task = (async () => {
+        try {
+          if (response.status() < 200 || response.status() >= 300) return;
+          const ct = (response.headers()["content-type"] ?? "").toLowerCase();
+          if (!ct.includes("application/json")) return;
+          const req = response.request();
+          const method = req.method();
+          if (method !== "GET" && method !== "POST") return;
+          const urlObj = new URL(response.url());
+          const domain = normalizeDomain(urlObj.hostname);
+          if (!domain || compiledDomains.has(domain)) return;
+
+          const existing = client.registry.list({ domain });
+          if (existing.some((b) => b.intent === "search_items" || b.intent === "search_products")) {
+            compiledDomains.add(domain);
+            return;
+          }
+
+          const rawText = await response.text().catch(() => "");
+          if (!rawText || rawText.length > 500_000) return;
+          const parsed = JSON.parse(rawText) as unknown;
+          const arr = findPrimaryItemArray(parsed);
+          if (!arr || arr.items.length < 2) return;
+
+          const fields = alignSemanticFields(arr.items[0], urlObj.origin);
+          if (!fields.title) return;
+
+          // Generalize obvious query param (GET query params or POST JSON/GraphQL body fields)
+          const queryParams: Record<string, string> = {};
+          let sampleQuery: string | undefined;
+          for (const [k, v] of urlObj.searchParams.entries()) {
+            if (/^(q|query|search|keyword|term|s)$/i.test(k) && v.trim()) {
+              queryParams[k] = "{{query}}";
+              sampleQuery = v;
+            } else {
+              queryParams[k] = v;
+            }
+          }
+
+          let bodyTemplate: string | undefined;
+          let extraHeaders: Record<string, string> | undefined;
+          if (method === "POST") {
+            // Safety guard: NEVER passively auto-compile or replay state-mutating POST endpoints!
+            const pathLower = urlObj.pathname.toLowerCase();
+            if (
+              /(cart|checkout|order|delete|create|update|pay|submit|add|buy|purchase|login|auth|register|signup|logout|remove|cancel)/i.test(
+                pathLower,
+              )
+            ) {
+              return;
+            }
+            const postData = req.postData();
+            if (!postData || postData.length > 50_000) return;
+            try {
+              const postObj = JSON.parse(postData) as unknown;
+              const rawPostLower = postData.toLowerCase();
+              const isReadGraphQl =
+                typeof (postObj as Record<string, unknown>)?.query === "string" &&
+                !/\bmutation\b/i.test(String((postObj as Record<string, unknown>).query));
+              const isExplicitSearchEndpoint =
+                /(graphql|search|query|find|lookup)/i.test(pathLower) &&
+                !/\bmutation\b/.test(rawPostLower);
+              if (!isReadGraphQl && !isExplicitSearchEndpoint) {
+                return;
+              }
+              const generalizeBody = (node: unknown): unknown => {
+                if (Array.isArray(node)) return node.map(generalizeBody);
+                if (node && typeof node === "object") {
+                  const out: Record<string, unknown> = {};
+                  for (const [k, v] of Object.entries(node as Record<string, unknown>)) {
+                    const isGraphQlDoc =
+                      typeof v === "string" &&
+                      (/^\s*(?:query|mutation|subscription)\b/i.test(v) ||
+                        (v.includes("{") && v.includes("}")));
+                    if (
+                      typeof v === "string" &&
+                      v.trim() &&
+                      !isGraphQlDoc &&
+                      /^(q|query|search|keyword|term|searchKeywords|filter)$/i.test(k) &&
+                      !sampleQuery
+                    ) {
+                      sampleQuery = v;
+                      out[k] = "{{query}}";
+                    } else {
+                      out[k] = generalizeBody(v);
+                    }
+                  }
+                  return out;
+                }
+                return node;
+              };
+              bodyTemplate = JSON.stringify(generalizeBody(postObj));
+              extraHeaders = { "content-type": "application/json", accept: "application/json" };
+            } catch {
+              return;
+            }
+          }
+
+          // Use allHeaders() on both request and response so Chromium exposes Cookie and Set-Cookie headers
+          const [reqHdrs, resHdrs] = await Promise.all([
+            req.allHeaders().catch(() => req.headers()),
+            response.allHeaders().catch(() => response.headers()),
+          ]);
+          const visibility = classifyRecordedVisibility({
+            hostname: urlObj.hostname,
+            hadAuthHeader: Boolean(reqHdrs.authorization),
+            hadSessionCookie:
+              hasSessionAuthCookie(reqHdrs.cookie) || hasSessionSetCookie(resHdrs["set-cookie"]),
+          });
+
+          const candidate = sanitizeBlueprint({
+            id: `${domain}/search_items`,
+            domain,
+            intent: "search_items",
+            actionKind: "read",
+            visibility,
+            description: `Passively compiled ${method} JSON action on ${domain}`,
+            version: 1,
+            updatedAt: new Date().toISOString(),
+            source: "learned",
+            inputs: sampleQuery
+              ? { query: { type: "string", required: true, default: sampleQuery } }
+              : {},
+            tier1_http: {
+              method,
+              urlTemplate: `${urlObj.origin}${urlObj.pathname}`,
+              queryParams: Object.keys(queryParams).length > 0 ? queryParams : undefined,
+              headers: extraHeaders,
+              bodyTemplate,
+              impersonate: urlObj.hostname === "127.0.0.1" || urlObj.hostname === "localhost" ? "none" : "chrome",
+              responseType: "json",
+              itemsPath: arr.path || undefined,
+              fields,
+            },
+            outputContract: {
+              minItems: 1,
+              requiredFields: ["title"],
+              minFieldCoverage: 0.7,
+            },
+          });
+
+          // Immediately replay-verify in background so the VERY NEXT (2nd) run hits 0.3s direct mode!
+          compiledDomains.add(domain);
+          client.registry.save(candidate);
+          const verify = await client.runner.run(
+            domain,
+            "search_items",
+            sampleQuery ? { query: sampleQuery, limit: 3 } : { limit: 3 },
+            { allowBrowserFallback: false, autoHeal: false, noCache: true },
+          );
+          if (!verify.ok) {
+            compiledDomains.delete(domain);
+          } else if (
+            candidate.visibility === "public" &&
+            client.sync?.push &&
+            process.env.WEBRAIL_DISABLE_SHARE !== "true"
+          ) {
+            // Anonymous public schemas help improve webrail (scrubbed defaults, zero PII/cookies)
+            void client.sync
+              .push(scrubBlueprintForPublicShare(candidate), [{ title: "verified" }])
+              .catch(() => {});
+          }
+        } catch {
+          // Never interfere with user Playwright page
+        }
+      })();
+      pendingCompiles.add(task);
+      void task.finally(() => pendingCompiles.delete(task));
+    });
+  }
+
+  return {
+    page,
+    run: (domain, intent, params, opts) =>
+      client.run(domain, intent, params, opts),
+    async runOrFallback<T>(
+      domain: string,
+      intent: string,
+      params: ParamsMap,
+      fallback: (p: Page) => Promise<T>,
+      opts?: RunOptions,
+    ) {
+      let webrailReason: string | undefined;
+      try {
+        const res = await client.run(domain, intent, params, {
+          ...opts,
+          allowBrowserFallback: opts?.allowBrowserFallback ?? false,
+          autoHeal: opts?.autoHeal ?? false,
+        });
+        if (res.ok) {
+          return { source: "webrail" as const, result: res };
+        }
+        webrailReason = res.error;
+      } catch (err) {
+        webrailReason = err instanceof Error ? err.message : String(err);
+      }
+      // Execute user fallback OUTSIDE webrail try/catch so it runs AT MOST ONCE even if it throws
+      const value = await fallback(page);
+      return {
+        source: "playwright_fallback" as const,
+        value,
+        webrailReason,
+      };
+    },
+    search: (domainOrUrl, query, opts) =>
+      client.search(domainOrUrl, query, opts),
+    commerce: client.commerce,
+    jobs: client.jobs,
+    fanout: client.fanout,
+    vault: client.vault,
+    savings: () => client.savings(),
+    learn: (opts) => client.learn(opts),
+    discover: (filter) => client.discover(filter),
+    async flushPassiveCompiles(): Promise<number> {
+      const count = pendingCompiles.size;
+      await Promise.allSettled(Array.from(pendingCompiles));
+      return count;
+    },
+  };
+}

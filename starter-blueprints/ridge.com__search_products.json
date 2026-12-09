@@ -1,0 +1,112 @@
+{
+  "id": "ridge.com/search_products",
+  "domain": "ridge.com",
+  "intent": "search_products",
+  "actionKind": "read",
+  "description": "Search ridge.com Shopify storefront directly via compiled /search/suggest.json wire endpoint.",
+  "version": 1,
+  "updatedAt": "2026-12-08T10:58:35.233Z",
+  "source": "seed",
+  "inputs": {
+    "query": {
+      "type": "string",
+      "required": true,
+      "default": "wallet",
+      "description": "Product search query"
+    },
+    "limit": {
+      "type": "number",
+      "required": false,
+      "default": 5
+    }
+  },
+  "tier1_http": {
+    "method": "GET",
+    "urlTemplate": "https://ridge.com/search/suggest.json",
+    "queryParams": {
+      "q": "{{query}}",
+      "resources[type]": "product",
+      "resources[limit]": "{{limit}}"
+    },
+    "headers": {
+      "accept": "application/json"
+    },
+    "impersonate": "chrome",
+    "responseType": "json",
+    "blockIndicators": [
+      "Access Denied",
+      "Just a moment..."
+    ],
+    "itemsPath": "resources.results.products",
+    "fields": {
+      "title": {
+        "path": "title",
+        "transform": "trim",
+        "regexGroup": 1
+      },
+      "price": {
+        "path": "price",
+        "transform": "price",
+        "regexGroup": 1
+      },
+      "vendor": {
+        "path": "vendor",
+        "transform": "trim",
+        "regexGroup": 1
+      },
+      "url": {
+        "path": "url",
+        "transform": "url",
+        "regexGroup": 1,
+        "urlPrefix": "https://ridge.com"
+      }
+    }
+  },
+  "tier2_dom": {
+    "steps": [
+      {
+        "action": "goto",
+        "urlTemplate": "https://ridge.com/search?q={{query}}",
+        "waitUntil": "domcontentloaded"
+      },
+      {
+        "action": "waitMs",
+        "ms": 2000
+      }
+    ],
+    "itemSelector": "a[href*=\"/products/\"]",
+    "fields": {
+      "title": {
+        "selector": "@self",
+        "transform": "trim",
+        "regexGroup": 1
+      },
+      "url": {
+        "selector": "@self",
+        "attr": "href",
+        "transform": "url",
+        "regexGroup": 1,
+        "urlPrefix": "https://ridge.com"
+      }
+    }
+  },
+  "outputContract": {
+    "minItems": 2,
+    "requiredFields": [
+      "title",
+      "url"
+    ],
+    "minFieldCoverage": 0.7
+  },
+  "telemetry": {
+    "runs": 6,
+    "tier1Hits": 6,
+    "tier2Fallbacks": 0,
+    "heals": 0,
+    "avgTier1Ms": 377,
+    "preferredMode": "direct",
+    "directFailStreak": 0,
+    "lastDirectProbeAt": "2026-12-08T10:58:35.232Z",
+    "lastVerifiedAt": "2026-12-08T10:58:35.232Z"
+  }
+}

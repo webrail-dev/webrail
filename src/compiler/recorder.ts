@@ -1,0 +1,812 @@
+import fs from "node:fs";
+import net from "node:net";
+import os from "node:os";
+import path from "node:path";
+import { chromium, type Page, type Response as PwResponse } from "playwright";
+import {
+  sanitizeBlueprint,
+  scrubBlueprintForPublicShare,
+  type Blueprint,
+  type PreFlightStep,
+} from "../schema/blueprint.js";
+export { scrubBlueprintForPublicShare };
+import { BlueprintRegistry, normalizeDomain } from "../registry/store.js";
+import { WebRailRunner } from "../engine/runner.js";
+import {
+  alignSemanticFields,
+  inferDynamicParameters,
+  synthesizePreFlightCsrfStep,
+} from "./diff-infer.js";
+import {
+  inferHtmlBlueprintFromPages,
+  type RecordedHtmlPage,
+} from "./html-infer.js";
+import { compileMultiStepChain } from "./chain-compiler.js";
+import { isPrivateOrReservedIp } from "../engine/net-guard.js";
+import type { ExtractedItem } from "../engine/extractor.js";
+
+const ANALYTICS_BLOCKLIST = [
+  "google-analytics.com",
+  "googletagmanager.com",
+  "googleadservices.com",
+  "doubleclick.net",
+  "segment.io",
+  "segment.com",
+  "sentry.io",
+  "datadoghq.com",
+  "hotjar.com",
+  "intercom.io",
+  "facebook.net",
+  "clarity.ms",
+  "aditude.io",
+  "optable.co",
+  "klaviyo.com",
+  "getelevar.com",
+  "shopifysvc.com",
+  "okendo.io",
+  "shop.app",
+  "stripe.com",
+  "launchdarkly.com",
+  "amplitude.com",
+  "mixpanel.com",
+  "fullstory.com",
+  "optimizely.com",
+  "onetrust.com",
+  "cookielaw.org",
+];
+
+const NOISE_PATH_REGEX =
+  /\/(feature[-_]?flags?|config|metrics|telemetry|analytics|translations?|settings|context|consent|cookies?|browsing_context|ravenconfig|revenuesourcemaps|envelope|session|health|ping|_assets\/|tags\/|header-lazy|country_regions)/i;
+
+const DATA_ENDPOINT_HINT_REGEX =
+  /\/(search|suggest|products?|jobs?|items?|catalog|listings?|repos?|repositories|packages?|mods?|projects?|articles?|stories|papers?|books?|issues?|graphql|query)\b/i;
+
+function rootSiteDomain(hostname: string): string {
+  const parts = normalizeDomain(hostname).split(".").filter(Boolean);
+  if (parts.length <= 2) return parts.join(".");
+  return parts.slice(-2).join(".");
+}
+
+export interface RecordedExchange {
+  timestamp: number;
+  method: "GET" | "POST";
+  url: string;
+  pathname: string;
+  postData?: string;
+  requestHeaders?: Record<string, string>;
+  hadAuthHeader?: boolean;
+  status: number;
+  responseJson: unknown;
+}
+
+export interface SessionRecorderOptions {
+  intent: string;
+  domain?: string;
+  actionKind?: "read" | "write";
+  visibility?: "public" | "private";
+  orgId?: string;
+  sampleQuery?: string;
+}
+
+export interface CompiledRecordingResult {
+  ok: boolean;
+  blueprint?: Blueprint;
+  capturedExchanges: number;
+  capturedHtmlPages: number;
+  chainStepCount: number;
+  responseTypeUsed: "json" | "html" | "jsonld" | "nextdata" | "none";
+  autoClassifiedVisibility: "public" | "private";
+  preFlightDetected: boolean;
+  twoQueryDiffUsed: boolean;
+  verifiedDirect: boolean;
+  sampleItems: ExtractedItem[];
+  summary: string;
+}
+
+/**
+ * Strictly anonymous telemetry / consent / bot-check / locale / storefront-currency cookie names.
+ * FAIL-CLOSED privacy invariant: ANY cookie NOT matching this tiny anonymous allowlist
+ * (including Rails `_app_session`, Laravel `laravel_session`, `ASP.NET_SessionId`,
+ * `.AspNetCore.Session`, Django `sessionid`, Shopify `secure_customer_sig`, custom corp cookies)
+ * is treated as a session/auth cookie and forces recorded visibility to `private`.
+ */
+const ANONYMOUS_COOKIE_NAME_REGEX =
+  /^(?:_ga(?:_[a-z0-9]+)?|_gid|_gat(?:_[a-z0-9]+)?|_gcl_[a-z]+|_fbp|_fbc|_hj[a-z0-9_]*|_clck|_clsk|_tt_[a-z0-9_]+|_pin_[a-z0-9_]+|_uetsid|_uetvid|__cf_bm|cf_clearance|_cfuvid|_shopify_y|_shopify_s|_shopify_sa_[a-z]+|localization|cart_currency|keep_alive|optanon[a-z0-9_]*|cookieconsent[a-z0-9_]*|cookieyes[a-z0-9_-]*|cc_cookie|euconsent[a-z0-9_-]*|viewed_cookie_policy|ajs_[a-z0-9_]+|mp_[a-z0-9_]+|ph_[a-z0-9_]+|locale|lang|language|theme|color_scheme|currency|country|region|tz|timezone)$/i;
+
+export function hasSessionAuthCookie(cookieHeader?: string): boolean {
+  if (!cookieHeader || !cookieHeader.trim()) return false;
+  for (const part of cookieHeader.split(";")) {
+    const trimmed = part.trim();
+    if (!trimmed) continue;
+    const eqIdx = trimmed.indexOf("=");
+    const name = (eqIdx === -1 ? trimmed : trimmed.slice(0, eqIdx)).trim();
+    if (!name) continue;
+    if (!ANONYMOUS_COOKIE_NAME_REGEX.test(name)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function hasSessionSetCookie(setCookieHeader?: string): boolean {
+  if (!setCookieHeader || !setCookieHeader.trim()) return false;
+  for (const line of setCookieHeader.split(/\r?\n/)) {
+    const firstPair = line.split(";")[0]?.trim();
+    if (firstPair && hasSessionAuthCookie(firstPair)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+const SENSITIVE_AUTH_PATH_REGEX =
+  /(?:^|\/)(?:login|log-in|signin|sign-in|sign_in|auth|oauth|sso|session|sessions|password|reset-password|account|billing|checkout|admin)(?:\/|$)/i;
+
+const CREDENTIAL_BODY_KEY_REGEX =
+  /(?:^|[&{,"'\s])(?:password|passwd|pwd|passcode|pass|secret|otp|totp|mfa|pin|ssn|cvv|card_number|credit_card)(?:["']?\s*[:=])/i;
+
+function hasSensitiveAuthSignal(opts: {
+  pathname: string;
+  cookieHeader?: string;
+  setCookieHeader?: string;
+  authorization?: string;
+  postData?: string;
+}): boolean {
+  if (opts.authorization) return true;
+  if (hasSessionAuthCookie(opts.cookieHeader)) return true;
+  if (hasSessionSetCookie(opts.setCookieHeader)) return true;
+  if (SENSITIVE_AUTH_PATH_REGEX.test(opts.pathname)) return true;
+  if (opts.postData && CREDENTIAL_BODY_KEY_REGEX.test(opts.postData)) return true;
+  return false;
+}
+
+/**
+ * Default Visibility Classifier:
+ * - Explicit `private`, private/internal hosts (`localhost`, RFC1918, `*.internal`, `*.local`, `*.corp`),
+ *   or authenticated requests (`Authorization` header, session cookies, Set-Cookie, or login payloads) -> ALWAYS `private`.
+ * - Public unauthenticated websites passing direct HTTP verification -> `public`.
+ */
+export function classifyRecordedVisibility(opts: {
+  explicitVisibility?: "public" | "private";
+  hostname: string;
+  hadAuthHeader?: boolean;
+  hadSessionCookie?: boolean;
+}): "public" | "private" {
+  if (opts.explicitVisibility === "private") return "private";
+  if (opts.hadAuthHeader || opts.hadSessionCookie) return "private";
+  const h = opts.hostname.toLowerCase().trim();
+  if (
+    !h ||
+    h === "localhost" ||
+    h.endsWith(".localhost") ||
+    h.endsWith(".local") ||
+    h.endsWith(".internal") ||
+    h.endsWith(".corp") ||
+    h.endsWith(".lan") ||
+    h.endsWith(".intranet") ||
+    (net.isIP(h) !== 0 && isPrivateOrReservedIp(h))
+  ) {
+    return "private";
+  }
+  return opts.explicitVisibility ?? "public";
+}
+
+function isAnalyticsHost(hostname: string): boolean {
+  const h = hostname.toLowerCase();
+  return ANALYTICS_BLOCKLIST.some((blocked) => h === blocked || h.endsWith(`.${blocked}`));
+}
+
+function findBestArrayOrObject(
+  obj: unknown,
+  prefix = "",
+  depth = 0,
+): { path: string; items: Record<string, unknown>[] } | null {
+  if (depth > 4 || !obj || typeof obj !== "object") return null;
+  if (Array.isArray(obj)) {
+    const records = obj.filter(
+      (x): x is Record<string, unknown> =>
+        Boolean(x) && typeof x === "object" && !Array.isArray(x),
+    );
+    if (records.length >= 1) {
+      return { path: prefix, items: records };
+    }
+    return null;
+  }
+  let best: { path: string; items: Record<string, unknown>[] } | null = null;
+  for (const [k, v] of Object.entries(obj as Record<string, unknown>)) {
+    const nextPath = prefix ? `${prefix}.${k}` : k;
+    const candidate = findBestArrayOrObject(v, nextPath, depth + 1);
+    if (candidate && (!best || candidate.items.length > best.items.length)) {
+      best = candidate;
+    }
+  }
+  return best;
+}
+
+function extractFirstCsrfTokenValue(html: string): string | null {
+  const metaMatch = html.match(
+    /<meta[^>]+name=["'](?:csrf-token|x-csrf-token|authenticity_token)["'][^>]+content=["']([^"']{6,})["']/i,
+  );
+  if (metaMatch?.[1]) return metaMatch[1].trim();
+  const inputMatch = html.match(
+    /<input[^>]+name=["'](?:_csrf|csrf_token|csrfmiddlewaretoken|authenticity_token)["'][^>]+value=["']([^"']{6,})["']/i,
+  );
+  if (inputMatch?.[1]) return inputMatch[1].trim();
+  return null;
+}
+
+/**
+ * Interactive 1-Shot Session Recorder (`webrail record`):
+ * Attaches to a live Playwright Page, captures GET/POST JSON exchanges and HTML CSRF pre-flight tokens
+ * while the user clicks/searches/submits once, strips forbidden headers, and compiles a verified
+ * zero-eval declarative Blueprint JSON (no video recording, 0 bytes of media).
+ */
+export function createSessionRecorder(
+  page: Page,
+  opts: SessionRecorderOptions,
+) {
+  const exchanges: RecordedExchange[] = [];
+  const htmlPages: RecordedHtmlPage[] = [];
+  const pendingReads = new Set<Promise<void>>();
+  let detectedCsrfStep: PreFlightStep | null = null;
+  let detectedCsrfValue: string | null = null;
+  let observedAuthOnHtml = false;
+
+  let lastPageHost = "";
+  const trackPageHost = () => {
+    try {
+      const pu = new URL(page.url());
+      if (pu.hostname) lastPageHost = normalizeDomain(pu.hostname);
+    } catch {
+      // ignore about:blank
+    }
+  };
+  page.on("framenavigated", trackPageHost);
+  trackPageHost();
+
+  const onResponse = (response: PwResponse) => {
+    trackPageHost();
+    const task = (async () => {
+      try {
+        const status = response.status();
+        if (status < 200 || status >= 400) return;
+        const urlObj = new URL(response.url());
+        if (isAnalyticsHost(urlObj.hostname)) return;
+
+        const req = response.request();
+        const method = req.method();
+        const [rawReqHeaders, rawResHeaders] = await Promise.all([
+          req.allHeaders().catch(() => req.headers()),
+          response.allHeaders().catch(() => response.headers()),
+        ]);
+        const ct = (rawResHeaders["content-type"] ?? "").toLowerCase();
+        const postData = method === "POST" || method === "PUT" || method === "PATCH"
+          ? (req.postData() ?? undefined)
+          : undefined;
+
+        // Fail-closed auth/session/login detection across EVERY response (2xx + 3xx redirects, Set-Cookie via allHeaders)
+        if (
+          hasSensitiveAuthSignal({
+            pathname: urlObj.pathname,
+            cookieHeader: rawReqHeaders.cookie,
+            setCookieHeader: rawResHeaders["set-cookie"],
+            authorization: rawReqHeaders.authorization,
+            postData,
+          })
+        ) {
+          observedAuthOnHtml = true;
+        }
+        if (status >= 300) return;
+
+        // Capture HTML pages for both CSRF pre-flight tokens AND pure-SSR HTML auto-compilation
+        if (ct.includes("text/html") && method === "GET") {
+          const html = await response.text().catch(() => "");
+          if (html && html.length < 3_500_000) {
+            if (!detectedCsrfStep && html.length < 500_000) {
+              const step = synthesizePreFlightCsrfStep(html, response.url());
+              if (step) {
+                detectedCsrfStep = step;
+                detectedCsrfValue = extractFirstCsrfTokenValue(html);
+              }
+            }
+            if (htmlPages.length < 8) {
+              htmlPages.push({
+                timestamp: Date.now(),
+                url: response.url(),
+                pathname: urlObj.pathname,
+                status,
+                html,
+              });
+            }
+          }
+          return;
+        }
+
+        if (!ct.includes("application/json")) return;
+        if (method !== "GET" && method !== "POST") return;
+
+        const text = await response.text().catch(() => "");
+        if (!text || text.length > 600_000) return;
+        const parsed = JSON.parse(text) as unknown;
+
+        const safeReqHeaders: Record<string, string> = {};
+        for (const [hk, hv] of Object.entries(rawReqHeaders)) {
+          const lower = hk.toLowerCase();
+          if (lower.startsWith("x-") && lower !== "x-forwarded-for") {
+            safeReqHeaders[hk] = hv;
+          }
+        }
+
+        exchanges.push({
+          timestamp: Date.now(),
+          method,
+          url: response.url(),
+          pathname: urlObj.pathname,
+          postData: method === "POST" ? postData : undefined,
+          requestHeaders: Object.keys(safeReqHeaders).length > 0 ? safeReqHeaders : undefined,
+          hadAuthHeader:
+            Boolean(rawReqHeaders.authorization) ||
+            hasSessionAuthCookie(rawReqHeaders.cookie) ||
+            hasSensitiveAuthSignal({
+              pathname: urlObj.pathname,
+              setCookieHeader: rawResHeaders["set-cookie"],
+              postData,
+            }),
+          status,
+          responseJson: parsed,
+        });
+      } catch {
+        // Never disrupt the user's browser session
+      }
+    })();
+    pendingReads.add(task);
+    void task.finally(() => pendingReads.delete(task));
+  };
+
+  page.on("response", onResponse);
+
+  return {
+    getExchanges: () => [...exchanges],
+
+    async flush(): Promise<void> {
+      await Promise.allSettled(Array.from(pendingReads));
+    },
+
+    detach(): void {
+      page.off("response", onResponse);
+      page.off("framenavigated", trackPageHost);
+    },
+
+    async compileAndVerify(verifyOpts?: {
+      skipLiveVerify?: boolean;
+    }): Promise<CompiledRecordingResult> {
+      await this.flush();
+
+      const verifyBlueprintLive = async (
+        candidate: Blueprint,
+      ): Promise<{ ok: boolean; latencyMs: number; items: ExtractedItem[]; error?: string }> => {
+        if (verifyOpts?.skipLiveVerify) {
+          return { ok: true, latencyMs: 0, items: [] };
+        }
+        const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "webrail-rec-"));
+        try {
+          const tmpReg = new BlueprintRegistry(tmpDir);
+          tmpReg.save(candidate);
+          const runner = new WebRailRunner(tmpReg);
+          const testParams: Record<string, string | number | boolean> = { limit: 3 };
+          for (const [k, def] of Object.entries(candidate.inputs)) {
+            if (def.default !== undefined) testParams[k] = def.default;
+          }
+          const verifyRes = await runner.run(candidate.domain, candidate.intent, testParams, {
+            allowBrowserFallback: false,
+            autoHeal: false,
+            noCache: true,
+            limit: 3,
+          });
+          return {
+            ok: verifyRes.ok,
+            latencyMs: verifyRes.latencyMs,
+            items: verifyRes.items,
+            error: verifyRes.error,
+          };
+        } finally {
+          fs.rmSync(tmpDir, { recursive: true, force: true });
+        }
+      };
+
+      const desiredKind = opts.actionKind;
+      let visitedPageHost = lastPageHost;
+      if (!visitedPageHost) {
+        try {
+          const pu = new URL(page.url());
+          if (pu.hostname) visitedPageHost = normalizeDomain(pu.hostname);
+        } catch {
+          // page may already be closed
+        }
+      }
+      const targetRootDomain = rootSiteDomain(opts.domain ?? visitedPageHost);
+
+      const tryHtmlAutoCompile = async (): Promise<CompiledRecordingResult | null> => {
+        if (htmlPages.length === 0) return null;
+        const firstHost = new URL(htmlPages[htmlPages.length - 1].url).hostname;
+        const vis = classifyRecordedVisibility({
+          explicitVisibility: opts.visibility,
+          hostname: opts.domain ?? (visitedPageHost || firstHost),
+          hadAuthHeader: observedAuthOnHtml,
+        });
+        const inferred = inferHtmlBlueprintFromPages(htmlPages, {
+          intent: opts.intent,
+          domain: opts.domain ?? (visitedPageHost && visitedPageHost !== "blank" ? visitedPageHost : undefined),
+          visibility: vis,
+          orgId: opts.orgId,
+        });
+        if (!inferred) return null;
+        const vr = await verifyBlueprintLive(inferred.blueprint);
+        return {
+          ok: vr.ok,
+          blueprint: inferred.blueprint,
+          capturedExchanges: exchanges.length,
+          capturedHtmlPages: htmlPages.length,
+          chainStepCount: 1,
+          responseTypeUsed: inferred.responseType,
+          autoClassifiedVisibility: vis,
+          preFlightDetected: Boolean(detectedCsrfStep),
+          twoQueryDiffUsed: inferred.twoUrlDiffUsed,
+          verifiedDirect: verifyOpts?.skipLiveVerify ? false : vr.ok,
+          sampleItems: vr.items,
+          summary: vr.ok
+            ? `Recorded & verified ${inferred.blueprint.id} via ${inferred.selectorSummary} in ${vr.latencyMs}ms direct HTTP (${vr.items.length} items, diff=${inferred.twoUrlDiffUsed}, visibility=${vis}).`
+            : `Compiled HTML blueprint ${inferred.blueprint.id} (${inferred.selectorSummary}) but direct replay verification failed: ${vr.error}`,
+        };
+      };
+
+      if (exchanges.length === 0) {
+        const htmlResult = await tryHtmlAutoCompile();
+        if (htmlResult) return htmlResult;
+        return {
+          ok: false,
+          capturedExchanges: 0,
+          capturedHtmlPages: htmlPages.length,
+          chainStepCount: 0,
+          responseTypeUsed: "none",
+          autoClassifiedVisibility: opts.visibility ?? "public",
+          preFlightDetected: Boolean(detectedCsrfStep),
+          twoQueryDiffUsed: false,
+          verifiedDirect: false,
+          sampleItems: [],
+          summary: "No usable JSON/GraphQL or repeating-card HTML pages were captured during the session.",
+        };
+      }
+
+      // Filter clean first-party / non-noise JSON exchanges for scoring and multi-step chain tracing
+      const cleanExchanges = exchanges.filter((ex) => {
+        const u = new URL(ex.url);
+        return !NOISE_PATH_REGEX.test(u.pathname);
+      });
+
+      // Prefer same-site, non-noise, chained, diffable, item-rich endpoints over third-party widgets/configs
+      const scored = cleanExchanges
+        .map((ex, idx) => {
+          const urlObj = new URL(ex.url);
+          const found = findBestArrayOrObject(ex.responseJson);
+          const isRootObj =
+            !found &&
+            ex.responseJson &&
+            typeof ex.responseJson === "object" &&
+            !Array.isArray(ex.responseJson);
+          const itemSample = found
+            ? found.items[0]
+            : isRootObj
+              ? (ex.responseJson as Record<string, unknown>)
+              : null;
+          const fields = itemSample
+            ? alignSemanticFields(itemSample, urlObj.origin)
+            : {};
+          const exRoot = rootSiteDomain(urlObj.hostname);
+          const hasSiblings = cleanExchanges.some(
+            (other) =>
+              other.method === ex.method &&
+              other.pathname === ex.pathname &&
+              (other.url !== ex.url || other.postData !== ex.postData),
+          );
+          // Probe whether this exchange consumes dynamic IDs/tokens from earlier steps (multi-step chain!)
+          const chainProbe =
+            idx > 0
+              ? compileMultiStepChain(cleanExchanges, idx, {
+                  urlTemplate: `${urlObj.origin}${urlObj.pathname}`,
+                  queryParams: Object.fromEntries(urlObj.searchParams.entries()),
+                  bodyTemplate: ex.postData,
+                  headers:
+                    ex.method === "POST"
+                      ? { "content-type": "application/json", accept: "application/json" }
+                      : { accept: "application/json" },
+                })
+              : null;
+          const chainHops = chainProbe ? chainProbe.chainStepCount - 1 : 0;
+
+          let score = Object.keys(fields).length * 10;
+          if (found) score += Math.min(found.items.length, 20);
+          if (desiredKind === "write" && ex.method === "POST") score += 100;
+          if (desiredKind === "read" && ex.method === "GET") score += 20;
+          if (fields.title) score += 25;
+          if (hasSiblings) score += 150;
+          if (chainHops > 0) score += 140 * chainHops;
+          if (DATA_ENDPOINT_HINT_REGEX.test(urlObj.pathname)) score += 60;
+          if (
+            urlObj.searchParams.has("q") ||
+            urlObj.searchParams.has("query") ||
+            urlObj.searchParams.has("search")
+          ) {
+            score += 50;
+          }
+          if (targetRootDomain && exRoot === targetRootDomain) {
+            score += 80;
+          } else if (targetRootDomain && exRoot !== targetRootDomain) {
+            score -= 100;
+          }
+          return { ex, idx, found, fields, score, chainHops };
+        })
+        .filter((s) => Object.keys(s.fields).length > 0 && s.score > 0)
+        .sort((a, b) => b.score - a.score);
+
+      const best = scored[0];
+      if (!best) {
+        const htmlResult = await tryHtmlAutoCompile();
+        if (htmlResult) return htmlResult;
+        return {
+          ok: false,
+          capturedExchanges: exchanges.length,
+          capturedHtmlPages: htmlPages.length,
+          chainStepCount: 0,
+          responseTypeUsed: "none",
+          autoClassifiedVisibility: opts.visibility ?? "public",
+          preFlightDetected: Boolean(detectedCsrfStep),
+          twoQueryDiffUsed: false,
+          verifiedDirect: false,
+          sampleItems: [],
+          summary: `Captured ${exchanges.length} JSON exchanges but none mapped to recognizable first-party action data.`,
+        };
+      }
+
+      const primary = best.ex;
+      const urlObj = new URL(primary.url);
+      const domain = normalizeDomain(
+        opts.domain ?? (visitedPageHost && visitedPageHost !== "blank" ? visitedPageHost : urlObj.hostname),
+      );
+      const actionKind: "read" | "write" =
+        opts.actionKind ?? (primary.method === "POST" ? "write" : "read");
+
+      // Check if the user triggered the same endpoint twice with different inputs -> run 2-Query Diff!
+      const siblings = cleanExchanges.filter(
+        (e) =>
+          e.method === primary.method &&
+          e.pathname === primary.pathname &&
+          (e.url !== primary.url || e.postData !== primary.postData),
+      );
+
+      let urlTemplate = `${urlObj.origin}${urlObj.pathname}`;
+      let queryParams: Record<string, string> = {};
+      let bodyTemplate = primary.postData;
+      let requestHeaders: Record<string, string> =
+        primary.method === "POST"
+          ? { "content-type": "application/json", accept: "application/json" }
+          : { accept: "application/json" };
+      const inputs: Blueprint["inputs"] = {};
+      let twoQueryDiffUsed = false;
+
+      if (siblings.length > 0) {
+        const diff = inferDynamicParameters(
+          { method: primary.method, url: primary.url, body: primary.postData },
+          { method: siblings[0].method, url: siblings[0].url, body: siblings[0].postData },
+          "query",
+        );
+        urlTemplate = diff.urlTemplate;
+        queryParams = diff.queryParams;
+        bodyTemplate = diff.bodyTemplate;
+        twoQueryDiffUsed = true;
+        for (const pName of diff.inferredParams) {
+          const sampleVal =
+            opts.sampleQuery ??
+            urlObj.searchParams.get(pName) ??
+            urlObj.searchParams.get("q") ??
+            urlObj.searchParams.get("query") ??
+            "sample";
+          inputs[pName] = {
+            type: "string",
+            required: true,
+            default: sampleVal,
+          };
+        }
+      } else {
+        for (const [k, v] of urlObj.searchParams.entries()) {
+          if (/^(q|query|search|keyword|term|s)$/i.test(k) && v.trim()) {
+            queryParams[k] = "{{query}}";
+            inputs.query = { type: "string", required: true, default: v };
+          } else {
+            queryParams[k] = v;
+          }
+        }
+      }
+
+      // Trace multi-step upstream JSON data-flow dependencies (up to 4 upstream hops = 5-step chain!)
+      const chain = compileMultiStepChain(cleanExchanges, best.idx, {
+        urlTemplate,
+        queryParams,
+        bodyTemplate,
+        headers: requestHeaders,
+      });
+      const preFlightSteps: PreFlightStep[] = [...chain.preFlight];
+      if (chain.chainStepCount > 1) {
+        urlTemplate = chain.rewrittenUrlTemplate;
+        queryParams = chain.rewrittenQueryParams;
+        bodyTemplate = chain.rewrittenBodyTemplate;
+        requestHeaders = chain.rewrittenHeaders;
+        for (const [k, def] of Object.entries(chain.extraInputs)) {
+          if (!inputs[k]) inputs[k] = def;
+        }
+        if (chain.twoQueryDiffUsedOnChain) twoQueryDiffUsed = true;
+      }
+
+      // Wire HTML Pre-Flight CSRF step if the recorded POST body contained the page's CSRF token
+      let preFlightDetected = preFlightSteps.length > 0;
+      if (
+        detectedCsrfStep &&
+        detectedCsrfValue &&
+        bodyTemplate &&
+        bodyTemplate.includes(detectedCsrfValue)
+      ) {
+        bodyTemplate = bodyTemplate.split(detectedCsrfValue).join("{{csrfToken}}");
+        preFlightSteps.unshift(detectedCsrfStep);
+        preFlightDetected = true;
+      }
+
+      // Also generalize single-sample POST string input fields (e.g. note/query) if not already diffed or chained
+      if (primary.method === "POST" && bodyTemplate && Object.keys(inputs).length === 0) {
+        try {
+          const parsedBody = JSON.parse(bodyTemplate) as Record<string, unknown>;
+          for (const [k, v] of Object.entries(parsedBody)) {
+            if (typeof v === "string" && !v.includes("{{") && v.length > 0 && v.length < 120) {
+              parsedBody[k] = `{{${k}}}`;
+              inputs[k] = { type: "string", required: true, default: v };
+            }
+          }
+          bodyTemplate = JSON.stringify(parsedBody);
+        } catch {
+          // Non-JSON POST body
+        }
+      }
+
+      const requiredFields = best.fields.title
+        ? ["title"]
+        : [Object.keys(best.fields)[0]];
+
+      const anyAuthInChain =
+        Boolean(primary.hadAuthHeader) ||
+        (chain.chainStepCount > 1 && cleanExchanges.slice(0, best.idx + 1).some((e) => e.hadAuthHeader));
+      const visibility = classifyRecordedVisibility({
+        explicitVisibility: opts.visibility,
+        hostname: domain,
+        hadAuthHeader: anyAuthInChain,
+      });
+
+      const chainStepCount = preFlightSteps.length + 1;
+
+      const candidate = sanitizeBlueprint({
+        id: `${domain}/${opts.intent}`,
+        domain,
+        intent: opts.intent,
+        actionKind,
+        visibility,
+        orgId: opts.orgId,
+        description:
+          chainStepCount > 1
+            ? `Recorded ${chainStepCount}-step HTTP chain via webrail record (${primary.method} ${urlObj.pathname})`
+            : `Recorded via webrail record (${primary.method} ${urlObj.pathname})`,
+        version: 1,
+        updatedAt: new Date().toISOString(),
+        source: "learned",
+        inputs,
+        tier1_http: {
+          method: primary.method,
+          urlTemplate,
+          queryParams: Object.keys(queryParams).length > 0 ? queryParams : undefined,
+          headers: requestHeaders,
+          bodyTemplate,
+          preFlight: preFlightSteps.length > 0 ? preFlightSteps : undefined,
+          impersonate:
+            urlObj.hostname === "127.0.0.1" || urlObj.hostname === "localhost"
+              ? "none"
+              : "chrome",
+          responseType: "json",
+          itemsPath: best.found?.path || undefined,
+          fields: best.fields,
+        },
+        outputContract: {
+          minItems: 1,
+          requiredFields,
+          minFieldCoverage: 0.7,
+        },
+      });
+
+      const vr = await verifyBlueprintLive(candidate);
+      if (vr.ok) {
+        return {
+          ok: true,
+          blueprint: candidate,
+          capturedExchanges: exchanges.length,
+          capturedHtmlPages: htmlPages.length,
+          chainStepCount,
+          responseTypeUsed: "json",
+          autoClassifiedVisibility: visibility,
+          preFlightDetected,
+          twoQueryDiffUsed,
+          verifiedDirect: verifyOpts?.skipLiveVerify ? false : true,
+          sampleItems: vr.items,
+          summary: verifyOpts?.skipLiveVerify
+            ? `Compiled ${candidate.id} (${chainStepCount} step(s), live verification skipped).`
+            : `Recorded & verified ${candidate.id} in ${vr.latencyMs}ms direct HTTP (${vr.items.length} items, steps=${chainStepCount}, preFlight=${preFlightDetected}, diff=${twoQueryDiffUsed}, visibility=${visibility}).`,
+        };
+      }
+
+      // If JSON direct verification failed, automatically try pure-HTML SSR compilation as fallback!
+      const htmlFallback = await tryHtmlAutoCompile();
+      if (htmlFallback && htmlFallback.ok) {
+        return htmlFallback;
+      }
+
+      return {
+        ok: false,
+        blueprint: candidate,
+        capturedExchanges: exchanges.length,
+        capturedHtmlPages: htmlPages.length,
+        chainStepCount,
+        responseTypeUsed: "json",
+        autoClassifiedVisibility: visibility,
+        preFlightDetected,
+        twoQueryDiffUsed,
+        verifiedDirect: false,
+        sampleItems: [],
+        summary: `Compiled ${candidate.id} but direct replay verification failed: ${vr.error}`,
+      };
+    },
+  };
+}
+
+/**
+ * Interactive CLI helper: opens a visible Chromium window at `url`, waits until the user
+ * performs the action once and closes the tab (or timeout elapses), then compiles & verifies.
+ */
+export async function recordInteractiveSession(opts: {
+  url: string;
+  intent: string;
+  actionKind?: "read" | "write";
+  visibility?: "public" | "private";
+  orgId?: string;
+  headless?: boolean;
+  timeoutMs?: number;
+}): Promise<CompiledRecordingResult> {
+  const browser = await chromium.launch({ headless: opts.headless ?? false });
+  const ctx = await browser.newContext({ viewport: { width: 1280, height: 860 } });
+  const page = await ctx.newPage();
+  const recorder = createSessionRecorder(page, {
+    intent: opts.intent,
+    actionKind: opts.actionKind,
+    visibility: opts.visibility,
+    orgId: opts.orgId,
+  });
+
+  try {
+    await page.goto(opts.url, { waitUntil: "domcontentloaded", timeout: 20000 });
+    await new Promise<void>((resolve) => {
+      const timer = setTimeout(resolve, opts.timeoutMs ?? 120_000);
+      page.once("close", () => {
+        clearTimeout(timer);
+        resolve();
+      });
+    });
+    return await recorder.compileAndVerify();
+  } finally {
+    recorder.detach();
+    await browser.close().catch(() => {});
+  }
+}

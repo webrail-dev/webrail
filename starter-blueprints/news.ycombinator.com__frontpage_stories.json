@@ -1,0 +1,68 @@
+{
+  "id": "news.ycombinator.com/frontpage_stories",
+  "domain": "news.ycombinator.com",
+  "intent": "frontpage_stories",
+  "actionKind": "read",
+  "description": "Extract live Hacker News frontpage stories directly via compiled HTML wire blueprint (0 browser, 0 LLM).",
+  "version": 1,
+  "updatedAt": "2026-12-08T10:48:52.122Z",
+  "source": "seed",
+  "inputs": {
+    "limit": {
+      "type": "number",
+      "required": false,
+      "default": 10
+    }
+  },
+  "tier1_http": {
+    "method": "GET",
+    "urlTemplate": "https://news.ycombinator.com/",
+    "headers": {
+      "accept": "text/html,application/xhtml+xml"
+    },
+    "impersonate": "chrome",
+    "responseType": "html",
+    "blockIndicators": [
+      "Access Denied"
+    ],
+    "itemSelector": "tr.athing",
+    "fields": {
+      "title": {
+        "selector": ".titleline > a",
+        "transform": "trim",
+        "regexGroup": 1
+      },
+      "url": {
+        "selector": ".titleline > a",
+        "attr": "href",
+        "transform": "url",
+        "regexGroup": 1,
+        "urlPrefix": "https://news.ycombinator.com"
+      },
+      "site": {
+        "selector": ".sitestr",
+        "transform": "trim",
+        "regexGroup": 1
+      }
+    }
+  },
+  "outputContract": {
+    "minItems": 3,
+    "requiredFields": [
+      "title",
+      "url"
+    ],
+    "minFieldCoverage": 0.9
+  },
+  "telemetry": {
+    "runs": 2,
+    "tier1Hits": 2,
+    "tier2Fallbacks": 0,
+    "heals": 0,
+    "avgTier1Ms": 254,
+    "preferredMode": "direct",
+    "directFailStreak": 0,
+    "lastDirectProbeAt": "2026-12-08T10:48:52.122Z",
+    "lastVerifiedAt": "2026-12-08T10:48:52.122Z"
+  }
+}

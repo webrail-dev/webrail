@@ -1,0 +1,76 @@
+{
+  "name": "webrail",
+  "version": "1.0.0",
+  "description": "Fast, self-healing declarative web action engine and MCP accelerator for AI agents.",
+  "license": "MIT",
+  "type": "module",
+  "files": [
+    "dist/cli.js",
+    "dist/cli.d.ts",
+    "dist/index.js",
+    "dist/index.d.ts",
+    "dist/adapter",
+    "dist/canonical",
+    "dist/compiler",
+    "dist/config",
+    "dist/engine",
+    "dist/lockfile",
+    "dist/mcp",
+    "dist/registry",
+    "dist/schema",
+    "dist/vault",
+    "starter-blueprints",
+    "docs/MCP_SETUP.md",
+    "README.md",
+    "LICENSE"
+  ],
+  "bin": {
+    "webrail": "dist/cli.js"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc",
+    "typecheck": "tsc --noEmit",
+    "cli": "tsx src/cli.ts",
+    "mcp": "tsx src/mcp/server.ts"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.27.1",
+    "cheerio": "^1.0.0",
+    "impit": "^0.7.0",
+    "playwright": "^1.52.0",
+    "zod": "^3.24.2"
+  },
+  "devDependencies": {
+    "@types/node": "^22.13.10",
+    "tsx": "^4.19.3",
+    "typescript": "^5.8.2",
+    "vitest": "^3.0.9"
+  },
+  "homepage": "https://webrail.dev",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/webrail-dev/webrail.git"
+  },
+  "bugs": {
+    "url": "https://github.com/webrail-dev/webrail/issues"
+  },
+  "author": "webrail <hello@webrail.dev>",
+  "keywords": [
+    "mcp",
+    "ai-agents",
+    "playwright",
+    "web-automation",
+    "http",
+    "model-context-protocol",
+    "webrail"
+  ],
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}

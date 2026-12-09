@@ -1,0 +1,79 @@
+# webrail
+
+**Your AI agents finish web tasks in 0.3 seconds, not 15.**
+
+`webrail` turns repeated website actions (reads, multi-site comparisons, and verified `POST` writes) into zero-eval declarative JSON blueprints that execute over direct HTTP (~300ms, 0 browser RAM, 0 LLM browsing tokens) and fall back cleanly to Playwright whenever a site needs a browser.
+
+Website: https://webrail.dev · Hosted API & Remote MCP: https://api.webrail.dev
+
+## Quick Start (30 seconds)
+
+```bash
+# 1. Provision a free API key (1,000 monthly credits, stored 0600 in ~/.webrail/config.json)
+npx webrail init
+
+# 2. Discover 100+ live websites (141 compiled read & write actions)
+npx webrail discover
+
+# 3. Run direct 0-browser HTTP actions (~200-400ms)
+npx webrail run github.com trending_repositories --limit 5
+npx webrail run ridge.com search_products --query "wallet" --limit 3
+npx webrail run anthropic.com list_jobs --limit 5
+
+# 4. Record any new website (JSON/GraphQL, pure SSR HTML, or multi-step HTTP chains)
+npx webrail record https://modrinth.com/mods search_mods --actionKind read
+```
+
+## MCP Server (Claude Code, Codex, Cursor, Windsurf, Aside)
+
+Connect `webrail` with 4 slim tools (~1,088 schema tokens):
+
+- `webrail_discover`: List compiled direct-HTTP actions across 100+ sites (141 actions)
+- `webrail_run`: Run a compiled read or verified write (`filter`, `offset`, `sortBy`, `dryRun`, `idempotencyKey`)
+- `webrail_fanout`: Query multiple stores or company job boards in parallel in one ~400ms call with BM25-lite IDF relevance ranking and diversity
+- `webrail_learn`: Compile a public URL locally into a reusable zero-eval declarative blueprint
+
+```bash
+# Local stdio MCP
+npx -y webrail mcp
+
+# Or connect directly to Remote Streamable HTTP MCP:
+# https://api.webrail.dev/mcp  (Authorization: Bearer <your-api-key>)
+```
+
+See [docs/MCP_SETUP.md](./docs/MCP_SETUP.md) for copy-paste configs for Claude Code, Claude Desktop, Cursor, Codex, Windsurf, and Aside.
+
+## 1-Line Playwright Accelerator
+
+```ts
+import { accelerate } from "webrail";
+
+const fast = accelerate(page);
+
+// Uses compiled direct-HTTP blueprints (~300ms, 0 DOM tokens);
+// unseen JSON sites auto-compile passively so run 2+ hits direct HTTP.
+const result = await fast.search("ridge.com", "wallet", { limit: 5 });
+
+// Never-Break Passthrough: falls back cleanly to your Playwright callback on any miss or block
+const safe = await fast.runOrFallback("example.com", "custom_action", {}, async (p) => {
+  await p.goto("https://example.com");
+  return p.title();
+});
+```
+
+See runnable framework examples in `examples/`:
+- `examples/playwright-accelerate.ts`
+- `examples/vercel-ai-sdk.ts`
+- `examples/openai-agents-sdk.ts`
+- `examples/langgraph-agent.ts`
+
+## Security & Privacy
+
+- **Zero-Eval Blueprints**: Blueprints are pure declarative JSON schemas. No untrusted JavaScript is ever executed.
+- **Blind Local Vault**: Credentials stay AES-256-GCM encrypted on your machine (`~/.webrail/vault.enc.json`), support host-scoped bindings, and are stripped from every shared schema.
+- **Write Guardrails**: Supports `--dry-run`, `--idempotency-key` deduplication, spend/write limits, and post-action verification.
+- **Data Policy**: Anonymous public schemas help improve webrail. Authenticated, internal, and private sites stay strictly isolated to your org.
+
+## License
+
+MIT — see [LICENSE](./LICENSE).

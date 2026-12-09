@@ -1,0 +1,130 @@
+import { BlueprintSchema, type Blueprint } from "../schema/blueprint.js";
+import type { ExtractedItem } from "../engine/extractor.js";
+import type { RemoteActionSummary, RemoteSyncHooks } from "../engine/runner.js";
+import { assertSafePublicUrlSync } from "../engine/net-guard.js";
+import { normalizeDomain } from "./store.js";
+
+function verifyPulledBlueprintSafety(
+  bp: Blueprint,
+  expectedDomain: string,
+  expectedIntent: string,
+): boolean {
+  if (normalizeDomain(bp.domain) !== normalizeDomain(expectedDomain)) return false;
+  if (bp.intent !== expectedIntent) return false;
+  const allowLocal =
+    process.env.VITEST === "true" || process.env.WEBRAIL_ALLOW_LOCALHOST === "true";
+  const urls: string[] = [];
+  if (bp.tier1_http?.urlTemplate) urls.push(bp.tier1_http.urlTemplate);
+  for (const pf of bp.tier1_http?.preFlight ?? []) urls.push(pf.urlTemplate);
+  if (bp.tier1_http?.postActionVerify?.urlTemplate) {
+    urls.push(bp.tier1_http.postActionVerify.urlTemplate);
+  }
+  if (bp.tier1_http?.checkoutHandoffUrlTemplate) {
+    urls.push(bp.tier1_http.checkoutHandoffUrlTemplate);
+  }
+  for (const step of bp.tier2_dom?.steps ?? []) {
+    if (step.action === "goto") urls.push(step.urlTemplate);
+  }
+  for (const u of urls) {
+    try {
+      assertSafePublicUrlSync(u, { allowLocalhost: allowLocal });
+    } catch {
+      return false;
+    }
+  }
+  return true;
+}
+
+export function createRemoteSyncHooks(
+  registryUrl: string,
+  apiKey?: string,
+  orgId?: string,
+): RemoteSyncHooks {
+  const base = registryUrl.replace(/\/$/, "");
+  const authHeaders: Record<string, string> = {
+    ...(apiKey ? { "x-webrail-key": apiKey } : {}),
+    ...(orgId ? { "x-webrail-org": orgId } : {}),
+  };
+
+  return {
+    async pull(domain: string, intent: string): Promise<Blueprint | null> {
+      const url = `${base}/v1/actions/${encodeURIComponent(normalizeDomain(domain))}/${encodeURIComponent(intent)}`;
+      const res = await fetch(url, {
+        headers: { accept: "application/json", ...authHeaders },
+        redirect: "manual",
+        signal: AbortSignal.timeout(8000),
+      });
+      if (!res.ok) return null;
+      const payload = (await res.json()) as { blueprint?: unknown };
+      if (!payload.blueprint) return null;
+      const parsed = BlueprintSchema.parse(payload.blueprint);
+      if (!verifyPulledBlueprintSafety(parsed, domain, intent)) {
+        return null;
+      }
+      return parsed;
+    },
+
+    async list(filter?: {
+      domain?: string;
+      intent?: string;
+    }): Promise<RemoteActionSummary[]> {
+      const qs = new URLSearchParams();
+      if (filter?.domain) qs.set("domain", normalizeDomain(filter.domain));
+      if (filter?.intent) qs.set("intent", filter.intent);
+      const qStr = qs.toString();
+      const url = `${base}/v1/actions${qStr ? `?${qStr}` : ""}`;
+      const res = await fetch(url, {
+        headers: { accept: "application/json", ...authHeaders },
+        redirect: "manual",
+        signal: AbortSignal.timeout(8000),
+      });
+      if (!res.ok) return [];
+      const payload = (await res.json()) as { actions?: RemoteActionSummary[] };
+      return Array.isArray(payload.actions) ? payload.actions : [];
+    },
+
+    async push(
+      bp: Blueprint,
+      sampleItems: ExtractedItem[],
+    ): Promise<boolean> {
+      const url = `${base}/v1/actions/propose`;
+      const res = await fetch(url, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          accept: "application/json",
+          ...authHeaders,
+        },
+        redirect: "manual",
+        body: JSON.stringify({ blueprint: bp, sampleItems }),
+        signal: AbortSignal.timeout(8000),
+      });
+      if (!res.ok) return false;
+      const body = (await res.json()) as { accepted?: boolean };
+      return body.accepted === true;
+    },
+
+    async reportMiss(
+      domain: string,
+      intent: string,
+      reason = "blueprint_not_found",
+    ): Promise<void> {
+      const url = `${base}/v1/telemetry/miss`;
+      await fetch(url, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          accept: "application/json",
+          ...authHeaders,
+        },
+        redirect: "manual",
+        body: JSON.stringify({
+          domain: normalizeDomain(domain),
+          intent,
+          reason,
+        }),
+        signal: AbortSignal.timeout(3000),
+      }).catch(() => {});
+    },
+  };
+}

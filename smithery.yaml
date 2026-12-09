@@ -1,0 +1,21 @@
+# Smithery.ai MCP Server Configuration for webrail
+startCommand:
+  type: stdio
+  configSchema:
+    type: object
+    properties:
+      WEBRAIL_REGISTRY_URL:
+        type: string
+        description: Optional hosted webrail registry base URL (e.g. https://api.webrail.dev)
+      WEBRAIL_API_KEY:
+        type: string
+        description: Optional webrail API key for hosted blueprints and private vault access
+  commandFunction: |-
+    (config) => ({
+      command: "npx",
+      args: ["-y", "webrail", "mcp"],
+      env: {
+        ...(config.WEBRAIL_REGISTRY_URL ? { WEBRAIL_REGISTRY_URL: config.WEBRAIL_REGISTRY_URL } : {}),
+        ...(config.WEBRAIL_API_KEY ? { WEBRAIL_API_KEY: config.WEBRAIL_API_KEY } : {})
+      }
+    })

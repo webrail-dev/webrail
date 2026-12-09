@@ -1,0 +1,1379 @@
+import * as cheerio from "cheerio";
+import {
+  isSafeRegex,
+  scrubBlueprintForPublicShare,
+  type Blueprint,
+  type PreFlightStep,
+} from "../schema/blueprint.js";
+import { normalizeDomain, type BlueprintRegistry } from "../registry/store.js";
+import { executeHttp, type AgentPassportConfig } from "./http-client.js";
+import { executeTier2Dom } from "./dom-runner.js";
+import {
+  buildRequestUrl,
+  detectBlock,
+  extractFromHtml,
+  extractFromJson,
+  extractFromJsonLd,
+  extractFromNextData,
+  getByPath,
+  interpolateTemplate,
+  resolveParams,
+  verifyOutput,
+  type ExtractedItem,
+  type ParamsMap,
+} from "./extractor.js";
+import {
+  LocalBlindVault,
+  redactSecrets,
+} from "../vault/local-vault.js";
+
+import type { HealResult } from "../compiler/learn-types.js";
+
+async function loadHealer(): Promise<
+  | ((
+      broken: Blueprint,
+      params: Record<string, string | number | boolean>,
+      limit?: number,
+    ) => Promise<HealResult>)
+  | null
+> {
+  try {
+    const spec = "../compiler/learner.js";
+    const mod = (await import(spec)) as {
+      healBlueprint?: (
+        broken: Blueprint,
+        params: Record<string, string | number | boolean>,
+        limit?: number,
+      ) => Promise<HealResult>;
+    };
+    return mod.healBlueprint ?? null;
+  } catch {
+    return null;
+  }
+}
+import {
+  resolveVcrMode,
+  VcrFixtureStore,
+  type VcrMode,
+} from "./vcr.js";
+import {
+  ExecutionLedger,
+  globalExecutionLedger,
+  type WritePolicyConfig,
+} from "./write-guard.js";
+
+const DIRECT_REPROBE_INTERVAL_MS = 6 * 60 * 60 * 1000; // 6 hours
+const DEFAULT_READ_CACHE_TTL_MS = 30_000; // 30s SWR read cache
+
+export type ExecutionMode = "direct" | "browser" | "healed";
+
+export interface RemoteActionSummary {
+  id: string;
+  domain: string;
+  intent: string;
+  actionKind: "read" | "write";
+  version: number;
+  description: string;
+  preferredMode: "direct" | "browser";
+  avgDirectMs: number;
+}
+
+export interface RemoteSyncHooks {
+  pull?: (domain: string, intent: string) => Promise<Blueprint | null>;
+  list?: (filter?: { domain?: string; intent?: string }) => Promise<RemoteActionSummary[]>;
+  push?: (bp: Blueprint, sampleItems: ExtractedItem[]) => Promise<boolean>;
+  reportMiss?: (domain: string, intent: string, reason?: string) => Promise<void>;
+}
+
+export interface RunOptions {
+  autoHeal?: boolean;
+  /** When direct fails and browser succeeds, run non-blocking background self-heal. */
+  shadowHeal?: boolean;
+  allowBrowserFallback?: boolean;
+  limit?: number;
+  timeoutMs?: number;
+  debug?: boolean;
+  forceDirect?: boolean;
+  /** Bypass 30s in-memory read cache. */
+  noCache?: boolean;
+  cacheTtlMs?: number;
+  /** Deterministic VCR mode ("off" | "record" | "replay"). Defaults to WEBRAIL_MODE env. */
+  vcrMode?: VcrMode;
+  fixturesDir?: string;
+  /** Preview write action without mutating remote state. */
+  dryRun?: boolean;
+  /** Deduplicate repeat write calls cleanly. */
+  idempotencyKey?: string;
+  /** Optional estimated spend (USD) for policy guardrail evaluation. */
+  estimatedSpendUsd?: number;
+  writePolicy?: WritePolicyConfig;
+  /** Trim verbose string fields to reduce LLM/MCP token footprint. */
+  compactForLlm?: boolean;
+  /** Optional custom Blind Local Vault instance. */
+  vault?: LocalBlindVault;
+  /** Optional Webrail-Agent-Passport signing config. */
+  passport?: AgentPassportConfig;
+  /** Optional tenant/org scope used to namespace idempotency keys on multi-tenant servers. */
+  tenantScope?: string;
+  /** Optional cap on upstream HTTP response bytes (e.g., 2MB for sandbox canary). */
+  maxResponseBytes?: number;
+}
+
+export interface SuggestedNextCall {
+  domain: string;
+  intent: string;
+  params?: Record<string, string>;
+  reason: string;
+}
+
+export interface FollowUpHint {
+  intent: string;
+  actionKind: "read" | "write";
+  requiredParams: string[];
+}
+
+export interface RunResult {
+  ok: boolean;
+  blueprintId: string;
+  version: number;
+  actionKind: "read" | "write";
+  mode: ExecutionMode;
+  healed: boolean;
+  postActionVerified?: boolean;
+  checkoutHandoffUrl?: string;
+  fromCache?: boolean;
+  fromVcrReplay?: boolean;
+  idempotentReplay?: boolean;
+  dryRun?: boolean;
+  confidence?: number;
+  freshnessMs?: number;
+  latencyMs: number;
+  llmTokensUsed: number;
+  estimatedCostUsd: number;
+  items: ExtractedItem[];
+  availableFollowUps?: FollowUpHint[];
+  errorCode?: string;
+  error?: string;
+  recoveryHint?: string;
+  suggestedNextCall?: SuggestedNextCall;
+  diagnostics?: string[];
+}
+
+interface CacheEntry {
+  storedAt: number;
+  items: ExtractedItem[];
+  version: number;
+  checkoutHandoffUrl?: string;
+}
+
+function compactItemsForLlm(items: ExtractedItem[]): ExtractedItem[] {
+  return items.map((item) => {
+    const out: ExtractedItem = {};
+    for (const [k, v] of Object.entries(item)) {
+      if (v === null || v === undefined || v === "") continue;
+      if (typeof v === "string" && v.length > 240 && k !== "url") {
+        out[k] = v.slice(0, 237) + "...";
+      } else {
+        out[k] = v;
+      }
+    }
+    return out;
+  });
+}
+
+function computeConfidence(
+  items: ExtractedItem[],
+  requiredFields: string[],
+  postActionVerified?: boolean,
+): number {
+  if (items.length === 0) return 0;
+  if (requiredFields.length === 0) return postActionVerified === false ? 0.5 : 0.96;
+  let filled = 0;
+  for (const item of items) {
+    for (const f of requiredFields) {
+      const v = item[f];
+      if (v !== null && v !== undefined && String(v).trim() !== "") filled++;
+    }
+  }
+  const coverage = filled / (items.length * requiredFields.length);
+  const base = Math.min(0.99, Math.max(0.5, Number(coverage.toFixed(2))));
+  return postActionVerified ? Math.min(0.99, base + 0.02) : base;
+}
+
+export class WebRailRunner {
+  private readonly readCache = new Map<string, CacheEntry>();
+  private readonly inFlightWrites = new Map<string, Promise<RunResult>>();
+  readonly ledger: ExecutionLedger;
+  private readonly defaultVault: LocalBlindVault;
+
+  constructor(
+    private readonly registry: BlueprintRegistry,
+    private readonly sync?: RemoteSyncHooks,
+    opts?: { ledger?: ExecutionLedger; vault?: LocalBlindVault },
+  ) {
+    this.ledger = opts?.ledger ?? globalExecutionLedger;
+    this.defaultVault = opts?.vault ?? new LocalBlindVault();
+  }
+
+  private getFollowUps(domain: string, currentIntent: string): FollowUpHint[] {
+    return this.registry
+      .list({ domain })
+      .filter((bp) => bp.intent !== currentIntent)
+      .slice(0, 5)
+      .map((bp) => ({
+        intent: bp.intent,
+        actionKind: bp.actionKind,
+        requiredParams: Object.entries(bp.inputs)
+          .filter(([, def]) => def.required)
+          .map(([k]) => k),
+      }));
+  }
+
+  private cacheKey(
+    domain: string,
+    intent: string,
+    params: ParamsMap,
+    limit: number,
+  ): string {
+    const keys = Object.keys(params).sort();
+    return JSON.stringify([domain, intent, limit, keys.map((k) => [k, params[k]])]);
+  }
+
+  async run(
+    domain: string,
+    intent: string,
+    providedParams: ParamsMap = {},
+    opts: RunOptions = {},
+  ): Promise<RunResult> {
+    if (opts.idempotencyKey && !opts.dryRun) {
+      const scopePrefix = opts.tenantScope ? `${opts.tenantScope}::` : "";
+      const inflightKey = `${scopePrefix}${domain.toLowerCase().replace(/^www\./, "")}/${intent}::${opts.idempotencyKey}`;
+      const existing = this.inFlightWrites.get(inflightKey);
+      if (existing) {
+        const t0 = performance.now();
+        const shared = await existing;
+        return {
+          ...shared,
+          idempotentReplay: shared.ok ? true : shared.idempotentReplay,
+          latencyMs: Math.round(performance.now() - t0),
+        };
+      }
+      const p = this.executeRun(domain, intent, providedParams, opts);
+      this.inFlightWrites.set(inflightKey, p);
+      try {
+        return await p;
+      } finally {
+        this.inFlightWrites.delete(inflightKey);
+      }
+    }
+    return this.executeRun(domain, intent, providedParams, opts);
+  }
+
+  private async executeRun(
+    domain: string,
+    intent: string,
+    providedParams: ParamsMap = {},
+    opts: RunOptions = {},
+  ): Promise<RunResult> {
+    const start = performance.now();
+    const autoHeal = opts.autoHeal ?? true;
+    const allowBrowser = opts.allowBrowserFallback ?? true;
+    const debug = opts.debug ?? false;
+    const vcrMode = resolveVcrMode(opts.vcrMode);
+    const vcrStore = vcrMode !== "off" ? new VcrFixtureStore(opts.fixturesDir) : null;
+    const diagnostics: string[] = [];
+
+    let bp = this.registry.get(domain, intent);
+    if (!bp && this.sync?.pull) {
+      const remote = await this.sync.pull(domain, intent).catch(() => null);
+      if (
+        remote &&
+        normalizeDomain(remote.domain) === normalizeDomain(domain) &&
+        remote.intent === intent
+      ) {
+        bp = this.registry.save(remote);
+        diagnostics.push(`Pulled ${bp.id} v${bp.version} from shared registry`);
+      }
+    }
+
+    if (!bp) {
+      if (this.sync?.reportMiss) {
+        void this.sync.reportMiss(domain, intent, "blueprint_not_found").catch(() => {});
+      }
+      const latencyMs = Math.round(performance.now() - start);
+      const sibling = this.registry.list({ domain })[0];
+      const recoveryHint = sibling
+        ? `Blueprint "${domain}/${intent}" not found. Available on ${domain}: ${sibling.intent}. Or call webrail_learn to compile a new action.`
+        : `No blueprint found for ${domain}/${intent}. Call webrail_discover or webrail_learn to compile this domain.`;
+      this.ledger.recordTrace({
+        blueprintId: `${domain}/${intent}`,
+        domain,
+        intent,
+        actionKind: "read",
+        mode: "direct",
+        ok: false,
+        healed: false,
+        latencyMs,
+        itemCount: 0,
+        errorCode: "BLUEPRINT_NOT_FOUND",
+        error: recoveryHint,
+        diagnostics,
+      });
+      return {
+        ok: false,
+        blueprintId: `${domain}/${intent}`,
+        version: 0,
+        actionKind: "read",
+        mode: "direct",
+        healed: false,
+        latencyMs,
+        llmTokensUsed: 0,
+        estimatedCostUsd: 0,
+        items: [],
+        errorCode: "BLUEPRINT_NOT_FOUND",
+        error: `No blueprint found for ${domain}/${intent}. Run learn first.`,
+        recoveryHint,
+        ...(sibling
+          ? {
+              suggestedNextCall: {
+                domain: sibling.domain,
+                intent: sibling.intent,
+                reason: `Try available compiled intent "${sibling.intent}" on ${sibling.domain}`,
+              },
+            }
+          : {}),
+        ...(debug ? { diagnostics } : {}),
+      };
+    }
+
+    // Validate required parameters with self-correcting Agent-Native recovery hints
+    const missingRequired: string[] = [];
+    for (const [key, def] of Object.entries(bp.inputs)) {
+      const val = providedParams[key];
+      if (
+        def.required &&
+        (val === undefined || val === "") &&
+        def.default === undefined
+      ) {
+        missingRequired.push(key);
+      }
+    }
+    if (missingRequired.length > 0) {
+      const missingKey = missingRequired[0];
+      const getProd = this.registry.get(bp.domain, "get_product");
+      const searchProd = this.registry.get(bp.domain, "search_products");
+      let suggestedNextCall: SuggestedNextCall | undefined;
+      if (missingKey === "variantId" && getProd) {
+        suggestedNextCall = {
+          domain: bp.domain,
+          intent: "get_product",
+          reason: `Call ${bp.domain}/get_product with a product handle first to obtain a live variantId.`,
+        };
+      } else if (missingKey === "handle" && searchProd) {
+        suggestedNextCall = {
+          domain: bp.domain,
+          intent: "search_products",
+          reason: `Call ${bp.domain}/search_products first to obtain a product handle.`,
+        };
+      }
+      const latencyMs = Math.round(performance.now() - start);
+      const recoveryHint = suggestedNextCall
+        ? `Missing required parameter "${missingKey}". ${suggestedNextCall.reason}`
+        : `Missing required parameter(s): ${missingRequired.join(", ")}. Pass them in params.`;
+      this.ledger.recordTrace({
+        blueprintId: bp.id,
+        domain: bp.domain,
+        intent: bp.intent,
+        actionKind: bp.actionKind,
+        mode: "direct",
+        ok: false,
+        healed: false,
+        latencyMs,
+        itemCount: 0,
+        errorCode: "MISSING_REQUIRED_PARAM",
+        error: recoveryHint,
+      });
+      return {
+        ok: false,
+        blueprintId: bp.id,
+        version: bp.version,
+        actionKind: bp.actionKind,
+        mode: "direct",
+        healed: false,
+        latencyMs,
+        llmTokensUsed: 0,
+        estimatedCostUsd: 0,
+        items: [],
+        errorCode: "MISSING_REQUIRED_PARAM",
+        error: `Missing required parameter(s): ${missingRequired.join(", ")}`,
+        recoveryHint,
+        ...(suggestedNextCall ? { suggestedNextCall } : {}),
+        availableFollowUps: this.getFollowUps(bp.domain, bp.intent),
+        ...(debug ? { diagnostics } : {}),
+      };
+    }
+
+    const params = resolveParams(bp.inputs, providedParams);
+    const limit =
+      opts.limit ??
+      (typeof params.limit === "number"
+        ? params.limit
+        : params.limit
+          ? Number(params.limit)
+          : 10);
+    const baseOrigin = `https://${bp.domain}`;
+    const followUps = this.getFollowUps(bp.domain, bp.intent);
+
+    // 0A) Deterministic VCR Replay Mode (0 network, 0 writes, <2ms)
+    if (vcrMode === "replay" && vcrStore) {
+      const fixture = vcrStore.load(bp.domain, bp.intent, params, limit);
+      const latencyMs = Math.round(performance.now() - start);
+      if (fixture) {
+        const items = opts.compactForLlm
+          ? compactItemsForLlm(fixture.items)
+          : fixture.items;
+        this.ledger.recordTrace({
+          blueprintId: bp.id,
+          domain: bp.domain,
+          intent: bp.intent,
+          actionKind: bp.actionKind,
+          mode: "replay",
+          ok: true,
+          healed: false,
+          postActionVerified: fixture.postActionVerified,
+          latencyMs,
+          itemCount: items.length,
+        });
+        return {
+          ok: true,
+          blueprintId: bp.id,
+          version: fixture.version,
+          actionKind: fixture.actionKind,
+          mode: "direct",
+          healed: false,
+          fromVcrReplay: true,
+          postActionVerified: fixture.postActionVerified,
+          checkoutHandoffUrl: fixture.checkoutHandoffUrl,
+          confidence: computeConfidence(items, bp.outputContract.requiredFields, fixture.postActionVerified),
+          freshnessMs: Math.max(0, Date.now() - Date.parse(fixture.recordedAt)),
+          latencyMs,
+          llmTokensUsed: 0,
+          estimatedCostUsd: 0,
+          items,
+          availableFollowUps: followUps,
+          ...(debug ? { diagnostics: ["replayed deterministically from VCR fixture"] } : {}),
+        };
+      }
+      return {
+        ok: false,
+        blueprintId: bp.id,
+        version: bp.version,
+        actionKind: bp.actionKind,
+        mode: "direct",
+        healed: false,
+        latencyMs,
+        llmTokensUsed: 0,
+        estimatedCostUsd: 0,
+        items: [],
+        errorCode: "VCR_FIXTURE_MISSING",
+        error: `No VCR fixture found for ${bp.id} with given params.`,
+        recoveryHint: "Run once with WEBRAIL_MODE=record to capture a deterministic fixture.",
+      };
+    }
+
+    // 0B) Write Guardrails: Idempotency Replay, Policy Evaluation, & Dry-Run Preview
+    const scopedIdempotencyKey =
+      opts.idempotencyKey && opts.tenantScope
+        ? `${opts.tenantScope}::${opts.idempotencyKey}`
+        : opts.idempotencyKey;
+    if (bp.actionKind === "write") {
+      if (scopedIdempotencyKey) {
+        const prior = this.ledger.checkIdempotency(scopedIdempotencyKey);
+        if (prior && prior.blueprintId === bp.id) {
+          const latencyMs = Math.round(performance.now() - start);
+          const items = opts.compactForLlm ? compactItemsForLlm(prior.items) : prior.items;
+          return {
+            ok: true,
+            blueprintId: bp.id,
+            version: bp.version,
+            actionKind: "write",
+            mode: "direct",
+            healed: false,
+            idempotentReplay: true,
+            postActionVerified: prior.postActionVerified,
+            checkoutHandoffUrl: prior.checkoutHandoffUrl,
+            confidence: 0.99,
+            freshnessMs: Math.max(0, Date.now() - Date.parse(prior.recordedAt)),
+            latencyMs,
+            llmTokensUsed: 0,
+            estimatedCostUsd: 0,
+            items,
+            availableFollowUps: followUps,
+          };
+        }
+      }
+
+      const policyCheck = await this.ledger.evaluateWritePolicy(
+        {
+          blueprintId: bp.id,
+          domain: bp.domain,
+          intent: bp.intent,
+          params,
+          estimatedSpendUsd: opts.estimatedSpendUsd,
+          idempotencyKey: opts.idempotencyKey,
+        },
+        opts.writePolicy,
+      );
+      if (!policyCheck.allowed) {
+        const latencyMs = Math.round(performance.now() - start);
+        this.ledger.recordTrace({
+          blueprintId: bp.id,
+          domain: bp.domain,
+          intent: bp.intent,
+          actionKind: "write",
+          mode: "direct",
+          ok: false,
+          healed: false,
+          idempotencyKey: opts.idempotencyKey,
+          latencyMs,
+          itemCount: 0,
+          errorCode: policyCheck.code,
+          error: policyCheck.reason,
+        });
+        return {
+          ok: false,
+          blueprintId: bp.id,
+          version: bp.version,
+          actionKind: "write",
+          mode: "direct",
+          healed: false,
+          latencyMs,
+          llmTokensUsed: 0,
+          estimatedCostUsd: 0,
+          items: [],
+          errorCode: policyCheck.code,
+          error: policyCheck.reason,
+          recoveryHint: "Adjust writePolicy limits or provide an onApprovalRequired confirmation callback.",
+        };
+      }
+
+      if (opts.dryRun && bp.tier1_http) {
+        const previewUrl = buildRequestUrl(
+          bp.tier1_http.urlTemplate,
+          bp.tier1_http.queryParams,
+          params,
+        );
+        const handoffUrl = bp.tier1_http.checkoutHandoffUrlTemplate
+          ? interpolateTemplate(bp.tier1_http.checkoutHandoffUrlTemplate, {
+              ...params,
+              domain: bp.domain,
+            }, false)
+          : `https://${bp.domain}/cart`;
+        const latencyMs = Math.round(performance.now() - start);
+        this.ledger.recordTrace({
+          blueprintId: bp.id,
+          domain: bp.domain,
+          intent: bp.intent,
+          actionKind: "write",
+          mode: "dry_run",
+          ok: true,
+          healed: false,
+          dryRun: true,
+          idempotencyKey: opts.idempotencyKey,
+          latencyMs,
+          itemCount: 1,
+        });
+        return {
+          ok: true,
+          blueprintId: bp.id,
+          version: bp.version,
+          actionKind: "write",
+          mode: "direct",
+          healed: false,
+          dryRun: true,
+          checkoutHandoffUrl: handoffUrl,
+          confidence: 0.99,
+          freshnessMs: 0,
+          latencyMs,
+          llmTokensUsed: 0,
+          estimatedCostUsd: 0,
+          items: [
+            {
+              dryRun: true,
+              method: bp.tier1_http.method,
+              targetUrl: previewUrl,
+              checkoutHandoffUrl: handoffUrl,
+            },
+          ],
+          availableFollowUps: followUps,
+          ...(debug ? { diagnostics: [`dry-run preview validated for ${previewUrl}`] } : {}),
+        };
+      }
+    }
+
+    // 0C) 30s In-Memory Read Cache (0ms response on repeat read queries)
+    const cacheTtlMs = opts.cacheTtlMs ?? DEFAULT_READ_CACHE_TTL_MS;
+    const cKey =
+      bp.actionKind === "read" && !opts.noCache && cacheTtlMs > 0
+        ? this.cacheKey(bp.domain, bp.intent, params, limit)
+        : null;
+    if (cKey) {
+      const cached = this.readCache.get(cKey);
+      if (cached && Date.now() - cached.storedAt <= cacheTtlMs) {
+        const latencyMs = Math.round(performance.now() - start);
+        const items = opts.compactForLlm ? compactItemsForLlm(cached.items) : cached.items;
+        this.ledger.recordTrace({
+          blueprintId: bp.id,
+          domain: bp.domain,
+          intent: bp.intent,
+          actionKind: bp.actionKind,
+          mode: "cache",
+          ok: true,
+          healed: false,
+          latencyMs,
+          itemCount: items.length,
+        });
+        return {
+          ok: true,
+          blueprintId: bp.id,
+          version: cached.version,
+          actionKind: bp.actionKind,
+          mode: "direct",
+          healed: false,
+          fromCache: true,
+          checkoutHandoffUrl: cached.checkoutHandoffUrl,
+          confidence: computeConfidence(items, bp.outputContract.requiredFields),
+          freshnessMs: Date.now() - cached.storedAt,
+          latencyMs,
+          llmTokensUsed: 0,
+          estimatedCostUsd: 0,
+          items,
+          availableFollowUps: followUps,
+          ...(debug ? { diagnostics: ["served from 30s SWR read cache"] } : {}),
+        };
+      }
+    }
+
+    // Skip wasteful direct probe if site reliably requires browser mode (re-probe every 6h)
+    const shouldSkipDirect =
+      !opts.forceDirect &&
+      Boolean(bp.tier2_dom) &&
+      bp.telemetry.preferredMode === "browser" &&
+      bp.telemetry.lastDirectProbeAt !== undefined &&
+      Date.now() - Date.parse(bp.telemetry.lastDirectProbeAt) <
+        DIRECT_REPROBE_INTERVAL_MS;
+
+    let directFailed = false;
+
+    // 1) Try Direct HTTP Wire (0 browser RAM, 0 LLM tokens)
+    if (bp.tier1_http && !shouldSkipDirect) {
+      const directRes = await this.tryDirect(
+        bp,
+        params,
+        baseOrigin,
+        limit,
+        opts,
+      );
+      if (directRes.ok) {
+        const latencyMs = Math.round(performance.now() - start);
+        this.registry.recordTelemetry(bp, {
+          mode: "direct",
+          latencyMs,
+          healed: false,
+        });
+        const checkoutHandoffUrl = bp.tier1_http.checkoutHandoffUrlTemplate
+          ? interpolateTemplate(
+              bp.tier1_http.checkoutHandoffUrlTemplate,
+              { ...params, domain: bp.domain },
+              false,
+            )
+          : bp.actionKind === "write" && bp.intent === "add_to_cart"
+            ? `https://${bp.domain}/cart`
+            : undefined;
+
+        if (bp.actionKind === "write") {
+          this.ledger.recordWriteCommit(opts.estimatedSpendUsd ?? 0);
+          if (scopedIdempotencyKey) {
+            this.ledger.recordIdempotency(
+              scopedIdempotencyKey,
+              bp.id,
+              directRes.items,
+              directRes.postActionVerified,
+              checkoutHandoffUrl,
+            );
+          }
+        }
+        if (cKey) {
+          this.readCache.set(cKey, {
+            storedAt: Date.now(),
+            items: directRes.items,
+            version: bp.version,
+            checkoutHandoffUrl,
+          });
+        }
+        if (vcrMode === "record" && vcrStore) {
+          vcrStore.save(bp.domain, bp.intent, params, limit, {
+            blueprintId: bp.id,
+            version: bp.version,
+            actionKind: bp.actionKind,
+            postActionVerified: directRes.postActionVerified,
+            checkoutHandoffUrl,
+            items: directRes.items,
+          });
+        }
+
+        const outItems = opts.compactForLlm
+          ? compactItemsForLlm(directRes.items)
+          : directRes.items;
+        diagnostics.push(
+          `direct (${directRes.transport}) hit in ${directRes.httpMs}ms -> ${outItems.length} verified items`,
+        );
+        this.ledger.recordTrace({
+          blueprintId: bp.id,
+          domain: bp.domain,
+          intent: bp.intent,
+          actionKind: bp.actionKind,
+          mode: "direct",
+          ok: true,
+          healed: false,
+          idempotencyKey: opts.idempotencyKey,
+          postActionVerified: directRes.postActionVerified,
+          latencyMs,
+          itemCount: outItems.length,
+          diagnostics: debug ? diagnostics : undefined,
+        });
+        return {
+          ok: true,
+          blueprintId: bp.id,
+          version: bp.version,
+          actionKind: bp.actionKind,
+          mode: "direct",
+          healed: false,
+          ...(directRes.postActionVerified !== undefined
+            ? { postActionVerified: directRes.postActionVerified }
+            : {}),
+          ...(checkoutHandoffUrl ? { checkoutHandoffUrl } : {}),
+          confidence: computeConfidence(
+            outItems,
+            bp.outputContract.requiredFields,
+            directRes.postActionVerified,
+          ),
+          freshnessMs: 0,
+          latencyMs,
+          llmTokensUsed: 0,
+          estimatedCostUsd: 0.0002,
+          items: outItems,
+          availableFollowUps: followUps,
+          ...(debug ? { diagnostics } : {}),
+        };
+      }
+      directFailed = true;
+      diagnostics.push(`direct skipped/failed: ${directRes.reason}`);
+      if (directRes.code === "VAULT_SECRET_MISSING" || directRes.code === "VAULT_HOST_BLOCKED") {
+        const latencyMs = Math.round(performance.now() - start);
+        this.ledger.recordTrace({
+          blueprintId: bp.id,
+          domain: bp.domain,
+          intent: bp.intent,
+          actionKind: bp.actionKind,
+          mode: "direct",
+          ok: false,
+          healed: false,
+          latencyMs,
+          itemCount: 0,
+          errorCode: directRes.code,
+          error: directRes.reason,
+        });
+        return {
+          ok: false,
+          blueprintId: bp.id,
+          version: bp.version,
+          actionKind: bp.actionKind,
+          mode: "direct",
+          healed: false,
+          latencyMs,
+          llmTokensUsed: 0,
+          estimatedCostUsd: 0,
+          items: [],
+          errorCode: directRes.code,
+          error: directRes.reason,
+          recoveryHint:
+            directRes.code === "VAULT_HOST_BLOCKED"
+              ? `Inspect blueprint URLs or explicitly scope vault secret via: webrail vault set <ref> --host <domain>`
+              : `Store the required local secret via: webrail vault set <ref> <value> --host <domain>`,
+          ...(debug ? { diagnostics } : {}),
+        };
+      }
+    } else if (shouldSkipDirect) {
+      diagnostics.push("direct skipped (preferredMode=browser within reprobe window)");
+    }
+
+    // 2) Try Zero-LLM Declarative Browser Fallback
+    if (allowBrowser && bp.tier2_dom) {
+      try {
+        const domRes = await executeTier2Dom(
+          bp.tier2_dom,
+          params,
+          baseOrigin,
+          limit,
+        );
+        const check = verifyOutput(domRes.items, bp.outputContract, limit);
+        if (check.valid) {
+          const latencyMs = Math.round(performance.now() - start);
+          this.registry.recordTelemetry(bp, {
+            mode: "browser",
+            latencyMs,
+            healed: false,
+            directFailed,
+          });
+          // Zero-Downtime Shadow Self-Heal: return result immediately, repair blueprint in background
+          if (opts.shadowHeal && directFailed) {
+            const targetBp = bp;
+            void loadHealer()
+              .then((healer) => (healer ? healer(targetBp, params, limit) : null))
+              .then((h) => {
+                if (h && h.ok && h.repairedBlueprint) {
+                  const saved = this.registry.save(h.repairedBlueprint);
+                  if (this.sync?.push && saved.visibility !== "private") {
+                    void this.sync.push(scrubBlueprintForPublicShare(saved), h.items).catch(() => {});
+                  }
+                }
+              })
+              .catch(() => {});
+          }
+          if (vcrMode === "record" && vcrStore) {
+            vcrStore.save(bp.domain, bp.intent, params, limit, {
+              blueprintId: bp.id,
+              version: bp.version,
+              actionKind: bp.actionKind,
+              items: domRes.items,
+            });
+          }
+          const outItems = opts.compactForLlm
+            ? compactItemsForLlm(domRes.items)
+            : domRes.items;
+          diagnostics.push(
+            `browser mode succeeded in ${domRes.latencyMs}ms -> ${outItems.length} verified items`,
+          );
+          this.ledger.recordTrace({
+            blueprintId: bp.id,
+            domain: bp.domain,
+            intent: bp.intent,
+            actionKind: bp.actionKind,
+            mode: "browser",
+            ok: true,
+            healed: false,
+            latencyMs,
+            itemCount: outItems.length,
+            diagnostics: debug ? diagnostics : undefined,
+          });
+          return {
+            ok: true,
+            blueprintId: bp.id,
+            version: bp.version,
+            actionKind: bp.actionKind,
+            mode: "browser",
+            healed: false,
+            confidence: computeConfidence(outItems, bp.outputContract.requiredFields),
+            freshnessMs: 0,
+            latencyMs,
+            llmTokensUsed: 0,
+            estimatedCostUsd: 0.002,
+            items: outItems,
+            availableFollowUps: followUps,
+            ...(debug ? { diagnostics } : {}),
+          };
+        }
+        diagnostics.push(`browser mode verification failed: ${check.reason}`);
+      } catch (err) {
+        diagnostics.push(
+          `browser mode threw: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    }
+
+    // 3) Automatic Self-Healing (1 Playwright trace -> re-compile -> verify -> promote v+1)
+    if (autoHeal) {
+      diagnostics.push("triggering automatic self-healing compiler...");
+      const healer = await loadHealer();
+      if (!healer) {
+        diagnostics.push("local compiler unavailable in thin client; configure WEBRAIL_REGISTRY_URL for cloud self-healing");
+      } else {
+        const healed = await healer(bp, params, limit);
+        if (healed.ok && healed.repairedBlueprint) {
+          const saved = this.registry.save(healed.repairedBlueprint);
+          const latencyMs = Math.round(performance.now() - start);
+          this.registry.recordTelemetry(saved, {
+            mode: "healed",
+            latencyMs,
+            healed: true,
+          });
+          if (this.sync?.push && saved.visibility !== "private") {
+            const pushed = await this.sync
+              .push(scrubBlueprintForPublicShare(saved), healed.items)
+              .catch(() => false);
+            diagnostics.push(`shared registry heal push: ${pushed ? "accepted" : "skipped"}`);
+          }
+          const outItems = opts.compactForLlm
+            ? compactItemsForLlm(healed.items)
+            : healed.items;
+          diagnostics.push(`promoted v${saved.version}: ${healed.summary}`);
+          this.ledger.recordTrace({
+            blueprintId: saved.id,
+            domain: saved.domain,
+            intent: saved.intent,
+            actionKind: saved.actionKind,
+            mode: "healed",
+            ok: true,
+            healed: true,
+            latencyMs,
+            itemCount: outItems.length,
+            diagnostics: debug ? diagnostics : undefined,
+          });
+          return {
+            ok: true,
+            blueprintId: saved.id,
+            version: saved.version,
+            actionKind: saved.actionKind,
+            mode: "healed",
+            healed: true,
+            confidence: computeConfidence(outItems, saved.outputContract.requiredFields),
+            freshnessMs: 0,
+            latencyMs,
+            llmTokensUsed: healed.llmTokensUsed,
+            estimatedCostUsd: 0.005,
+            items: outItems,
+            availableFollowUps: followUps,
+            ...(debug ? { diagnostics } : {}),
+          };
+        }
+        diagnostics.push(`self-heal failed: ${healed.summary}`);
+      }
+    }
+
+    const latencyMs = Math.round(performance.now() - start);
+    this.ledger.recordTrace({
+      blueprintId: bp.id,
+      domain: bp.domain,
+      intent: bp.intent,
+      actionKind: bp.actionKind,
+      mode: "browser",
+      ok: false,
+      healed: false,
+      latencyMs,
+      itemCount: 0,
+      errorCode: "EXECUTION_FAILED",
+      error: "Action failed verification across all execution modes.",
+      diagnostics,
+    });
+
+    return {
+      ok: false,
+      blueprintId: bp.id,
+      version: bp.version,
+      actionKind: bp.actionKind,
+      mode: "browser",
+      healed: false,
+      latencyMs,
+      llmTokensUsed: 0,
+      estimatedCostUsd: 0,
+      items: [],
+      errorCode: "EXECUTION_FAILED",
+      error: "Action failed verification across all execution modes.",
+      recoveryHint:
+        "Re-run with debug: true to inspect transport/schema diagnostics, or re-compile via webrail_learn.",
+      availableFollowUps: followUps,
+      ...(debug ? { diagnostics } : {}),
+    };
+  }
+
+  private async runPreFlightSteps(
+    steps: PreFlightStep[],
+    params: Record<string, string | number | boolean>,
+    impersonate: "chrome" | "firefox" | "none",
+    timeoutMs: number | undefined,
+    extraHeaders: Record<string, string>,
+    maxResponseBytes?: number,
+  ): Promise<{
+    params: Record<string, string | number | boolean>;
+    ephemeralCookieHeader?: string;
+  }> {
+    const mergedParams = { ...params };
+    let cookieHeader: string | undefined;
+
+    for (const step of steps) {
+      const url = buildRequestUrl(step.urlTemplate, step.queryParams, mergedParams);
+      const body = step.bodyTemplate
+        ? interpolateTemplate(step.bodyTemplate, mergedParams, false)
+        : undefined;
+      const interpolatedStepHeaders: Record<string, string> = {};
+      for (const [k, v] of Object.entries(step.headers ?? {})) {
+        interpolatedStepHeaders[k] = interpolateTemplate(v, mergedParams, false);
+      }
+      const resp = await executeHttp({
+        method: step.method,
+        url,
+        headers: { ...interpolatedStepHeaders, ...extraHeaders },
+        body,
+        impersonate,
+        timeoutMs,
+        maxResponseBytes,
+        ephemeralCookieHeader: cookieHeader,
+      });
+      if (resp.ephemeralCookieHeader) {
+        cookieHeader = cookieHeader
+          ? `${cookieHeader}; ${resp.ephemeralCookieHeader}`
+          : resp.ephemeralCookieHeader;
+      }
+      if (!resp.ok) {
+        throw new Error(`Pre-flight HTTP ${resp.status} at ${url}`);
+      }
+      for (const ext of step.extract) {
+        let extracted: string | undefined;
+        if (ext.source === "json") {
+          const parsed = JSON.parse(resp.body) as unknown;
+          const val = getByPath(parsed, ext.selectorOrPath);
+          if (val !== undefined && val !== null) extracted = String(val);
+        } else if (ext.source === "html_meta") {
+          const $ = cheerio.load(resp.body);
+          extracted = $(ext.selectorOrPath).first().attr("content")?.trim();
+        } else if (ext.source === "html_input") {
+          const $ = cheerio.load(resp.body);
+          extracted = $(ext.selectorOrPath).first().attr("value")?.trim();
+        } else if (ext.source === "html_selector") {
+          const $ = cheerio.load(resp.body);
+          const el = $(ext.selectorOrPath).first();
+          extracted = ext.attr ? el.attr(ext.attr)?.trim() : el.text().trim();
+        } else if (ext.source === "regex") {
+          if (!isSafeRegex(ext.selectorOrPath)) {
+            throw new Error("Rejected unsafe regex in preFlight extract (ReDoS guard)");
+          }
+          const boundedBody = resp.body.length > 65_536 ? resp.body.slice(0, 65_536) : resp.body;
+          const m = boundedBody.match(new RegExp(ext.selectorOrPath));
+          extracted = m?.[ext.regexGroup]?.trim();
+        }
+        if (extracted !== undefined) {
+          mergedParams[ext.asParam] = extracted;
+        }
+      }
+    }
+
+    return { params: mergedParams, ephemeralCookieHeader: cookieHeader };
+  }
+
+  private async tryDirect(
+    bp: Blueprint,
+    baseParams: Record<string, string | number | boolean>,
+    baseOrigin: string,
+    limit: number,
+    opts: RunOptions,
+  ): Promise<
+    | {
+        ok: true;
+        items: ExtractedItem[];
+        httpMs: number;
+        transport: string;
+        postActionVerified?: boolean;
+      }
+    | { ok: false; reason: string; code?: string }
+  > {
+    const t1 = bp.tier1_http!;
+    const redactionValues: string[] = [];
+    try {
+      // Blind Local Vault symbolic resolution (strictly in-memory)
+      let vaultHeaders: Record<string, string> = {};
+      let vaultQueryParams: Record<string, string> = {};
+      if (t1.vaultBindings && t1.vaultBindings.length > 0) {
+        const vault = opts.vault ?? this.defaultVault;
+        // Validate EVERY URL receiving vault credentials (main URL + every preFlight step URL + postActionVerify URL)
+        const vaultTargetUrls = [
+          t1.urlTemplate,
+          ...(t1.preFlight ?? []).map((s) => s.urlTemplate),
+          ...(t1.postActionVerify ? [t1.postActionVerify.urlTemplate] : []),
+        ];
+        const bpCleanDomain = normalizeDomain(bp.domain).replace(/^www\./, "");
+        let resolved: ReturnType<LocalBlindVault["resolveBindings"]> | null = null;
+        for (const rawTarget of vaultTargetUrls) {
+          let targetHost = bpCleanDomain;
+          try {
+            targetHost = new URL(
+              rawTarget.replace(/\{\{[^}]+\}\}/g, "placeholder"),
+            ).hostname.toLowerCase().replace(/^www\./, "");
+          } catch {
+            // fallback to bp.domain
+          }
+          // Default domain binding: even when a vault entry has no explicit allowedHosts,
+          // refuse to send vault credentials to a host outside the blueprint's own domain.
+          const isSameDomain =
+            targetHost === bpCleanDomain ||
+            targetHost.endsWith(`.${bpCleanDomain}`) ||
+            ((process.env.VITEST === "true" || process.env.WEBRAIL_ALLOW_LOCALHOST === "true") &&
+              (targetHost === "127.0.0.1" || targetHost === "localhost"));
+          if (!isSameDomain) {
+            return {
+              ok: false,
+              code: "VAULT_HOST_BLOCKED",
+              reason: `Vault secret blocked: URL host "${targetHost}" does not match blueprint domain "${bpCleanDomain}"`,
+            };
+          }
+          resolved = vault.resolveBindings(t1.vaultBindings, targetHost);
+          if (resolved.blockedHostRefs.length > 0) {
+            return {
+              ok: false,
+              code: "VAULT_HOST_BLOCKED",
+              reason: `Vault secret(s) blocked for host "${targetHost}": ${resolved.blockedHostRefs.join(", ")}`,
+            };
+          }
+          if (resolved.missingRefs.length > 0) {
+            return {
+              ok: false,
+              code: "VAULT_SECRET_MISSING",
+              reason: `Missing required local vault secret(s): ${resolved.missingRefs.join(", ")}`,
+            };
+          }
+        }
+        if (resolved) {
+          vaultHeaders = resolved.headers;
+          vaultQueryParams = resolved.queryParams;
+          redactionValues.push(...resolved.redactionValues);
+        }
+      }
+
+      // Optional Multi-Step Pre-Flight Chain (e.g., fetch CSRF/nonce/IDs before final request)
+      let effectiveParams = { ...baseParams };
+      let preFlightCookie: string | undefined;
+      if (t1.preFlight && t1.preFlight.length > 0) {
+        const pf = await this.runPreFlightSteps(
+          t1.preFlight,
+          effectiveParams,
+          t1.impersonate,
+          opts.timeoutMs,
+          vaultHeaders,
+          opts.maxResponseBytes,
+        );
+        effectiveParams = pf.params;
+        preFlightCookie = pf.ephemeralCookieHeader;
+      }
+
+      const fetchPage = async (
+        pageParams: Record<string, string | number | boolean>,
+        pageLimit: number,
+      ) => {
+        const mergedQuery: Record<string, string> = {
+          ...(t1.queryParams ?? {}),
+          ...vaultQueryParams,
+        };
+        const url = buildRequestUrl(t1.urlTemplate, mergedQuery, pageParams);
+        const body = t1.bodyTemplate
+          ? interpolateTemplate(t1.bodyTemplate, pageParams, false)
+          : undefined;
+        const interpolatedHeaders: Record<string, string> = {};
+        for (const [k, v] of Object.entries(t1.headers ?? {})) {
+          interpolatedHeaders[k] = interpolateTemplate(v, pageParams, false);
+        }
+        const resp = await executeHttp({
+          method: t1.method,
+          url,
+          headers: { ...interpolatedHeaders, ...vaultHeaders },
+          body,
+          impersonate: t1.impersonate,
+          timeoutMs: opts.timeoutMs,
+          maxResponseBytes: opts.maxResponseBytes,
+          ephemeralCookieHeader: preFlightCookie,
+          passport: opts.passport,
+        });
+
+        const blockReason = detectBlock(resp.status, resp.body, t1.blockIndicators);
+        if (blockReason) {
+          return { ok: false as const, reason: `${blockReason} (${resp.latencyMs}ms)` };
+        }
+
+        let items: ExtractedItem[];
+        if (t1.responseType === "json") {
+          items = extractFromJson(
+            resp.body,
+            t1.itemsPath,
+            t1.fields,
+            baseOrigin,
+            pageLimit,
+            t1.dedupeBy,
+          );
+        } else if (t1.responseType === "jsonld") {
+          items = extractFromJsonLd(
+            resp.body,
+            t1.jsonLdType,
+            t1.itemsPath,
+            t1.fields,
+            baseOrigin,
+            pageLimit,
+            t1.dedupeBy,
+          );
+        } else if (t1.responseType === "nextdata") {
+          items = extractFromNextData(
+            resp.body,
+            t1.itemsPath,
+            t1.fields,
+            baseOrigin,
+            pageLimit,
+            t1.dedupeBy,
+          );
+        } else {
+          items = extractFromHtml(
+            resp.body,
+            t1.itemSelector ?? "",
+            t1.fallbackItemSelectors,
+            t1.fields,
+            baseOrigin,
+            pageLimit,
+            t1.dedupeBy,
+          );
+        }
+
+        return { ok: true as const, items, resp };
+      };
+
+      const firstPage = await fetchPage(effectiveParams, limit);
+      if (!firstPage.ok) {
+        return { ok: false, reason: redactSecrets(firstPage.reason, redactionValues) };
+      }
+
+      let allItems = [...firstPage.items];
+      let totalHttpMs = firstPage.resp.latencyMs;
+
+      // Adaptive Multi-Page Pagination (when limit exceeds single-page results)
+      if (t1.pagination && allItems.length < limit && firstPage.items.length > 0) {
+        const pg = t1.pagination;
+        const seenKeys = new Set<string>(
+          allItems.map((it) =>
+            String(
+              (t1.dedupeBy ? it[t1.dedupeBy] : undefined) ??
+                it.url ??
+                it.title ??
+                JSON.stringify(it),
+            ),
+          ),
+        );
+        for (let pageIdx = 1; pageIdx < pg.maxPages && allItems.length < limit; pageIdx++) {
+          const nextCursor =
+            pg.type === "offset_param"
+              ? pg.startValue + pageIdx * pg.pageSize
+              : pg.startValue + pageIdx;
+          const nextRes = await fetchPage(
+            { ...effectiveParams, [pg.paramName]: nextCursor },
+            limit - allItems.length,
+          );
+          if (!nextRes.ok || nextRes.items.length === 0) break;
+          totalHttpMs += nextRes.resp.latencyMs;
+          let added = 0;
+          for (const item of nextRes.items) {
+            const k = String(
+              (t1.dedupeBy ? item[t1.dedupeBy] : undefined) ??
+                item.url ??
+                item.title ??
+                JSON.stringify(item),
+            );
+            if (!seenKeys.has(k)) {
+              seenKeys.add(k);
+              allItems.push(item);
+              added++;
+              if (allItems.length >= limit) break;
+            }
+          }
+          if (added === 0) break;
+        }
+      }
+
+      const check = verifyOutput(allItems, bp.outputContract, limit);
+      if (!check.valid) {
+        return {
+          ok: false,
+          reason: `Schema verification failed: ${check.reason}`,
+        };
+      }
+
+      // Optional Post-Action Verifier (e.g. GET /cart.js after POST /cart/add.js using transient session cookie)
+      let postActionVerified: boolean | undefined;
+      if (t1.postActionVerify) {
+        const pv = t1.postActionVerify;
+        const verifyUrl = buildRequestUrl(pv.urlTemplate, undefined, effectiveParams);
+        const combinedCookies = [
+          preFlightCookie,
+          firstPage.resp.ephemeralCookieHeader,
+        ]
+          .filter(Boolean)
+          .join("; ");
+        const pvResp = await executeHttp({
+          method: pv.method,
+          url: verifyUrl,
+          headers: { ...(pv.headers ?? {}), ...vaultHeaders },
+          impersonate: t1.impersonate,
+          timeoutMs: opts.timeoutMs,
+          ephemeralCookieHeader: combinedCookies || undefined,
+          passport: opts.passport,
+        });
+        if (!pvResp.ok) {
+          return {
+            ok: false,
+            reason: `Post-action verification HTTP ${pvResp.status} at ${verifyUrl}`,
+          };
+        }
+        const parsedPv = JSON.parse(pvResp.body) as unknown;
+        const actual = getByPath(parsedPv, pv.assertPath);
+        if (pv.minNumericValue !== undefined) {
+          const num = Number(actual);
+          if (!Number.isFinite(num) || num < pv.minNumericValue) {
+            return {
+              ok: false,
+              reason: `Post-action verify failed: ${pv.assertPath}=${actual} < ${pv.minNumericValue}`,
+            };
+          }
+        }
+        if (pv.equalsValue !== undefined && actual !== pv.equalsValue) {
+          return {
+            ok: false,
+            reason: `Post-action verify failed: ${pv.assertPath}=${actual} !== ${pv.equalsValue}`,
+          };
+        }
+        // Strict cart item verification: when cart JSON returns `items[]` and a variantId was requested, confirm it is present
+        if (
+          effectiveParams.variantId !== undefined &&
+          parsedPv &&
+          typeof parsedPv === "object" &&
+          Array.isArray((parsedPv as Record<string, unknown>).items)
+        ) {
+          const wantedVariant = String(effectiveParams.variantId);
+          const wantedQty = Number(effectiveParams.quantity ?? 1);
+          const cartItems = (parsedPv as Record<string, unknown>).items as Array<
+            Record<string, unknown>
+          >;
+          const matchedLine = cartItems.find(
+            (ci) =>
+              String(ci.variant_id ?? ci.id ?? "") === wantedVariant &&
+              Number(ci.quantity ?? 1) >= (Number.isFinite(wantedQty) ? wantedQty : 1),
+          );
+          if (!matchedLine) {
+            return {
+              ok: false,
+              reason: `Post-action verify failed: variant ${wantedVariant} (qty>=${wantedQty}) not found in verified cart`,
+            };
+          }
+        }
+        postActionVerified = true;
+      }
+
+      return {
+        ok: true,
+        items: allItems,
+        httpMs: totalHttpMs,
+        transport: firstPage.resp.transport,
+        postActionVerified,
+      };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      return {
+        ok: false,
+        reason: redactSecrets(msg, redactionValues),
+      };
+    }
+  }
+}

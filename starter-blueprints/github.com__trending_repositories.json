@@ -1,0 +1,78 @@
+{
+  "id": "github.com/trending_repositories",
+  "domain": "github.com",
+  "intent": "trending_repositories",
+  "actionKind": "read",
+  "description": "Extract GitHub Trending repositories directly from HTML (GitHub provides no official Trending REST API).",
+  "version": 1,
+  "updatedAt": "2026-12-08T10:52:39.505Z",
+  "source": "seed",
+  "inputs": {
+    "limit": {
+      "type": "number",
+      "required": false,
+      "default": 10
+    }
+  },
+  "tier1_http": {
+    "method": "GET",
+    "urlTemplate": "https://github.com/trending",
+    "headers": {
+      "accept": "text/html,application/xhtml+xml"
+    },
+    "impersonate": "chrome",
+    "responseType": "html",
+    "blockIndicators": [
+      "Access Denied"
+    ],
+    "itemSelector": "article.Box-row",
+    "fields": {
+      "title": {
+        "selector": "h2 a",
+        "transform": "trim",
+        "regexGroup": 1
+      },
+      "description": {
+        "selector": "p",
+        "transform": "trim",
+        "regexGroup": 1
+      },
+      "language": {
+        "selector": "[itemprop=\"programmingLanguage\"]",
+        "transform": "trim",
+        "regexGroup": 1
+      },
+      "stars": {
+        "selector": "a[href*=\"/stargazers\"]",
+        "transform": "number",
+        "regexGroup": 1
+      },
+      "url": {
+        "selector": "h2 a",
+        "attr": "href",
+        "transform": "url",
+        "regexGroup": 1,
+        "urlPrefix": "https://github.com"
+      }
+    }
+  },
+  "outputContract": {
+    "minItems": 2,
+    "requiredFields": [
+      "title",
+      "url"
+    ],
+    "minFieldCoverage": 0.75
+  },
+  "telemetry": {
+    "runs": 3,
+    "tier1Hits": 3,
+    "tier2Fallbacks": 0,
+    "heals": 0,
+    "avgTier1Ms": 1924,
+    "preferredMode": "direct",
+    "directFailStreak": 0,
+    "lastDirectProbeAt": "2026-12-08T10:52:39.505Z",
+    "lastVerifiedAt": "2026-12-08T10:52:39.505Z"
+  }
+}

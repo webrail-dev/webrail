@@ -1,0 +1,79 @@
+{
+  "id": "en.wikipedia.org/search_articles",
+  "domain": "en.wikipedia.org",
+  "intent": "search_articles",
+  "actionKind": "read",
+  "description": "Search English Wikipedia articles via compiled JSON wire endpoint with zero browser overhead.",
+  "version": 1,
+  "updatedAt": "2026-12-08T10:48:53.061Z",
+  "source": "seed",
+  "inputs": {
+    "query": {
+      "type": "string",
+      "required": true,
+      "default": "web browser",
+      "description": "Article search query"
+    },
+    "limit": {
+      "type": "number",
+      "required": false,
+      "default": 5
+    }
+  },
+  "tier1_http": {
+    "method": "GET",
+    "urlTemplate": "https://en.wikipedia.org/w/api.php",
+    "queryParams": {
+      "action": "query",
+      "list": "search",
+      "srsearch": "{{query}}",
+      "format": "json",
+      "srlimit": "{{limit}}"
+    },
+    "headers": {
+      "accept": "application/json"
+    },
+    "impersonate": "chrome",
+    "responseType": "json",
+    "blockIndicators": [
+      "Access Denied"
+    ],
+    "itemsPath": "query.search",
+    "fields": {
+      "title": {
+        "path": "title",
+        "transform": "trim",
+        "regexGroup": 1
+      },
+      "pageid": {
+        "path": "pageid",
+        "transform": "number",
+        "regexGroup": 1
+      },
+      "wordcount": {
+        "path": "wordcount",
+        "transform": "number",
+        "regexGroup": 1
+      }
+    }
+  },
+  "outputContract": {
+    "minItems": 3,
+    "requiredFields": [
+      "title",
+      "pageid"
+    ],
+    "minFieldCoverage": 0.9
+  },
+  "telemetry": {
+    "runs": 6,
+    "tier1Hits": 6,
+    "tier2Fallbacks": 0,
+    "heals": 0,
+    "avgTier1Ms": 279,
+    "preferredMode": "direct",
+    "directFailStreak": 0,
+    "lastDirectProbeAt": "2026-12-08T10:48:53.061Z",
+    "lastVerifiedAt": "2026-12-08T10:48:53.061Z"
+  }
+}

@@ -1,0 +1,149 @@
+import fs from "node:fs";
+import { chromium, type Browser, type BrowserContext } from "playwright";
+import type { Tier2Dom } from "../schema/blueprint.js";
+import { assertSafePublicUrl } from "./net-guard.js";
+import {
+  extractFromHtml,
+  interpolateTemplate,
+  type ExtractedItem,
+} from "./extractor.js";
+
+let sharedBrowser: Browser | null = null;
+let warmContext: BrowserContext | null = null;
+
+const CHROME_UA =
+  "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36";
+
+export async function getSharedBrowser(): Promise<Browser> {
+  if (!sharedBrowser || !sharedBrowser.isConnected()) {
+    warmContext = null;
+    const inContainer = fs.existsSync("/.dockerenv");
+    const args = ["--disable-blink-features=AutomationControlled"];
+    if (inContainer || process.env.WEBRAIL_CHROMIUM_NO_SANDBOX === "true") {
+      args.push("--no-sandbox");
+    }
+    sharedBrowser = await chromium.launch({
+      headless: true,
+      args,
+    });
+  }
+  return sharedBrowser;
+}
+
+async function getWarmContext(): Promise<BrowserContext> {
+  const browser = await getSharedBrowser();
+  if (!warmContext) {
+    warmContext = await browser.newContext({
+      userAgent: CHROME_UA,
+      viewport: { width: 1280, height: 800 },
+      locale: "en-US",
+    });
+    await warmContext.route("**/*", (route) => {
+      const type = route.request().resourceType();
+      if (type === "image" || type === "font" || type === "media") {
+        return route.abort();
+      }
+      return route.continue();
+    });
+  }
+  return warmContext;
+}
+
+export async function closeSharedBrowser(): Promise<void> {
+  if (warmContext) {
+    await warmContext.close().catch(() => {});
+    warmContext = null;
+  }
+  if (sharedBrowser) {
+    await sharedBrowser.close().catch(() => {});
+    sharedBrowser = null;
+  }
+}
+
+export interface DomRunResult {
+  items: ExtractedItem[];
+  html: string;
+  finalUrl: string;
+  latencyMs: number;
+}
+
+export async function executeTier2Dom(
+  tier2: Tier2Dom,
+  params: Record<string, string | number | boolean>,
+  baseOrigin: string,
+  limit?: number,
+): Promise<DomRunResult> {
+  const start = performance.now();
+  const context = await getWarmContext();
+  const page = await context.newPage();
+
+  try {
+    for (const step of tier2.steps) {
+      switch (step.action) {
+        case "goto": {
+          const url = interpolateTemplate(step.urlTemplate, params, true);
+          const allowLocal =
+            process.env.VITEST === "true" || process.env.WEBRAIL_ALLOW_LOCALHOST === "true";
+          await assertSafePublicUrl(url, { allowLocalhost: allowLocal });
+          await page.goto(url, {
+            waitUntil: step.waitUntil,
+            timeout: 20000,
+          });
+          break;
+        }
+        case "waitForSelector": {
+          await page
+            .waitForSelector(step.selector, { timeout: step.timeoutMs })
+            .catch(() => {});
+          break;
+        }
+        case "fill": {
+          const val = interpolateTemplate(step.valueTemplate, params, false);
+          await page.fill(step.selector, val, { timeout: 8000 });
+          break;
+        }
+        case "click": {
+          await page.click(step.selector, { timeout: 8000 });
+          break;
+        }
+        case "press": {
+          await page.press(step.selector, step.key, { timeout: 8000 });
+          break;
+        }
+        case "waitMs": {
+          await page.waitForTimeout(step.ms);
+          break;
+        }
+      }
+    }
+
+    const html = await page.content();
+    const finalUrl = page.url();
+    const origin = (() => {
+      try {
+        return new URL(finalUrl).origin;
+      } catch {
+        return baseOrigin;
+      }
+    })();
+
+    const items = extractFromHtml(
+      html,
+      tier2.itemSelector,
+      tier2.fallbackItemSelectors,
+      tier2.fields,
+      origin,
+      limit,
+      tier2.dedupeBy,
+    );
+
+    return {
+      items,
+      html,
+      finalUrl,
+      latencyMs: Math.round(performance.now() - start),
+    };
+  } finally {
+    await page.close().catch(() => {});
+  }
+}

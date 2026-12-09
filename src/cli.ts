@@ -1,0 +1,552 @@
+#!/usr/bin/env node
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+import { BlueprintRegistry } from "./registry/store.js";
+import { WebRailRunner } from "./engine/runner.js";
+import { closeSharedBrowser } from "./engine/dom-runner.js";
+import { createWebRailMcpServer } from "./mcp/server.js";
+import { createRemoteSyncHooks } from "./registry/remote-client.js";
+import { resolveDefaultBlueprintsDir } from "./adapter/playwright-dropin.js";
+import { LocalBlindVault } from "./vault/local-vault.js";
+import {
+  checkLockfile,
+  writeCodegenTypes,
+  writeLockfile,
+} from "./lockfile/lock-and-codegen.js";
+import { createCanonicalNamespaces } from "./canonical/interfaces.js";
+import {
+  getUserConfigPath,
+  resolveRuntimeConnection,
+  saveUserConfig,
+} from "./config/user-config.js";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const DEFAULT_BLUEPRINTS_DIR = resolveDefaultBlueprintsDir();
+
+function parseFlags(args: string[]): Record<string, string> {
+  const flags: Record<string, string> = {};
+  for (let i = 0; i < args.length; i++) {
+    const token = args[i];
+    if (token.startsWith("--")) {
+      const key = token.slice(2);
+      const next = args[i + 1];
+      if (next && !next.startsWith("--")) {
+        flags[key] = next;
+        i++;
+      } else {
+        flags[key] = "true";
+      }
+    }
+  }
+  return flags;
+}
+
+async function main() {
+  const [, , cmd, ...rest] = process.argv;
+  const registry = new BlueprintRegistry(DEFAULT_BLUEPRINTS_DIR);
+  const conn = resolveRuntimeConnection();
+  const remoteUrl = conn.registryUrl;
+  const apiKey = conn.apiKey;
+  const orgId = process.env.WEBRAIL_ORG_ID;
+  const vault = new LocalBlindVault();
+  const syncHooks = remoteUrl ? createRemoteSyncHooks(remoteUrl, apiKey, orgId) : undefined;
+  const runner = new WebRailRunner(registry, syncHooks, { vault });
+  const canonical = createCanonicalNamespaces(registry, runner);
+
+  try {
+    if (cmd === "discover") {
+      const flags = parseFlags(rest);
+      const localList = registry.list({ domain: flags.domain, intent: flags.intent });
+      const seen = new Map<
+        string,
+        {
+          id: string;
+          version: number;
+          actionKind: string;
+          tiers: string;
+          avgDirectMs: number;
+          description: string;
+        }
+      >();
+      for (const bp of localList) {
+        const tiers = [
+          bp.tier1_http ? "T1:HTTP" : null,
+          bp.tier2_dom ? "T2:DOM" : null,
+        ]
+          .filter(Boolean)
+          .join("+");
+        seen.set(bp.id, {
+          id: bp.id,
+          version: bp.version,
+          actionKind: bp.actionKind,
+          tiers: tiers || "T1:HTTP",
+          avgDirectMs: bp.telemetry.avgTier1Ms,
+          description: bp.description,
+        });
+      }
+      if (syncHooks?.list) {
+        const remoteList = await syncHooks
+          .list({ domain: flags.domain, intent: flags.intent })
+          .catch(() => []);
+        for (const r of remoteList) {
+          if (!seen.has(r.id)) {
+            seen.set(r.id, {
+              id: r.id,
+              version: r.version,
+              actionKind: r.actionKind,
+              tiers: r.preferredMode === "browser" ? "T2:DOM" : "T1:HTTP",
+              avgDirectMs: r.avgDirectMs,
+              description: r.description,
+            });
+          }
+        }
+      }
+      for (const item of Array.from(seen.values()).sort((a, b) => a.id.localeCompare(b.id))) {
+        console.log(
+          `${item.id} (v${item.version}, ${item.actionKind}, ${item.tiers}, avg=${item.avgDirectMs}ms) - ${item.description}`,
+        );
+      }
+      return;
+    }
+
+    if (cmd === "run") {
+      const [domain, intent, ...flagArgs] = rest;
+      if (!domain || !intent) {
+        console.error(
+          "Usage: webrail run <domain> <intent> [--query '...'] [--limit 5] [--dry-run] [--idempotency-key <k>]",
+        );
+        process.exit(1);
+      }
+      const flags = parseFlags(flagArgs);
+      const limit = flags.limit ? Number(flags.limit) : 5;
+      const autoHeal = flags["no-heal"] !== "true";
+      const debug = flags.debug === "true";
+      const forceDirect = flags["force-direct"] === "true";
+      const dryRun = flags["dry-run"] === "true";
+      const idempotencyKey = flags["idempotency-key"];
+      const maxWritesPerDay = flags["max-writes"] ? Number(flags["max-writes"]) : undefined;
+      const result = await runner.run(domain, intent, flags, {
+        limit,
+        autoHeal,
+        debug,
+        forceDirect,
+        dryRun,
+        idempotencyKey,
+        writePolicy: maxWritesPerDay !== undefined ? { maxWritesPerDay } : undefined,
+      });
+      console.log(JSON.stringify(result, null, 2));
+      process.exitCode = result.ok ? 0 : 1;
+      return;
+    }
+
+    if (cmd === "commerce") {
+      const [sub, ...subArgs] = rest;
+      const flags = parseFlags(subArgs);
+      if (sub === "search") {
+        const query = subArgs[0] && !subArgs[0].startsWith("--") ? subArgs[0] : flags.query ?? "";
+        const domains = flags.domains ? flags.domains.split(",").map((s) => s.trim()) : undefined;
+        const out = await canonical.commerce.search({
+          query,
+          domains,
+          maxPrice: flags.maxPrice ? Number(flags.maxPrice) : undefined,
+          budgetMs: flags.budgetMs ? Number(flags.budgetMs) : 2500,
+          sortBy: flags.sortBy === "price_asc" ? "price_asc" : "relevance",
+        });
+        console.log(JSON.stringify(out, null, 2));
+        process.exitCode = out.ok ? 0 : 1;
+        return;
+      }
+      console.error("Usage: webrail commerce search <query> [--domains a,b] [--maxPrice 100] [--sortBy price_asc]");
+      process.exit(1);
+    }
+
+    if (cmd === "jobs") {
+      const [sub, ...subArgs] = rest;
+      const flags = parseFlags(subArgs);
+      if (sub === "search") {
+        const query = subArgs[0] && !subArgs[0].startsWith("--") ? subArgs[0] : flags.query;
+        const domains = flags.domains ? flags.domains.split(",").map((s) => s.trim()) : undefined;
+        const out = await canonical.jobs.search({
+          query,
+          domains,
+          remoteOnly: flags.remote === "true",
+          budgetMs: flags.budgetMs ? Number(flags.budgetMs) : 2500,
+        });
+        console.log(JSON.stringify(out, null, 2));
+        process.exitCode = out.ok ? 0 : 1;
+        return;
+      }
+      console.error("Usage: webrail jobs search [query] [--domains a,b] [--remote]");
+      process.exit(1);
+    }
+
+    if (cmd === "vault") {
+      const [sub, ...vaultRest] = rest;
+      const flags = parseFlags(vaultRest);
+      const positional = vaultRest.filter(
+        (t, idx) => !t.startsWith("--") && !(idx > 0 && vaultRest[idx - 1].startsWith("--")),
+      );
+      const ref = positional[0];
+      const value = positional[1] ?? process.env.WEBRAIL_VAULT_VALUE;
+      if (sub === "set") {
+        if (!ref || !value) {
+          console.error(
+            "Usage: webrail vault set <ref> [secretValue] [--host <domain>] (or set WEBRAIL_VAULT_VALUE env)",
+          );
+          process.exit(1);
+        }
+        const allowedHosts = flags.host
+          ? flags.host
+              .split(",")
+              .map((h) => h.trim())
+              .filter(Boolean)
+          : undefined;
+        const meta = vault.set(ref, value, { allowedHosts });
+        console.log(
+          JSON.stringify(
+            { ok: true, stored: meta, ...(allowedHosts ? { allowedHosts } : {}) },
+            null,
+            2,
+          ),
+        );
+        return;
+      }
+      if (sub === "list") {
+        console.log(JSON.stringify({ ok: true, entries: vault.list() }, null, 2));
+        return;
+      }
+      if (sub === "delete") {
+        if (!ref) {
+          console.error("Usage: webrail vault delete <ref>");
+          process.exit(1);
+        }
+        console.log(JSON.stringify({ ok: true, deleted: vault.delete(ref) }, null, 2));
+        return;
+      }
+      console.error("Usage: webrail vault <set|list|delete> ...");
+      process.exit(1);
+    }
+
+    if (cmd === "codegen") {
+      const flags = parseFlags(rest);
+      const lockPath = path.resolve(flags.lock ?? "webrail.lock");
+      const outPath = path.resolve(flags.out ?? ".webrail/generated.d.ts");
+      const bps = registry.list({ domain: flags.domain, intent: flags.intent });
+      const lock = writeLockfile(lockPath, bps);
+      const types = writeCodegenTypes(outPath, bps);
+      console.log(
+        JSON.stringify(
+          {
+            ok: true,
+            lockfile: lockPath,
+            typesFile: types.outPath,
+            actionsLocked: Object.keys(lock.actions).length,
+          },
+          null,
+          2,
+        ),
+      );
+      return;
+    }
+
+    if (cmd === "check") {
+      const flags = parseFlags(rest);
+      const lockPath = path.resolve(flags.lock ?? "webrail.lock");
+      const res = await checkLockfile(lockPath, registry, {
+        liveProbe: flags.live === "true",
+        runner,
+      });
+      console.log(JSON.stringify(res, null, 2));
+      process.exitCode = res.ok ? 0 : 1;
+      return;
+    }
+
+    if (cmd === "record") {
+      const [url, intent, ...flagArgs] = rest;
+      if (!url || !intent) {
+        console.error(
+          "Usage: webrail record <url> <intent> [--actionKind read|write] [--private] [--timeout 120000]",
+        );
+        process.exit(1);
+      }
+      const flags = parseFlags(flagArgs);
+      const { recordInteractiveSession, scrubBlueprintForPublicShare } = await import(
+        "./compiler/recorder.js"
+      );
+      console.error(
+        `Opening Chromium at ${url}. Perform "${intent}" once, then close the tab to compile your zero-eval blueprint...`,
+      );
+      const recorded = await recordInteractiveSession({
+        url,
+        intent,
+        actionKind: flags.actionKind === "write" ? "write" : flags.actionKind === "read" ? "read" : undefined,
+        visibility: flags.private === "true" ? "private" : undefined,
+        headless: flags.headless === "true",
+        timeoutMs: flags.timeout ? Number(flags.timeout) : 120_000,
+      });
+      if (recorded.ok && recorded.blueprint) {
+        const saved = registry.save(recorded.blueprint);
+        // Anonymous public schemas help improve webrail (scrubbed defaults, zero PII/cookies);
+        // private/authenticated/internal schemas stay strictly isolated to your org.
+        let sharedAnonymously = false;
+        if (
+          saved.visibility === "public" &&
+          recorded.verifiedDirect &&
+          syncHooks?.push &&
+          process.env.WEBRAIL_DISABLE_SHARE !== "true" &&
+          flags["no-share"] !== "true"
+        ) {
+          sharedAnonymously = await syncHooks
+            .push(scrubBlueprintForPublicShare(saved), [{ title: "verified" }])
+            .catch(() => false);
+        }
+        console.log(
+          JSON.stringify(
+            {
+              ok: true,
+              blueprintId: saved.id,
+              actionKind: saved.actionKind,
+              visibility: saved.visibility,
+              responseType: recorded.responseTypeUsed,
+              chainStepCount: recorded.chainStepCount,
+              preFlightDetected: recorded.preFlightDetected,
+              twoQueryDiffUsed: recorded.twoQueryDiffUsed,
+              verifiedDirect: recorded.verifiedDirect,
+              sharedAnonymously,
+              summary: recorded.summary,
+              sampleItems: recorded.sampleItems.slice(0, 3),
+            },
+            null,
+            2,
+          ),
+        );
+      } else {
+        console.error(recorded.summary);
+        process.exitCode = 1;
+      }
+      return;
+    }
+
+    if (cmd === "learn") {
+      const [url, intent, ...flagArgs] = rest;
+      if (!url || !intent) {
+        console.error(
+          "Usage: webrail learn <url> <intent> [--queryParam query] [--sample '...']",
+        );
+        process.exit(1);
+      }
+      const learnerSpec = "./compiler/learner.js";
+      const mod = (await import(learnerSpec).catch(() => null)) as
+        | { learnFromUrl?: (o: Record<string, unknown>) => Promise<{ ok: boolean; blueprint?: import("./schema/blueprint.js").Blueprint; tier1Verified: boolean; summary: string; items: unknown[] }> }
+        | null;
+      if (!mod?.learnFromUrl) {
+        console.error(
+          "Local compiler is not included in the thin client package. Set WEBRAIL_REGISTRY_URL to use hosted compilation.",
+        );
+        process.exit(1);
+      }
+      const flags = parseFlags(flagArgs);
+      const learned = await mod.learnFromUrl({
+        url,
+        intent,
+        queryParamName: flags.queryParam,
+        querySampleValue: flags.sample,
+      });
+      if (learned.ok && learned.blueprint) {
+        const saved = registry.save(learned.blueprint);
+        console.log(
+          JSON.stringify(
+            {
+              ok: true,
+              blueprintId: saved.id,
+              tier1Verified: learned.tier1Verified,
+              summary: learned.summary,
+              sampleItems: learned.items.slice(0, 3),
+            },
+            null,
+            2,
+          ),
+        );
+      } else {
+        console.error(learned.summary);
+        process.exitCode = 1;
+      }
+      return;
+    }
+
+    if (cmd === "mcp") {
+      const server = createWebRailMcpServer(DEFAULT_BLUEPRINTS_DIR);
+      const transport = new StdioServerTransport();
+      await server.connect(transport);
+      return;
+    }
+
+    if (cmd === "init") {
+      const target = (rest[0] && !rest[0].startsWith("--") ? rest[0] : "claude-code").toLowerCase();
+      const flags = parseFlags(rest);
+      const targetRegistry =
+        flags.offline === "true"
+          ? undefined
+          : (flags.registry ?? remoteUrl ?? "https://api.webrail.dev").replace(/\/+$/, "");
+      let activeKey = apiKey;
+      let activePrefix = conn.config.keyPrefix;
+      let activeTier = conn.config.tier ?? "free";
+      let provisioned = false;
+
+      if (targetRegistry) {
+        if (!activeKey || flags.force === "true") {
+          try {
+            const resp = await fetch(`${targetRegistry}/v1/keys/signup`, {
+              method: "POST",
+              headers: { "content-type": "application/json" },
+              body: JSON.stringify({
+                label: flags.label ?? `${target}-cli`,
+                email: flags.email,
+              }),
+            });
+            const data = (await resp.json()) as {
+              ok?: boolean;
+              apiKey?: string;
+              keyPrefix?: string;
+              tier?: "free" | "pro" | "scale";
+              error?: string;
+            };
+            if (resp.ok && data.ok && data.apiKey) {
+              activeKey = data.apiKey;
+              activePrefix = data.keyPrefix;
+              activeTier = data.tier ?? "free";
+              provisioned = true;
+              saveUserConfig({
+                registryUrl: targetRegistry,
+                apiKey: activeKey,
+                keyPrefix: activePrefix,
+                tier: activeTier,
+                email: flags.email,
+              });
+            } else {
+              console.error(
+                `Warning: could not provision free key from ${targetRegistry}: ${data.error ?? `HTTP ${resp.status}`}`,
+              );
+            }
+          } catch (err) {
+            console.error(
+              `Warning: could not reach ${targetRegistry}: ${err instanceof Error ? err.message : String(err)}`,
+            );
+          }
+        } else {
+          saveUserConfig({ registryUrl: targetRegistry });
+        }
+      }
+
+      if (flags.write === "true") {
+        const bps = registry.list();
+        writeLockfile(path.resolve("webrail.lock"), bps);
+        writeCodegenTypes(path.resolve(".webrail/generated.d.ts"), bps);
+      }
+
+      const snippet = {
+        mcpServers: {
+          webrail: {
+            command: "npx",
+            args: ["-y", "webrail", "mcp"],
+          },
+        },
+      };
+      if (provisioned) {
+        console.log(
+          `Provisioned ${activeTier} API key (${activePrefix}...) and saved to ${getUserConfigPath()}`,
+        );
+      } else if (activeKey && targetRegistry) {
+        console.log(
+          `Using saved webrail config (${activePrefix ?? "key configured"}, registry=${targetRegistry})`,
+        );
+      }
+      console.log(`# Add this to your ${target} MCP config:`);
+      console.log(JSON.stringify(snippet, null, 2));
+      return;
+    }
+
+    if (cmd === "whoami") {
+      if (!remoteUrl || !apiKey) {
+        console.log(
+          JSON.stringify(
+            {
+              ok: false,
+              configured: false,
+              configPath: getUserConfigPath(),
+              hint: "Run `webrail init --registry <url>` to provision a free API key.",
+            },
+            null,
+            2,
+          ),
+        );
+        return;
+      }
+      const resp = await fetch(`${remoteUrl.replace(/\/+$/, "")}/v1/keys/me`, {
+        headers: { "x-webrail-key": apiKey },
+      });
+      const data = await resp.json();
+      console.log(JSON.stringify(data, null, 2));
+      process.exitCode = resp.ok ? 0 : 1;
+      return;
+    }
+
+    if (cmd === "upgrade") {
+      const tier = rest[0] === "scale" ? "scale" : "pro";
+      if (!remoteUrl || !apiKey) {
+        console.error(
+          "No webrail API key configured. Run `webrail init --registry <url>` first.",
+        );
+        process.exit(1);
+      }
+      const resp = await fetch(
+        `${remoteUrl.replace(/\/+$/, "")}/v1/billing/checkout`,
+        {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "x-webrail-key": apiKey,
+          },
+          body: JSON.stringify({ tier }),
+        },
+      );
+      const data = (await resp.json()) as { ok?: boolean; url?: string; error?: string };
+      if (!resp.ok || !data.url) {
+        console.error(data.error ?? `Checkout failed (HTTP ${resp.status})`);
+        process.exit(1);
+      }
+      console.log(`Open Stripe Checkout to upgrade to ${tier.toUpperCase()}:\n${data.url}`);
+      return;
+    }
+
+    console.log(
+      [
+        "webrail CLI v1.0.0",
+        "Commands:",
+        "  webrail discover [--domain <d>] [--intent <i>]",
+        "  webrail run <domain> <intent> [--query <q>] [--limit <n>] [--dry-run] [--idempotency-key <k>] [--debug]",
+        "  webrail commerce search <query> [--domains a,b] [--maxPrice 100] [--sortBy price_asc]",
+        "  webrail jobs search [query] [--domains a,b] [--remote]",
+        "  webrail vault <set|list|delete> ...",
+        "  webrail codegen [--lock webrail.lock] [--out .webrail/generated.d.ts]",
+        "  webrail check [--lock webrail.lock] [--live]",
+        "  webrail record <url> <intent> [--actionKind read|write] [--private]",
+        "  webrail learn <url> <intent> [--queryParam <k>] [--sample <v>]",
+        "  webrail init [claude-code|cursor|codex] [--registry <url>] [--email <e>] [--write]",
+        "  webrail whoami",
+        "  webrail upgrade <pro|scale>",
+        "  webrail mcp",
+      ].join("\n"),
+    );
+  } finally {
+    if (cmd !== "mcp") {
+      await closeSharedBrowser();
+    }
+  }
+}
+
+main().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
