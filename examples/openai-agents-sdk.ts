@@ -4,16 +4,9 @@
  * Pattern A (recommended, 3 lines): attach webrail as a native MCP server (stdio or Streamable HTTP).
  * Pattern B (direct SDK): wrap canonical commerce/jobs methods as function tools.
  */
-import {
-  BlueprintRegistry,
-  WebRailRunner,
-  createCanonicalNamespaces,
-  resolveDefaultBlueprintsDir,
-} from "../src/index.js";
+import { createWebRail } from "../src/index.js";
 
-const registry = new BlueprintRegistry(resolveDefaultBlueprintsDir());
-const runner = new WebRailRunner(registry);
-const webrail = createCanonicalNamespaces(registry, runner);
+const rail = createWebRail();
 
 /**
  * Pattern A: OpenAI Agents SDK with `MCPServerStdio` or `MCPServerStreamableHttp`:
@@ -28,7 +21,9 @@ const webrail = createCanonicalNamespaces(registry, runner);
  *
  * const agent = new Agent({
  *   name: "Fast Web Researcher",
- *   instructions: "Always use webrail tools first for stores, job boards, GitHub, and tech news.",
+ *   instructions:
+ *     "Use webrail_fanout / webrail_run first (auto-discovers unseen public sites over Tier 1.5 HTTP on run 1). " +
+ *     "Only use webrail_act when an unseen SPA or logged-in page needs clicks/forms, then finish to auto-compile a 0.2s blueprint.",
  *   mcpServers: [mcpServer],
  * });
  *
@@ -36,13 +31,21 @@ const webrail = createCanonicalNamespaces(registry, runner);
  * console.log(result.finalOutput);
  */
 
-/** Pattern B: Direct zero-overhead TypeScript helper for OpenAI tool handlers. */
+/** Pattern B: Direct zero-overhead TypeScript helper for OpenAI tool handlers (full 3-tier engine). */
 export async function handleWebrailToolCall(
-  name: "commerce_search" | "jobs_search" | "checkout_handoff",
+  name: "run_action" | "commerce_search" | "jobs_search" | "checkout_handoff",
   args: Record<string, unknown>,
 ) {
+  if (name === "run_action") {
+    return rail.run(
+      String(args.domain ?? ""),
+      String(args.intent ?? "search_products"),
+      typeof args.query === "string" ? { query: args.query } : {},
+      { limit: Number(args.limit ?? 5) },
+    );
+  }
   if (name === "commerce_search") {
-    return webrail.commerce.search({
+    return rail.commerce.search({
       query: String(args.query ?? ""),
       domains: Array.isArray(args.domains) ? args.domains.map(String) : undefined,
       sortBy: args.sortBy === "price_asc" ? "price_asc" : "relevance",
@@ -50,13 +53,13 @@ export async function handleWebrailToolCall(
     });
   }
   if (name === "jobs_search") {
-    return webrail.jobs.search({
+    return rail.jobs.search({
       query: typeof args.query === "string" ? args.query : undefined,
       domains: Array.isArray(args.domains) ? args.domains.map(String) : undefined,
       limitPerBoard: Number(args.limitPerBoard ?? 5),
     });
   }
-  return webrail.commerce.checkoutHandoff(
+  return rail.commerce.checkoutHandoff(
     String(args.domain ?? "ridge.com"),
     String(args.variantId ?? ""),
     Number(args.quantity ?? 1),

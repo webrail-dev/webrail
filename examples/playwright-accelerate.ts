@@ -14,7 +14,7 @@ async function main() {
   // One-line drop-in wrapper over your existing Playwright page
   const fast = accelerate(page);
 
-  // Uses compiled direct-HTTP blueprint when available; falls back seamlessly to Playwright otherwise
+  // 1) Catalog site -> ~0.2s direct HTTP (0 browser)
   const search = await fast.search("ridge.com", "wallet", { limit: 3 });
   console.log({
     mode: search.mode,
@@ -23,14 +23,19 @@ async function main() {
     topItem: search.items[0],
   });
 
-  // Never-Break Passthrough: if webrail cannot handle a site, your own Playwright callback runs
+  // 2) Unseen public site -> Tier 1.5 auto-discovers over HTTP on Run #1 (0 browser!)
+  const unseen = await fast.run("lobste.rs", "frontpage_stories", {}, { limit: 3 });
+  console.log("Unseen site Run #1:", unseen.mode, unseen.latencyMs + "ms", unseen.items[0]?.title);
+
+  // 3) Never-Break Passthrough + compact [e1]..[e80] AX-Tree snapshot for JS SPAs
   const safe = await fast.runOrFallback(
     "example.com",
     "custom_action",
     {},
     async (p) => {
       await p.goto("https://example.com", { waitUntil: "domcontentloaded" });
-      return p.title();
+      const ax = await fast.snapshot();
+      return { title: ax.title, estimatedTokens: ax.estimatedTokens, nodes: ax.nodeCount };
     },
   );
   console.log(

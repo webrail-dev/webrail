@@ -2,6 +2,8 @@ import type { Page, Response as PwResponse } from "playwright";
 import { BlueprintRegistry, normalizeDomain } from "../registry/store.js";
 import { createRemoteSyncHooks } from "../registry/remote-client.js";
 import { WebRailRunner, type RunOptions, type RunResult } from "../engine/runner.js";
+import { ActSessionManager } from "../engine/act-session.js";
+import { captureCompactAxTree, type CompactAxSnapshot } from "../engine/cdp-fallback.js";
 import type { LearnOptions, LearnResult } from "../compiler/learn-types.js";
 import {
   resolveDefaultBlueprintsDir,
@@ -92,6 +94,10 @@ export interface AcceleratedPage {
   fanout: ReturnType<typeof createCanonicalNamespaces>["fanout"];
   /** Blind Local Vault for zero-knowledge local secret bindings. */
   vault: LocalBlindVault;
+  /** Stateful interactive 1st-run browser act manager (compact AX-Tree + auto-compile on finish). */
+  act: ActSessionManager;
+  /** Capture an ultra-compact [e1]..[e80] accessibility snapshot (~500-1500 tokens) of this Playwright page. */
+  snapshot(opts?: { maxNodes?: number }): Promise<CompactAxSnapshot>;
   /** Cumulative live time & cost savings receipt for this session. */
   savings(): SavingsSummary;
   /** Learn and register a new declarative blueprint from any live URL. */
@@ -137,6 +143,7 @@ export class WebRailClient {
   readonly commerce: ReturnType<typeof createCanonicalNamespaces>["commerce"];
   readonly jobs: ReturnType<typeof createCanonicalNamespaces>["jobs"];
   readonly fanout: ReturnType<typeof createCanonicalNamespaces>["fanout"];
+  readonly act: ActSessionManager;
   private readonly autoLearnOnMiss: boolean;
 
   constructor(config: WebRailConfig = {}) {
@@ -159,6 +166,7 @@ export class WebRailClient {
     this.commerce = canonical.commerce;
     this.jobs = canonical.jobs;
     this.fanout = canonical.fanout;
+    this.act = new ActSessionManager();
     this.autoLearnOnMiss = config.autoLearnOnMiss ?? true;
   }
 
@@ -168,7 +176,10 @@ export class WebRailClient {
     params: ParamsMap = {},
     opts: RunOptions = {},
   ): Promise<RunResult> {
-    return this.runner.run(domain, intent, params, opts);
+    return this.runner.run(domain, intent, params, {
+      ...opts,
+      autoTier15OnMiss: opts.autoTier15OnMiss ?? this.autoLearnOnMiss,
+    });
   }
 
   async search(
@@ -191,58 +202,69 @@ export class WebRailClient {
     }
 
     if (this.autoLearnOnMiss) {
-      const shopifyBp = createShopifySearchBlueprint(domain);
-      const saved = this.registry.save(shopifyBp);
-      const attempt = await this.runner.run(
-        domain,
-        saved.intent,
-        { query, limit: opts.limit ?? 5 },
-        { ...opts, allowBrowserFallback: false, autoHeal: false },
-      );
-      if (attempt.ok) {
-        return attempt;
+      // Tier 1.5: Try browserless HTTP auto-discovery FIRST (Shopify, WooCommerce, WordPress,
+      // Direct JSON, __NEXT_DATA__, JSON-LD, RSS, SSR HTML) without polluting local registry on miss!
+      const probeUrl =
+        opts.fallbackUrl ??
+        `https://${domain}/search?q=${encodeURIComponent(query)}`;
+      const t15 = await discoverTier15Http({
+        url: probeUrl,
+        intent: "search_products",
+        query,
+        limit: opts.limit ?? 5,
+      }).catch(() => null);
+      if (t15?.ok && t15.blueprint) {
+        const saved = this.registry.save(t15.blueprint);
+        if (
+          saved.visibility === "public" &&
+          this.sync?.push &&
+          process.env.WEBRAIL_DISABLE_SHARE !== "true"
+        ) {
+          void this.sync
+            .push(scrubBlueprintForPublicShare(saved), t15.items.slice(0, 3))
+            .catch(() => {});
+        }
+        return this.runner.run(
+          domain,
+          saved.intent,
+          { query, limit: opts.limit ?? 5 },
+          opts,
+        );
+      }
+      if (t15?.blocked) {
+        return {
+          ok: false,
+          blueprintId: `${domain}/search_products`,
+          version: 0,
+          actionKind: "read",
+          mode: "direct",
+          healed: false,
+          latencyMs: t15.latencyMs,
+          llmTokensUsed: 0,
+          estimatedCostUsd: 0,
+          items: [],
+          errorCode: "BLOCKED",
+          error: t15.summary,
+          availableFollowUps: [],
+        };
       }
 
       if (opts.fallbackUrl) {
-        // Tier 1.5: Try browserless HTTP auto-discovery FIRST (~350ms, 0 browser launched)
-        const t15 = await discoverTier15Http({
+        const compiled = await recordInteractiveSession({
           url: opts.fallbackUrl,
           intent: "search_items",
-          query,
-          limit: opts.limit ?? 5,
+          headless: true,
+          httpFirst: false,
+          timeoutMs: 20_000,
         }).catch(() => null);
-        if (t15?.ok && t15.blueprint) {
-          this.registry.save(t15.blueprint);
+        if (compiled?.ok && compiled.blueprint) {
+          this.registry.save(compiled.blueprint);
           return this.runner.run(
             domain,
             "search_items",
             { query, limit: opts.limit ?? 5 },
             opts,
           );
-        }
-        if (t15?.blocked) {
-          return this.runner.run(domain, "search_products", { query }, opts);
-        }
-
-        const learnFn = await loadLearner().catch(() => null);
-        if (learnFn) {
-          const learned = await learnFn({
-            url: opts.fallbackUrl,
-            domain,
-            intent: "search_items",
-            queryParamName: "query",
-            querySampleValue: query,
-            limit: opts.limit ?? 5,
-          });
-          if (learned.ok && learned.blueprint) {
-            this.registry.save(learned.blueprint);
-            return this.runner.run(
-              domain,
-              "search_items",
-              { query, limit: opts.limit ?? 5 },
-              opts,
-            );
-          }
         }
       }
     }
@@ -639,6 +661,8 @@ export function accelerate(
     jobs: client.jobs,
     fanout: client.fanout,
     vault: client.vault,
+    act: client.act,
+    snapshot: (opts) => captureCompactAxTree(page, opts),
     savings: () => client.savings(),
     learn: (opts) => client.learn(opts),
     discover: (filter) => client.discover(filter),

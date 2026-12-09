@@ -6,21 +6,16 @@
  * - Adaptive Quorum straggler cutoff (never hangs on 1 slow site)
  * - Deterministic offline VCR replay (`WEBRAIL_MODE=replay`) for fast CI evals
  */
-import {
-  BlueprintRegistry,
-  WebRailRunner,
-  createCanonicalNamespaces,
-  resolveDefaultBlueprintsDir,
-} from "../src/index.js";
+import { createWebRail } from "../src/index.js";
 
-const registry = new BlueprintRegistry(resolveDefaultBlueprintsDir());
-const runner = new WebRailRunner(registry);
-const webrail = createCanonicalNamespaces(registry, runner);
+const rail = createWebRail();
 
 export interface LangGraphWebTaskState {
   query: string;
   domains?: string[];
-  category: "commerce" | "jobs";
+  domain?: string;
+  intent?: string;
+  category: "commerce" | "jobs" | "direct";
   results?: unknown;
   latencyMs?: number;
 }
@@ -29,8 +24,19 @@ export interface LangGraphWebTaskState {
 export async function webrailFetchNode(
   state: LangGraphWebTaskState,
 ): Promise<Partial<LangGraphWebTaskState>> {
+  if (state.category === "direct" && state.domain) {
+    // Tier 1 catalog (~0.2s) or Tier 1.5 auto-discovery on unseen public sites (0 browser on run 1!)
+    const out = await rail.run(
+      state.domain,
+      state.intent ?? "search_products",
+      state.query ? { query: state.query } : {},
+      { limit: 5 },
+    );
+    return { results: out.items, latencyMs: out.latencyMs };
+  }
+
   if (state.category === "commerce") {
-    const out = await webrail.commerce.search({
+    const out = await rail.commerce.search({
       query: state.query,
       domains: state.domains,
       sortBy: "price_asc",
@@ -40,7 +46,7 @@ export async function webrailFetchNode(
     return { results: out.products, latencyMs: out.totalLatencyMs };
   }
 
-  const out = await webrail.jobs.search({
+  const out = await rail.jobs.search({
     query: state.query,
     domains: state.domains,
     limitPerBoard: 5,
