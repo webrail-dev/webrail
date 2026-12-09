@@ -42,7 +42,7 @@ export interface RankOptions<T> {
    * - "strict" (default): <=3 tokens require ALL tokens; 4+ tokens require >=60%.
    * - "relaxed": <=2 tokens require >=1 token; 3+ tokens require >=50%.
    */
-  matchMode?: "strict" | "relaxed";
+  matchMode?: "strict" | "relaxed" | "score_only";
   getFields: (item: T) => RankableFields;
 }
 
@@ -335,7 +335,7 @@ export function rankAndSelectItems<T>(
           ? phraseMatched
           : phraseMatched || matchedCount >= requiredTokens;
 
-      if (!passesFilter) continue;
+      if (matchMode !== "score_only" && !passesFilter) continue;
 
       // Exact phrase bonuses (title > secondary)
       if (p.titleLower === phrase) {

@@ -110,6 +110,30 @@ function queryTokens(query: string): string[] {
     .filter((w) => w.length >= 2 && !RELEVANCE_STOPWORDS.has(w));
 }
 
+const COMMERCE_SYNONYM_GROUPS: ReadonlyArray<ReadonlyArray<string>> = [
+  ["backpack", "daypack", "rucksack", "ruck", "pack", "panel loader", "half zip", "travel bag", "bookbag", "knapsack"],
+  ["pan", "skillet", "wok", "saute", "frypan", "cookware"],
+  ["wallet", "cardholder", "bifold", "billfold", "money clip"],
+  ["sneaker", "shoe", "runner", "trainer", "boot", "loafer"],
+  ["bottle", "tumbler", "flask", "mug", "quencher", "canteen"],
+  ["jacket", "coat", "parka", "anorak", "windbreaker", "vest"],
+  ["hoodie", "sweatshirt", "pullover", "fleece", "crewneck"],
+  ["headphone", "earbud", "earphone", "headset"],
+  ["coffee", "espresso", "roast", "blend", "bean", "decaf"],
+  ["luggage", "suitcase", "carry-on", "carryon", "roller", "duffel"],
+];
+
+function expandCommerceTokenVariants(tok: string): string[] {
+  const stem = tok.endsWith("s") && tok.length > 3 ? tok.slice(0, -1) : tok;
+  const out = new Set<string>([tok, stem]);
+  for (const group of COMMERCE_SYNONYM_GROUPS) {
+    if (group.some((g) => g === tok || g === stem)) {
+      for (const g of group) out.add(g);
+    }
+  }
+  return Array.from(out);
+}
+
 export function isProductRelevantToQuery(
   query: string,
   title: string,
@@ -123,9 +147,8 @@ export function isProductRelevantToQuery(
   const haystack = `${title} ${vendor ?? ""} ${cleanUrlPath}`.toLowerCase();
   let matched = 0;
   for (const tok of tokens) {
-    // Allow simple singular/plural stem matching (e.g. "wallets" <-> "wallet")
-    const stem = tok.endsWith("s") && tok.length > 3 ? tok.slice(0, -1) : tok;
-    if (haystack.includes(tok) || haystack.includes(stem)) {
+    const variants = expandCommerceTokenVariants(tok);
+    if (variants.some((v) => haystack.includes(v))) {
       matched++;
     }
   }
@@ -158,6 +181,8 @@ export async function fanoutRun(
     quorumRatio?: number;
     quorumGraceMs?: number;
     expectedMedianMs?: number;
+    /** When true, wait up to budgetMs for every explicitly requested domain instead of early quorum cutoff. */
+    requireAllTargets?: boolean;
   } = {},
 ): Promise<FanoutOutcome> {
   const start = performance.now();
@@ -249,9 +274,10 @@ export async function fanoutRun(
             done();
             return;
           }
-          // Adaptive Quorum: only cut off hanging tail outliers when fanning out across >=4 sites;
-          // when the caller explicitly requests 2-3 specific domains, wait up to budgetMs for all of them.
+          // Adaptive Quorum: only cut off hanging tail outliers when fanning out across >=4 wildcard sites;
+          // when the caller explicitly requests specific domains, wait up to budgetMs for all of them.
           if (
+            !opts.requireAllTargets &&
             targets.length >= 4 &&
             settledCount >= quorumTargetCount &&
             !graceTimer
@@ -379,6 +405,7 @@ export function createCanonicalNamespaces(
             limit: limitPerStore,
             budgetMs: params.budgetMs,
             expectedMedianMs,
+            requireAllTargets: Boolean(params.domains && params.domains.length > 0),
           },
         );
 
@@ -450,7 +477,7 @@ export function createCanonicalNamespaces(
           limit: Math.max(candidates.length, 1),
           offset: params.offset ?? 0,
           sortBy: params.sortBy ?? "relevance",
-          matchMode: "relaxed",
+          matchMode: "score_only",
           getFields: (p) => ({
             title: p.title,
             secondary: [p.vendor ?? "", p.domain],
@@ -601,6 +628,7 @@ export function createCanonicalNamespaces(
           ...(params.runOptions ?? {}),
           limit: fetchLimit,
           budgetMs: params.budgetMs ?? 5000,
+          requireAllTargets: Boolean(params.domains && params.domains.length > 0),
         });
 
         const jobs: CanonicalJob[] = [];
