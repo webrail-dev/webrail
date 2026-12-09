@@ -86,10 +86,19 @@ export function getByPath(obj: unknown, path: string): unknown {
   for (const part of parts) {
     if (cur === null || cur === undefined) return undefined;
     if (Array.isArray(cur)) {
+      if (part === "*") {
+        cur = cur[0];
+        continue;
+      }
       const idx = Number(part);
       if (Number.isNaN(idx)) return undefined;
       cur = cur[idx];
     } else if (typeof cur === "object") {
+      if (part === "*") {
+        const vals = Object.values(cur as Record<string, unknown>);
+        cur = vals.length === 1 ? vals[0] : vals;
+        continue;
+      }
       cur = (cur as Record<string, unknown>)[part];
     } else {
       return undefined;
@@ -98,14 +107,144 @@ export function getByPath(obj: unknown, path: string): unknown {
   return cur;
 }
 
+const NAMED_HTML_ENTITIES: Record<string, string> = {
+  amp: "&",
+  lt: "<",
+  gt: ">",
+  quot: '"',
+  apos: "'",
+  nbsp: " ",
+  ndash: "-",
+  mdash: "-",
+  lsquo: "'",
+  rsquo: "'",
+  ldquo: '"',
+  rdquo: '"',
+  hellip: "...",
+  bull: "*",
+  middot: "·",
+  copy: "(c)",
+  reg: "(R)",
+  trade: "(TM)",
+  euro: "EUR ",
+  pound: "GBP ",
+  yen: "JPY ",
+};
+
+/**
+ * Deterministic zero-eval HTML entity decoder (named + decimal + hex entities).
+ */
+export function decodeHtmlEntities(input: string): string {
+  if (!input.includes("&")) return input;
+  return input.replace(
+    /&(?:#x([0-9a-fA-F]{1,6})|#(\d{1,7})|([a-zA-Z]{2,10}));/g,
+    (match, hex?: string, dec?: string, named?: string) => {
+      if (hex) {
+        const cp = Number.parseInt(hex, 16);
+        if (cp >= 0x20 && cp <= 0x10ffff) {
+          if (cp === 0xa0) return " ";
+          try {
+            return String.fromCodePoint(cp);
+          } catch {
+            return match;
+          }
+        }
+        return " ";
+      }
+      if (dec) {
+        const cp = Number.parseInt(dec, 10);
+        if (cp >= 0x20 && cp <= 0x10ffff) {
+          if (cp === 0xa0) return " ";
+          try {
+            return String.fromCodePoint(cp);
+          } catch {
+            return match;
+          }
+        }
+        return " ";
+      }
+      if (named) {
+        const mapped = NAMED_HTML_ENTITIES[named.toLowerCase()];
+        if (mapped !== undefined) return mapped;
+      }
+      return match;
+    },
+  );
+}
+
+/**
+ * Strips HTML tags (including double-escaped HTML like Greenhouse `&lt;p&gt;`)
+ * and decodes HTML entities into clean, human/LLM-readable plain text.
+ */
+export function stripHtmlToText(raw: string, maxLen = 16_000): string {
+  // Pass 1: remove script/style before decoding
+  let out = raw
+    .replace(/<script[\s\S]*?<\/script>/gi, " ")
+    .replace(/<style[\s\S]*?<\/style>/gi, " ");
+  // Decode entities first so double-encoded HTML (e.g. Greenhouse `&lt;p&gt;`) becomes tags
+  out = decodeHtmlEntities(out);
+  // Pass 2: remove scripts/styles and convert block boundaries to clean spacing
+  out = out
+    .replace(/<script[\s\S]*?<\/script>/gi, " ")
+    .replace(/<style[\s\S]*?<\/style>/gi, " ")
+    .replace(/<(?:br|hr)\s*\/?>/gi, "\n")
+    .replace(/<\/(?:p|div|li|tr|h[1-6]|section|article|blockquote)>/gi, "\n")
+    .replace(/<li[^>]*>/gi, "- ")
+    .replace(/<[^>]+>/g, " ");
+  // Pass 3: decode any remaining entities inside text nodes
+  out = decodeHtmlEntities(out)
+    .replace(/\r\n?/g, "\n")
+    .replace(/[ \t\f\v]+/g, " ")
+    .replace(/ *\n */g, "\n")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+  return out.length > maxLen ? out.slice(0, maxLen).trimEnd() : out;
+}
+
+function coerceRawToString(raw: unknown): string | null {
+  if (raw === undefined || raw === null) return null;
+  if (typeof raw === "string") return raw;
+  if (typeof raw === "number" || typeof raw === "boolean") return String(raw);
+  if (Array.isArray(raw)) {
+    const parts: string[] = [];
+    for (const el of raw.slice(0, 12)) {
+      if (typeof el === "string" || typeof el === "number") {
+        const s = String(el).trim();
+        if (s) parts.push(s);
+      } else if (el && typeof el === "object") {
+        const rec = el as Record<string, unknown>;
+        const candidate =
+          rec.rendered ?? rec.name ?? rec.title ?? rec.label ?? rec.text ?? rec.value ?? rec.description;
+        if (typeof candidate === "string" && candidate.trim()) {
+          parts.push(candidate.trim());
+        }
+      }
+    }
+    return parts.length > 0 ? parts.join(", ") : null;
+  }
+  if (typeof raw === "object") {
+    const rec = raw as Record<string, unknown>;
+    const candidate =
+      rec.rendered ?? rec.name ?? rec.title ?? rec.label ?? rec.text ?? rec.value ?? rec.description;
+    if (typeof candidate === "string" || typeof candidate === "number") {
+      return String(candidate);
+    }
+    return null;
+  }
+  return null;
+}
+
 export function applyTransform(
   raw: unknown,
   rule: FieldExtractRule,
   baseOrigin?: string,
 ): string | number | boolean | null {
-  if (raw === undefined || raw === null) return null;
-  let str = typeof raw === "string" ? raw : String(raw);
-  str = str.replace(/\s+/g, " ").trim();
+  const coerced = coerceRawToString(raw);
+  if (coerced === null) return null;
+  let str =
+    rule.transform === "strip_html" || rule.transform === "base64_decode"
+      ? coerced.trim()
+      : coerced.replace(/\s+/g, " ").trim();
   if (!str) return null;
 
   if (rule.regex) {
@@ -139,14 +278,15 @@ export function applyTransform(
       return lower === "true" || lower === "1" || lower === "yes";
     }
     case "url": {
-      if (str.startsWith("http://") || str.startsWith("https://")) return str;
-      if (str.startsWith("//")) return `https:${str}`;
+      const safeUrl = str.replace(/ /g, "%20");
+      if (safeUrl.startsWith("http://") || safeUrl.startsWith("https://")) return safeUrl;
+      if (safeUrl.startsWith("//")) return `https:${safeUrl}`;
       const prefix = rule.urlPrefix ?? baseOrigin ?? "";
-      if (!prefix) return str;
+      if (!prefix) return safeUrl;
       try {
-        return new URL(str, prefix).toString();
+        return new URL(safeUrl, prefix).toString();
       } catch {
-        return `${prefix.replace(/\/$/, "")}/${str.replace(/^\//, "")}`;
+        return `${prefix.replace(/\/$/, "")}/${safeUrl.replace(/^\//, "")}`;
       }
     }
     case "base64_decode": {
@@ -161,6 +301,14 @@ export function applyTransform(
         return null;
       }
     }
+    case "strip_html": {
+      const clean = stripHtmlToText(str, 16_000);
+      return clean || null;
+    }
+    case "decode_html": {
+      const decoded = decodeHtmlEntities(str).replace(/\s+/g, " ").trim();
+      return decoded || null;
+    }
     case "text":
     case "trim":
     default:
@@ -172,18 +320,7 @@ const SENSITIVE_KEY_RE =
   /(password|passwd|secret|token|cookie|session|auth|api[_-]?key|email|phone|ssn|credit|card|cvv|iban)/i;
 
 function cleanEnrichedText(raw: string, maxLen = 160): string | null {
-  const stripped = raw
-    .replace(/<script[\s\S]*?<\/script>/gi, " ")
-    .replace(/<style[\s\S]*?<\/style>/gi, " ")
-    .replace(/<[^>]+>/g, " ")
-    .replace(/&nbsp;/gi, " ")
-    .replace(/&amp;/gi, "&")
-    .replace(/&quot;/gi, '"')
-    .replace(/&#39;|&apos;/gi, "'")
-    .replace(/&lt;/gi, "<")
-    .replace(/&gt;/gi, ">")
-    .replace(/\s+/g, " ")
-    .trim();
+  const stripped = stripHtmlToText(raw, maxLen + 64).replace(/\s+/g, " ").trim();
   if (!stripped || stripped.length < 2) return null;
   // Skip bare URLs or raw JSON blobs
   if (/^https?:\/\/\S+$/i.test(stripped) || /^[\[{]/.test(stripped)) return null;

@@ -3,6 +3,7 @@ import {
   isSafeRegex,
   scrubBlueprintForPublicShare,
   type Blueprint,
+  type InputParam,
   type PreFlightStep,
 } from "../schema/blueprint.js";
 import { BlueprintRegistry, normalizeDomain } from "../registry/store.js";
@@ -80,13 +81,29 @@ export interface RemoteActionSummary {
   actionKind: "read" | "write";
   version: number;
   description: string;
+  inputs?: Record<string, InputParam>;
   preferredMode: "direct" | "browser";
   avgDirectMs: number;
 }
 
+export interface RemoteCatalogSummary {
+  totalSites: number;
+  totalActions: number;
+  topDomains: Array<{ domain: string; actionCount: number; intents: string[] }>;
+  categories: Array<{ name: string; siteCount: number; actionCount: number; sampleDomains: string[] }>;
+}
+
 export interface RemoteSyncHooks {
   pull?: (domain: string, intent: string) => Promise<Blueprint | null>;
-  list?: (filter?: { domain?: string; intent?: string }) => Promise<RemoteActionSummary[]>;
+  list?: (filter?: {
+    domain?: string;
+    intent?: string;
+    query?: string;
+    limit?: number;
+    offset?: number;
+    includeInputs?: boolean;
+  }) => Promise<RemoteActionSummary[]>;
+  summary?: () => Promise<RemoteCatalogSummary | null>;
   push?: (bp: Blueprint, sampleItems: ExtractedItem[]) => Promise<boolean>;
   reportMiss?: (domain: string, intent: string, reason?: string) => Promise<void>;
 }

@@ -3,15 +3,17 @@
   "domain": "news.ycombinator.com",
   "intent": "frontpage_stories",
   "actionKind": "read",
+  "visibility": "public",
   "description": "Extract live Hacker News frontpage stories directly via compiled HTML wire blueprint (0 browser, 0 LLM).",
-  "version": 1,
-  "updatedAt": "2026-12-08T10:48:52.122Z",
+  "version": 2,
+  "updatedAt": "2026-12-09T05:09:17.278Z",
   "source": "seed",
   "inputs": {
     "limit": {
       "type": "number",
       "required": false,
-      "default": 10
+      "default": 10,
+      "description": "Maximum number of items to return"
     }
   },
   "tier1_http": {
@@ -29,7 +31,7 @@
     "fields": {
       "title": {
         "selector": ".titleline > a",
-        "transform": "trim",
+        "transform": "decode_html",
         "regexGroup": 1
       },
       "url": {
@@ -41,6 +43,12 @@
       },
       "site": {
         "selector": ".sitestr",
+        "transform": "trim",
+        "regexGroup": 1
+      },
+      "storyId": {
+        "selector": "@self",
+        "attr": "id",
         "transform": "trim",
         "regexGroup": 1
       }
@@ -55,14 +63,14 @@
     "minFieldCoverage": 0.9
   },
   "telemetry": {
-    "runs": 2,
-    "tier1Hits": 2,
+    "runs": 5,
+    "tier1Hits": 5,
     "tier2Fallbacks": 0,
     "heals": 0,
-    "avgTier1Ms": 254,
+    "avgTier1Ms": 488,
     "preferredMode": "direct",
     "directFailStreak": 0,
-    "lastDirectProbeAt": "2026-12-08T10:48:52.122Z",
-    "lastVerifiedAt": "2026-12-08T10:48:52.122Z"
+    "lastDirectProbeAt": "2026-12-09T05:09:17.278Z",
+    "lastVerifiedAt": "2026-12-09T05:09:17.278Z"
   }
 }

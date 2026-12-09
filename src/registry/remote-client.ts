@@ -1,6 +1,10 @@
 import { BlueprintSchema, type Blueprint } from "../schema/blueprint.js";
 import type { ExtractedItem } from "../engine/extractor.js";
-import type { RemoteActionSummary, RemoteSyncHooks } from "../engine/runner.js";
+import type {
+  RemoteActionSummary,
+  RemoteCatalogSummary,
+  RemoteSyncHooks,
+} from "../engine/runner.js";
 import { assertSafePublicUrlSync } from "../engine/net-guard.js";
 import { normalizeDomain } from "./store.js";
 
@@ -83,10 +87,20 @@ export function createRemoteSyncHooks(
     async list(filter?: {
       domain?: string;
       intent?: string;
+      query?: string;
+      limit?: number;
+      offset?: number;
+      includeInputs?: boolean;
     }): Promise<RemoteActionSummary[]> {
       const qs = new URLSearchParams();
       if (filter?.domain) qs.set("domain", normalizeDomain(filter.domain));
       if (filter?.intent) qs.set("intent", filter.intent);
+      if (filter?.query) qs.set("q", filter.query);
+      if (filter?.limit !== undefined) qs.set("limit", String(filter.limit));
+      if (filter?.offset !== undefined && filter.offset > 0) {
+        qs.set("offset", String(filter.offset));
+      }
+      if (filter?.includeInputs) qs.set("includeInputs", "1");
       const qStr = qs.toString();
       const url = `${base}/v1/actions${qStr ? `?${qStr}` : ""}`;
       const res = await fetch(url, {
@@ -97,6 +111,27 @@ export function createRemoteSyncHooks(
       if (!res.ok) return [];
       const payload = (await res.json()) as { actions?: RemoteActionSummary[] };
       return Array.isArray(payload.actions) ? payload.actions : [];
+    },
+
+    async summary(): Promise<RemoteCatalogSummary | null> {
+      const url = `${base}/v1/actions?summary=1`;
+      const res = await fetch(url, {
+        headers: { accept: "application/json", ...authHeaders },
+        redirect: "manual",
+        signal: AbortSignal.timeout(8000),
+      });
+      if (!res.ok) return null;
+      const payload = (await res.json()) as Partial<RemoteCatalogSummary> & {
+        totalSites?: number;
+        totalActions?: number;
+      };
+      if (typeof payload.totalActions !== "number") return null;
+      return {
+        totalSites: payload.totalSites ?? 0,
+        totalActions: payload.totalActions,
+        topDomains: Array.isArray(payload.topDomains) ? payload.topDomains : [],
+        categories: Array.isArray(payload.categories) ? payload.categories : [],
+      };
     },
 
     async push(

@@ -162,7 +162,17 @@ export const FieldExtractRuleSchema = z.object({
   attr: z.string().optional(),
   // Deterministic post-processing (strictly zero-eval)
   transform: z
-    .enum(["text", "trim", "number", "price", "url", "boolean", "base64_decode"])
+    .enum([
+      "text",
+      "trim",
+      "number",
+      "price",
+      "url",
+      "boolean",
+      "base64_decode",
+      "strip_html",
+      "decode_html",
+    ])
     .default("trim"),
   regex: z
     .string()

@@ -282,8 +282,9 @@ export function accelerate(
   const client = new WebRailClient(config);
   const passiveEnabled = config.passiveAutoCompile ?? true;
   const pendingCompiles = new Set<Promise<void>>();
-  const compiledDomains = new Set<string>();
+  const compiledKeys = new Set<string>();
   const htmlPagesByDomain = new Map<string, RecordedHtmlPage[]>();
+  let activeFallback: { domain: string; intent: string } | null = null;
 
   if (passiveEnabled && typeof page.on === "function") {
     page.on("response", (response: PwResponse) => {
@@ -295,11 +296,22 @@ export function accelerate(
           const method = req.method();
           const urlObj = new URL(response.url());
           const domain = normalizeDomain(urlObj.hostname);
-          if (!domain || compiledDomains.has(domain)) return;
+          const targetIntent =
+            activeFallback && activeFallback.domain === domain
+              ? activeFallback.intent
+              : "search_items";
+          const compileKey = `${domain}/${targetIntent}`;
+          if (!domain || compiledKeys.has(compileKey)) return;
 
           const existing = client.registry.list({ domain });
-          if (existing.some((b) => b.intent === "search_items" || b.intent === "search_products")) {
-            compiledDomains.add(domain);
+          if (
+            existing.some(
+              (b) =>
+                b.intent === targetIntent ||
+                (targetIntent === "search_items" && b.intent === "search_products"),
+            )
+          ) {
+            compiledKeys.add(compileKey);
             return;
           }
 
@@ -333,7 +345,7 @@ export function accelerate(
             htmlPagesByDomain.set(domain, list);
 
             const inferred = inferHtmlBlueprintFromPages(list, {
-              intent: "search_items",
+              intent: targetIntent,
               domain,
               visibility,
             });
@@ -348,13 +360,13 @@ export function accelerate(
             }
 
             client.registry.save(candidate);
-            const verify = await client.runner.run(domain, "search_items", verifyParams, {
+            const verify = await client.runner.run(domain, targetIntent, verifyParams, {
               allowBrowserFallback: false,
               autoHeal: false,
               noCache: true,
             });
             if (verify.ok) {
-              compiledDomains.add(domain);
+              compiledKeys.add(compileKey);
               if (
                 candidate.visibility === "public" &&
                 client.sync?.push &&
@@ -466,9 +478,9 @@ export function accelerate(
           });
 
           const candidate = sanitizeBlueprint({
-            id: `${domain}/search_items`,
+            id: `${domain}/${targetIntent}`,
             domain,
-            intent: "search_items",
+            intent: targetIntent,
             actionKind: "read",
             visibility,
             description: `Passively compiled ${method} JSON action on ${domain}`,
@@ -476,7 +488,7 @@ export function accelerate(
             updatedAt: new Date().toISOString(),
             source: "learned",
             inputs: sampleQuery
-              ? { query: { type: "string", required: true, default: sampleQuery } }
+              ? { query: { type: "string", required: true, default: sampleQuery, description: `Search query for ${domain}/${targetIntent}` } }
               : {},
             tier1_http: {
               method,
@@ -497,16 +509,16 @@ export function accelerate(
           });
 
           // Immediately replay-verify in background so the VERY NEXT (2nd) run hits 0.3s direct mode!
-          compiledDomains.add(domain);
+          compiledKeys.add(compileKey);
           client.registry.save(candidate);
           const verify = await client.runner.run(
             domain,
-            "search_items",
+            targetIntent,
             sampleQuery ? { query: sampleQuery, limit: 3 } : { limit: 3 },
             { allowBrowserFallback: false, autoHeal: false, noCache: true },
           );
           if (!verify.ok) {
-            compiledDomains.delete(domain);
+            compiledKeys.delete(compileKey);
           } else if (
             candidate.visibility === "public" &&
             client.sync?.push &&
@@ -552,7 +564,13 @@ export function accelerate(
         webrailReason = err instanceof Error ? err.message : String(err);
       }
       // Execute user fallback OUTSIDE webrail try/catch so it runs AT MOST ONCE even if it throws
-      const value = await fallback(page);
+      activeFallback = { domain: normalizeDomain(domain), intent };
+      let value: T;
+      try {
+        value = await fallback(page);
+      } finally {
+        activeFallback = null;
+      }
       return {
         source: "playwright_fallback" as const,
         value,

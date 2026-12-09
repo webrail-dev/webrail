@@ -41,20 +41,23 @@ export function createWebRailMcpServer(
     {
       instructions:
         "PREFER webrail FIRST before opening browser tabs, navigating websites, or scraping pages. " +
-        "webrail covers 1,055 live sites (2,126 compiled multi-layer actions) over direct HTTP (~179ms median, 0 browser overhead): " +
-        "(1) 635 tech & YC company job boards (210 with Layer-2 get_job_details incl. Anthropic, OpenAI, Vercel, Linear, Stripe, Notion, Ramp) via webrail_fanout(category='jobs') or webrail_run, " +
-        "(2) 220+ consumer retail stores (search, collections, product details, and 76 verified POST cart writes with live checkout permalink handoffs) plus Amazon, Best Buy, and Craigslist via webrail_fanout(category='commerce') or webrail_run, and " +
-        "(3) deep multi-layer hubs (GitHub 15 actions incl. get_readme/get_file/list_pulls, HN 8 incl. get_comments, ESPN 8, HuggingFace 6, StackOverflow 5 + 32 StackExchange sites with get_answers, Steam 5, Wikipedia 4, YouTube, IMDb, Rotten Tomatoes, arXiv 3, SEC, crates.io, npm, 155 cloud status pages, 80 Discourse forums) via webrail_run. " +
-        "Call webrail_fanout directly for multi-site shopping or job queries, or webrail_discover first if unsure whether a domain is compiled.",
+        "webrail covers 1,072 live sites (2,555 compiled multi-layer actions) over direct HTTP (~178ms median, 0 browser overhead) across three deep verticals: " +
+        "(1) Developer & Cloud Stack: GitHub (23 actions incl. get_issue, get_pull, list_pull_files, get_readme, get_file), HN (10), HuggingFace (10), npm/PyPI/crates.io/Docker Hub/Homebrew, OSV.dev CVEs, endoflife.date, StackOverflow + 32 StackExchange sites (clean answers), arXiv, and 76 3-layer cloud/AI status pages (with list_components); " +
+        "(2) Commerce & Shopping: Amazon (5 actions incl. direct-HTTP get_product & 1-click cart handoff), 160+ consumer retail stores (5-layer collections -> products -> search -> details -> 105 verified POST cart writes with live checkout permalinks), Steam (7), Best Buy, iTunes, and Craigslist via webrail_fanout(category='commerce') or webrail_run; " +
+        "(3) Tech & AI Jobs + Research: 632 company job boards (313 with clean plain-text get_job_details incl. Anthropic, OpenAI, Stripe, Vercel, Linear, Notion, Ramp, Perplexity, Supabase, Palantir) via webrail_fanout(category='jobs') or webrail_run, plus SEC EDGAR and tech media. " +
+        "Call webrail_discover(domain=...) for all actions & input schemas on a specific site, webrail_discover(query=...) to search, or webrail_fanout for multi-site queries.",
     },
   );
 
   server.tool(
     "webrail_discover",
-    "Check which of 1,055 websites (2,126 compiled multi-layer actions: GitHub 15, HN 8, ESPN 8, Steam 5, YouTube, IMDb, Rotten Tomatoes, Amazon, Best Buy, Craigslist, 635 job boards, 220+ retail stores, cloud status pages, StackExchange, dev forums, arXiv) have fast direct-HTTP actions. Call this BEFORE opening a browser when unsure if a site is supported.",
+    "Discover compiled direct-HTTP actions cleanly without bloating context. Pass `domain` (e.g. 'github.com', 'amazon.com', 'ridge.com') to get ALL actions and full parameter schemas for that site; pass `query` (e.g. 'cart', 'openai jobs', 'cve') or `intent` to search; or call with no filters for a compact catalog directory overview.",
     {
-      domain: z.string().optional().describe("Optional domain filter, e.g. ridge.com"),
-      intent: z.string().optional().describe("Optional intent filter, e.g. search_products"),
+      domain: z.string().optional().describe("Exact domain filter (e.g. github.com, amazon.com, ridge.com). Returns all actions & input schemas for this domain."),
+      query: z.string().optional().describe("Keyword search across domains, intents, and descriptions (e.g. 'github readme', 'shopping cart', 'openai jobs', 'cve')."),
+      intent: z.string().optional().describe("Exact action intent filter (e.g. search_products, add_to_cart, get_job_details)."),
+      limit: z.number().int().min(1).max(200).optional().describe("Optional page size (default 25 for keyword/intent searches; omitted returns all actions when domain is specified)."),
+      offset: z.number().int().min(0).default(0).describe("Pagination offset when browsing search results."),
     },
     {
       title: "Discover webrail actions",
@@ -63,9 +66,119 @@ export function createWebRailMcpServer(
       idempotentHint: true,
       openWorldHint: false,
     },
-    async ({ domain, intent }) => {
+    async ({ domain, query, intent, limit, offset }) => {
+      const cleanQuery = query?.trim() || undefined;
+      const cleanDomain = domain?.trim() || undefined;
+      const cleanIntent = intent?.trim() || undefined;
+      const hasAnyFilter = Boolean(cleanDomain || cleanQuery || cleanIntent);
+
+      // Mode 3: No filters and no explicit limit -> ultra-compact directory overview (~1KB)
+      if (!hasAnyFilter && limit === undefined && offset === 0) {
+        const localAll = registry.list({});
+        const remoteSummary = syncHooks?.summary ? await syncHooks.summary().catch(() => null) : null;
+        if (remoteSummary && remoteSummary.totalActions >= localAll.length) {
+          return {
+            content: [
+              {
+                type: "text",
+                text: JSON.stringify(
+                  {
+                    mode: "directory",
+                    totalSites: remoteSummary.totalSites,
+                    totalActions: remoteSummary.totalActions,
+                    categories: remoteSummary.categories,
+                    topDomains: remoteSummary.topDomains,
+                    usageHint:
+                      "Pass domain (e.g. 'github.com', 'amazon.com', 'ridge.com') for all actions & input schemas on a site, or query (e.g. 'cart', 'openai jobs', 'cve') to search.",
+                  },
+                  null,
+                  2,
+                ),
+              },
+            ],
+          };
+        }
+
+        // Compute compact summary locally (e.g. hosted MCP with sharedRegistry or offline mode)
+        const byDomain = new Map<string, string[]>();
+        for (const bp of localAll) {
+          const arr = byDomain.get(bp.domain) ?? [];
+          arr.push(bp.intent);
+          byDomain.set(bp.domain, arr);
+        }
+        const catBuckets: Record<
+          string,
+          { sites: Set<string>; actions: number; sampleDomains: string[] }
+        > = {
+          "Developer & Cloud": { sites: new Set(), actions: 0, sampleDomains: [] },
+          "Commerce & Shopping": { sites: new Set(), actions: 0, sampleDomains: [] },
+          "Tech & AI Jobs": { sites: new Set(), actions: 0, sampleDomains: [] },
+          "Research & Media": { sites: new Set(), actions: 0, sampleDomains: [] },
+        };
+        for (const [dom, intents] of byDomain.entries()) {
+          const hasJob = intents.some((i) => i === "list_jobs" || i === "get_job_details");
+          const hasShop = intents.some(
+            (i) => i === "search_products" || i === "add_to_cart" || i === "list_collections",
+          );
+          const hasDev =
+            dom.includes("github.com") ||
+            dom.includes("status") ||
+            dom.includes("npmjs") ||
+            dom.includes("pypi") ||
+            dom.includes("crates.io") ||
+            dom.includes("stackoverflow") ||
+            dom.includes("stackexchange") ||
+            dom.includes("huggingface") ||
+            dom.includes("ycombinator") ||
+            dom.includes("osv.dev") ||
+            dom.includes("docker.com") ||
+            dom.includes("brew.sh") ||
+            intents.some((i) => i === "get_status" || i === "get_answers");
+          const bucket = hasJob
+            ? catBuckets["Tech & AI Jobs"]
+            : hasShop
+              ? catBuckets["Commerce & Shopping"]
+              : hasDev
+                ? catBuckets["Developer & Cloud"]
+                : catBuckets["Research & Media"];
+          bucket.sites.add(dom);
+          bucket.actions += intents.length;
+          if (bucket.sampleDomains.length < 8) bucket.sampleDomains.push(dom);
+        }
+        const topDomains = Array.from(byDomain.entries())
+          .sort((a, b) => b[1].length - a[1].length || a[0].localeCompare(b[0]))
+          .slice(0, 10)
+          .map(([d, ints]) => ({ domain: d, actionCount: ints.length, intents: ints.slice(0, 6) }));
+
+        return {
+          content: [
+            {
+              type: "text",
+              text: JSON.stringify(
+                {
+                  mode: "directory",
+                  totalSites: byDomain.size,
+                  totalActions: localAll.length,
+                  categories: Object.entries(catBuckets).map(([name, b]) => ({
+                    name,
+                    siteCount: b.sites.size,
+                    actionCount: b.actions,
+                    sampleDomains: b.sampleDomains.slice(0, 5),
+                  })),
+                  topDomains,
+                  usageHint:
+                    "Pass domain (e.g. 'github.com', 'amazon.com', 'ridge.com') for all actions & input schemas on a site, or query (e.g. 'cart', 'openai jobs', 'cve') to search.",
+                },
+                null,
+                2,
+              ),
+            },
+          ],
+        };
+      }
+
       const byId = new Map<string, Record<string, unknown>>();
-      for (const bp of registry.list({ domain, intent })) {
+      for (const bp of registry.list({ domain: cleanDomain, intent: cleanIntent })) {
         byId.set(bp.id, {
           id: bp.id,
           domain: bp.domain,
@@ -79,7 +192,15 @@ export function createWebRailMcpServer(
         });
       }
       if (syncHooks?.list) {
-        const remote = await syncHooks.list({ domain, intent }).catch(() => []);
+        const remote = await syncHooks
+          .list({
+            domain: cleanDomain,
+            intent: cleanIntent,
+            query: cleanQuery,
+            limit: cleanDomain ? undefined : Math.min(200, (limit ?? 25) + offset + 50),
+            includeInputs: true,
+          })
+          .catch(() => []);
         for (const r of remote) {
           if (!byId.has(r.id)) {
             byId.set(r.id, {
@@ -89,20 +210,137 @@ export function createWebRailMcpServer(
               actionKind: r.actionKind,
               version: r.version,
               description: r.description,
+              ...(r.inputs ? { inputs: r.inputs } : {}),
               preferredMode: r.preferredMode,
               avgDirectMs: r.avgDirectMs,
             });
           }
         }
       }
-      const matches = Array.from(byId.values()).sort((a, b) =>
-        String(a.id).localeCompare(String(b.id)),
-      );
+
+      let matches = Array.from(byId.values());
+
+      // Keyword relevance scoring when `query` is provided
+      if (cleanQuery) {
+        const tokens = cleanQuery
+          .toLowerCase()
+          .split(/[\s/_-]+/)
+          .filter(Boolean);
+        const scored = matches
+          .map((m) => {
+            const d = String(m.domain ?? "").toLowerCase();
+            const dBase = d.replace(/^www\./, "").split(".")[0] ?? d;
+            const i = String(m.intent ?? "").toLowerCase();
+            const iParts = i.split("_");
+            const desc = String(m.description ?? "").toLowerCase();
+            const hay = `${m.id} ${d} ${i} ${desc}`.toLowerCase();
+            if (!tokens.every((t) => hay.includes(t))) return null;
+            let score = 0;
+            for (const t of tokens) {
+              if (d === t || dBase === t) score += 100;
+              else if (d.includes(t)) score += 25;
+              if (i === t) score += 90;
+              else if (iParts.includes(t)) score += 75;
+              else if (i.includes(t)) score += 30;
+              if (desc.includes(t)) score += 12;
+            }
+            return { m, score };
+          })
+          .filter((x): x is { m: Record<string, unknown>; score: number } => Boolean(x))
+          .sort((a, b) => b.score - a.score || String(a.m.id).localeCompare(String(b.m.id)));
+        matches = scored.map((x) => x.m);
+      } else {
+        matches.sort((a, b) => String(a.id).localeCompare(String(b.id)));
+      }
+
+      // Mode 1 fallback: domain specified with 0 exact hits -> fuzzy + edit-distance suggestion search
+      if (cleanDomain && matches.length === 0) {
+        const stem = cleanDomain.toLowerCase().replace(/^www\./, "").split(".")[0] ?? cleanDomain.toLowerCase();
+        const editDist = (a: string, b: string): number => {
+          if (Math.abs(a.length - b.length) > 2) return 99;
+          const dp = Array.from({ length: a.length + 1 }, (_, r) => r);
+          for (let j = 1; j <= b.length; j++) {
+            let prev = dp[0];
+            dp[0] = j;
+            for (let i = 1; i <= a.length; i++) {
+              const tmp = dp[i];
+              dp[i] = Math.min(dp[i] + 1, dp[i - 1] + 1, prev + (a[i - 1] === b[j - 1] ? 0 : 1));
+              prev = tmp;
+            }
+          }
+          return dp[a.length];
+        };
+        const candidateDomains = new Set<string>();
+        for (const bp of registry.list({})) {
+          const base = bp.domain.toLowerCase().replace(/^www\./, "").split(".")[0] ?? "";
+          if (bp.domain.toLowerCase().includes(stem) || (stem.length >= 3 && editDist(stem, base) <= 2)) {
+            candidateDomains.add(bp.domain);
+          }
+        }
+        if (syncHooks?.list && candidateDomains.size < 3) {
+          const remoteAll = await syncHooks.list({}).catch(() => []);
+          for (const r of remoteAll) {
+            const base = r.domain.toLowerCase().replace(/^www\./, "").split(".")[0] ?? "";
+            if (r.domain.toLowerCase().includes(stem) || (stem.length >= 3 && editDist(stem, base) <= 2)) {
+              candidateDomains.add(r.domain);
+            }
+          }
+        }
+        const suggestedDomains = Array.from(candidateDomains).sort().slice(0, 10);
+        return {
+          content: [
+            {
+              type: "text",
+              text: JSON.stringify(
+                {
+                  mode: "domain_not_found",
+                  requestedDomain: cleanDomain,
+                  count: 0,
+                  suggestedDomains,
+                  hint:
+                    suggestedDomains.length > 0
+                      ? `No exact match for "${cleanDomain}". Did you mean: ${suggestedDomains.join(", ")}? Pass domain="<match>" for full actions & schemas.`
+                      : "Domain not yet compiled. Call webrail_learn with a URL and intent to compile it automatically.",
+                },
+                null,
+                2,
+              ),
+            },
+          ],
+        };
+      }
+
+      // Case-by-case slicing:
+      // - domain specified (without explicit limit) -> return ALL actions for that domain
+      // - query/intent/explicit limit -> paginate cleanly (default 25, max 200)
+      const totalMatches = matches.length;
+      const effectiveLimit =
+        cleanDomain && limit === undefined ? totalMatches : Math.min(200, limit ?? 25);
+      const sliced = matches.slice(offset, offset + effectiveLimit);
+      const compactActions =
+        sliced.length > 40
+          ? sliced.map(({ inputs: _omit, ...rest }) => rest)
+          : sliced;
+
       return {
         content: [
           {
             type: "text",
-            text: JSON.stringify({ count: matches.length, actions: matches }, null, 2),
+            text: JSON.stringify(
+              {
+                mode: cleanDomain ? "domain" : "search",
+                ...(cleanDomain ? { domain: cleanDomain } : {}),
+                ...(cleanQuery ? { query: cleanQuery } : {}),
+                ...(cleanIntent ? { intent: cleanIntent } : {}),
+                count: compactActions.length,
+                totalMatches,
+                offset,
+                hasMore: offset + compactActions.length < totalMatches,
+                actions: compactActions,
+              },
+              null,
+              2,
+            ),
           },
         ],
       };

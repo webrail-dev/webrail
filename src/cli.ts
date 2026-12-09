@@ -144,7 +144,7 @@ async function main() {
     "webrail CLI v1.0.1",
     "Commands:",
     "  webrail init [claude-code|cursor|codex] [--key <apiKey>] [--email <e>] [--write]",
-    "  webrail discover [--domain <d>] [--intent <i>]",
+    "  webrail discover [--domain <d>] [--query <q>] [--intent <i>] [--limit <n>]",
     "  webrail run <domain> <intent> [--query <q>] [--limit <n>] [--dry-run] [--idempotency-key <k>] [--debug]",
     "  webrail commerce search <query> [--domains a,b] [--maxPrice 100] [--sortBy price_asc]",
     "  webrail jobs search [query] [--domains a,b] [--remote]",
@@ -206,7 +206,12 @@ async function main() {
       }
       if (syncHooks?.list) {
         const remoteList = await syncHooks
-          .list({ domain: flags.domain, intent: flags.intent })
+          .list({
+            domain: flags.domain,
+            intent: flags.intent,
+            query: flags.query,
+            limit: flags.limit ? Number(flags.limit) : undefined,
+          })
           .catch(() => []);
         for (const r of remoteList) {
           if (!seen.has(r.id)) {
@@ -221,7 +226,20 @@ async function main() {
           }
         }
       }
-      const allItems = Array.from(seen.values()).sort((a, b) => a.id.localeCompare(b.id));
+      let allItems = Array.from(seen.values()).sort((a, b) => a.id.localeCompare(b.id));
+      if (flags.query) {
+        const tokens = flags.query
+          .toLowerCase()
+          .split(/[\s/_-]+/)
+          .filter(Boolean);
+        allItems = allItems.filter((item) => {
+          const hay = `${item.id} ${item.description}`.toLowerCase();
+          return tokens.every((t) => hay.includes(t));
+        });
+      }
+      if (flags.limit && Number.isFinite(Number(flags.limit)) && Number(flags.limit) > 0) {
+        allItems = allItems.slice(0, Number(flags.limit));
+      }
       const formatLine = (item: (typeof allItems)[number]) => {
         const meta = [
           `v${item.version}`,
@@ -232,7 +250,7 @@ async function main() {
         return `${item.id} (${meta}) - ${item.description}`;
       };
 
-      const isUnfiltered = !flags.domain && !flags.intent && flags.all !== "true";
+      const isUnfiltered = !flags.domain && !flags.intent && !flags.query && !flags.limit && flags.all !== "true";
       if (isUnfiltered && process.stdout.isTTY && allItems.length > 30) {
         const uniqueDomains = new Set(allItems.map((x) => x.id.split("/")[0])).size;
         const featuredIds = [
