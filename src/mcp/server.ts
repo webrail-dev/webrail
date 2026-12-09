@@ -116,7 +116,7 @@ export function createWebRailMcpServer(
       domain: z.string().describe("Target website domain, e.g. ridge.com"),
       intent: z.string().describe("Compiled action intent, e.g. search_products or add_to_cart"),
       params: z
-        .record(z.union([z.string(), z.number(), z.boolean()]))
+        .record(z.string(), z.union([z.string(), z.number(), z.boolean()]))
         .default({})
         .describe("Input parameters matching the action schema"),
       limit: z.number().int().min(1).max(250).default(10),
@@ -329,7 +329,7 @@ export function createWebRailMcpServer(
                   ok: false,
                   errorCode: "HOSTED_LEARN_DISABLED",
                   summary:
-                    "Remote URL compilation is disabled on the shared hosted MCP endpoint for network isolation. Run `npx webrail learn <url> <intent>` locally.",
+                    "Remote URL compilation is disabled on the shared hosted MCP endpoint for network isolation. Run `npx webrail compile <url> <intent>` locally.",
                 },
                 null,
                 2,
@@ -343,6 +343,36 @@ export function createWebRailMcpServer(
         | { learnFromUrl?: (o: Record<string, unknown>) => Promise<{ ok: boolean; blueprint?: import("../schema/blueprint.js").Blueprint; items: unknown[]; tier1Verified: boolean; summary: string; llmTokensUsed: number }> }
         | null;
       if (!mod?.learnFromUrl) {
+        const { recordInteractiveSession } = await import("../compiler/recorder.js");
+        const compiled = await recordInteractiveSession({
+          url,
+          intent,
+          headless: true,
+          timeoutMs: 25_000,
+        });
+        if (compiled.ok && compiled.blueprint) {
+          const saved = registry.save(compiled.blueprint);
+          return {
+            content: [
+              {
+                type: "text",
+                text: JSON.stringify(
+                  {
+                    ok: true,
+                    blueprintId: saved.id,
+                    version: saved.version,
+                    visibility: saved.visibility,
+                    tier1Verified: compiled.verifiedDirect,
+                    summary: compiled.summary,
+                    sampleItems: compiled.sampleItems.slice(0, 3),
+                  },
+                  null,
+                  2,
+                ),
+              },
+            ],
+          };
+        }
         return {
           content: [
             {
@@ -350,8 +380,8 @@ export function createWebRailMcpServer(
               text: JSON.stringify(
                 {
                   ok: false,
-                  summary:
-                    "Cloud learner is unavailable in thin client bundle. Set WEBRAIL_REGISTRY_URL to use hosted compilation.",
+                  summary: compiled.summary,
+                  hint: `Try interactive compilation locally: npx webrail compile "${url}" ${intent}`,
                 },
                 null,
                 2,

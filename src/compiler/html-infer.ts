@@ -448,7 +448,7 @@ export function inferHtmlBlueprintFromPages(
         actionKind: "read",
         visibility: opts.visibility ?? "public",
         orgId: opts.orgId,
-        description: `Recorded HTML JSON-LD blueprint (${urlObj.pathname})`,
+        description: `Compiled HTML JSON-LD blueprint (${urlObj.pathname})`,
         version: 1,
         updatedAt: new Date().toISOString(),
         source: "learned",

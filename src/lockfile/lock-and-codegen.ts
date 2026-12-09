@@ -194,6 +194,36 @@ export async function checkLockfile(
   let liveProbed = 0;
   const maxLive = opts?.maxLiveProbes ?? 5;
 
+  // Pre-pull any locked blueprints missing from local cache in parallel batches so `webrail check` stays fast.
+  if (opts?.syncHooks?.pull) {
+    const pullFn = opts.syncHooks.pull;
+    const missingLocally = entries
+      .map(([id]) => {
+        const slash = id.indexOf("/");
+        return {
+          id,
+          domain: slash > 0 ? id.slice(0, slash) : id,
+          intent: slash > 0 ? id.slice(slash + 1) : "",
+        };
+      })
+      .filter((e) => !registry.get(e.domain, e.intent));
+    for (let i = 0; i < missingLocally.length; i += 8) {
+      const batch = missingLocally.slice(i, i + 8);
+      const pulled = await Promise.all(
+        batch.map((m) => pullFn(m.domain, m.intent).catch(() => null)),
+      );
+      for (const bp of pulled) {
+        if (bp) {
+          try {
+            registry.save(bp);
+          } catch {
+            // ignore read-only cache dir
+          }
+        }
+      }
+    }
+  }
+
   for (const [id, locked] of entries) {
     const slash = id.indexOf("/");
     const domain = slash > 0 ? id.slice(0, slash) : id;

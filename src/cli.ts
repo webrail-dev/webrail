@@ -134,6 +134,35 @@ function parseFlags(args: string[]): Record<string, string> {
 
 async function main() {
   const [, , cmd, ...rest] = process.argv;
+
+  if (cmd === "--version" || cmd === "-v" || cmd === "version") {
+    console.log("1.0.1");
+    return;
+  }
+
+  const usageText = [
+    "webrail CLI v1.0.1",
+    "Commands:",
+    "  webrail init [claude-code|cursor|codex] [--email <e>] [--write]",
+    "  webrail discover [--domain <d>] [--intent <i>]",
+    "  webrail run <domain> <intent> [--query <q>] [--limit <n>] [--dry-run] [--idempotency-key <k>] [--debug]",
+    "  webrail commerce search <query> [--domains a,b] [--maxPrice 100] [--sortBy price_asc]",
+    "  webrail jobs search [query] [--domains a,b] [--remote]",
+    "  webrail compile <url> <intent> [--actionKind read|write] [--private] [--headless]",
+    "  webrail codegen [--domains a,b] [--lock webrail.lock] [--out .webrail/generated.d.ts]",
+    "  webrail check [--lock webrail.lock] [--live]",
+    "  webrail vault <set|list|delete> ...",
+    "  webrail stats [--json] [--reset]",
+    "  webrail whoami",
+    "  webrail upgrade <pro|scale>",
+    "  webrail mcp",
+  ].join("\n");
+
+  if (!cmd || cmd === "--help" || cmd === "-h" || cmd === "help") {
+    console.log(usageText);
+    return;
+  }
+
   const registry = new BlueprintRegistry(DEFAULT_BLUEPRINTS_DIR);
   const conn = resolveRuntimeConnection();
   const remoteUrl = conn.registryUrl;
@@ -391,7 +420,14 @@ async function main() {
             batch.map((c) => pullFn(c.domain, c.intent).catch(() => null)),
           );
           for (const bp of pulled) {
-            if (bp) byId.set(bp.id, bp);
+            if (bp) {
+              byId.set(bp.id, bp);
+              try {
+                registry.save(bp);
+              } catch {
+                // ignore read-only cache dir
+              }
+            }
           }
         }
       }
@@ -506,10 +542,36 @@ async function main() {
         | { learnFromUrl?: (o: Record<string, unknown>) => Promise<{ ok: boolean; blueprint?: import("./schema/blueprint.js").Blueprint; tier1Verified: boolean; summary: string; items: unknown[] }> }
         | null;
       if (!mod?.learnFromUrl) {
-        console.error(
-          "Local compiler is not included in the thin client package. Set WEBRAIL_REGISTRY_URL to use hosted compilation.",
-        );
-        process.exit(1);
+        const flags = parseFlags(flagArgs);
+        const { recordInteractiveSession } = await import("./compiler/recorder.js");
+        const compiled = await recordInteractiveSession({
+          url,
+          intent,
+          visibility: flags.private === "true" ? "private" : undefined,
+          headless: true,
+          timeoutMs: flags.timeout ? Number(flags.timeout) : 25_000,
+        });
+        if (compiled.ok && compiled.blueprint) {
+          const saved = registry.save(compiled.blueprint);
+          console.log(
+            JSON.stringify(
+              {
+                ok: true,
+                blueprintId: saved.id,
+                visibility: saved.visibility,
+                tier1Verified: compiled.verifiedDirect,
+                summary: compiled.summary,
+                sampleItems: compiled.sampleItems.slice(0, 3),
+              },
+              null,
+              2,
+            ),
+          );
+        } else {
+          console.error(compiled.summary);
+          process.exitCode = 1;
+        }
+        return;
       }
       const flags = parseFlags(flagArgs);
       const learned = await mod.learnFromUrl({
@@ -672,7 +734,7 @@ async function main() {
               ok: false,
               configured: false,
               configPath: getUserConfigPath(),
-              hint: "Run `webrail init --registry <url>` to provision a free API key.",
+              hint: "Run `npx webrail init` to provision a free API key.",
             },
             null,
             2,
@@ -703,7 +765,7 @@ async function main() {
       const tier = rest[0] === "scale" ? "scale" : "pro";
       if (!remoteUrl || !apiKey) {
         console.error(
-          "No webrail API key configured. Run `webrail init --registry <url>` first.",
+          "No webrail API key configured. Run `npx webrail init` first.",
         );
         process.exit(1);
       }
@@ -728,26 +790,9 @@ async function main() {
     }
 
 
-    console.log(
-      [
-        "webrail CLI v1.0.1",
-        "Commands:",
-        "  webrail discover [--domain <d>] [--intent <i>]",
-        "  webrail run <domain> <intent> [--query <q>] [--limit <n>] [--dry-run] [--idempotency-key <k>] [--debug]",
-        "  webrail commerce search <query> [--domains a,b] [--maxPrice 100] [--sortBy price_asc]",
-        "  webrail jobs search [query] [--domains a,b] [--remote]",
-        "  webrail vault <set|list|delete> ...",
-        "  webrail codegen [--domains a,b] [--lock webrail.lock] [--out .webrail/generated.d.ts]",
-        "  webrail check [--lock webrail.lock] [--live]",
-        "  webrail compile <url> <intent> [--actionKind read|write] [--private]",
-        "  webrail learn <url> <intent> [--queryParam <k>] [--sample <v>]",
-        "  webrail init [claude-code|cursor|codex] [--registry <url>] [--email <e>] [--write]",
-        "  webrail stats [--json] [--reset]",
-        "  webrail whoami",
-        "  webrail upgrade <pro|scale>",
-        "  webrail mcp",
-      ].join("\n"),
-    );
+    console.error(`Unknown command: ${cmd}\n`);
+    console.error(usageText);
+    process.exitCode = 1;
   } finally {
     if (cmd !== "mcp") {
       await closeSharedBrowser();
@@ -756,6 +801,12 @@ async function main() {
 }
 
 main().catch((err) => {
-  console.error(err);
+  const showStack =
+    process.argv.includes("--debug") || process.env.WEBRAIL_DEBUG === "1";
+  if (showStack) {
+    console.error(err);
+  } else {
+    console.error(err instanceof Error ? `Error: ${err.message}` : `Error: ${String(err)}`);
+  }
   process.exit(1);
 });

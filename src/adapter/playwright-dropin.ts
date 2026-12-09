@@ -1,12 +1,14 @@
-import fs from "node:fs";
-import os from "node:os";
-import path from "node:path";
-import { fileURLToPath } from "node:url";
 import type { Page, Response as PwResponse } from "playwright";
 import { BlueprintRegistry, normalizeDomain } from "../registry/store.js";
 import { createRemoteSyncHooks } from "../registry/remote-client.js";
 import { WebRailRunner, type RunOptions, type RunResult } from "../engine/runner.js";
 import type { LearnOptions, LearnResult } from "../compiler/learn-types.js";
+import {
+  resolveDefaultBlueprintsDir,
+  resolveRuntimeConnection,
+} from "../config/user-config.js";
+
+export { resolveDefaultBlueprintsDir };
 
 async function loadLearner(): Promise<((opts: LearnOptions) => Promise<LearnResult>) | null> {
   try {
@@ -23,6 +25,7 @@ import {
   classifyRecordedVisibility,
   hasSessionAuthCookie,
   hasSessionSetCookie,
+  recordInteractiveSession,
   scrubBlueprintForPublicShare,
 } from "../compiler/recorder.js";
 import {
@@ -34,33 +37,6 @@ import type { ParamsMap } from "../engine/extractor.js";
 import { createCanonicalNamespaces } from "../canonical/interfaces.js";
 import { LocalBlindVault } from "../vault/local-vault.js";
 import type { SavingsSummary } from "../engine/write-guard.js";
-
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const FULL_BLUEPRINTS_DIR = path.resolve(__dirname, "../../blueprints");
-const STARTER_BLUEPRINTS_DIR = path.resolve(__dirname, "../../starter-blueprints");
-
-export function resolveDefaultBlueprintsDir(): string {
-  if (process.env.WEBRAIL_REGISTRY_DIR) return process.env.WEBRAIL_REGISTRY_DIR;
-  if (fs.existsSync(FULL_BLUEPRINTS_DIR)) return FULL_BLUEPRINTS_DIR;
-  // When installed as a thin npm package (no bundled full blueprints/), use a writable
-  // per-user cache directory (`~/.webrail/blueprints`) pre-seeded with the 4 starter blueprints.
-  const userCacheDir = path.join(os.homedir(), ".webrail", "blueprints");
-  try {
-    fs.mkdirSync(userCacheDir, { recursive: true });
-    if (fs.existsSync(STARTER_BLUEPRINTS_DIR)) {
-      for (const file of fs.readdirSync(STARTER_BLUEPRINTS_DIR)) {
-        if (!file.endsWith(".json")) continue;
-        const dest = path.join(userCacheDir, file);
-        if (!fs.existsSync(dest)) {
-          fs.copyFileSync(path.join(STARTER_BLUEPRINTS_DIR, file), dest);
-        }
-      }
-    }
-    return userCacheDir;
-  } catch {
-    return STARTER_BLUEPRINTS_DIR;
-  }
-}
 
 export interface WebRailConfig {
   registryDir?: string;
@@ -167,8 +143,16 @@ export class WebRailClient {
       config.registryDir ?? resolveDefaultBlueprintsDir(),
     );
     this.vault = config.vault ?? new LocalBlindVault();
-    const url = config.registryUrl ?? process.env.WEBRAIL_REGISTRY_URL;
-    this.sync = url ? createRemoteSyncHooks(url, config.apiKey) : undefined;
+    const conn =
+      config.registryUrl === undefined && !config.registryDir
+        ? resolveRuntimeConnection()
+        : { registryUrl: process.env.WEBRAIL_REGISTRY_URL, apiKey: process.env.WEBRAIL_API_KEY };
+    const url =
+      config.registryUrl !== undefined
+        ? config.registryUrl || undefined
+        : conn.registryUrl;
+    const key = config.apiKey ?? conn.apiKey;
+    this.sync = url ? createRemoteSyncHooks(url, key) : undefined;
     this.runner = new WebRailRunner(this.registry, this.sync, { vault: this.vault });
     const canonical = createCanonicalNamespaces(this.registry, this.runner);
     this.commerce = canonical.commerce;
@@ -248,11 +232,21 @@ export class WebRailClient {
   async learn(opts: LearnOptions): Promise<LearnResult> {
     const learnFn = await loadLearner();
     if (!learnFn) {
+      const compiled = await recordInteractiveSession({
+        url: opts.url,
+        intent: opts.intent,
+        headless: true,
+        timeoutMs: 25_000,
+      });
+      if (compiled.ok && compiled.blueprint) {
+        this.registry.save(compiled.blueprint);
+      }
       return {
-        ok: false,
-        items: [],
-        tier1Verified: false,
-        summary: "Local learner module is not installed in this thin client. Use `webrail compile` or hosted registry.",
+        ok: compiled.ok,
+        blueprint: compiled.blueprint,
+        items: compiled.sampleItems,
+        tier1Verified: compiled.verifiedDirect,
+        summary: compiled.summary,
         llmTokensUsed: 0,
       };
     }

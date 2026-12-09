@@ -1,4 +1,4 @@
-// Open-Core thin client public exports (zero cloud/server/catalog coupling)
+// webrail public SDK exports
 export * from "./schema/blueprint.js";
 export * from "./registry/store.js";
 export * from "./registry/storage-adapter.js";

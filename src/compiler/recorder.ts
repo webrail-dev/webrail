@@ -456,7 +456,7 @@ export function createSessionRecorder(
           verifiedDirect: verifyOpts?.skipLiveVerify ? false : vr.ok,
           sampleItems: vr.items,
           summary: vr.ok
-            ? `Recorded & verified ${inferred.blueprint.id} via ${inferred.selectorSummary} in ${vr.latencyMs}ms direct HTTP (${vr.items.length} items, diff=${inferred.twoUrlDiffUsed}, visibility=${vis}).`
+            ? `Compiled & verified ${inferred.blueprint.id} via ${inferred.selectorSummary} in ${vr.latencyMs}ms direct HTTP (${vr.items.length} items, diff=${inferred.twoUrlDiffUsed}, visibility=${vis}).`
             : `Compiled HTML blueprint ${inferred.blueprint.id} (${inferred.selectorSummary}) but direct replay verification failed: ${vr.error}`,
         };
       };
@@ -701,8 +701,8 @@ export function createSessionRecorder(
         orgId: opts.orgId,
         description:
           chainStepCount > 1
-            ? `Recorded ${chainStepCount}-step HTTP chain via webrail record (${primary.method} ${urlObj.pathname})`
-            : `Recorded via webrail record (${primary.method} ${urlObj.pathname})`,
+            ? `Compiled ${chainStepCount}-step HTTP chain via webrail compile (${primary.method} ${urlObj.pathname})`
+            : `Compiled via webrail compile (${primary.method} ${urlObj.pathname})`,
         version: 1,
         updatedAt: new Date().toISOString(),
         source: "learned",
@@ -745,7 +745,7 @@ export function createSessionRecorder(
           sampleItems: vr.items,
           summary: verifyOpts?.skipLiveVerify
             ? `Compiled ${candidate.id} (${chainStepCount} step(s), live verification skipped).`
-            : `Recorded & verified ${candidate.id} in ${vr.latencyMs}ms direct HTTP (${vr.items.length} items, steps=${chainStepCount}, preFlight=${preFlightDetected}, diff=${twoQueryDiffUsed}, visibility=${visibility}).`,
+            : `Compiled & verified ${candidate.id} in ${vr.latencyMs}ms direct HTTP (${vr.items.length} items, steps=${chainStepCount}, preFlight=${preFlightDetected}, diff=${twoQueryDiffUsed}, visibility=${visibility}).`,
         };
       }
 

@@ -2,6 +2,35 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
+import { fileURLToPath } from "node:url";
+
+const __configDir = path.dirname(fileURLToPath(import.meta.url));
+const FULL_BLUEPRINTS_DIR = path.resolve(__configDir, "../../blueprints");
+const STARTER_BLUEPRINTS_DIR = path.resolve(__configDir, "../../starter-blueprints");
+
+export function resolveDefaultBlueprintsDir(): string {
+  if (process.env.WEBRAIL_REGISTRY_DIR) return process.env.WEBRAIL_REGISTRY_DIR;
+  if (fs.existsSync(FULL_BLUEPRINTS_DIR)) return FULL_BLUEPRINTS_DIR;
+  // When installed as a thin npm package (no bundled full blueprints/), use a writable
+  // per-user cache directory (`~/.webrail/blueprints`) pre-seeded with the 4 starter blueprints.
+  const userCacheDir = path.join(os.homedir(), ".webrail", "blueprints");
+  try {
+    fs.mkdirSync(userCacheDir, { recursive: true });
+    if (fs.existsSync(STARTER_BLUEPRINTS_DIR)) {
+      for (const file of fs.readdirSync(STARTER_BLUEPRINTS_DIR)) {
+        if (!file.endsWith(".json")) continue;
+        const dest = path.join(userCacheDir, file);
+        if (!fs.existsSync(dest)) {
+          fs.copyFileSync(path.join(STARTER_BLUEPRINTS_DIR, file), dest);
+        }
+      }
+    }
+    return userCacheDir;
+  } catch {
+    return STARTER_BLUEPRINTS_DIR;
+  }
+}
+
 export interface WebRailUserConfig {
   registryUrl?: string;
   apiKey?: string;

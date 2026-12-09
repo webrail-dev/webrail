@@ -88,7 +88,7 @@ export interface BlueprintStorageAdapter {
     candidate: Blueprint,
     contributorId?: string,
   ): Promise<void>;
-  // Telemetry, miss, and audit log persistence methods
+  // Takeoff seed persistence methods (real disk & Postgres storage)
   recordMiss(
     domain: string,
     intent: string,

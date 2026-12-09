@@ -162,7 +162,7 @@ export const FieldExtractRuleSchema = z.object({
   attr: z.string().optional(),
   // Deterministic post-processing (strictly zero-eval)
   transform: z
-    .enum(["text", "trim", "number", "price", "url", "boolean"])
+    .enum(["text", "trim", "number", "price", "url", "boolean", "base64_decode"])
     .default("trim"),
   regex: z
     .string()
@@ -193,8 +193,8 @@ export const PreFlightExtractSchema = z
 export const PreFlightStepSchema = z.object({
   method: z.enum(["GET", "POST"]).default("GET"),
   urlTemplate: z.string().min(1).max(2048),
-  queryParams: z.record(z.string().max(512)).optional(),
-  headers: z.record(z.string().max(512)).optional(),
+  queryParams: z.record(z.string(), z.string().max(512)).optional(),
+  headers: z.record(z.string(), z.string().max(512)).optional(),
   bodyTemplate: z.string().max(16_384).optional(),
   extract: z.array(PreFlightExtractSchema).max(12).default([]),
 });
@@ -221,7 +221,7 @@ export const VaultBindingSchema = z.object({
 export const PostActionVerifySchema = z.object({
   method: z.enum(["GET", "POST"]).default("GET"),
   urlTemplate: z.string().min(1),
-  headers: z.record(z.string()).optional(),
+  headers: z.record(z.string(), z.string()).optional(),
   responseType: z.enum(["json", "html"]).default("json"),
   assertPath: z.string().min(1),
   minNumericValue: z.number().optional(),
@@ -231,8 +231,8 @@ export const PostActionVerifySchema = z.object({
 export const Tier1HttpSchema = z.object({
   method: z.enum(["GET", "POST"]).default("GET"),
   urlTemplate: z.string().min(1).max(2048),
-  queryParams: z.record(z.string().max(512)).optional(),
-  headers: z.record(z.string().max(512)).optional(),
+  queryParams: z.record(z.string(), z.string().max(512)).optional(),
+  headers: z.record(z.string(), z.string().max(512)).optional(),
   bodyTemplate: z.string().max(16_384).optional(),
   impersonate: z.enum(["chrome", "firefox", "none"]).default("chrome"),
   responseType: z.enum(["json", "html", "jsonld", "nextdata"]).default("json"),
@@ -266,7 +266,7 @@ export const Tier1HttpSchema = z.object({
     .optional(),
   dedupeBy: z.string().optional(),
   // Field map
-  fields: z.record(FieldExtractRuleSchema),
+  fields: z.record(z.string(), FieldExtractRuleSchema),
 });
 
 export const DomStepSchema = z.discriminatedUnion("action", [
@@ -313,7 +313,7 @@ export const Tier2DomSchema = z.object({
     .max(5)
     .optional(),
   dedupeBy: z.string().optional(),
-  fields: z.record(FieldExtractRuleSchema),
+  fields: z.record(z.string(), FieldExtractRuleSchema),
 });
 
 export const OutputContractSchema = z.object({
@@ -321,6 +321,22 @@ export const OutputContractSchema = z.object({
   requiredFields: z.array(z.string()).default(["title"]),
   minFieldCoverage: z.number().min(0).max(1).default(0.7),
 });
+
+const DEFAULT_OUTPUT_CONTRACT = {
+  minItems: 1,
+  requiredFields: ["title"],
+  minFieldCoverage: 0.7,
+};
+
+const DEFAULT_TELEMETRY = {
+  runs: 0,
+  tier1Hits: 0,
+  tier2Fallbacks: 0,
+  heals: 0,
+  avgTier1Ms: 0,
+  preferredMode: "direct" as const,
+  directFailStreak: 0,
+};
 
 export const TelemetrySchema = z
   .object({
@@ -334,7 +350,7 @@ export const TelemetrySchema = z
     lastDirectProbeAt: z.string().optional(),
     lastVerifiedAt: z.string().optional(),
   })
-  .default({});
+  .default(DEFAULT_TELEMETRY);
 
 export const VerifiedPublisherSchema = z.object({
   domain: z.string().min(1),
@@ -365,10 +381,10 @@ export const BlueprintSchema = z.object({
   version: z.number().int().min(1).default(1),
   updatedAt: z.string(),
   source: z.enum(["seed", "learned", "healed"]).default("seed"),
-  inputs: z.record(InputParamSchema).default({}),
+  inputs: z.record(z.string(), InputParamSchema).default({}),
   tier1_http: Tier1HttpSchema.optional(),
   tier2_dom: Tier2DomSchema.optional(),
-  outputContract: OutputContractSchema.default({}),
+  outputContract: OutputContractSchema.default(DEFAULT_OUTPUT_CONTRACT),
   telemetry: TelemetrySchema,
 });
 

@@ -5,7 +5,12 @@ import {
   type Blueprint,
   type PreFlightStep,
 } from "../schema/blueprint.js";
-import { normalizeDomain, type BlueprintRegistry } from "../registry/store.js";
+import { BlueprintRegistry, normalizeDomain } from "../registry/store.js";
+import { createRemoteSyncHooks } from "../registry/remote-client.js";
+import {
+  resolveDefaultBlueprintsDir,
+  resolveRuntimeConnection,
+} from "../config/user-config.js";
 import { executeHttp, type AgentPassportConfig } from "./http-client.js";
 import { executeTier2Dom } from "./dom-runner.js";
 import {
@@ -172,11 +177,16 @@ function compactItemsForLlm(items: ExtractedItem[]): ExtractedItem[] {
     const out: ExtractedItem = {};
     for (const [k, v] of Object.entries(item)) {
       if (v === null || v === undefined || v === "") continue;
-      if (typeof v === "string" && v.length > 240 && k !== "url") {
-        out[k] = v.slice(0, 237) + "...";
-      } else {
-        out[k] = v;
+      const lower = k.toLowerCase();
+      if (typeof v === "string" && lower !== "url" && !lower.endsWith("url")) {
+        const maxLen =
+          lower === "content" || lower === "body" || lower === "markdown" ? 4000 : 240;
+        if (v.length > maxLen) {
+          out[k] = v.slice(0, maxLen - 3) + "...";
+          continue;
+        }
       }
+      out[k] = v;
     }
     return out;
   });
@@ -202,16 +212,32 @@ function computeConfidence(
 }
 
 export class WebRailRunner {
+  private readonly registry: BlueprintRegistry;
+  private readonly sync?: RemoteSyncHooks;
   private readonly readCache = new Map<string, CacheEntry>();
   private readonly inFlightWrites = new Map<string, Promise<RunResult>>();
   readonly ledger: ExecutionLedger;
   private readonly defaultVault: LocalBlindVault;
 
   constructor(
-    private readonly registry: BlueprintRegistry,
-    private readonly sync?: RemoteSyncHooks,
+    registry?: BlueprintRegistry,
+    sync?: RemoteSyncHooks,
     opts?: { ledger?: ExecutionLedger; vault?: LocalBlindVault },
   ) {
+    if (registry) {
+      this.registry = registry;
+      this.sync = sync;
+    } else {
+      this.registry = new BlueprintRegistry(resolveDefaultBlueprintsDir());
+      if (sync !== undefined) {
+        this.sync = sync;
+      } else {
+        const conn = resolveRuntimeConnection();
+        this.sync = conn.registryUrl
+          ? createRemoteSyncHooks(conn.registryUrl, conn.apiKey)
+          : undefined;
+      }
+    }
     this.ledger = opts?.ledger ?? globalExecutionLedger;
     this.defaultVault = opts?.vault ?? new LocalBlindVault();
   }
@@ -396,7 +422,7 @@ export class WebRailRunner {
         estimatedCostUsd: 0,
         items: [],
         errorCode: "BLUEPRINT_NOT_FOUND",
-        error: `No blueprint found for ${domain}/${intent}. Run learn first.`,
+        error: `No blueprint found for ${domain}/${intent}. Run \`npx webrail compile <url> <intent>\` or call \`webrail_learn\` to compile this site.`,
         recoveryHint,
         ...(sibling
           ? {
@@ -962,7 +988,7 @@ export class WebRailRunner {
       diagnostics.push("triggering automatic self-healing compiler...");
       const healer = await loadHealer();
       if (!healer) {
-        diagnostics.push("local compiler unavailable in thin client; configure WEBRAIL_REGISTRY_URL for cloud self-healing");
+        diagnostics.push("auto-heal skipped; run `npx webrail compile <url> <intent>` to refresh this blueprint");
       } else {
         const healed = await healer(bp, params, limit);
         if (healed.ok && healed.repairedBlueprint) {

@@ -149,6 +149,18 @@ export function applyTransform(
         return `${prefix.replace(/\/$/, "")}/${str.replace(/^\//, "")}`;
       }
     }
+    case "base64_decode": {
+      const compact = str.replace(/\s+/g, "");
+      if (!compact) return null;
+      // Cap decoded output at 16KB for fast, bounded extraction
+      const boundedB64 = compact.length > 24_000 ? compact.slice(0, 24_000) : compact;
+      try {
+        const decoded = Buffer.from(boundedB64, "base64").toString("utf-8").trim();
+        return decoded ? decoded.slice(0, 16_000) : null;
+      } catch {
+        return null;
+      }
+    }
     case "text":
     case "trim":
     default:
