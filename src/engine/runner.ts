@@ -72,6 +72,20 @@ import {
 
 const DIRECT_REPROBE_INTERVAL_MS = 6 * 60 * 60 * 1000; // 6 hours
 const DEFAULT_READ_CACHE_TTL_MS = 30_000; // 30s SWR read cache
+const SAFE_VAULT_HOST_RE = /^[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?$/i;
+const SAFE_VAULT_REF_RE = /^[a-zA-Z0-9._-]{1,64}$/;
+
+function formatSafeVaultSetCommand(
+  ref: string | undefined,
+  host: string | undefined,
+): string {
+  const cleanRef = typeof ref === "string" ? ref.trim() : "";
+  const cleanHost = typeof host === "string" ? host.trim().toLowerCase() : "";
+  if (SAFE_VAULT_REF_RE.test(cleanRef) && SAFE_VAULT_HOST_RE.test(cleanHost)) {
+    return `npx webrail vault set ${cleanRef} --host ${cleanHost}`;
+  }
+  return "npx webrail vault set <ref> --host <domain>";
+}
 
 export type ExecutionMode = "direct" | "browser" | "healed";
 
@@ -143,6 +157,8 @@ export interface RunOptions {
   tenantScope?: string;
   /** Optional cap on upstream HTTP response bytes (e.g., 2MB for sandbox canary). */
   maxResponseBytes?: number;
+  /** Optional loopback-only Chrome DevTools Protocol URL (e.g. http://127.0.0.1:9222) for Tier 2 browser fallback. */
+  cdpUrl?: string;
 }
 
 export interface SuggestedNextCall {
@@ -778,8 +794,6 @@ export class WebRailRunner {
             latencyMs,
             itemCount: 1,
           });
-          const SAFE_VAULT_HOST_RE = /^[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?$/i;
-          const SAFE_VAULT_REF_RE = /^[a-zA-Z0-9._-]{1,64}$/;
           let dryVaultHost = normalizeDomain(bp.domain);
           try {
             const parsedHost = new URL(previewUrl).hostname;
@@ -1057,17 +1071,21 @@ export class WebRailRunner {
       }
       if (directRes.code === "VAULT_SECRET_MISSING" || directRes.code === "VAULT_HOST_BLOCKED") {
         const latencyMs = Math.round(performance.now() - start);
-        const firstRef = bp.tier1_http?.vaultBindings?.[0]?.vaultRef ?? "<ref>";
+        const firstRef = bp.tier1_http?.vaultBindings?.[0]?.vaultRef;
         let vaultHost = normalizeDomain(bp.domain);
         try {
           if (bp.tier1_http?.urlTemplate) {
-            vaultHost = new URL(
+            const parsedHost = new URL(
               bp.tier1_http.urlTemplate.replace(/\{\{[^}]+\}\}/g, "placeholder"),
             ).hostname.toLowerCase();
+            if (SAFE_VAULT_HOST_RE.test(parsedHost)) {
+              vaultHost = parsedHost;
+            }
           }
         } catch {
           // keep domain fallback
         }
+        const safeVaultCmd = formatSafeVaultSetCommand(firstRef, vaultHost);
         this.ledger.recordTrace({
           blueprintId: bp.id,
           domain: bp.domain,
@@ -1096,8 +1114,8 @@ export class WebRailRunner {
           error: directRes.reason,
           recoveryHint:
             directRes.code === "VAULT_HOST_BLOCKED"
-              ? `Inspect blueprint URLs or explicitly scope vault secret via: npx webrail vault set ${firstRef} --host ${vaultHost}`
-              : `Store the required local secret via: npx webrail vault set ${firstRef} --host ${vaultHost}`,
+              ? `Inspect blueprint URLs or explicitly scope vault secret via: ${safeVaultCmd}`
+              : `Store the required local secret via: ${safeVaultCmd}`,
           ...(debug ? { diagnostics } : {}),
         };
       }
@@ -1113,6 +1131,7 @@ export class WebRailRunner {
           params,
           baseOrigin,
           limit,
+          { cdpUrl: opts.cdpUrl },
         );
         const check = verifyOutput(domRes.items, bp.outputContract, limit);
         if (check.valid) {
@@ -1256,8 +1275,6 @@ export class WebRailRunner {
     }
 
     const latencyMs = Math.round(performance.now() - start);
-    const SAFE_VAULT_HOST_RE = /^[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?$/i;
-    const SAFE_VAULT_REF_RE = /^[a-zA-Z0-9._-]{1,64}$/;
     const authSlug = bp.domain.replace(/[^a-zA-Z0-9]+/g, "_").replace(/^_+|_+$/g, "").toLowerCase();
     const hasVaultBindings = Boolean(bp.tier1_http?.vaultBindings && bp.tier1_http.vaultBindings.length > 0);
     const rawVaultRef = bp.tier1_http?.vaultBindings?.[0]?.vaultRef ?? `${authSlug}_auth`;

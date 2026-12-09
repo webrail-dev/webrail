@@ -29,8 +29,11 @@ npx webrail dashboard
 npx webrail snapshot github.com trending_repositories
 npx webrail check --offline
 
-# 6. Compile any new website (JSON/GraphQL, pure SSR HTML, or multi-step HTTP chains)
+# 6. Compile any new website (Tier 1.5 HTTP-first auto-discovery in ~300ms with 0 browser;
+#    escalates to Tier 2 Playwright or your logged-in local Chrome via --cdp when needed)
 npx webrail compile https://modrinth.com/mods search_mods --actionKind read
+# Attach to an already-logged-in local Chrome (loopback CDP only, never closes your browser):
+npx webrail compile https://app.example.com/dashboard list_items --private --cdp http://127.0.0.1:9222
 ```
 
 ## MCP Server (Claude Code, Codex, Cursor, Windsurf, ChatGPT / Remote MCP)
@@ -40,7 +43,7 @@ Connect `webrail` with 4 slim tools (~1,088 schema tokens):
 - `webrail_discover`: List or search compiled direct-HTTP actions across 1,070 sites (3,363 live-verified multi-layer actions; compact directory when unfiltered, full input schemas per domain)
 - `webrail_run`: Run a compiled read or verified write (`filter`, `offset`, `sortBy`, `dryRun`, `idempotencyKey`)
 - `webrail_fanout`: Query multiple stores or company job boards in parallel in one ~400ms call with BM25-lite IDF relevance ranking and diversity
-- `webrail_learn`: Compile a public URL locally into a reusable zero-eval declarative blueprint
+- `webrail_learn`: Compile a public URL locally via Tier 1.5 browserless HTTP auto-discovery first (~300ms), escalating cleanly to Tier 2 Playwright or local `--cdp` with a compact accessibility snapshot when a site requires a browser
 
 ```bash
 # Local stdio MCP

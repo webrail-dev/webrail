@@ -140,19 +140,19 @@ async function main() {
   const [, , cmd, ...rest] = process.argv;
 
   if (cmd === "--version" || cmd === "-v" || cmd === "version") {
-    console.log("1.0.3");
+    console.log("1.1.0");
     return;
   }
 
   const usageText = [
-    "webrail CLI v1.0.3",
+    "webrail CLI v1.1.0",
     "Commands:",
     "  webrail init [claude-code|cursor|codex] [--key <apiKey>] [--email <e>] [--write]",
     "  webrail discover [--domain <d>] [--query <q>] [--intent <i>] [--limit <n>]",
     "  webrail run <domain> <intent> [--query <q>] [--limit <n>] [--dry-run] [--idempotency-key <k>] [--debug]",
     "  webrail commerce search <query> [--domains a,b] [--maxPrice 100] [--sortBy price_asc]",
     "  webrail jobs search [query] [--domains a,b] [--remote]",
-    "  webrail compile <url> <intent> [--actionKind read|write] [--private] [--no-lock] [--headless]",
+    "  webrail compile <url> <intent> [--actionKind read|write] [--private] [--no-lock] [--headless] [--http-first] [--cdp <http://127.0.0.1:9222>]",
     "  webrail codegen [--domains a,b] [--lock webrail.lock] [--out .webrail/generated.d.ts]",
     "  webrail snapshot <domain> <intent> [--query <q>] [--fixtures .webrail/fixtures]",
     "  webrail init-ci [--out .github/workflows/webrail-check.yml] [--force]",
@@ -660,10 +660,16 @@ async function main() {
         "./compiler/recorder.js"
       );
       const isHeadless = flags.headless === "true";
+      const httpFirst = flags["http-first"] === "true" || (isHeadless && flags.browser !== "true");
+      const cdpUrl = flags.cdp && flags.cdp !== "true" ? flags.cdp : undefined;
       console.error(
-        isHeadless
-          ? `Capturing ${url} headlessly to compile "${intent}"...`
-          : `Opening Chromium at ${url}. Perform "${intent}" once, then close the tab to compile your zero-eval blueprint...`,
+        cdpUrl
+          ? `Attaching to local Chrome via CDP (${cdpUrl}) at ${url} to compile "${intent}"...`
+          : httpFirst
+            ? `Running Tier 1.5 browserless HTTP discovery on ${url} for "${intent}" (escalating to Tier 2 only if needed)...`
+            : isHeadless
+              ? `Capturing ${url} headlessly to compile "${intent}"...`
+              : `Opening Chromium at ${url}. Perform "${intent}" once, then close the tab to compile your zero-eval blueprint...`,
       );
       const recorded = await recordInteractiveSession({
         url,
@@ -671,6 +677,8 @@ async function main() {
         actionKind: flags.actionKind === "write" ? "write" : flags.actionKind === "read" ? "read" : undefined,
         visibility: flags.private === "true" ? "private" : undefined,
         headless: isHeadless,
+        httpFirst,
+        cdpUrl,
         timeoutMs: flags.timeout ? Number(flags.timeout) : isHeadless ? 1500 : 120_000,
       });
       if (recorded.ok && recorded.blueprint) {
@@ -713,6 +721,7 @@ async function main() {
               blueprintId: saved.id,
               actionKind: saved.actionKind,
               visibility: saved.visibility,
+              tierUsed: recorded.tierUsed,
               responseType: recorded.responseTypeUsed,
               chainStepCount: recorded.chainStepCount,
               preFlightDetected: recorded.preFlightDetected,
@@ -733,6 +742,11 @@ async function main() {
           ),
         );
       } else {
+        if (recorded.axSnapshot) {
+          console.error(
+            `Compact AX-Tree snapshot (${recorded.axSnapshot.nodeCount} nodes, ~${recorded.axSnapshot.estimatedTokens} tokens):\n${recorded.axSnapshot.compactText}`,
+          );
+        }
         console.error(recorded.summary);
         process.exitCode = 1;
       }

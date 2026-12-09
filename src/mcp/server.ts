@@ -593,7 +593,7 @@ export function createWebRailMcpServer(
 
   server.tool(
     "webrail_learn",
-    "Compile a brand-new website URL into a reusable zero-eval declarative blueprint via 1 Playwright trace + Direct HTTP verification.",
+    "Compile a brand-new website URL into a reusable zero-eval declarative blueprint. Tries Tier 1.5 browserless HTTP auto-discovery (~350ms, 0 browser) FIRST, escalating to Tier 2 (local CDP Chrome if WEBRAIL_CDP_URL is set, or headless Playwright + compact AX-tree snapshot) only for client-side JS SPAs.",
     {
       url: z.string().url().describe("Live URL showing the target list/search results"),
       intent: z.string().describe("Intent name to register, e.g. search_products"),
@@ -628,6 +628,54 @@ export function createWebRailMcpServer(
           ],
         };
       }
+
+      // Tier 1.5: Try browserless HTTP auto-discovery FIRST (~300-500ms, 0 browser launched)
+      const { discoverTier15Http } = await import("../compiler/tier15-discovery.js");
+      const t15 = await discoverTier15Http({
+        url,
+        intent,
+        query: querySampleValue,
+      }).catch(() => null);
+      if (t15?.ok && t15.blueprint) {
+        const saved = registry.save(t15.blueprint);
+        return {
+          content: [
+            {
+              type: "text",
+              text: JSON.stringify(
+                {
+                  ok: true,
+                  tierUsed: "tier1.5_http_discovery",
+                  strategy: t15.strategy,
+                  latencyMs: t15.latencyMs,
+                  blueprintId: saved.id,
+                  version: saved.version,
+                  visibility: saved.visibility,
+                  tier1Verified: true,
+                  summary: t15.summary,
+                  sampleItems: t15.items.slice(0, 3),
+                },
+              ),
+            },
+          ],
+        };
+      }
+      if (t15?.blocked) {
+        return {
+          content: [
+            {
+              type: "text",
+              text: JSON.stringify({
+                ok: false,
+                errorCode: "BLOCKED",
+                tierUsed: "tier1.5_http_discovery",
+                summary: t15.summary,
+              }),
+            },
+          ],
+        };
+      }
+
       const learnerSpec = "../compiler/learner.js";
       const mod = (await import(learnerSpec).catch(() => null)) as
         | { learnFromUrl?: (o: Record<string, unknown>) => Promise<{ ok: boolean; blueprint?: import("../schema/blueprint.js").Blueprint; items: unknown[]; tier1Verified: boolean; summary: string; llmTokensUsed: number }> }
@@ -638,6 +686,7 @@ export function createWebRailMcpServer(
           url,
           intent,
           headless: true,
+          httpFirst: false,
           timeoutMs: 25_000,
         });
         if (compiled.ok && compiled.blueprint) {
@@ -650,20 +699,17 @@ export function createWebRailMcpServer(
             content: [
               {
                 type: "text",
-                text: JSON.stringify(
-                  {
-                    ok: true,
-                    blueprintId: saved.id,
-                    version: saved.version,
-                    visibility: saved.visibility,
-                    syncedToPrivateVault,
-                    tier1Verified: compiled.verifiedDirect,
-                    summary: compiled.summary,
-                    sampleItems: compiled.sampleItems.slice(0, 3),
-                  },
-                  null,
-                  2,
-                ),
+                text: JSON.stringify({
+                  ok: true,
+                  tierUsed: compiled.tierUsed ?? "tier2_playwright",
+                  blueprintId: saved.id,
+                  version: saved.version,
+                  visibility: saved.visibility,
+                  syncedToPrivateVault,
+                  tier1Verified: compiled.verifiedDirect,
+                  summary: compiled.summary,
+                  sampleItems: compiled.sampleItems.slice(0, 3),
+                }),
               },
             ],
           };
@@ -672,15 +718,21 @@ export function createWebRailMcpServer(
           content: [
             {
               type: "text",
-              text: JSON.stringify(
-                {
-                  ok: false,
-                  summary: compiled.summary,
-                  hint: `Try interactive compilation locally: npx webrail compile "${url}" ${intent}`,
-                },
-                null,
-                2,
-              ),
+              text: JSON.stringify({
+                ok: false,
+                tierUsed: compiled.tierUsed ?? "tier2_playwright",
+                summary: compiled.summary,
+                ...(compiled.axSnapshot
+                  ? {
+                      axSnapshot: {
+                        nodeCount: compiled.axSnapshot.nodeCount,
+                        estimatedTokens: compiled.axSnapshot.estimatedTokens,
+                        compactText: compiled.axSnapshot.compactText,
+                      },
+                    }
+                  : {}),
+                hint: `Try interactive compilation locally (or pass --cdp http://127.0.0.1:9222 to reuse your logged-in Chrome): npx webrail compile "${url}" ${intent}`,
+              }),
             },
           ],
         };
@@ -698,18 +750,15 @@ export function createWebRailMcpServer(
           content: [
             {
               type: "text",
-              text: JSON.stringify(
-                {
-                  ok: true,
-                  blueprintId: saved.id,
-                  version: saved.version,
-                  tier1Verified: learned.tier1Verified,
-                  summary: learned.summary,
-                  sampleItems: learned.items.slice(0, 3),
-                },
-                null,
-                2,
-              ),
+              text: JSON.stringify({
+                ok: true,
+                tierUsed: "tier2_playwright",
+                blueprintId: saved.id,
+                version: saved.version,
+                tier1Verified: learned.tier1Verified,
+                summary: learned.summary,
+                sampleItems: learned.items.slice(0, 3),
+              }),
             },
           ],
         };
@@ -718,7 +767,7 @@ export function createWebRailMcpServer(
         content: [
           {
             type: "text",
-            text: JSON.stringify({ ok: false, summary: learned.summary }, null, 2),
+            text: JSON.stringify({ ok: false, tierUsed: "tier2_playwright", summary: learned.summary }),
           },
         ],
       };

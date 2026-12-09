@@ -5,6 +5,13 @@ import path from "node:path";
 import { type Page, type Response as PwResponse } from "playwright";
 import { launchChromiumWithFallback } from "../engine/dom-runner.js";
 import {
+  captureCompactAxTree,
+  connectToLocalCdp,
+  resolveConfiguredCdpUrl,
+  type CompactAxSnapshot,
+} from "../engine/cdp-fallback.js";
+import { discoverTier15Http } from "./tier15-discovery.js";
+import {
   sanitizeBlueprint,
   scrubBlueprintForPublicShare,
   type Blueprint,
@@ -100,6 +107,8 @@ export interface CompiledRecordingResult {
   preFlightDetected: boolean;
   twoQueryDiffUsed: boolean;
   verifiedDirect: boolean;
+  tierUsed?: "tier1.5_http_discovery" | "tier2_cdp" | "tier2_playwright";
+  axSnapshot?: CompactAxSnapshot;
   sampleItems: ExtractedItem[];
   summary: string;
 }
@@ -784,11 +793,88 @@ export async function recordInteractiveSession(opts: {
   visibility?: "public" | "private";
   orgId?: string;
   headless?: boolean;
+  httpFirst?: boolean;
+  cdpUrl?: string;
   timeoutMs?: number;
 }): Promise<CompiledRecordingResult> {
-  const browser = await launchChromiumWithFallback({ headless: opts.headless ?? false });
-  const ctx = await browser.newContext({ viewport: { width: 1280, height: 860 } });
-  const page = await ctx.newPage();
+  const cdpUrl = resolveConfiguredCdpUrl(opts.cdpUrl);
+  const tryTier15First =
+    opts.httpFirst === true ||
+    (opts.headless === true &&
+      opts.actionKind !== "write" &&
+      opts.visibility !== "private" &&
+      !cdpUrl);
+
+  // Tier 1.5: Try browserless HTTP auto-discovery FIRST (~300-500ms, 0 browser launched)
+  if (tryTier15First) {
+    try {
+      const t15 = await discoverTier15Http({
+        url: opts.url,
+        intent: opts.intent,
+        visibility: opts.visibility,
+        orgId: opts.orgId,
+      });
+      if (t15.ok && t15.blueprint) {
+        const respType =
+          t15.blueprint.tier1_http?.responseType === "nextdata"
+            ? "nextdata"
+            : t15.blueprint.tier1_http?.responseType === "jsonld"
+              ? "jsonld"
+              : t15.blueprint.tier1_http?.responseType === "html"
+                ? "html"
+                : "json";
+        return {
+          ok: true,
+          blueprint: t15.blueprint,
+          capturedExchanges: respType === "json" ? 1 : 0,
+          capturedHtmlPages: respType === "json" ? 0 : 1,
+          chainStepCount: 1,
+          responseTypeUsed: respType,
+          autoClassifiedVisibility: t15.blueprint.visibility ?? "public",
+          preFlightDetected: false,
+          twoQueryDiffUsed: false,
+          verifiedDirect: true,
+          tierUsed: "tier1.5_http_discovery",
+          sampleItems: t15.items,
+          summary: t15.summary,
+        };
+      }
+      if (t15.blocked) {
+        return {
+          ok: false,
+          capturedExchanges: 0,
+          capturedHtmlPages: 0,
+          chainStepCount: 0,
+          responseTypeUsed: "none",
+          autoClassifiedVisibility: opts.visibility ?? "public",
+          preFlightDetected: false,
+          twoQueryDiffUsed: false,
+          verifiedDirect: false,
+          tierUsed: "tier1.5_http_discovery",
+          sampleItems: [],
+          summary: t15.summary,
+        };
+      }
+    } catch {
+      // Escalate cleanly to Tier 2 browser below
+    }
+  }
+
+  // Tier 2: Local CDP attach (reuses user's logged-in Chrome) or Playwright Chromium
+  let cdpConn: Awaited<ReturnType<typeof connectToLocalCdp>> | null = null;
+  let browser: import("playwright").Browser | null = null;
+  let page: import("playwright").Page;
+  const tierUsed: "tier2_cdp" | "tier2_playwright" = cdpUrl ? "tier2_cdp" : "tier2_playwright";
+
+  if (cdpUrl) {
+    cdpConn = await connectToLocalCdp(cdpUrl);
+    page = cdpConn.page;
+  } else {
+    browser = await launchChromiumWithFallback({ headless: opts.headless ?? false });
+    const ctx = await browser.newContext({ viewport: { width: 1280, height: 860 } });
+    page = await ctx.newPage();
+  }
+
   const recorder = createSessionRecorder(page, {
     intent: opts.intent,
     actionKind: opts.actionKind,
@@ -798,9 +884,15 @@ export async function recordInteractiveSession(opts: {
 
   try {
     await page.goto(opts.url, { waitUntil: "domcontentloaded", timeout: 20000 });
-    if (opts.headless) {
+    if (opts.headless && !cdpUrl) {
       await page.waitForLoadState("networkidle", { timeout: 5000 }).catch(() => {});
       const settleMs = Math.max(0, Math.min(opts.timeoutMs ?? 1500, 15_000));
+      if (settleMs > 0) {
+        await new Promise((r) => setTimeout(r, settleMs));
+      }
+    } else if (opts.headless && cdpUrl) {
+      await page.waitForLoadState("networkidle", { timeout: 5000 }).catch(() => {});
+      const settleMs = Math.max(0, Math.min(opts.timeoutMs ?? 2000, 15_000));
       if (settleMs > 0) {
         await new Promise((r) => setTimeout(r, settleMs));
       }
@@ -813,9 +905,22 @@ export async function recordInteractiveSession(opts: {
         });
       });
     }
-    return await recorder.compileAndVerify();
+    const result = await recorder.compileAndVerify();
+    const axSnapshot =
+      !result.ok && !page.isClosed()
+        ? await captureCompactAxTree(page).catch(() => undefined)
+        : undefined;
+    return {
+      ...result,
+      tierUsed,
+      ...(axSnapshot ? { axSnapshot } : {}),
+    };
   } finally {
     recorder.detach();
-    await browser.close().catch(() => {});
+    if (cdpConn) {
+      await cdpConn.release();
+    } else if (browser) {
+      await browser.close().catch(() => {});
+    }
   }
 }

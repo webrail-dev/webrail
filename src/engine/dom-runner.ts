@@ -3,6 +3,12 @@ import { chromium, type Browser, type BrowserContext } from "playwright";
 import type { Tier2Dom } from "../schema/blueprint.js";
 import { assertSafePublicUrl } from "./net-guard.js";
 import {
+  captureCompactAxTree,
+  connectToLocalCdp,
+  resolveConfiguredCdpUrl,
+  type CompactAxSnapshot,
+} from "./cdp-fallback.js";
+import {
   extractFromHtml,
   interpolateTemplate,
   type ExtractedItem,
@@ -93,6 +99,13 @@ export interface DomRunResult {
   html: string;
   finalUrl: string;
   latencyMs: number;
+  browserMode: "playwright" | "cdp";
+  axSnapshot?: CompactAxSnapshot;
+}
+
+export interface ExecuteTier2DomOptions {
+  cdpUrl?: string;
+  captureAxSnapshot?: boolean;
 }
 
 export async function executeTier2Dom(
@@ -100,10 +113,22 @@ export async function executeTier2Dom(
   params: Record<string, string | number | boolean>,
   baseOrigin: string,
   limit?: number,
+  opts: ExecuteTier2DomOptions = {},
 ): Promise<DomRunResult> {
   const start = performance.now();
-  const context = await getWarmContext();
-  const page = await context.newPage();
+  const cdpUrl = resolveConfiguredCdpUrl(opts.cdpUrl);
+  let cdpConn: Awaited<ReturnType<typeof connectToLocalCdp>> | null = null;
+  let page: import("playwright").Page;
+  let browserMode: "playwright" | "cdp" = "playwright";
+
+  if (cdpUrl) {
+    cdpConn = await connectToLocalCdp(cdpUrl);
+    page = cdpConn.page;
+    browserMode = "cdp";
+  } else {
+    const context = await getWarmContext();
+    page = await context.newPage();
+  }
 
   try {
     for (const step of tier2.steps) {
@@ -165,13 +190,24 @@ export async function executeTier2Dom(
       tier2.dedupeBy,
     );
 
+    const axSnapshot =
+      opts.captureAxSnapshot || items.length === 0
+        ? await captureCompactAxTree(page).catch(() => undefined)
+        : undefined;
+
     return {
       items,
       html,
       finalUrl,
       latencyMs: Math.round(performance.now() - start),
+      browserMode,
+      ...(axSnapshot ? { axSnapshot } : {}),
     };
   } finally {
-    await page.close().catch(() => {});
+    if (cdpConn) {
+      await cdpConn.release();
+    } else {
+      await page.close().catch(() => {});
+    }
   }
 }

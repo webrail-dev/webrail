@@ -20,6 +20,7 @@ async function loadLearner(): Promise<((opts: LearnOptions) => Promise<LearnResu
   }
 }
 import { createShopifySearchBlueprint } from "../compiler/shopify-template.js";
+import { discoverTier15Http } from "../compiler/tier15-discovery.js";
 import { alignSemanticFields } from "../compiler/diff-infer.js";
 import {
   classifyRecordedVisibility,
@@ -203,6 +204,26 @@ export class WebRailClient {
       }
 
       if (opts.fallbackUrl) {
+        // Tier 1.5: Try browserless HTTP auto-discovery FIRST (~350ms, 0 browser launched)
+        const t15 = await discoverTier15Http({
+          url: opts.fallbackUrl,
+          intent: "search_items",
+          query,
+          limit: opts.limit ?? 5,
+        }).catch(() => null);
+        if (t15?.ok && t15.blueprint) {
+          this.registry.save(t15.blueprint);
+          return this.runner.run(
+            domain,
+            "search_items",
+            { query, limit: opts.limit ?? 5 },
+            opts,
+          );
+        }
+        if (t15?.blocked) {
+          return this.runner.run(domain, "search_products", { query }, opts);
+        }
+
         const learnFn = await loadLearner().catch(() => null);
         if (learnFn) {
           const learned = await learnFn({
@@ -230,12 +251,41 @@ export class WebRailClient {
   }
 
   async learn(opts: LearnOptions): Promise<LearnResult> {
+    // Tier 1.5: Try zero-browser HTTP auto-discovery FIRST before touching Chromium
+    const t15 = await discoverTier15Http({
+      url: opts.url,
+      intent: opts.intent,
+      query: opts.querySampleValue,
+      limit: opts.limit ?? 10,
+    }).catch(() => null);
+    if (t15?.ok && t15.blueprint) {
+      this.registry.save(t15.blueprint);
+      return {
+        ok: true,
+        blueprint: t15.blueprint,
+        items: t15.items,
+        tier1Verified: true,
+        summary: t15.summary,
+        llmTokensUsed: 0,
+      };
+    }
+    if (t15?.blocked) {
+      return {
+        ok: false,
+        items: [],
+        tier1Verified: false,
+        summary: t15.summary,
+        llmTokensUsed: 0,
+      };
+    }
+
     const learnFn = await loadLearner();
     if (!learnFn) {
       const compiled = await recordInteractiveSession({
         url: opts.url,
         intent: opts.intent,
         headless: true,
+        httpFirst: false,
         timeoutMs: 25_000,
       });
       if (compiled.ok && compiled.blueprint) {
