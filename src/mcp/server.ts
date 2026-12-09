@@ -499,8 +499,8 @@ export function createWebRailMcpServer(
         .int()
         .min(300)
         .max(10000)
-        .default(2500)
-        .describe("Hard latency cutoff in ms; slow tail domains are dropped"),
+        .default(5000)
+        .describe("Hard latency cutoff in ms (default 5000; resolves immediately once all sites respond)"),
     },
     {
       title: "Parallel multi-site search",

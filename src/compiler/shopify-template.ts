@@ -54,6 +54,13 @@ export function createShopifySearchBlueprint(rawDomain: string): Blueprint {
           urlPrefix: origin,
           regexGroup: 1,
         },
+        imageUrl: {
+          path: "image",
+          fallbackPaths: ["featured_image.url"],
+          transform: "url",
+          urlPrefix: origin,
+          regexGroup: 1,
+        },
       },
     },
     tier2_dom: {

@@ -39,6 +39,7 @@ export interface CanonicalProduct {
   handle?: string;
   variantId?: string;
   url?: string;
+  imageUrl?: string;
   latencyMs: number;
 }
 
@@ -160,8 +161,8 @@ export async function fanoutRun(
 ): Promise<FanoutOutcome> {
   const start = performance.now();
   const adaptiveDefaultBudget = opts.expectedMedianMs
-    ? Math.min(8000, Math.max(2500, Math.round(opts.expectedMedianMs * 2.5)))
-    : 3500;
+    ? Math.min(8000, Math.max(4000, Math.round(opts.expectedMedianMs * 2.5)))
+    : 5000;
   const budgetMs = opts.budgetMs ?? adaptiveDefaultBudget;
   const quorumRatio = Math.min(1, Math.max(0.5, opts.quorumRatio ?? 0.8));
   const quorumGraceMs = opts.quorumGraceMs ?? 1200;
@@ -247,9 +248,10 @@ export async function fanoutRun(
             done();
             return;
           }
-          // Adaptive Quorum: once >=80% settled (and at least 2 total targets), give stragglers a short grace window
+          // Adaptive Quorum: only cut off hanging tail outliers when fanning out across >=4 sites;
+          // when the caller explicitly requests 2-3 specific domains, wait up to budgetMs for all of them.
           if (
-            targets.length >= 2 &&
+            targets.length >= 4 &&
             settledCount >= quorumTargetCount &&
             !graceTimer
           ) {
@@ -412,6 +414,13 @@ export function createCanonicalNamespaces(
               continue;
             }
 
+            const imageUrl =
+              typeof raw.imageUrl === "string"
+                ? raw.imageUrl
+                : typeof raw.image === "string"
+                  ? raw.image
+                  : undefined;
+
             candidates.push({
               domain: r.domain,
               blueprintId: r.result.blueprintId,
@@ -429,6 +438,7 @@ export function createCanonicalNamespaces(
                   ? String(raw.variantId)
                   : undefined,
               url,
+              ...(imageUrl ? { imageUrl } : {}),
               latencyMs: r.result.latencyMs,
             });
           }
