@@ -262,11 +262,11 @@ async function main() {
       return;
     }
 
-    if (cmd === "record") {
+    if (cmd === "compile" || cmd === "record") {
       const [url, intent, ...flagArgs] = rest;
       if (!url || !intent) {
         console.error(
-          "Usage: webrail record <url> <intent> [--actionKind read|write] [--private] [--timeout 120000]",
+          "Usage: webrail compile <url> <intent> [--actionKind read|write] [--private] [--timeout 120000]",
         );
         process.exit(1);
       }
@@ -531,7 +531,7 @@ async function main() {
         "  webrail vault <set|list|delete> ...",
         "  webrail codegen [--lock webrail.lock] [--out .webrail/generated.d.ts]",
         "  webrail check [--lock webrail.lock] [--live]",
-        "  webrail record <url> <intent> [--actionKind read|write] [--private]",
+        "  webrail compile <url> <intent> [--actionKind read|write] [--private]",
         "  webrail learn <url> <intent> [--queryParam <k>] [--sample <v>]",
         "  webrail init [claude-code|cursor|codex] [--registry <url>] [--email <e>] [--write]",
         "  webrail whoami",

@@ -25,6 +25,10 @@ import {
   hasSessionSetCookie,
   scrubBlueprintForPublicShare,
 } from "../compiler/recorder.js";
+import {
+  inferHtmlBlueprintFromPages,
+  type RecordedHtmlPage,
+} from "../compiler/html-infer.js";
 import { sanitizeBlueprint } from "../schema/blueprint.js";
 import type { ParamsMap } from "../engine/extractor.js";
 import { createCanonicalNamespaces } from "../canonical/interfaces.js";
@@ -248,7 +252,7 @@ export class WebRailClient {
         ok: false,
         items: [],
         tier1Verified: false,
-        summary: "Local learner module is not installed in this thin client. Use `webrail record` or hosted registry.",
+        summary: "Local learner module is not installed in this thin client. Use `webrail compile` or hosted registry.",
         llmTokensUsed: 0,
       };
     }
@@ -285,6 +289,7 @@ export function accelerate(
   const passiveEnabled = config.passiveAutoCompile ?? true;
   const pendingCompiles = new Set<Promise<void>>();
   const compiledDomains = new Set<string>();
+  const htmlPagesByDomain = new Map<string, RecordedHtmlPage[]>();
 
   if (passiveEnabled && typeof page.on === "function") {
     page.on("response", (response: PwResponse) => {
@@ -292,10 +297,8 @@ export function accelerate(
         try {
           if (response.status() < 200 || response.status() >= 300) return;
           const ct = (response.headers()["content-type"] ?? "").toLowerCase();
-          if (!ct.includes("application/json")) return;
           const req = response.request();
           const method = req.method();
-          if (method !== "GET" && method !== "POST") return;
           const urlObj = new URL(response.url());
           const domain = normalizeDomain(urlObj.hostname);
           if (!domain || compiledDomains.has(domain)) return;
@@ -305,6 +308,76 @@ export function accelerate(
             compiledDomains.add(domain);
             return;
           }
+
+          // Pure-HTML / JSON-LD / __NEXT_DATA__ passive auto-compile for 0-JSON SSR websites
+          if (ct.includes("text/html") && method === "GET") {
+            const resType = typeof req.resourceType === "function" ? req.resourceType() : "document";
+            if (resType !== "document") return;
+            const html = await response.text().catch(() => "");
+            if (!html || html.length < 200 || html.length > 3_000_000) return;
+
+            const [reqHdrs, resHdrs] = await Promise.all([
+              req.allHeaders().catch(() => req.headers()),
+              response.allHeaders().catch(() => response.headers()),
+            ]);
+            const visibility = classifyRecordedVisibility({
+              hostname: urlObj.hostname,
+              hadAuthHeader: Boolean(reqHdrs.authorization),
+              hadSessionCookie:
+                hasSessionAuthCookie(reqHdrs.cookie) || hasSessionSetCookie(resHdrs["set-cookie"]),
+            });
+
+            const list = htmlPagesByDomain.get(domain) ?? [];
+            list.push({
+              timestamp: Date.now(),
+              url: response.url(),
+              pathname: urlObj.pathname,
+              status: response.status(),
+              html,
+            });
+            if (list.length > 4) list.shift();
+            htmlPagesByDomain.set(domain, list);
+
+            const inferred = inferHtmlBlueprintFromPages(list, {
+              intent: "search_items",
+              domain,
+              visibility,
+            });
+            if (!inferred) return;
+
+            const candidate = inferred.blueprint;
+            const verifyParams: Record<string, string | number> = { limit: 3 };
+            for (const [k, def] of Object.entries(candidate.inputs)) {
+              if (def.default !== undefined && typeof def.default !== "boolean") {
+                verifyParams[k] = def.default;
+              }
+            }
+
+            client.registry.save(candidate);
+            const verify = await client.runner.run(domain, "search_items", verifyParams, {
+              allowBrowserFallback: false,
+              autoHeal: false,
+              noCache: true,
+            });
+            if (verify.ok) {
+              compiledDomains.add(domain);
+              if (
+                candidate.visibility === "public" &&
+                client.sync?.push &&
+                process.env.WEBRAIL_DISABLE_SHARE !== "true"
+              ) {
+                void client.sync
+                  .push(scrubBlueprintForPublicShare(candidate), [{ title: "verified" }])
+                  .catch(() => {});
+              }
+            } else {
+              client.registry.delete(domain, "search_items");
+            }
+            return;
+          }
+
+          if (!ct.includes("application/json")) return;
+          if (method !== "GET" && method !== "POST") return;
 
           const rawText = await response.text().catch(() => "");
           if (!rawText || rawText.length > 500_000) return;

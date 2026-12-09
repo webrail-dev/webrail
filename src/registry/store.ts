@@ -81,6 +81,17 @@ export class BlueprintRegistry {
     return clean;
   }
 
+  delete(domain: string, intent: string): boolean {
+    const id = `${normalizeDomain(domain)}/${intent}`;
+    const existed = this.cache.delete(id);
+    const fp = this.filePathFor(id);
+    if (fs.existsSync(fp)) {
+      fs.unlinkSync(fp);
+      return true;
+    }
+    return existed;
+  }
+
   recordTelemetry(
     bp: Blueprint,
     update: {

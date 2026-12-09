@@ -12,7 +12,7 @@ Website: https://webrail.dev · Hosted API & Remote MCP: https://api.webrail.dev
 # 1. Provision a free API key (1,000 monthly credits, stored 0600 in ~/.webrail/config.json)
 npx webrail init
 
-# 2. Discover 100+ live websites (141 compiled read & write actions)
+# 2. Discover 850+ live websites (1,137 compiled read & write actions)
 npx webrail discover
 
 # 3. Run direct 0-browser HTTP actions (~200-400ms)
@@ -20,15 +20,15 @@ npx webrail run github.com trending_repositories --limit 5
 npx webrail run ridge.com search_products --query "wallet" --limit 3
 npx webrail run anthropic.com list_jobs --limit 5
 
-# 4. Record any new website (JSON/GraphQL, pure SSR HTML, or multi-step HTTP chains)
-npx webrail record https://modrinth.com/mods search_mods --actionKind read
+# 4. Compile any new website (JSON/GraphQL, pure SSR HTML, or multi-step HTTP chains)
+npx webrail compile https://modrinth.com/mods search_mods --actionKind read
 ```
 
 ## MCP Server (Claude Code, Codex, Cursor, Windsurf, Aside)
 
 Connect `webrail` with 4 slim tools (~1,088 schema tokens):
 
-- `webrail_discover`: List compiled direct-HTTP actions across 100+ sites (141 actions)
+- `webrail_discover`: List compiled direct-HTTP actions across 850+ sites (1,137 live-verified actions)
 - `webrail_run`: Run a compiled read or verified write (`filter`, `offset`, `sortBy`, `dryRun`, `idempotencyKey`)
 - `webrail_fanout`: Query multiple stores or company job boards in parallel in one ~400ms call with BM25-lite IDF relevance ranking and diversity
 - `webrail_learn`: Compile a public URL locally into a reusable zero-eval declarative blueprint
