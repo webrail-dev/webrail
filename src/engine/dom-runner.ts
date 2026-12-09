@@ -14,6 +14,34 @@ let warmContext: BrowserContext | null = null;
 const CHROME_UA =
   "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36";
 
+export async function launchChromiumWithFallback(opts: {
+  headless?: boolean;
+  args?: string[];
+} = {}): Promise<Browser> {
+  const launchOpts = {
+    headless: opts.headless ?? true,
+    ...(opts.args ? { args: opts.args } : {}),
+  };
+  try {
+    return await chromium.launch(launchOpts);
+  } catch (firstErr) {
+    const msg = firstErr instanceof Error ? firstErr.message : String(firstErr);
+    if (!/executable doesn't exist|browserType\.launch/i.test(msg)) {
+      throw firstErr;
+    }
+    for (const channel of ["chrome", "msedge"] as const) {
+      try {
+        return await chromium.launch({ ...launchOpts, channel });
+      } catch {
+        // try next installed system browser
+      }
+    }
+    throw new Error(
+      "No Chromium/Chrome browser found on this machine. Install Google Chrome or run: npx playwright install chromium",
+    );
+  }
+}
+
 export async function getSharedBrowser(): Promise<Browser> {
   if (!sharedBrowser || !sharedBrowser.isConnected()) {
     warmContext = null;
@@ -22,7 +50,7 @@ export async function getSharedBrowser(): Promise<Browser> {
     if (inContainer || process.env.WEBRAIL_CHROMIUM_NO_SANDBOX === "true") {
       args.push("--no-sandbox");
     }
-    sharedBrowser = await chromium.launch({
+    sharedBrowser = await launchChromiumWithFallback({
       headless: true,
       args,
     });

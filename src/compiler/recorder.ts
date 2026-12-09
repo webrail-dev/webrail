@@ -2,7 +2,8 @@ import fs from "node:fs";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
-import { chromium, type Page, type Response as PwResponse } from "playwright";
+import { type Page, type Response as PwResponse } from "playwright";
+import { launchChromiumWithFallback } from "../engine/dom-runner.js";
 import {
   sanitizeBlueprint,
   scrubBlueprintForPublicShare,
@@ -785,7 +786,7 @@ export async function recordInteractiveSession(opts: {
   headless?: boolean;
   timeoutMs?: number;
 }): Promise<CompiledRecordingResult> {
-  const browser = await chromium.launch({ headless: opts.headless ?? false });
+  const browser = await launchChromiumWithFallback({ headless: opts.headless ?? false });
   const ctx = await browser.newContext({ viewport: { width: 1280, height: 860 } });
   const page = await ctx.newPage();
   const recorder = createSessionRecorder(page, {

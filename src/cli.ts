@@ -1,5 +1,8 @@
 #!/usr/bin/env node
+import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
+import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { BlueprintRegistry, normalizeDomain } from "./registry/store.js";
@@ -29,6 +32,87 @@ import {
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_BLUEPRINTS_DIR = resolveDefaultBlueprintsDir();
+
+function mergeJsonMcpServer(configPath: string): boolean {
+  try {
+    let existing: Record<string, unknown> = {};
+    if (fs.existsSync(configPath)) {
+      const raw = fs.readFileSync(configPath, "utf-8").trim();
+      if (raw) {
+        const parsed = JSON.parse(raw) as unknown;
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          existing = parsed as Record<string, unknown>;
+        }
+      }
+    }
+    const prevServers =
+      existing.mcpServers && typeof existing.mcpServers === "object" && !Array.isArray(existing.mcpServers)
+        ? (existing.mcpServers as Record<string, unknown>)
+        : {};
+    existing.mcpServers = {
+      ...prevServers,
+      webrail: {
+        command: "npx",
+        args: ["-y", "webrail", "mcp"],
+      },
+    };
+    fs.mkdirSync(path.dirname(configPath), { recursive: true });
+    fs.writeFileSync(configPath, JSON.stringify(existing, null, 2) + "\n", "utf-8");
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function tryExecQuiet(bin: string, args: string[]): boolean {
+  try {
+    execFileSync(bin, args, { stdio: "ignore", timeout: 8000 });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function autoInstallMcpClients(target: string): string[] {
+  const installed: string[] = [];
+  const home = os.homedir();
+  const wantAll = target === "all" || target === "auto";
+
+  if (wantAll || target === "claude-code" || target === "claude") {
+    if (tryExecQuiet("claude", ["mcp", "add", "webrail", "--", "npx", "-y", "webrail", "mcp"])) {
+      installed.push("Claude Code (`claude mcp add webrail -- npx -y webrail mcp`)");
+    }
+  }
+
+  if (wantAll || target === "codex") {
+    if (tryExecQuiet("codex", ["mcp", "add", "webrail", "--", "npx", "-y", "webrail", "mcp"])) {
+      installed.push("Codex (`codex mcp add webrail -- npx -y webrail mcp`)");
+    }
+  }
+
+  const cursorDir = path.join(home, ".cursor");
+  if ((wantAll && fs.existsSync(cursorDir)) || target === "cursor") {
+    const cursorCfg = path.join(cursorDir, "mcp.json");
+    if (mergeJsonMcpServer(cursorCfg)) {
+      installed.push(`Cursor (${cursorCfg})`);
+    }
+  }
+
+  const claudeDesktopDir =
+    process.platform === "darwin"
+      ? path.join(home, "Library", "Application Support", "Claude")
+      : process.platform === "win32"
+        ? path.join(process.env.APPDATA ?? home, "Claude")
+        : path.join(home, ".config", "Claude");
+  if ((wantAll && fs.existsSync(claudeDesktopDir)) || target === "claude-desktop") {
+    const desktopCfg = path.join(claudeDesktopDir, "claude_desktop_config.json");
+    if (mergeJsonMcpServer(desktopCfg)) {
+      installed.push(`Claude Desktop (${desktopCfg})`);
+    }
+  }
+
+  return installed;
+}
 
 function parseFlags(args: string[]): Record<string, string> {
   const flags: Record<string, string> = {};
@@ -465,7 +549,8 @@ async function main() {
 
 
     if (cmd === "init") {
-      const target = (rest[0] && !rest[0].startsWith("--") ? rest[0] : "claude-code").toLowerCase();
+      const explicitTarget = rest[0] && !rest[0].startsWith("--") ? rest[0].toLowerCase() : undefined;
+      const target = explicitTarget ?? "auto";
       const flags = parseFlags(rest);
       const targetRegistry =
         flags.offline === "true"
@@ -544,13 +629,37 @@ async function main() {
           `Using saved webrail config (${activePrefix ?? "key configured"}, registry=${targetRegistry})`,
         );
       }
-      console.log(`# Add this to your ${target} MCP config:`);
-      console.log(JSON.stringify(snippet, null, 2));
+
+      const skipAutoInstall =
+        flags["no-install"] === "true" ||
+        process.env.VITEST === "true" ||
+        Boolean(process.env.WEBRAIL_CONFIG_PATH);
+      const installedClients = skipAutoInstall ? [] : autoInstallMcpClients(target);
+
+      if (installedClients.length > 0) {
+        console.log("");
+        console.log("Automatically connected webrail MCP to:");
+        for (const c of installedClients) {
+          console.log(`  [ok] ${c}`);
+        }
+        console.log("");
+        console.log('Ready! Open your agent (e.g. Claude Code / Cursor / Codex) and try asking:');
+        console.log('  "Compare AI engineer roles at Anthropic, Vercel, Linear, and Stripe"');
+        console.log('  "Check the latest trending repos on GitHub and top stories on Hacker News"');
+      } else {
+        console.log(`# One-command setup for your MCP client:`);
+        console.log("#   Claude Code : claude mcp add webrail -- npx -y webrail mcp");
+        console.log("#   Codex       : codex mcp add webrail -- npx -y webrail mcp");
+        console.log("#   Cursor      : npx -y webrail init cursor");
+        console.log("#   Remote MCP  : https://api.webrail.dev/mcp (ChatGPT / remote MCP hosts)");
+        console.log(`# Or add this JSON manually to your ${target} MCP config:`);
+        console.log(JSON.stringify(snippet, null, 2));
+      }
       console.log("");
-      console.log("# Quick next steps:");
-      console.log('#   1) Test a live action : npx webrail run huggingface.co search_models --query "llama" --limit 3');
-      console.log("#   2) Pin schemas & TS   : npx webrail codegen --domains ridge.com,anthropic.com");
-      console.log("#   3) Private/auth sites : npx webrail compile <url> <intent> --private  (secrets: npx webrail vault set <ref> --host <domain>)");
+      console.log("# Quick CLI commands:");
+      console.log('#   1) Run a live action  : npx webrail run github.com get_repository --owner anthropics --repo claude-code');
+      console.log("#   2) Pin schemas & TS   : npx webrail codegen --domains github.com,ridge.com,anthropic.com");
+      console.log("#   3) Compile a new site : npx webrail compile <url> <intent> [--private]");
       console.log("#   4) Local savings      : npx webrail stats");
       return;
     }

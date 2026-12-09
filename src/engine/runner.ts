@@ -290,6 +290,25 @@ export class WebRailRunner {
     return res;
   }
 
+  async ensureBlueprint(domain: string, intent: string): Promise<Blueprint | null> {
+    const existing = this.registry.get(domain, intent);
+    if (existing) return existing;
+    if (!this.sync?.pull) return null;
+    try {
+      const remote = await this.sync.pull(domain, intent);
+      if (
+        remote &&
+        normalizeDomain(remote.domain) === normalizeDomain(domain) &&
+        remote.intent === intent
+      ) {
+        return this.registry.save(remote);
+      }
+      return null;
+    } catch {
+      return null;
+    }
+  }
+
   private async executeRun(
     domain: string,
     intent: string,
@@ -305,19 +324,44 @@ export class WebRailRunner {
     const diagnostics: string[] = [];
 
     let bp = this.registry.get(domain, intent);
+    let registryPullError: string | null = null;
     if (!bp && this.sync?.pull) {
-      const remote = await this.sync.pull(domain, intent).catch(() => null);
-      if (
-        remote &&
-        normalizeDomain(remote.domain) === normalizeDomain(domain) &&
-        remote.intent === intent
-      ) {
-        bp = this.registry.save(remote);
-        diagnostics.push(`Pulled ${bp.id} v${bp.version} from shared registry`);
+      try {
+        const remote = await this.sync.pull(domain, intent);
+        if (
+          remote &&
+          normalizeDomain(remote.domain) === normalizeDomain(domain) &&
+          remote.intent === intent
+        ) {
+          bp = this.registry.save(remote);
+          diagnostics.push(`Pulled ${bp.id} v${bp.version} from shared registry`);
+        }
+      } catch (err) {
+        registryPullError = err instanceof Error ? err.message : String(err);
+        diagnostics.push(`Registry pull error: ${registryPullError}`);
       }
     }
 
     if (!bp) {
+      if (registryPullError) {
+        const latencyMs = Math.round(performance.now() - start);
+        return {
+          ok: false,
+          blueprintId: `${domain}/${intent}`,
+          version: 0,
+          actionKind: "read",
+          mode: "direct",
+          healed: false,
+          latencyMs,
+          llmTokensUsed: 0,
+          estimatedCostUsd: 0,
+          items: [],
+          errorCode: "REGISTRY_UNREACHABLE",
+          error: `Could not fetch blueprint "${domain}/${intent}" from registry (${registryPullError}). Retry in a moment or check network connectivity.`,
+          recoveryHint: `Registry request failed (${registryPullError}). Check \`webrail whoami\` or retry the command.`,
+          ...(debug ? { diagnostics } : {}),
+        };
+      }
       if (this.sync?.reportMiss) {
         void this.sync.reportMiss(domain, intent, "blueprint_not_found").catch(() => {});
       }

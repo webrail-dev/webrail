@@ -187,6 +187,15 @@ export async function fanoutRun(
     };
   }
 
+  // Pre-warm any missing remote blueprints BEFORE starting the execution budgetMs timer
+  // so cold-start registry sync never drops fast upstream sites as stragglers.
+  await Promise.race([
+    Promise.allSettled(
+      targets.map((t) => runner.ensureBlueprint(t.domain, t.intent)),
+    ),
+    new Promise<void>((r) => setTimeout(r, 12_000)),
+  ]);
+
   let settledCount = 0;
   let adaptiveQuorumTriggered = false;
   const settledMap = new Map<

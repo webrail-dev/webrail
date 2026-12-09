@@ -49,19 +49,35 @@ export function createRemoteSyncHooks(
   return {
     async pull(domain: string, intent: string): Promise<Blueprint | null> {
       const url = `${base}/v1/actions/${encodeURIComponent(normalizeDomain(domain))}/${encodeURIComponent(intent)}`;
-      const res = await fetch(url, {
-        headers: { accept: "application/json", ...authHeaders },
-        redirect: "manual",
-        signal: AbortSignal.timeout(8000),
-      });
-      if (!res.ok) return null;
-      const payload = (await res.json()) as { blueprint?: unknown };
-      if (!payload.blueprint) return null;
-      const parsed = BlueprintSchema.parse(payload.blueprint);
-      if (!verifyPulledBlueprintSafety(parsed, domain, intent)) {
-        return null;
+      let lastErr: unknown;
+      for (let attempt = 0; attempt < 2; attempt++) {
+        try {
+          const res = await fetch(url, {
+            headers: { accept: "application/json", ...authHeaders },
+            redirect: "manual",
+            signal: AbortSignal.timeout(12_000),
+          });
+          if (res.status === 404) return null;
+          if (res.status >= 500 && attempt === 0) {
+            lastErr = new Error(`Registry HTTP ${res.status}`);
+            continue;
+          }
+          if (!res.ok) {
+            throw new Error(`Registry returned HTTP ${res.status}`);
+          }
+          const payload = (await res.json()) as { blueprint?: unknown };
+          if (!payload.blueprint) return null;
+          const parsed = BlueprintSchema.parse(payload.blueprint);
+          if (!verifyPulledBlueprintSafety(parsed, domain, intent)) {
+            return null;
+          }
+          return parsed;
+        } catch (err) {
+          lastErr = err;
+          if (attempt === 0) continue;
+        }
       }
-      return parsed;
+      throw lastErr instanceof Error ? lastErr : new Error(String(lastErr));
     },
 
     async list(filter?: {
