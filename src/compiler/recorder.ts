@@ -404,8 +404,23 @@ export function createSessionRecorder(
 
     async compileAndVerify(verifyOpts?: {
       skipLiveVerify?: boolean;
+      intent?: string;
+      domain?: string;
+      actionKind?: "read" | "write";
+      visibility?: "public" | "private";
+      orgId?: string;
     }): Promise<CompiledRecordingResult> {
       await this.flush();
+      const effOpts: SessionRecorderOptions = {
+        ...opts,
+        ...(verifyOpts?.intent ? { intent: verifyOpts.intent } : {}),
+        ...(verifyOpts?.domain ? { domain: verifyOpts.domain } : {}),
+        ...(verifyOpts?.actionKind ? { actionKind: verifyOpts.actionKind } : {}),
+        ...(verifyOpts?.visibility ? { visibility: verifyOpts.visibility } : {}),
+        ...(verifyOpts?.orgId ? { orgId: verifyOpts.orgId } : {}),
+      };
+      // Shadow outer opts inside compileAndVerify cleanly so overrides apply everywhere
+      const activeOpts = effOpts;
 
       const verifyBlueprintLive = async (
         candidate: Blueprint,
@@ -439,7 +454,12 @@ export function createSessionRecorder(
         }
       };
 
-      const desiredKind = opts.actionKind;
+      const isWriteIntentName =
+        /^(?:add|create|update|delete|remove|submit|post|save|rename|edit|set|send|star|follow|archive|publish|invite|assign)_/i.test(
+          activeOpts.intent,
+        );
+      const desiredKind: "read" | "write" | undefined =
+        activeOpts.actionKind ?? (isWriteIntentName ? "write" : undefined);
       let visitedPageHost = lastPageHost;
       if (!visitedPageHost) {
         try {
@@ -449,21 +469,21 @@ export function createSessionRecorder(
           // page may already be closed
         }
       }
-      const targetRootDomain = rootSiteDomain(opts.domain ?? visitedPageHost);
+      const targetRootDomain = rootSiteDomain(activeOpts.domain ?? visitedPageHost);
 
       const tryHtmlAutoCompile = async (): Promise<CompiledRecordingResult | null> => {
         if (htmlPages.length === 0) return null;
         const firstHost = new URL(htmlPages[htmlPages.length - 1].url).hostname;
         const vis = classifyRecordedVisibility({
-          explicitVisibility: opts.visibility,
-          hostname: opts.domain ?? (visitedPageHost || firstHost),
+          explicitVisibility: activeOpts.visibility,
+          hostname: activeOpts.domain ?? (visitedPageHost || firstHost),
           hadAuthHeader: observedAuthOnHtml,
         });
         const inferred = inferHtmlBlueprintFromPages(htmlPages, {
-          intent: opts.intent,
-          domain: opts.domain ?? (visitedPageHost && visitedPageHost !== "blank" ? visitedPageHost : undefined),
+          intent: activeOpts.intent,
+          domain: activeOpts.domain ?? (visitedPageHost && visitedPageHost !== "blank" ? visitedPageHost : undefined),
           visibility: vis,
-          orgId: opts.orgId,
+          orgId: activeOpts.orgId,
         });
         if (!inferred) return null;
         const vr = await verifyBlueprintLive(inferred.blueprint);
@@ -596,10 +616,10 @@ export function createSessionRecorder(
       const primary = best.ex;
       const urlObj = new URL(primary.url);
       const domain = normalizeDomain(
-        opts.domain ?? (visitedPageHost && visitedPageHost !== "blank" ? visitedPageHost : urlObj.hostname),
+        activeOpts.domain ?? (visitedPageHost && visitedPageHost !== "blank" ? visitedPageHost : urlObj.hostname),
       );
       const actionKind: "read" | "write" =
-        opts.actionKind ?? (primary.method === "POST" ? "write" : "read");
+        desiredKind ?? (primary.method === "POST" ? "write" : "read");
 
       // Check if the user triggered the same endpoint twice with different inputs -> run 2-Query Diff!
       const siblings = cleanExchanges.filter(
@@ -709,7 +729,7 @@ export function createSessionRecorder(
         Boolean(primary.hadAuthHeader) ||
         (chain.chainStepCount > 1 && cleanExchanges.slice(0, best.idx + 1).some((e) => e.hadAuthHeader));
       const visibility = classifyRecordedVisibility({
-        explicitVisibility: opts.visibility,
+        explicitVisibility: activeOpts.visibility,
         hostname: domain,
         hadAuthHeader: anyAuthInChain,
       });
@@ -717,12 +737,12 @@ export function createSessionRecorder(
       const chainStepCount = preFlightSteps.length + 1;
 
       const candidate = sanitizeBlueprint({
-        id: `${domain}/${opts.intent}`,
+        id: `${domain}/${activeOpts.intent}`,
         domain,
-        intent: opts.intent,
+        intent: activeOpts.intent,
         actionKind,
         visibility,
-        orgId: opts.orgId,
+        orgId: activeOpts.orgId,
         description:
           chainStepCount > 1
             ? `Compiled ${chainStepCount}-step HTTP chain via webrail compile (${primary.method} ${urlObj.pathname})`
@@ -752,6 +772,73 @@ export function createSessionRecorder(
           minFieldCoverage: 0.7,
         },
       });
+
+      // Never replay a recorded POST/write mutation live during interactive finish (prevents duplicate remote writes!)
+      const shouldSkipReplay =
+        Boolean(verifyOpts?.skipLiveVerify) ||
+        (actionKind === "write" && verifyOpts?.skipLiveVerify !== false && Boolean(verifyOpts?.intent));
+
+      if (shouldSkipReplay) {
+        const capturedItems = extractFromJson(
+          JSON.stringify(primary.responseJson),
+          best.found?.path || undefined,
+          best.fields,
+          urlObj.origin,
+          5,
+        );
+        const needsVaultBinding =
+          anyAuthInChain || Boolean(primary.hadAuthHeader) || observedAuthOnHtml;
+        let finalBp = candidate;
+        let vaultSetupHint: string | undefined;
+        if (needsVaultBinding) {
+          const domainSlug =
+            domain
+              .replace(/[^a-zA-Z0-9]+/g, "_")
+              .replace(/^_+|_+$/g, "")
+              .toLowerCase()
+              .slice(0, 32) || "site";
+          const authHeaderName =
+            primary.authKind === "authorization" ? "Authorization" : "Cookie";
+          const vaultRef =
+            primary.authKind === "authorization"
+              ? `${domainSlug}_auth`
+              : `${domainSlug}_cookie`;
+          const safeHostRe = /^[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?$/i;
+          const safeHost = safeHostRe.test(urlObj.hostname)
+            ? urlObj.hostname.toLowerCase()
+            : safeHostRe.test(domain)
+              ? domain.toLowerCase()
+              : null;
+          vaultSetupHint = safeHost
+            ? `npx webrail vault set ${vaultRef} --host ${safeHost}`
+            : "npx webrail vault set <ref> --host <domain>";
+          finalBp = sanitizeBlueprint({
+            ...candidate,
+            visibility: "private",
+            tier1_http: {
+              ...candidate.tier1_http!,
+              vaultBindings: [{ vaultRef, header: authHeaderName }],
+            },
+          });
+        }
+        return {
+          ok: true,
+          blueprint: finalBp,
+          capturedExchanges: exchanges.length,
+          capturedHtmlPages: htmlPages.length,
+          chainStepCount,
+          responseTypeUsed: "json",
+          autoClassifiedVisibility: finalBp.visibility ?? visibility,
+          preFlightDetected,
+          twoQueryDiffUsed,
+          verifiedDirect: false,
+          ...(needsVaultBinding ? { authRequiredForDirect: true, vaultSetupHint } : {}),
+          sampleItems: capturedItems,
+          summary: needsVaultBinding
+            ? `Compiled private ${actionKind} schema ${finalBp.id} (${chainStepCount} step(s), verified from live session without duplicate replay, zero cookies stored). For 0-browser direct replay, bind credentials locally via: ${vaultSetupHint}`
+            : `Compiled ${actionKind} schema ${finalBp.id} (${chainStepCount} step(s), verified from live session without duplicate replay).`,
+        };
+      }
 
       const vr = await verifyBlueprintLive(candidate);
       if (vr.ok) {

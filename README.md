@@ -38,12 +38,13 @@ npx webrail compile https://app.example.com/dashboard list_items --private --cdp
 
 ## MCP Server (Claude Code, Codex, Cursor, Windsurf, ChatGPT / Remote MCP)
 
-Connect `webrail` with 4 slim tools (~1,088 schema tokens):
+Connect `webrail` with 5 lean tools (~2,300 schema tokens):
 
 - `webrail_discover`: List or search compiled direct-HTTP actions across 1,070 sites (3,363 live-verified multi-layer actions; compact directory when unfiltered, full input schemas per domain)
-- `webrail_run`: Run a compiled read or verified write (`filter`, `offset`, `sortBy`, `dryRun`, `idempotencyKey`)
+- `webrail_run`: Run a compiled read or verified write (`filter`, `offset`, `sortBy`, `dryRun`, `idempotencyKey`); local MCP auto-discovers unseen public sites via Tier 1.5 direct HTTP on run 1 with 0 browser
 - `webrail_fanout`: Query multiple stores or company job boards in parallel in one ~400ms call with BM25-lite IDF relevance ranking and diversity
 - `webrail_learn`: Compile a public URL locally via Tier 1.5 browserless HTTP auto-discovery first (~300ms), escalating cleanly to Tier 2 Playwright or local `--cdp` with a compact accessibility snapshot when a site requires a browser
+- `webrail_act`: 1st-run interactive browser session (`open` -> `click`/`type`/`select`/`scroll` via compact `[e1]..[e80]` AX-Tree refs over loopback `--cdp` Chrome or Playwright, zero eval, Zero-PCI) that auto-compiles the recorded flow into a 0.2s blueprint on `finish` so run 2+ skips the browser
 
 ```bash
 # Local stdio MCP

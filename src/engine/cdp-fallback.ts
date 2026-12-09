@@ -6,7 +6,9 @@ export interface CompactAxNode {
   name: string;
   href?: string;
   inputType?: string;
+  valuePreview?: string;
   disabled?: boolean;
+  isSensitiveField?: boolean;
 }
 
 export interface CompactAxSnapshot {
@@ -15,6 +17,8 @@ export interface CompactAxSnapshot {
   nodeCount: number;
   estimatedTokens: number;
   nodes: CompactAxNode[];
+  /** Short visible main-area text snippet (~280 chars) so agents see confirmation/status banners without screenshots. */
+  visibleTextSnippet?: string;
   compactText: string;
 }
 
@@ -116,8 +120,13 @@ export async function captureCompactAxTree(
   const url = page.url();
   const title = await page.title().catch(() => "");
 
-  const rawNodes = await page
+  const rawData = await page
     .evaluate((limit: number) => {
+      // Clear stale webrail ref markers before stamping fresh [e1]..[eN] refs
+      document.querySelectorAll("[data-wr-ref]").forEach((node) => {
+        node.removeAttribute("data-wr-ref");
+      });
+
       const selector = [
         "h1",
         "h2",
@@ -132,16 +141,26 @@ export async function captureCompactAxTree(
         "[role='textbox']",
         "[role='searchbox']",
         "[role='combobox']",
+        "[role='checkbox']",
+        "[role='radio']",
+        "[role='switch']",
         "[role='tab']",
         "[role='menuitem']",
+        "[role='option']",
       ].join(",");
 
+      const SENSITIVE_FIELD_RE =
+        /(?:cc-number|cc-csc|cc-exp|card[-_ ]?num|credit[-_ ]?card|cvv|cvc|security[-_ ]?code|password|passwd|passcode|otp|totp|ssn)/i;
+
       const results: Array<{
+        ref: string;
         role: string;
         name: string;
         href?: string;
         inputType?: string;
+        valuePreview?: string;
         disabled?: boolean;
+        isSensitiveField?: boolean;
       }> = [];
       const seen = new Set<string>();
       const els = document.querySelectorAll(selector);
@@ -162,64 +181,116 @@ export async function captureCompactAxTree(
         const tag = el.tagName.toLowerCase();
         const explicitRole = el.getAttribute("role");
         let role = explicitRole || tag;
+        let inputType: string | undefined;
         if (!explicitRole) {
           if (tag === "a") role = "link";
           else if (tag === "input") {
             const t = (el.getAttribute("type") || "text").toLowerCase();
             if (t === "hidden") continue;
-            role = t === "submit" || t === "button" ? "button" : t === "search" ? "searchbox" : "textbox";
+            inputType = t;
+            if (t === "submit" || t === "button") role = "button";
+            else if (t === "search") role = "searchbox";
+            else if (t === "checkbox") role = "checkbox";
+            else if (t === "radio") role = "radio";
+            else role = "textbox";
           } else if (tag === "textarea") role = "textbox";
           else if (tag === "select") role = "combobox";
           else if (/^h[1-3]$/.test(tag)) role = "heading";
+        } else if (tag === "input") {
+          inputType = (el.getAttribute("type") || "text").toLowerCase();
         }
 
+        const elId = el.getAttribute("id");
+        let labelText = "";
+        if (elId) {
+          const lbl = document.querySelector(`label[for="${CSS.escape(elId)}"]`);
+          if (lbl) labelText = (lbl.textContent || "").replace(/\s+/g, " ").trim();
+        }
         const ariaLabel = el.getAttribute("aria-label") || "";
         const placeholder = el.getAttribute("placeholder") || "";
         const inner = (el.innerText || el.textContent || "").replace(/\s+/g, " ").trim();
-        const name = (ariaLabel || inner || placeholder || el.getAttribute("title") || "")
+        const name = (ariaLabel || labelText || inner || placeholder || el.getAttribute("title") || el.getAttribute("name") || "")
           .replace(/\s+/g, " ")
           .trim()
           .slice(0, 100);
-        if (!name && role !== "textbox" && role !== "searchbox") continue;
+        if (!name && role !== "textbox" && role !== "searchbox" && role !== "combobox") continue;
+
+        const fieldMeta = [
+          el.getAttribute("autocomplete") || "",
+          el.getAttribute("name") || "",
+          elId || "",
+          placeholder,
+          ariaLabel,
+        ].join(" ");
+        const isSensitiveField =
+          inputType === "password" || SENSITIVE_FIELD_RE.test(fieldMeta) ? true : undefined;
+
+        let valuePreview: string | undefined;
+        if (tag === "input" || tag === "textarea" || tag === "select") {
+          if (inputType === "checkbox" || inputType === "radio") {
+            valuePreview = (el as HTMLInputElement).checked ? "checked" : "unchecked";
+          } else if (!isSensitiveField) {
+            const rawVal = ((el as HTMLInputElement).value || "").replace(/\s+/g, " ").trim();
+            if (rawVal) valuePreview = rawVal.slice(0, 48);
+          }
+        }
 
         const href =
           tag === "a" ? (el as HTMLAnchorElement).href || undefined : undefined;
-        const inputType =
-          tag === "input" ? (el.getAttribute("type") || "text").toLowerCase() : undefined;
         const disabled =
           (el as HTMLButtonElement).disabled === true ||
           el.getAttribute("aria-disabled") === "true"
             ? true
             : undefined;
 
-        const dedupeKey = `${role}|${name}|${href ?? ""}`;
-        if (seen.has(dedupeKey)) continue;
-        seen.add(dedupeKey);
+        // Avoid deduping distinct interactive buttons/inputs so every clickable control gets a ref
+        const isInteractive = role !== "heading";
+        if (!isInteractive) {
+          const dedupeKey = `${role}|${name}`;
+          if (seen.has(dedupeKey)) continue;
+          seen.add(dedupeKey);
+        }
+
+        const ref = `e${results.length + 1}`;
+        el.setAttribute("data-wr-ref", ref);
 
         results.push({
+          ref,
           role,
           name: name || `[${inputType ?? role}]`,
           ...(href ? { href } : {}),
           ...(inputType ? { inputType } : {}),
+          ...(valuePreview ? { valuePreview } : {}),
           ...(disabled ? { disabled } : {}),
+          ...(isSensitiveField ? { isSensitiveField } : {}),
         });
       }
-      return results;
-    }, maxNodes)
-    .catch(() => []);
 
-  const nodes: CompactAxNode[] = rawNodes.map((n, idx) => ({
-    ref: `e${idx + 1}`,
-    ...n,
-  }));
+      const mainRoot =
+        (document.querySelector("main, [role='main'], [role='status'], [role='alert']") as HTMLElement | null) ||
+        document.body;
+      const visibleTextSnippet = ((mainRoot?.innerText || "").replace(/\s+/g, " ").trim()).slice(0, 280);
+
+      return { nodes: results, visibleTextSnippet };
+    }, maxNodes)
+    .catch(() => ({ nodes: [] as CompactAxNode[], visibleTextSnippet: "" }));
+
+  const nodes: CompactAxNode[] = rawData.nodes;
+  const visibleTextSnippet = rawData.visibleTextSnippet || undefined;
 
   const lines = [
     `# ${title || url}`,
     `url: ${url}`,
+    ...(visibleTextSnippet ? [`text: ${visibleTextSnippet}`] : []),
     ...nodes.map((n) => {
-      const extra = n.href ? ` (${n.href})` : n.inputType ? ` [${n.inputType}]` : "";
+      const extra = n.href
+        ? ` (${n.href})`
+        : n.inputType
+          ? ` [${n.inputType}]`
+          : "";
+      const val = n.valuePreview ? ` = "${n.valuePreview}"` : "";
       const dis = n.disabled ? " [disabled]" : "";
-      return `[${n.ref}] ${n.role}: ${n.name}${extra}${dis}`;
+      return `[${n.ref}] ${n.role}: ${n.name}${extra}${val}${dis}`;
     }),
   ];
   const compactText = lines.join("\n");
@@ -231,6 +302,7 @@ export async function captureCompactAxTree(
     nodeCount: nodes.length,
     estimatedTokens,
     nodes,
+    ...(visibleTextSnippet ? { visibleTextSnippet } : {}),
     compactText,
   };
 }

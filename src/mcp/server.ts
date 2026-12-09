@@ -1,9 +1,12 @@
+import fs from "node:fs";
+import path from "node:path";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
 import { BlueprintRegistry } from "../registry/store.js";
 import { createRemoteSyncHooks } from "../registry/remote-client.js";
 import { WebRailRunner } from "../engine/runner.js";
+import { ActSessionManager } from "../engine/act-session.js";
 import { resolveDefaultBlueprintsDir } from "../adapter/playwright-dropin.js";
 import {
   createCanonicalNamespaces,
@@ -11,6 +14,7 @@ import {
   normalizePriceAndCurrency,
   rankAndSelectItems,
 } from "../canonical/interfaces.js";
+import { pinBlueprintsInProject } from "../lockfile/lock-and-codegen.js";
 import { resolveRuntimeConnection } from "../config/user-config.js";
 import { consumeMilestoneTip, loadLocalStats } from "../config/local-stats.js";
 
@@ -33,11 +37,12 @@ export function createWebRailMcpServer(
   const syncHooks = remoteUrl ? createRemoteSyncHooks(remoteUrl, apiKey) : undefined;
   const runner = new WebRailRunner(registry, syncHooks);
   const canonical = createCanonicalNamespaces(registry, runner);
+  const actSessions = new ActSessionManager();
 
   const server = new McpServer(
     {
       name: "webrail",
-      version: "1.0.5",
+      version: "1.1.0",
     },
     {
       instructions:
@@ -47,7 +52,8 @@ export function createWebRailMcpServer(
         "(2) Commerce & Shopping: Amazon (6 actions incl. direct-HTTP get_product with spec bullets, get_specs & 1-click cart handoff), 150+ consumer retail stores (157 collections, 151 list_variants, 151 get_cart, 105 add_to_cart, 150 update_cart, 19 list_reviews), Steam (7), Best Buy, iTunes (4), and Craigslist (2); " +
         "(3) Tech & AI Jobs + Research: 630 company job boards (628 with 2-layer clean plain-text get_job_details incl. Anthropic, OpenAI, Stripe, Vercel, Linear, Notion, Ramp, Perplexity, Supabase, Palantir), plus SEC EDGAR (8 actions incl. search_companies, list_recent_filings, list_filing_reports, get_filing_text, list_insider_trades & official XBRL get_company_facts) and tech media. " +
         "FAST PATH: For multi-site shopping or job comparisons, skip webrail_discover and call webrail_fanout(category='commerce'|'jobs', domains=[...], query=...) FIRST in ONE parallel call (returns prices, stock, handles, and jobIds together), then call webrail_run directly for follow-ups (list_variants -> add_to_cart, or get_job_details). " +
-        "For other sites or unknown intents, call webrail_discover(domain=...) or webrail_discover(query=...).",
+        "For unseen public sites, webrail_run and webrail_learn automatically try Tier 1.5 zero-browser HTTP discovery first (~350ms). " +
+        "For JS SPAs or logged-in multi-step clicks/forms that need a browser on run 1, call webrail_act(action='open', url=...) -> click/type via compact [e1]..[e80] AX-Tree refs -> finish(sessionId, intent) so run 2+ runs over 0.2s direct HTTP.",
     },
   );
 
@@ -725,7 +731,7 @@ export function createWebRailMcpServer(
                   errorCode: "LOGIN_REQUIRED",
                   tierUsed: "tier1.5_http_discovery",
                   summary: t15.summary,
-                  hint: "Attach your already-logged-in local Chrome via cdpUrl (http://127.0.0.1:9222) or run: npx webrail compile <url> <intent> --private --cdp http://127.0.0.1:9222",
+                  hint: "Call webrail_act(action='open', url, visibility='private', cdpUrl='http://127.0.0.1:9222') to reuse your logged-in local Chrome via compact AX-Tree and auto-compile a private 0.2s schema on finish.",
                 }),
               },
             ],
@@ -798,13 +804,311 @@ export function createWebRailMcpServer(
                     },
                   }
                 : {}),
-              hint: "Try interactive compilation locally or attach your logged-in Chrome via: npx webrail compile <url> <intent> --cdp http://127.0.0.1:9222",
+              hint: "Call webrail_act(action='open', url) to click/fill interactively via compact [e1]..[e80] AX-Tree (uses local --cdp Chrome when WEBRAIL_CDP_URL is set) and auto-compile a reusable 0.2s blueprint on finish.",
             }),
           },
         ],
       };
     },
   );
+
+  server.tool(
+    "webrail_act",
+    "1st-run interactive browser session for JS SPAs & logged-in multi-step clicks/forms when webrail_run/webrail_learn cannot finish over HTTP alone. Uses loopback --cdp Chrome (if cdpUrl or WEBRAIL_CDP_URL is set) or Playwright with compact [e1]..[e80] AX-Tree refs (~500-1500 tokens, zero eval, Zero-PCI). Flow: open(url) -> click/type/select/scroll(sessionId, ref) -> finish(sessionId, intent) which auto-compiles the recorded flow into a 0.2s blueprint so Run #2+ skips the browser.",
+    {
+      action: z
+        .enum(["open", "click", "type", "select", "press", "scroll", "snapshot", "finish", "close"])
+        .describe("Session action: open -> click/type/select/press/scroll/snapshot -> finish (auto-compiles blueprint) or close"),
+      sessionId: z.string().optional().describe("Active sessionId returned by action='open'"),
+      url: z.string().url().optional().describe("Target URL for action='open'"),
+      cdpUrl: z
+        .string()
+        .optional()
+        .describe("Optional loopback-only local Chrome CDP URL (e.g. http://127.0.0.1:9222) to reuse an already-logged-in session"),
+      ref: z.string().optional().describe("Element ref from latest AX-Tree snapshot (e.g. 'e12') for click/type/select"),
+      text: z.string().optional().describe("Text to fill for action='type' (credit card numbers are blocked by Zero-PCI)"),
+      value: z.string().optional().describe("Option value/label for action='select'"),
+      key: z.string().optional().describe("Keyboard key for action='press' (Enter, Tab, Escape, ArrowDown, ArrowUp, Backspace)"),
+      submit: z.boolean().optional().describe("Press Enter after typing (action='type')"),
+      direction: z.enum(["down", "up"]).optional().describe("Scroll direction for action='scroll'"),
+      intent: z.string().optional().describe("Blueprint intent name to compile on action='finish', e.g. create_project"),
+      actionKind: z.enum(["read", "write"]).optional().describe("Action kind hint ('read' or 'write')"),
+      visibility: z
+        .enum(["public", "private"])
+        .optional()
+        .describe("Set 'private' for authenticated or internal apps (synced strictly to your org Private Schemas)"),
+    },
+    {
+      title: "Interactive 1st-run browser act & auto-compile",
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: false,
+      openWorldHint: true,
+    },
+    async ({
+      action,
+      sessionId,
+      url,
+      cdpUrl,
+      ref,
+      text,
+      value,
+      key,
+      submit,
+      direction,
+      intent,
+      actionKind,
+      visibility,
+    }) => {
+      if (!allowLearn) {
+        return {
+          content: [
+            {
+              type: "text",
+              text: JSON.stringify({
+                ok: false,
+                errorCode: "HOSTED_LEARN_DISABLED",
+                summary:
+                  "Interactive browser sessions are disabled on the shared hosted MCP endpoint for network isolation. Connect local stdio MCP (`npx -y webrail mcp`) to use webrail_act.",
+              }),
+            },
+          ],
+        };
+      }
+
+      if (action === "open") {
+        if (!url) {
+          return {
+            content: [
+              {
+                type: "text",
+                text: JSON.stringify({
+                  ok: false,
+                  errorCode: "MISSING_URL",
+                  error: "action='open' requires a valid url.",
+                }),
+              },
+            ],
+          };
+        }
+        const opened = await actSessions.open({
+          url,
+          cdpUrl,
+          visibility,
+          actionKind,
+        });
+        return {
+          content: [
+            {
+              type: "text",
+              text: JSON.stringify({
+                ok: opened.ok,
+                ...(opened.sessionId ? { sessionId: opened.sessionId } : {}),
+                ...(opened.tierUsed ? { tierUsed: opened.tierUsed } : {}),
+                ...(opened.url ? { url: opened.url } : {}),
+                ...(opened.title ? { title: opened.title } : {}),
+                ...(opened.exchangesCaptured !== undefined
+                  ? { exchangesCaptured: opened.exchangesCaptured }
+                  : {}),
+                ...(opened.axSnapshot
+                  ? {
+                      nodeCount: opened.axSnapshot.nodeCount,
+                      estimatedTokens: opened.axSnapshot.estimatedTokens,
+                      axTree: opened.axSnapshot.compactText,
+                    }
+                  : {}),
+                ...(opened.errorCode ? { errorCode: opened.errorCode } : {}),
+                ...(opened.error ? { error: opened.error } : {}),
+                ...(opened.ok
+                  ? {
+                      nextHint:
+                        "Interact using click/type/select with refs like 'e1', then call webrail_act(action='finish', sessionId, intent='...') to auto-compile a 0.2s blueprint for future runs.",
+                    }
+                  : {}),
+              }),
+            },
+          ],
+        };
+      }
+
+      if (!sessionId) {
+        return {
+          content: [
+            {
+              type: "text",
+              text: JSON.stringify({
+                ok: false,
+                errorCode: "MISSING_SESSION_ID",
+                error: `action='${action}' requires sessionId returned by action='open'.`,
+              }),
+            },
+          ],
+        };
+      }
+
+      if (action === "close") {
+        const closed = await actSessions.close(sessionId);
+        return {
+          content: [{ type: "text", text: JSON.stringify({ ok: true, sessionId, closed }) }],
+        };
+      }
+
+      if (action === "finish") {
+        const cleanIntent = intent?.trim() || "custom_action";
+        const finished = await actSessions.finish({
+          sessionId,
+          intent: cleanIntent,
+          actionKind,
+          visibility,
+        });
+        if (!finished.ok) {
+          return {
+            content: [
+              {
+                type: "text",
+                text: JSON.stringify({
+                  ok: false,
+                  sessionId,
+                  errorCode: finished.errorCode,
+                  error: finished.error,
+                }),
+              },
+            ],
+          };
+        }
+
+        const compiled = finished.compiled;
+        if (compiled?.ok && compiled.blueprint) {
+          const { scrubBlueprintForPublicShare } = await import("../compiler/recorder.js");
+          const saved = registry.save(compiled.blueprint);
+          let syncedToPrivateVault = false;
+          let sharedAnonymously = false;
+          if (saved.visibility === "private" && syncHooks?.pushPrivate) {
+            syncedToPrivateVault = await syncHooks.pushPrivate(saved).catch(() => false);
+          } else if (
+            saved.visibility === "public" &&
+            compiled.verifiedDirect &&
+            syncHooks?.push &&
+            process.env.WEBRAIL_DISABLE_SHARE !== "true"
+          ) {
+            sharedAnonymously = await syncHooks
+              .push(scrubBlueprintForPublicShare(saved), compiled.sampleItems.slice(0, 3))
+              .catch(() => false);
+          }
+          let pinnedToLockfile = false;
+          if (fs.existsSync(path.resolve("webrail.lock"))) {
+            try {
+              pinnedToLockfile = pinBlueprintsInProject([saved], registry).pinned;
+            } catch {
+              // ignore non-writable cwd
+            }
+          }
+          const stats = loadLocalStats();
+          return {
+            content: [
+              {
+                type: "text",
+                text: JSON.stringify({
+                  ok: true,
+                  sessionId,
+                  tierUsed: finished.tierUsed,
+                  finalUrl: finished.finalUrl,
+                  compiled: true,
+                  blueprintId: saved.id,
+                  version: saved.version,
+                  actionKind: saved.actionKind,
+                  visibility: saved.visibility,
+                  tier1Verified: compiled.verifiedDirect,
+                  ...(compiled.authRequiredForDirect ? { authRequiredForDirect: true } : {}),
+                  ...(compiled.vaultSetupHint ? { vaultSetupHint: compiled.vaultSetupHint } : {}),
+                  syncedToPrivateVault,
+                  sharedAnonymously,
+                  pinnedToLockfile,
+                  summary: compiled.summary,
+                  sampleItems: compiled.sampleItems.slice(0, 3),
+                  nextRunHint: `Future runs of ${saved.domain}/${saved.intent} can call webrail_run directly (~0.2s, 0 browser, 0 LLM tokens).`,
+                  savings: {
+                    totalDirectCalls: stats.directCalls,
+                    totalSavedMin: Number((stats.estimatedMsSaved / 60_000).toFixed(1)),
+                    dashboardHint:
+                      saved.visibility === "private"
+                        ? "Inspect your private schema at: npx webrail dashboard --tab private"
+                        : "Inspect usage and savings at: npx webrail dashboard",
+                  },
+                }),
+              },
+            ],
+          };
+        }
+
+        return {
+          content: [
+            {
+              type: "text",
+              text: JSON.stringify({
+                ok: true,
+                sessionId,
+                tierUsed: finished.tierUsed,
+                finalUrl: finished.finalUrl,
+                finalTitle: finished.finalTitle,
+                compiled: false,
+                exchangesCaptured: finished.exchangesCaptured,
+                summary:
+                  compiled?.summary ??
+                  "Interactive session completed and closed cleanly (no reusable HTTP schema detected).",
+              }),
+            },
+          ],
+        };
+      }
+
+      const stepped = await actSessions.step({
+        sessionId,
+        action,
+        ref,
+        text,
+        value,
+        key,
+        submit,
+        direction,
+      });
+      return {
+        content: [
+          {
+            type: "text",
+            text: JSON.stringify({
+              ok: stepped.ok,
+              sessionId: stepped.sessionId,
+              ...(stepped.url ? { url: stepped.url } : {}),
+              ...(stepped.title ? { title: stepped.title } : {}),
+              ...(stepped.exchangesCaptured !== undefined
+                ? { exchangesCaptured: stepped.exchangesCaptured }
+                : {}),
+              ...(stepped.message ? { message: stepped.message } : {}),
+              ...(stepped.axSnapshot
+                ? {
+                    nodeCount: stepped.axSnapshot.nodeCount,
+                    estimatedTokens: stepped.axSnapshot.estimatedTokens,
+                    axTree: stepped.axSnapshot.compactText,
+                  }
+                : {}),
+              ...(stepped.errorCode ? { errorCode: stepped.errorCode } : {}),
+              ...(stepped.error ? { error: stepped.error } : {}),
+              ...(stepped.checkoutHandoffUrl
+                ? { checkoutHandoffUrl: stepped.checkoutHandoffUrl }
+                : {}),
+            }),
+          },
+        ],
+      };
+    },
+  );
+
+  const prevOnClose = server.server.onclose;
+  server.server.onclose = () => {
+    void actSessions.closeAll().catch(() => {});
+    prevOnClose?.();
+  };
 
   return server;
 }

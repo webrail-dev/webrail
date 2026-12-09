@@ -7,6 +7,7 @@ export * from "./engine/http-client.js";
 export * from "./engine/extractor.js";
 export * from "./engine/dom-runner.js";
 export * from "./engine/cdp-fallback.js";
+export * from "./engine/act-session.js";
 export * from "./engine/vcr.js";
 export * from "./engine/write-guard.js";
 export * from "./engine/runner.js";
