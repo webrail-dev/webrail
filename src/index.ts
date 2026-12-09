@@ -1,4 +1,4 @@
-// webrail client SDK public exports
+// Open-Core thin client public exports (zero cloud/server/catalog coupling)
 export * from "./schema/blueprint.js";
 export * from "./registry/store.js";
 export * from "./registry/storage-adapter.js";
@@ -12,6 +12,7 @@ export * from "./engine/runner.js";
 export * from "./vault/local-vault.js";
 export * from "./canonical/interfaces.js";
 export * from "./lockfile/lock-and-codegen.js";
+export * from "./config/local-stats.js";
 export * from "./compiler/diff-infer.js";
 export * from "./compiler/html-infer.js";
 export * from "./compiler/chain-compiler.js";

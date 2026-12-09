@@ -3,7 +3,7 @@ import path from "node:path";
 import crypto from "node:crypto";
 import type { Blueprint } from "../schema/blueprint.js";
 import type { BlueprintRegistry } from "../registry/store.js";
-import type { WebRailRunner } from "../engine/runner.js";
+import type { RemoteSyncHooks, WebRailRunner } from "../engine/runner.js";
 
 export interface LockedActionEntry {
   version: number;
@@ -171,7 +171,12 @@ export interface LockCheckResult {
 export async function checkLockfile(
   lockfilePath: string,
   registry: BlueprintRegistry,
-  opts?: { liveProbe?: boolean; runner?: WebRailRunner; maxLiveProbes?: number },
+  opts?: {
+    liveProbe?: boolean;
+    runner?: WebRailRunner;
+    maxLiveProbes?: number;
+    syncHooks?: RemoteSyncHooks;
+  },
 ): Promise<LockCheckResult> {
   if (!fs.existsSync(lockfilePath)) {
     throw new Error(`Lockfile not found at ${lockfilePath}. Run \`webrail codegen\` first.`);
@@ -193,7 +198,13 @@ export async function checkLockfile(
     const slash = id.indexOf("/");
     const domain = slash > 0 ? id.slice(0, slash) : id;
     const intent = slash > 0 ? id.slice(slash + 1) : "";
-    const bp = registry.get(domain, intent);
+    let bp = registry.get(domain, intent);
+    if (!bp && opts?.syncHooks?.pull) {
+      const pulled = await opts.syncHooks.pull(domain, intent).catch(() => null);
+      if (pulled) {
+        bp = pulled;
+      }
+    }
     if (!bp) {
       missing.push(id);
       continue;

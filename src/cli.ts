@@ -2,8 +2,9 @@
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
-import { BlueprintRegistry } from "./registry/store.js";
+import { BlueprintRegistry, normalizeDomain } from "./registry/store.js";
 import { WebRailRunner } from "./engine/runner.js";
+import type { Blueprint } from "./schema/blueprint.js";
 import { closeSharedBrowser } from "./engine/dom-runner.js";
 import { createWebRailMcpServer } from "./mcp/server.js";
 import { createRemoteSyncHooks } from "./registry/remote-client.js";
@@ -20,6 +21,11 @@ import {
   resolveRuntimeConnection,
   saveUserConfig,
 } from "./config/user-config.js";
+import {
+  formatSavingsReceipt,
+  loadLocalStats,
+  resetLocalStats,
+} from "./config/local-stats.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_BLUEPRINTS_DIR = resolveDefaultBlueprintsDir();
@@ -228,11 +234,85 @@ async function main() {
       process.exit(1);
     }
 
+    if (cmd === "stats") {
+      const flags = parseFlags(rest);
+      if (flags.reset === "true") {
+        resetLocalStats();
+        console.log(JSON.stringify({ ok: true, reset: true }, null, 2));
+        return;
+      }
+      const stats = loadLocalStats();
+      if (flags.json === "true") {
+        console.log(
+          JSON.stringify(
+            {
+              ok: true,
+              ...stats,
+              uniqueSites: stats.uniqueDomainHashes.length,
+            },
+            null,
+            2,
+          ),
+        );
+        return;
+      }
+      console.log(formatSavingsReceipt(stats));
+      return;
+    }
+
     if (cmd === "codegen") {
       const flags = parseFlags(rest);
       const lockPath = path.resolve(flags.lock ?? "webrail.lock");
       const outPath = path.resolve(flags.out ?? ".webrail/generated.d.ts");
-      const bps = registry.list({ domain: flags.domain, intent: flags.intent });
+      const domainList = flags.domains
+        ? flags.domains
+            .split(",")
+            .map((d) => normalizeDomain(d))
+            .filter(Boolean)
+        : flags.domain
+          ? [normalizeDomain(flags.domain)]
+          : [];
+      const domainSet = new Set(domainList);
+      const byId = new Map<string, Blueprint>();
+
+      for (const bp of registry.list({ intent: flags.intent })) {
+        if (domainSet.size === 0 || domainSet.has(normalizeDomain(bp.domain))) {
+          byId.set(bp.id, bp);
+        }
+      }
+
+      if (
+        syncHooks?.list &&
+        syncHooks?.pull &&
+        (domainSet.size > 0 || Boolean(flags.intent) || flags.remote === "true")
+      ) {
+        const remoteList = await syncHooks
+          .list({
+            domain: domainList.length === 1 ? domainList[0] : undefined,
+            intent: flags.intent,
+          })
+          .catch(() => []);
+        const candidates = remoteList
+          .filter(
+            (r) =>
+              !byId.has(r.id) &&
+              (domainSet.size === 0 || domainSet.has(normalizeDomain(r.domain))),
+          )
+          .slice(0, 50);
+
+        const pullFn = syncHooks.pull;
+        for (let i = 0; i < candidates.length; i += 10) {
+          const batch = candidates.slice(i, i + 10);
+          const pulled = await Promise.all(
+            batch.map((c) => pullFn(c.domain, c.intent).catch(() => null)),
+          );
+          for (const bp of pulled) {
+            if (bp) byId.set(bp.id, bp);
+          }
+        }
+      }
+
+      const bps = Array.from(byId.values());
       const lock = writeLockfile(lockPath, bps);
       const types = writeCodegenTypes(outPath, bps);
       console.log(
@@ -256,6 +336,7 @@ async function main() {
       const res = await checkLockfile(lockPath, registry, {
         liveProbe: flags.live === "true",
         runner,
+        syncHooks,
       });
       console.log(JSON.stringify(res, null, 2));
       process.exitCode = res.ok ? 0 : 1;
@@ -382,6 +463,7 @@ async function main() {
       return;
     }
 
+
     if (cmd === "init") {
       const target = (rest[0] && !rest[0].startsWith("--") ? rest[0] : "claude-code").toLowerCase();
       const flags = parseFlags(rest);
@@ -464,6 +546,12 @@ async function main() {
       }
       console.log(`# Add this to your ${target} MCP config:`);
       console.log(JSON.stringify(snippet, null, 2));
+      console.log("");
+      console.log("# Quick next steps:");
+      console.log('#   1) Test a live action : npx webrail run huggingface.co search_models --query "llama" --limit 3');
+      console.log("#   2) Pin schemas & TS   : npx webrail codegen --domains ridge.com,anthropic.com");
+      console.log("#   3) Private/auth sites : npx webrail compile <url> <intent> --private  (secrets: npx webrail vault set <ref> --host <domain>)");
+      console.log("#   4) Local savings      : npx webrail stats");
       return;
     }
 
@@ -486,7 +574,17 @@ async function main() {
       const resp = await fetch(`${remoteUrl.replace(/\/+$/, "")}/v1/keys/me`, {
         headers: { "x-webrail-key": apiKey },
       });
-      const data = await resp.json();
+      const data = (await resp.json()) as Record<string, unknown>;
+      const localStats = loadLocalStats();
+      if (localStats.totalCalls > 0) {
+        data.localStats = {
+          totalCalls: localStats.totalCalls,
+          directCalls: localStats.directCalls,
+          uniqueSites: localStats.uniqueDomainHashes.length,
+          estimatedMsSaved: localStats.estimatedMsSaved,
+          estimatedUsdSaved: localStats.estimatedUsdSaved,
+        };
+      }
       console.log(JSON.stringify(data, null, 2));
       process.exitCode = resp.ok ? 0 : 1;
       return;
@@ -520,20 +618,22 @@ async function main() {
       return;
     }
 
+
     console.log(
       [
-        "webrail CLI v1.0.0",
+        "webrail CLI v1.0.1",
         "Commands:",
         "  webrail discover [--domain <d>] [--intent <i>]",
         "  webrail run <domain> <intent> [--query <q>] [--limit <n>] [--dry-run] [--idempotency-key <k>] [--debug]",
         "  webrail commerce search <query> [--domains a,b] [--maxPrice 100] [--sortBy price_asc]",
         "  webrail jobs search [query] [--domains a,b] [--remote]",
         "  webrail vault <set|list|delete> ...",
-        "  webrail codegen [--lock webrail.lock] [--out .webrail/generated.d.ts]",
+        "  webrail codegen [--domains a,b] [--lock webrail.lock] [--out .webrail/generated.d.ts]",
         "  webrail check [--lock webrail.lock] [--live]",
         "  webrail compile <url> <intent> [--actionKind read|write] [--private]",
         "  webrail learn <url> <intent> [--queryParam <k>] [--sample <v>]",
         "  webrail init [claude-code|cursor|codex] [--registry <url>] [--email <e>] [--write]",
+        "  webrail stats [--json] [--reset]",
         "  webrail whoami",
         "  webrail upgrade <pro|scale>",
         "  webrail mcp",

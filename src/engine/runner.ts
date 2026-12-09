@@ -26,6 +26,7 @@ import {
   LocalBlindVault,
   redactSecrets,
 } from "../vault/local-vault.js";
+import { recordLocalExecutionStat } from "../config/local-stats.js";
 
 import type { HealResult } from "../compiler/learn-types.js";
 
@@ -261,12 +262,32 @@ export class WebRailRunner {
       const p = this.executeRun(domain, intent, providedParams, opts);
       this.inFlightWrites.set(inflightKey, p);
       try {
-        return await p;
+        const res = await p;
+        if (!opts.tenantScope && res.ok) {
+          recordLocalExecutionStat({
+            domain,
+            mode: res.mode,
+            latencyMs: res.latencyMs,
+            vcrReplay: res.fromVcrReplay,
+            postActionVerified: res.postActionVerified,
+          });
+        }
+        return res;
       } finally {
         this.inFlightWrites.delete(inflightKey);
       }
     }
-    return this.executeRun(domain, intent, providedParams, opts);
+    const res = await this.executeRun(domain, intent, providedParams, opts);
+    if (!opts.tenantScope && res.ok) {
+      recordLocalExecutionStat({
+        domain,
+        mode: res.mode,
+        latencyMs: res.latencyMs,
+        vcrReplay: res.fromVcrReplay,
+        postActionVerified: res.postActionVerified,
+      });
+    }
+    return res;
   }
 
   private async executeRun(
