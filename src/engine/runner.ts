@@ -159,6 +159,8 @@ export interface RunOptions {
   maxResponseBytes?: number;
   /** Optional loopback-only Chrome DevTools Protocol URL (e.g. http://127.0.0.1:9222) for Tier 2 browser fallback. */
   cdpUrl?: string;
+  /** When true (local CLI / local stdio MCP), automatically try Tier 1.5 browserless HTTP discovery on blueprint misses for read intents. */
+  autoTier15OnMiss?: boolean;
 }
 
 export interface SuggestedNextCall {
@@ -458,6 +460,132 @@ export class WebRailRunner {
           ...(debug ? { diagnostics } : {}),
         };
       }
+      // Optional Tier 1.5 auto-discovery on miss for local CLI / stdio MCP read calls:
+      // lets unseen Shopify, WooCommerce, WordPress, JSON-LD, RSS, and SSR sites work on Run #1 with 0 browser!
+      const cleanDomain = normalizeDomain(domain);
+      const isLikelyRead =
+        !/^(?:add|create|update|delete|remove|submit|post|checkout|buy|pay|cancel|send|star|follow|login|sign)/i.test(
+          intent,
+        );
+      if (
+        opts.autoTier15OnMiss &&
+        !opts.dryRun &&
+        isLikelyRead &&
+        cleanDomain.includes(".") &&
+        SAFE_VAULT_HOST_RE.test(cleanDomain)
+      ) {
+        try {
+          const { discoverTier15Http } = await import("../compiler/tier15-discovery.js");
+          const { scrubBlueprintForPublicShare } = await import("../schema/blueprint.js");
+          const qVal =
+            typeof providedParams.query === "string"
+              ? providedParams.query.trim()
+              : typeof providedParams.q === "string"
+                ? providedParams.q.trim()
+                : undefined;
+          const probeUrl = qVal
+            ? `https://${cleanDomain}/search?q=${encodeURIComponent(qVal)}`
+            : `https://${cleanDomain}/`;
+          const missLimit = Math.max(1, Math.min(opts.limit ?? 10, 50));
+          const t15 = await discoverTier15Http({
+            url: probeUrl,
+            intent,
+            query: qVal,
+            limit: missLimit,
+            timeoutMs: Math.min(opts.timeoutMs ?? 6000, 6000),
+          });
+          if (t15.ok && t15.blueprint && t15.items.length > 0) {
+            const saved = this.registry.save(t15.blueprint);
+            if (
+              saved.visibility !== "private" &&
+              this.sync?.push &&
+              process.env.WEBRAIL_DISABLE_SHARE !== "true"
+            ) {
+              void this.sync
+                .push(scrubBlueprintForPublicShare(saved), t15.items.slice(0, 3))
+                .catch(() => {});
+            }
+            const latencyMs = Math.round(performance.now() - start);
+            const outItems = opts.compactForLlm ? compactItemsForLlm(t15.items) : t15.items;
+            this.registry.recordTelemetry(saved, {
+              mode: "direct",
+              latencyMs,
+              healed: false,
+            });
+            this.ledger.recordTrace({
+              blueprintId: saved.id,
+              domain: saved.domain,
+              intent: saved.intent,
+              actionKind: saved.actionKind,
+              mode: "direct",
+              ok: true,
+              healed: false,
+              latencyMs,
+              itemCount: outItems.length,
+              diagnostics: debug ? [`tier1.5 auto-discovered on miss (${t15.strategy})`] : undefined,
+            });
+            return {
+              ok: true,
+              blueprintId: saved.id,
+              version: saved.version,
+              actionKind: saved.actionKind,
+              mode: "direct",
+              healed: false,
+              confidence: computeConfidence(outItems, saved.outputContract.requiredFields),
+              freshnessMs: 0,
+              latencyMs,
+              llmTokensUsed: 0,
+              estimatedCostUsd: 0.0002,
+              items: outItems,
+              availableFollowUps: this.getFollowUps(saved.domain, saved.intent),
+              ...(debug ? { diagnostics: [`tier1.5 auto-discovered on miss (${t15.strategy})`] } : {}),
+            };
+          }
+          if (t15.blocked) {
+            const latencyMs = Math.round(performance.now() - start);
+            return {
+              ok: false,
+              blueprintId: `${cleanDomain}/${intent}`,
+              version: 0,
+              actionKind: "read",
+              mode: "direct",
+              healed: false,
+              latencyMs,
+              llmTokensUsed: 0,
+              estimatedCostUsd: 0,
+              items: [],
+              errorCode: "BLOCKED",
+              error: t15.summary,
+              recoveryHint:
+                "Target site presented a bot/CAPTCHA challenge. webrail respects site boundaries and does not bypass challenges.",
+              ...(debug ? { diagnostics } : {}),
+            };
+          }
+          if (t15.loginRequired) {
+            const latencyMs = Math.round(performance.now() - start);
+            return {
+              ok: false,
+              blueprintId: `${cleanDomain}/${intent}`,
+              version: 0,
+              actionKind: "read",
+              mode: "direct",
+              healed: false,
+              latencyMs,
+              llmTokensUsed: 0,
+              estimatedCostUsd: 0,
+              items: [],
+              errorCode: "AUTH_REQUIRED",
+              error: t15.summary,
+              recoveryHint:
+                "Login required. Compile this page privately using your already-logged-in Chrome: npx webrail compile <url> <intent> --private --cdp http://127.0.0.1:9222",
+              ...(debug ? { diagnostics } : {}),
+            };
+          }
+        } catch {
+          // Fall through cleanly to BLUEPRINT_NOT_FOUND
+        }
+      }
+
       if (this.sync?.reportMiss) {
         void this.sync.reportMiss(domain, intent, "blueprint_not_found").catch(() => {});
       }

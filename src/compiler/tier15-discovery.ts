@@ -50,6 +50,7 @@ export interface Tier15DiscoveryResult {
   strategy: Tier15Strategy;
   latencyMs: number;
   blocked?: boolean;
+  loginRequired?: boolean;
   needsBrowser: boolean;
   blueprint?: Blueprint;
   items: ExtractedItem[];
@@ -399,6 +400,20 @@ export async function discoverTier15Http(
     }
   }
 
+  if (primaryRes.status === 401) {
+    const latencyMs = Math.round(performance.now() - start);
+    return {
+      ok: false,
+      tier: "tier1.5_http_discovery",
+      strategy: "none",
+      latencyMs,
+      loginRequired: true,
+      needsBrowser: true,
+      items: [],
+      summary: `Login required on ${domain} (HTTP 401, ${latencyMs}ms). Attach your already-logged-in Chrome privately via: npx webrail compile <url> <intent> --private --cdp http://127.0.0.1:9222`,
+    };
+  }
+
   if (primaryRes.status < 200 || primaryRes.status >= 400 || !trimmedBody) {
     return {
       ok: false,
@@ -545,7 +560,7 @@ export async function discoverTier15Http(
         strategy: "woocommerce_rest",
         endpoint: `${wpBase}/wc/store/v1/products`,
         fields: {
-          title: { path: "name", transform: "trim", regexGroup: 1 },
+          title: { path: "name", transform: "decode_html", regexGroup: 1 },
           price: { path: "prices.price", transform: "price", regexGroup: 1 },
           url: { path: "permalink", transform: "url", urlPrefix: origin, regexGroup: 1 },
         },
@@ -555,7 +570,7 @@ export async function discoverTier15Http(
         strategy: "wordpress_rest",
         endpoint: `${wpBase}/wp/v2/posts`,
         fields: {
-          title: { path: "title.rendered", transform: "trim", regexGroup: 1 },
+          title: { path: "title.rendered", transform: "decode_html", regexGroup: 1 },
           url: { path: "link", transform: "url", urlPrefix: origin, regexGroup: 1 },
           publishedAt: { path: "date", transform: "trim", regexGroup: 1 },
         },
@@ -678,7 +693,7 @@ export async function discoverTier15Http(
 
   // Strategy 5: Same-origin RSS / Atom feed discovery
   const feedHref = $(
-    'link[rel="alternate"][type="application/rss+xml"], link[rel="alternate"][type="application/atom+xml"]',
+    'link[rel~="alternate"][type="application/rss+xml"], link[rel~="alternate"][type="application/atom+xml"], link[rel~="alternate"][type="text/xml"]',
   )
     .first()
     .attr("href")
@@ -759,7 +774,24 @@ export async function discoverTier15Http(
   }
 
   const spaDetected = isSpaShellHtml(html);
+  const pageTitle = $("title").first().text().trim();
+  const hasPasswordInput = $('input[type="password"]').length > 0;
+  const loginWallDetected =
+    hasPasswordInput ||
+    /\b(?:sign in|log in|login|authenticate)\b/i.test(pageTitle);
   const latencyMs = Math.round(performance.now() - start);
+  if (loginWallDetected) {
+    return {
+      ok: false,
+      tier: "tier1.5_http_discovery",
+      strategy: "none",
+      latencyMs,
+      loginRequired: true,
+      needsBrowser: true,
+      items: [],
+      summary: `Login required on ${domain} (${latencyMs}ms). Attach your already-logged-in Chrome privately via: npx webrail compile <url> <intent> --private --cdp http://127.0.0.1:9222`,
+    };
+  }
   return {
     ok: false,
     tier: "tier1.5_http_discovery",

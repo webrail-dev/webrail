@@ -31,7 +31,11 @@ import {
 } from "./html-infer.js";
 import { compileMultiStepChain } from "./chain-compiler.js";
 import { isPrivateOrReservedIp } from "../engine/net-guard.js";
-import type { ExtractedItem } from "../engine/extractor.js";
+import {
+  extractFromJson,
+  verifyOutput,
+  type ExtractedItem,
+} from "../engine/extractor.js";
 
 const ANALYTICS_BLOCKLIST = [
   "google-analytics.com",
@@ -83,6 +87,8 @@ export interface RecordedExchange {
   postData?: string;
   requestHeaders?: Record<string, string>;
   hadAuthHeader?: boolean;
+  /** Strictly non-secret auth mechanism observed (never stores secret values). */
+  authKind?: "authorization" | "cookie";
   status: number;
   responseJson: unknown;
 }
@@ -107,6 +113,10 @@ export interface CompiledRecordingResult {
   preFlightDetected: boolean;
   twoQueryDiffUsed: boolean;
   verifiedDirect: boolean;
+  /** True when the action succeeded in an authenticated session (e.g. --cdp) and requires Blind Local Vault credentials for direct HTTP replay. */
+  authRequiredForDirect?: boolean;
+  /** Safe local CLI command to bind credentials in Blind Local Vault for 0-browser direct replay. */
+  vaultSetupHint?: string;
   tierUsed?: "tier1.5_http_discovery" | "tier2_cdp" | "tier2_playwright";
   axSnapshot?: CompactAxSnapshot;
   sampleItems: ExtractedItem[];
@@ -362,6 +372,11 @@ export function createSessionRecorder(
               setCookieHeader: rawResHeaders["set-cookie"],
               postData,
             }),
+          authKind: rawReqHeaders.authorization
+            ? "authorization"
+            : hasSessionAuthCookie(rawReqHeaders.cookie)
+              ? "cookie"
+              : undefined,
           status,
           responseJson: parsed,
         });
@@ -756,6 +771,71 @@ export function createSessionRecorder(
             ? `Compiled ${candidate.id} (${chainStepCount} step(s), live verification skipped).`
             : `Compiled & verified ${candidate.id} in ${vr.latencyMs}ms direct HTTP (${vr.items.length} items, steps=${chainStepCount}, preFlight=${preFlightDetected}, diff=${twoQueryDiffUsed}, visibility=${visibility}).`,
         };
+      }
+
+      // Authenticated/private session capture (e.g. --cdp on a logged-in app):
+      // Unauthenticated direct replay rightly returns 401/403 because cookies/tokens are stripped from blueprints.
+      // Verify the extractor directly against the captured live JSON payload and wire a symbolic Blind Local Vault binding!
+      const isAuthFailure =
+        Boolean(vr.error) && /\b(401|403|authentication required|auth_required)\b/i.test(vr.error ?? "");
+      if (
+        isAuthFailure &&
+        (visibility === "private" || anyAuthInChain || observedAuthOnHtml || opts.visibility === "private")
+      ) {
+        const capturedItems = extractFromJson(
+          JSON.stringify(primary.responseJson),
+          best.found?.path || undefined,
+          best.fields,
+          urlObj.origin,
+          5,
+        );
+        const capCheck = verifyOutput(capturedItems, candidate.outputContract, 5);
+        if (capCheck.valid && capturedItems.length >= 1) {
+          const domainSlug = domain
+            .replace(/[^a-zA-Z0-9]+/g, "_")
+            .replace(/^_+|_+$/g, "")
+            .toLowerCase()
+            .slice(0, 32) || "site";
+          const authHeaderName =
+            primary.authKind === "authorization" ? "Authorization" : "Cookie";
+          const vaultRef =
+            primary.authKind === "authorization"
+              ? `${domainSlug}_auth`
+              : `${domainSlug}_cookie`;
+          const safeHostRe = /^[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?$/i;
+          const safeHost = safeHostRe.test(urlObj.hostname)
+            ? urlObj.hostname.toLowerCase()
+            : safeHostRe.test(domain)
+              ? domain.toLowerCase()
+              : null;
+          const vaultSetupHint = safeHost
+            ? `npx webrail vault set ${vaultRef} --host ${safeHost}`
+            : "npx webrail vault set <ref> --host <domain>";
+          const authCandidate = sanitizeBlueprint({
+            ...candidate,
+            visibility: "private",
+            tier1_http: {
+              ...candidate.tier1_http!,
+              vaultBindings: [{ vaultRef, header: authHeaderName }],
+            },
+          });
+          return {
+            ok: true,
+            blueprint: authCandidate,
+            capturedExchanges: exchanges.length,
+            capturedHtmlPages: htmlPages.length,
+            chainStepCount,
+            responseTypeUsed: "json",
+            autoClassifiedVisibility: "private",
+            preFlightDetected,
+            twoQueryDiffUsed,
+            verifiedDirect: false,
+            authRequiredForDirect: true,
+            vaultSetupHint,
+            sampleItems: capturedItems,
+            summary: `Compiled private authenticated schema ${authCandidate.id} (${capturedItems.length} live items verified from session, zero cookies stored). For 0-browser direct replay, bind credentials locally via: ${vaultSetupHint}`,
+          };
+        }
       }
 
       // If JSON direct verification failed, automatically try pure-HTML SSR compilation as fallback!

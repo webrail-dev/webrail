@@ -2,9 +2,13 @@
 
 `webrail` exposes **4 lean MCP tools** (`~1,088` schema tokens total):
 - `webrail_discover` : inspect or search available direct-HTTP actions across 1,070 sites (3,363 live-verified multi-layer actions; compact directory when unfiltered, full schemas per domain)
-- `webrail_run` : execute a single site action (~300ms, 10k-item local filter/ranking, `dryRun` & `idempotencyKey` write guardrails)
+- `webrail_run` : execute a single site action (~300ms, 10k-item local filter/ranking, `dryRun` & `idempotencyKey` write guardrails; on unseen public read sites, local MCP auto-discovers structured HTTP endpoints via Tier 1.5 on run 1 with 0 browser)
 - `webrail_fanout` : query multiple stores or job boards in parallel in one tool call with adaptive straggler cutoff
-- `webrail_learn` : compile a new website URL into a reusable declarative blueprint
+- `webrail_learn` : compile a new website URL via Tier 1.5 browserless HTTP auto-discovery first (~350ms), escalating to Tier 2 Playwright or your logged-in local Chrome (`cdpUrl` / `WEBRAIL_CDP_URL`) with a compact `[e1]..[eN]` accessibility snapshot only when needed
+
+### Optional: Attach Your Logged-In Local Chrome (`--cdp` / `WEBRAIL_CDP_URL`)
+
+For authenticated or internal apps, launch Chrome with remote debugging bound strictly to localhost (`--remote-debugging-port=9222`) and set `WEBRAIL_CDP_URL=http://127.0.0.1:9222` in your MCP server `env` (or pass `--cdp http://127.0.0.1:9222` in the CLI). `webrail` only allows loopback CDP hosts, opens and closes a single tab without shutting down your browser, strips all session cookies from compiled schemas, and syncs private schemas to your org workspace.
 
 ---
 
@@ -67,15 +71,15 @@ command = "npx"
 args = ["-y", "webrail", "mcp"]
 ```
 
-## 5. Remote Streamable HTTP Connectors (ChatGPT & Remote MCP Hosts)
+## 5. Remote Streamable HTTP Connectors
 
-`webrail` also serves a stateless **Streamable HTTP** MCP endpoint at `https://api.webrail.dev/mcp`.
+`webrail` also serves a stateless **Streamable HTTP** MCP endpoint at `/mcp` (locally via `npx webrail studio` at `http://127.0.0.1:8788/mcp`, or hosted at `https://api.webrail.dev/mcp`).
 
-In any remote MCP host (`Settings -> MCP Servers -> Add`):
+In your MCP host's remote server settings:
 - **Transport**: `Streamable HTTP`
 - **Name**: `webrail`
-- **URL**: `https://api.webrail.dev/mcp`
-- **Authentication**: `Bearer` with your API key (run `npx webrail init` to get a free key)
+- **URL**: `https://api.webrail.dev/mcp` (or `http://127.0.0.1:8788/mcp` locally)
+- **Authentication**: `None` (local) or `Bearer` with your API key (hosted)
 
 **Recommended 1-line Custom Instruction for browser-first agents:**
 Because browser-native agents default to opening web pages directly, add this line to your agent's Custom Instructions / Rules so it automatically routes supported lookups through `webrail` first:

@@ -424,6 +424,7 @@ export function createWebRailMcpServer(
         idempotencyKey,
         tenantScope,
         autoHeal: allowAutoHeal ? autoHeal : false,
+        autoTier15OnMiss: allowLearn,
         debug,
         compactForLlm: true,
       });
@@ -593,12 +594,20 @@ export function createWebRailMcpServer(
 
   server.tool(
     "webrail_learn",
-    "Compile a brand-new website URL into a reusable zero-eval declarative blueprint. Tries Tier 1.5 browserless HTTP auto-discovery (~350ms, 0 browser) FIRST, escalating to Tier 2 (local CDP Chrome if WEBRAIL_CDP_URL is set, or headless Playwright + compact AX-tree snapshot) only for client-side JS SPAs.",
+    "Compile a brand-new website URL into a reusable zero-eval declarative blueprint. Tries Tier 1.5 browserless HTTP auto-discovery (~350ms, 0 browser) FIRST, escalating to Tier 2 (local CDP Chrome if cdpUrl or WEBRAIL_CDP_URL is set, or headless Playwright + compact AX-tree snapshot) only for client-side JS SPAs or logged-in apps.",
     {
       url: z.string().url().describe("Live URL showing the target list/search results"),
       intent: z.string().describe("Intent name to register, e.g. search_products"),
       queryParamName: z.string().optional().describe("Query param key to generalize, e.g. query"),
       querySampleValue: z.string().optional().describe("Sample query string present in the URL"),
+      visibility: z
+        .enum(["public", "private"])
+        .optional()
+        .describe("Set 'private' for authenticated or internal sites (synced strictly to your org Private Vault)"),
+      cdpUrl: z
+        .string()
+        .optional()
+        .describe("Optional loopback-only local Chrome CDP URL (e.g. http://127.0.0.1:9222) to reuse an already-logged-in session"),
       requiredFields: z.array(z.string()).default(["title", "url"]),
     },
     {
@@ -608,7 +617,7 @@ export function createWebRailMcpServer(
       idempotentHint: true,
       openWorldHint: true,
     },
-    async ({ url, intent, queryParamName, querySampleValue, requiredFields }) => {
+    async ({ url, intent, querySampleValue, visibility, cdpUrl }) => {
       if (!allowLearn) {
         return {
           content: [
@@ -629,21 +638,43 @@ export function createWebRailMcpServer(
         };
       }
 
+      const { recordInteractiveSession, scrubBlueprintForPublicShare } = await import(
+        "../compiler/recorder.js"
+      );
+      const { resolveConfiguredCdpUrl } = await import("../engine/cdp-fallback.js");
+      const effectiveCdpUrl = resolveConfiguredCdpUrl(cdpUrl);
+
       // Tier 1.5: Try browserless HTTP auto-discovery FIRST (~300-500ms, 0 browser launched)
-      const { discoverTier15Http } = await import("../compiler/tier15-discovery.js");
-      const t15 = await discoverTier15Http({
-        url,
-        intent,
-        query: querySampleValue,
-      }).catch(() => null);
-      if (t15?.ok && t15.blueprint) {
-        const saved = registry.save(t15.blueprint);
-        return {
-          content: [
-            {
-              type: "text",
-              text: JSON.stringify(
-                {
+      // Skip Tier 1.5 only when the caller explicitly passed a loopback --cdp URL for a logged-in session.
+      if (!effectiveCdpUrl) {
+        const { discoverTier15Http } = await import("../compiler/tier15-discovery.js");
+        const t15 = await discoverTier15Http({
+          url,
+          intent,
+          query: querySampleValue,
+          visibility,
+        }).catch(() => null);
+        if (t15?.ok && t15.blueprint) {
+          const saved = registry.save(t15.blueprint);
+          let syncedToPrivateVault = false;
+          let sharedAnonymously = false;
+          if (saved.visibility === "private" && syncHooks?.pushPrivate) {
+            syncedToPrivateVault = await syncHooks.pushPrivate(saved).catch(() => false);
+          } else if (
+            saved.visibility === "public" &&
+            syncHooks?.push &&
+            process.env.WEBRAIL_DISABLE_SHARE !== "true"
+          ) {
+            sharedAnonymously = await syncHooks
+              .push(scrubBlueprintForPublicShare(saved), t15.items.slice(0, 3))
+              .catch(() => false);
+          }
+          const stats = loadLocalStats();
+          return {
+            content: [
+              {
+                type: "text",
+                text: JSON.stringify({
                   ok: true,
                   tierUsed: "tier1.5_http_discovery",
                   strategy: t15.strategy,
@@ -651,113 +682,100 @@ export function createWebRailMcpServer(
                   blueprintId: saved.id,
                   version: saved.version,
                   visibility: saved.visibility,
+                  syncedToPrivateVault,
+                  sharedAnonymously,
                   tier1Verified: true,
                   summary: t15.summary,
                   sampleItems: t15.items.slice(0, 3),
-                },
-              ),
-            },
-          ],
-        };
-      }
-      if (t15?.blocked) {
-        return {
-          content: [
-            {
-              type: "text",
-              text: JSON.stringify({
-                ok: false,
-                errorCode: "BLOCKED",
-                tierUsed: "tier1.5_http_discovery",
-                summary: t15.summary,
-              }),
-            },
-          ],
-        };
-      }
-
-      const learnerSpec = "../compiler/learner.js";
-      const mod = (await import(learnerSpec).catch(() => null)) as
-        | { learnFromUrl?: (o: Record<string, unknown>) => Promise<{ ok: boolean; blueprint?: import("../schema/blueprint.js").Blueprint; items: unknown[]; tier1Verified: boolean; summary: string; llmTokensUsed: number }> }
-        | null;
-      if (!mod?.learnFromUrl) {
-        const { recordInteractiveSession } = await import("../compiler/recorder.js");
-        const compiled = await recordInteractiveSession({
-          url,
-          intent,
-          headless: true,
-          httpFirst: false,
-          timeoutMs: 25_000,
-        });
-        if (compiled.ok && compiled.blueprint) {
-          const saved = registry.save(compiled.blueprint);
-          let syncedToPrivateVault = false;
-          if (saved.visibility === "private" && syncHooks?.pushPrivate) {
-            syncedToPrivateVault = await syncHooks.pushPrivate(saved).catch(() => false);
-          }
+                  savings: {
+                    totalDirectCalls: stats.directCalls,
+                    totalSavedMin: Number((stats.estimatedMsSaved / 60_000).toFixed(1)),
+                    dashboardHint:
+                      saved.visibility === "private"
+                        ? "Inspect your private schema at: npx webrail dashboard --tab private"
+                        : "Inspect usage and savings at: npx webrail dashboard",
+                  },
+                }),
+              },
+            ],
+          };
+        }
+        if (t15?.blocked) {
           return {
             content: [
               {
                 type: "text",
                 text: JSON.stringify({
-                  ok: true,
-                  tierUsed: compiled.tierUsed ?? "tier2_playwright",
-                  blueprintId: saved.id,
-                  version: saved.version,
-                  visibility: saved.visibility,
-                  syncedToPrivateVault,
-                  tier1Verified: compiled.verifiedDirect,
-                  summary: compiled.summary,
-                  sampleItems: compiled.sampleItems.slice(0, 3),
+                  ok: false,
+                  errorCode: "BLOCKED",
+                  tierUsed: "tier1.5_http_discovery",
+                  summary: t15.summary,
                 }),
               },
             ],
           };
+        }
+        if (t15?.loginRequired) {
+          return {
+            content: [
+              {
+                type: "text",
+                text: JSON.stringify({
+                  ok: false,
+                  errorCode: "LOGIN_REQUIRED",
+                  tierUsed: "tier1.5_http_discovery",
+                  summary: t15.summary,
+                  hint: "Attach your already-logged-in local Chrome via cdpUrl (http://127.0.0.1:9222) or run: npx webrail compile <url> <intent> --private --cdp http://127.0.0.1:9222",
+                }),
+              },
+            ],
+          };
+        }
+      }
+
+      // Tier 2: Escalate cleanly to local CDP (if configured) or headless Playwright + compact AX-Tree
+      const compiled = await recordInteractiveSession({
+        url,
+        intent,
+        visibility,
+        cdpUrl: effectiveCdpUrl,
+        headless: true,
+        httpFirst: false,
+        timeoutMs: 25_000,
+      });
+      if (compiled.ok && compiled.blueprint) {
+        const saved = registry.save(compiled.blueprint);
+        let syncedToPrivateVault = false;
+        let sharedAnonymously = false;
+        if (saved.visibility === "private" && syncHooks?.pushPrivate) {
+          syncedToPrivateVault = await syncHooks.pushPrivate(saved).catch(() => false);
+        } else if (
+          saved.visibility === "public" &&
+          compiled.verifiedDirect &&
+          syncHooks?.push &&
+          process.env.WEBRAIL_DISABLE_SHARE !== "true"
+        ) {
+          sharedAnonymously = await syncHooks
+            .push(scrubBlueprintForPublicShare(saved), compiled.sampleItems.slice(0, 3))
+            .catch(() => false);
         }
         return {
           content: [
             {
               type: "text",
               text: JSON.stringify({
-                ok: false,
-                tierUsed: compiled.tierUsed ?? "tier2_playwright",
-                summary: compiled.summary,
-                ...(compiled.axSnapshot
-                  ? {
-                      axSnapshot: {
-                        nodeCount: compiled.axSnapshot.nodeCount,
-                        estimatedTokens: compiled.axSnapshot.estimatedTokens,
-                        compactText: compiled.axSnapshot.compactText,
-                      },
-                    }
-                  : {}),
-                hint: `Try interactive compilation locally (or pass --cdp http://127.0.0.1:9222 to reuse your logged-in Chrome): npx webrail compile "${url}" ${intent}`,
-              }),
-            },
-          ],
-        };
-      }
-      const learned = await mod.learnFromUrl({
-        url,
-        intent,
-        queryParamName,
-        querySampleValue,
-        requiredFields,
-      });
-      if (learned.ok && learned.blueprint) {
-        const saved = registry.save(learned.blueprint);
-        return {
-          content: [
-            {
-              type: "text",
-              text: JSON.stringify({
                 ok: true,
-                tierUsed: "tier2_playwright",
+                tierUsed: compiled.tierUsed ?? (effectiveCdpUrl ? "tier2_cdp" : "tier2_playwright"),
                 blueprintId: saved.id,
                 version: saved.version,
-                tier1Verified: learned.tier1Verified,
-                summary: learned.summary,
-                sampleItems: learned.items.slice(0, 3),
+                visibility: saved.visibility,
+                syncedToPrivateVault,
+                sharedAnonymously,
+                tier1Verified: compiled.verifiedDirect,
+                ...(compiled.authRequiredForDirect ? { authRequiredForDirect: true } : {}),
+                ...(compiled.vaultSetupHint ? { vaultSetupHint: compiled.vaultSetupHint } : {}),
+                summary: compiled.summary,
+                sampleItems: compiled.sampleItems.slice(0, 3),
               }),
             },
           ],
@@ -767,7 +785,21 @@ export function createWebRailMcpServer(
         content: [
           {
             type: "text",
-            text: JSON.stringify({ ok: false, tierUsed: "tier2_playwright", summary: learned.summary }),
+            text: JSON.stringify({
+              ok: false,
+              tierUsed: compiled.tierUsed ?? (effectiveCdpUrl ? "tier2_cdp" : "tier2_playwright"),
+              summary: compiled.summary,
+              ...(compiled.axSnapshot
+                ? {
+                    axSnapshot: {
+                      nodeCount: compiled.axSnapshot.nodeCount,
+                      estimatedTokens: compiled.axSnapshot.estimatedTokens,
+                      compactText: compiled.axSnapshot.compactText,
+                    },
+                  }
+                : {}),
+              hint: "Try interactive compilation locally or attach your logged-in Chrome via: npx webrail compile <url> <intent> --cdp http://127.0.0.1:9222",
+            }),
           },
         ],
       };

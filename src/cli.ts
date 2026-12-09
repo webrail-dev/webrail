@@ -149,10 +149,10 @@ async function main() {
     "Commands:",
     "  webrail init [claude-code|cursor|codex] [--key <apiKey>] [--email <e>] [--write]",
     "  webrail discover [--domain <d>] [--query <q>] [--intent <i>] [--limit <n>]",
-    "  webrail run <domain> <intent> [--query <q>] [--limit <n>] [--dry-run] [--idempotency-key <k>] [--debug]",
+    "  webrail run <domain> <intent> [--query <q>] [--limit <n>] [--dry-run] [--idempotency-key <k>] [--cdp <http://127.0.0.1:9222>] [--debug]",
     "  webrail commerce search <query> [--domains a,b] [--maxPrice 100] [--sortBy price_asc]",
     "  webrail jobs search [query] [--domains a,b] [--remote]",
-    "  webrail compile <url> <intent> [--actionKind read|write] [--private] [--no-lock] [--headless] [--http-first] [--cdp <http://127.0.0.1:9222>]",
+    "  webrail compile <url> <intent> [--actionKind read|write] [--private] [--no-lock] [--browser] [--headless] [--cdp <http://127.0.0.1:9222>]",
     "  webrail codegen [--domains a,b] [--lock webrail.lock] [--out .webrail/generated.d.ts]",
     "  webrail snapshot <domain> <intent> [--query <q>] [--fixtures .webrail/fixtures]",
     "  webrail init-ci [--out .github/workflows/webrail-check.yml] [--force]",
@@ -325,6 +325,7 @@ async function main() {
       const forceDirect = flags["force-direct"] === "true";
       const dryRun = flags["dry-run"] === "true";
       const idempotencyKey = flags["idempotency-key"];
+      const cdpUrl = flags.cdp && flags.cdp !== "true" ? flags.cdp : undefined;
       const maxWritesPerDay = flags["max-writes"] ? Number(flags["max-writes"]) : undefined;
       const result = await runner.run(domain, intent, flags, {
         limit,
@@ -333,6 +334,8 @@ async function main() {
         forceDirect,
         dryRun,
         idempotencyKey,
+        cdpUrl,
+        autoTier15OnMiss: flags["no-discover"] !== "true",
         writePolicy: maxWritesPerDay !== undefined ? { maxWritesPerDay } : undefined,
       });
       console.log(JSON.stringify(result, null, 2));
@@ -660,8 +663,12 @@ async function main() {
         "./compiler/recorder.js"
       );
       const isHeadless = flags.headless === "true";
-      const httpFirst = flags["http-first"] === "true" || (isHeadless && flags.browser !== "true");
       const cdpUrl = flags.cdp && flags.cdp !== "true" ? flags.cdp : undefined;
+      // Tier 1.5 browserless HTTP auto-discovery runs FIRST by default for read actions
+      // unless the user explicitly requested --browser, --cdp, or interactive write recording.
+      const httpFirst =
+        flags["http-first"] === "true" ||
+        (flags.browser !== "true" && !cdpUrl && flags.actionKind !== "write");
       console.error(
         cdpUrl
           ? `Attaching to local Chrome via CDP (${cdpUrl}) at ${url} to compile "${intent}"...`
@@ -727,6 +734,8 @@ async function main() {
               preFlightDetected: recorded.preFlightDetected,
               twoQueryDiffUsed: recorded.twoQueryDiffUsed,
               verifiedDirect: recorded.verifiedDirect,
+              ...(recorded.authRequiredForDirect ? { authRequiredForDirect: true } : {}),
+              ...(recorded.vaultSetupHint ? { vaultSetupHint: recorded.vaultSetupHint } : {}),
               syncedToPrivateVault,
               ...(privateSyncHint ? { privateSyncHint } : {}),
               sharedAnonymously,
@@ -741,6 +750,13 @@ async function main() {
             2,
           ),
         );
+        if (syncedToPrivateVault) {
+          console.error(
+            "[webrail] Synced to your org-isolated Private Schemas -> inspect at: npx webrail dashboard --tab private",
+          );
+        } else if (recorded.vaultSetupHint) {
+          console.error(`[webrail] Next step for 0-browser direct replay: ${recorded.vaultSetupHint}`);
+        }
       } else {
         if (recorded.axSnapshot) {
           console.error(
