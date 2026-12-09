@@ -798,13 +798,21 @@ export async function recordInteractiveSession(opts: {
 
   try {
     await page.goto(opts.url, { waitUntil: "domcontentloaded", timeout: 20000 });
-    await new Promise<void>((resolve) => {
-      const timer = setTimeout(resolve, opts.timeoutMs ?? 120_000);
-      page.once("close", () => {
-        clearTimeout(timer);
-        resolve();
+    if (opts.headless) {
+      await page.waitForLoadState("networkidle", { timeout: 5000 }).catch(() => {});
+      const settleMs = Math.max(0, Math.min(opts.timeoutMs ?? 1500, 15_000));
+      if (settleMs > 0) {
+        await new Promise((r) => setTimeout(r, settleMs));
+      }
+    } else {
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, opts.timeoutMs ?? 120_000);
+        page.once("close", () => {
+          clearTimeout(timer);
+          resolve();
+        });
       });
-    });
+    }
     return await recorder.compileAndVerify();
   } finally {
     recorder.detach();

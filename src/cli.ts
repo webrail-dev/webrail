@@ -659,16 +659,19 @@ async function main() {
       const { recordInteractiveSession, scrubBlueprintForPublicShare } = await import(
         "./compiler/recorder.js"
       );
+      const isHeadless = flags.headless === "true";
       console.error(
-        `Opening Chromium at ${url}. Perform "${intent}" once, then close the tab to compile your zero-eval blueprint...`,
+        isHeadless
+          ? `Capturing ${url} headlessly to compile "${intent}"...`
+          : `Opening Chromium at ${url}. Perform "${intent}" once, then close the tab to compile your zero-eval blueprint...`,
       );
       const recorded = await recordInteractiveSession({
         url,
         intent,
         actionKind: flags.actionKind === "write" ? "write" : flags.actionKind === "read" ? "read" : undefined,
         visibility: flags.private === "true" ? "private" : undefined,
-        headless: flags.headless === "true",
-        timeoutMs: flags.timeout ? Number(flags.timeout) : 120_000,
+        headless: isHeadless,
+        timeoutMs: flags.timeout ? Number(flags.timeout) : isHeadless ? 1500 : 120_000,
       });
       if (recorded.ok && recorded.blueprint) {
         const saved = registry.save(recorded.blueprint);
@@ -676,8 +679,18 @@ async function main() {
         // anonymous public schemas help improve webrail (scrubbed defaults, zero PII/cookies).
         let sharedAnonymously = false;
         let syncedToPrivateVault = false;
-        if (saved.visibility === "private" && syncHooks?.pushPrivate) {
-          syncedToPrivateVault = await syncHooks.pushPrivate(saved).catch(() => false);
+        let privateSyncHint: string | undefined;
+        if (saved.visibility === "private") {
+          if (syncHooks?.pushPrivate) {
+            syncedToPrivateVault = await syncHooks.pushPrivate(saved).catch(() => false);
+            if (!syncedToPrivateVault) {
+              privateSyncHint =
+                "Could not sync to cloud Private Schemas. Check your API key or run `npx -y webrail init`.";
+            }
+          } else {
+            privateSyncHint =
+              "Saved locally only. Run `npx -y webrail init` first to sync private schemas to your org dashboard.";
+          }
         } else if (
           saved.visibility === "public" &&
           recorded.verifiedDirect &&
@@ -706,6 +719,7 @@ async function main() {
               twoQueryDiffUsed: recorded.twoQueryDiffUsed,
               verifiedDirect: recorded.verifiedDirect,
               syncedToPrivateVault,
+              ...(privateSyncHint ? { privateSyncHint } : {}),
               sharedAnonymously,
               pinnedToLockfile: pinRes.pinned,
               ...(pinRes.pinned
@@ -745,7 +759,7 @@ async function main() {
           intent,
           visibility: flags.private === "true" ? "private" : undefined,
           headless: true,
-          timeoutMs: flags.timeout ? Number(flags.timeout) : 25_000,
+          timeoutMs: flags.timeout ? Number(flags.timeout) : 1500,
         });
         if (compiled.ok && compiled.blueprint) {
           const saved = registry.save(compiled.blueprint);
@@ -805,6 +819,84 @@ async function main() {
       return;
     }
 
+    if (cmd === "registry") {
+      const serverSpec = "./server/registry-server.js";
+      const mod = (await import(serverSpec).catch(() => null)) as
+        | { createRegistryServer?: (o: Record<string, unknown>) => { start: () => Promise<{ url: string }>; stop: () => Promise<void>; storage: { kind: string; list: (f: Record<string, unknown>) => Promise<unknown[]> } } }
+        | null;
+      if (!mod?.createRegistryServer) {
+        console.error(
+          "Hosted registry server module is not included in the thin client package.",
+        );
+        process.exit(1);
+      }
+      const flags = parseFlags(rest);
+      const port = Number(flags.port ?? process.env.PORT ?? 8787);
+      const host =
+        flags.host ??
+        process.env.HOST ??
+        (process.env.PORT || process.env.NODE_ENV === "production"
+          ? "0.0.0.0"
+          : "127.0.0.1");
+      const quorum = Number(flags.quorum ?? process.env.QUORUM ?? 1);
+      const databaseUrl = flags.databaseUrl ?? process.env.DATABASE_URL;
+      const requireAuth =
+        flags["require-auth"] === "true" ||
+        process.env.REQUIRE_AUTH === "true" ||
+        process.env.REQUIRE_AUTH === "1";
+      const enableCanary =
+        flags.canary === "true" ||
+        process.env.ENABLE_CANARY === "true" ||
+        process.env.ENABLE_CANARY === "1";
+      const enableDriftWorker =
+        flags["drift-worker"] === "true" ||
+        process.env.ENABLE_DRIFT_WORKER === "true" ||
+        process.env.ENABLE_DRIFT_WORKER === "1";
+
+      const stripeSecretKey = process.env.STRIPE_SECRET_KEY?.trim();
+      const srv = mod.createRegistryServer({
+        registryDir: DEFAULT_BLUEPRINTS_DIR,
+        databaseUrl,
+        host,
+        port,
+        quorumThreshold: quorum,
+        requireAuth,
+        enableServerCanaryVerify: enableCanary,
+        enableDriftWorker,
+        allowedOrigins: process.env.ALLOWED_ORIGINS?.trim() || "*",
+        stripeWebhookSecret: process.env.STRIPE_WEBHOOK_SECRET?.trim(),
+        stripeCheckout: stripeSecretKey
+          ? {
+              secretKey: stripeSecretKey,
+              pricePro: process.env.STRIPE_PRICE_PRO?.trim(),
+              priceScale: process.env.STRIPE_PRICE_SCALE?.trim(),
+              successUrl: process.env.STRIPE_SUCCESS_URL?.trim(),
+              cancelUrl: process.env.STRIPE_CANCEL_URL?.trim(),
+            }
+          : undefined,
+      });
+
+      const started = await srv.start();
+      const count = (await srv.storage.list({ visibility: "public" })).length;
+      console.log(
+        `webrail shared registry listening at ${started.url} (storage=${srv.storage.kind}, ${count} blueprints, quorum=${quorum}, auth=${requireAuth}, driftWorker=${enableDriftWorker})`,
+      );
+
+      let shuttingDown = false;
+      const shutdown = async (sig: string) => {
+        if (shuttingDown) return;
+        shuttingDown = true;
+        console.log(`Received ${sig}, draining webrail registry server...`);
+        try {
+          await srv.stop();
+        } finally {
+          process.exit(0);
+        }
+      };
+      process.once("SIGTERM", () => void shutdown("SIGTERM"));
+      process.once("SIGINT", () => void shutdown("SIGINT"));
+      return;
+    }
 
     if (cmd === "init") {
       const explicitTarget = rest[0] && !rest[0].startsWith("--") ? rest[0].toLowerCase() : undefined;
@@ -1151,12 +1243,30 @@ async function main() {
       return;
     }
 
+    if (cmd === "studio") {
+      const studioSpec = "./studio/server.js";
+      const mod = (await import(studioSpec).catch(() => null)) as
+        | { createStudioServer?: (dir: string, port: number) => { start: () => Promise<{ url: string }> } }
+        | null;
+      if (!mod?.createStudioServer) {
+        console.error(
+          "Studio UI is not included in the thin client package.",
+        );
+        process.exit(1);
+      }
+      const flags = parseFlags(rest);
+      const port = flags.port ? Number(flags.port) : 8788;
+      const studio = mod.createStudioServer(DEFAULT_BLUEPRINTS_DIR, port);
+      const started = await studio.start();
+      console.log(`webrail studio running locally at ${started.url}`);
+      return;
+    }
 
     console.error(`Unknown command: ${cmd}\n`);
     console.error(usageText);
     process.exitCode = 1;
   } finally {
-    if (cmd !== "mcp") {
+    if (cmd !== "mcp" && cmd !== "registry" && cmd !== "studio") {
       await closeSharedBrowser();
     }
   }
