@@ -46,6 +46,7 @@ export interface CanonicalProduct {
 export interface CanonicalJob {
   domain: string;
   blueprintId: string;
+  jobId?: string;
   title: string;
   location?: string;
   department?: string;
@@ -599,7 +600,7 @@ export function createCanonicalNamespaces(
         const fan = await fanoutRun(runner, targets, {
           ...(params.runOptions ?? {}),
           limit: fetchLimit,
-          budgetMs: params.budgetMs ?? 2500,
+          budgetMs: params.budgetMs ?? 5000,
         });
 
         const jobs: CanonicalJob[] = [];
@@ -634,6 +635,20 @@ export function createCanonicalNamespaces(
                   ? raw.publishedAt
                   : undefined;
             const url = typeof raw.url === "string" ? raw.url : undefined;
+            const rawJobId =
+              typeof raw.jobId === "string" || typeof raw.jobId === "number"
+                ? String(raw.jobId).trim()
+                : typeof raw.id === "string" || typeof raw.id === "number"
+                  ? String(raw.id).trim()
+                  : undefined;
+            const inferredJobId =
+              rawJobId ||
+              (url
+                ? (url.match(/[?&]gh_jid=([^&#]+)/)?.[1] ??
+                    url.match(/\/jobs\/([^/?#]+)/)?.[1] ??
+                    url.match(/ashbyhq\.com\/[^/]+\/([a-f0-9-]{8,})/i)?.[1] ??
+                    url.match(/jobs\.lever\.co\/[^/]+\/([a-f0-9-]{8,})/i)?.[1])
+                : undefined);
             if (params.remoteOnly) {
               const blob = `${title} ${location ?? ""} ${department ?? ""} ${workplaceType ?? ""}`.toLowerCase();
               if (!blob.includes("remote")) continue;
@@ -645,6 +660,7 @@ export function createCanonicalNamespaces(
             boardCandidates.push({
               domain: r.domain,
               blueprintId: r.result.blueprintId,
+              ...(inferredJobId ? { jobId: inferredJobId } : {}),
               title,
               location,
               department,

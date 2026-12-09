@@ -140,12 +140,12 @@ async function main() {
   const [, , cmd, ...rest] = process.argv;
 
   if (cmd === "--version" || cmd === "-v" || cmd === "version") {
-    console.log("1.0.2");
+    console.log("1.0.3");
     return;
   }
 
   const usageText = [
-    "webrail CLI v1.0.2",
+    "webrail CLI v1.0.3",
     "Commands:",
     "  webrail init [claude-code|cursor|codex] [--key <apiKey>] [--email <e>] [--write]",
     "  webrail discover [--domain <d>] [--query <q>] [--intent <i>] [--limit <n>]",
@@ -984,8 +984,9 @@ async function main() {
         }
         console.log("");
         console.log('Ready! Open your agent (e.g. Claude Code / Cursor / Codex) and try asking:');
-        console.log('  "Compare AI engineer roles at Anthropic, Vercel, Linear, and Stripe"');
-        console.log('  "Check the latest trending repos on GitHub and top stories on Hacker News"');
+        console.log('  "Compare 10-inch frying pans on HexClad and Misen, add the cheapest in-stock one to cart, and give me the checkout link"');
+        console.log('  "Check the live service status of OpenAI, Anthropic, Stripe, and GitHub right now"');
+        console.log('  "Get the latest release and top 3 open issues on anthropics/claude-code on GitHub"');
       } else {
         console.log(`# One-command setup for your MCP client:`);
         console.log("#   Claude Code : claude mcp add webrail -- npx -y webrail mcp");
@@ -1047,7 +1048,7 @@ async function main() {
       }
       const hashParts = [`dashboard-ticket=${encodeURIComponent(data.ticket)}`];
       if (tab) hashParts.push(`tab=${encodeURIComponent(tab)}`);
-      const dashUrl = `${webBase}/#${hashParts.join("&")}`;
+      const dashUrl = `${webBase}/account.html#${hashParts.join("&")}`;
       const skipOpen = flags["no-open"] === "true" || process.env.VITEST === "true";
       let opened = false;
       if (!skipOpen) {

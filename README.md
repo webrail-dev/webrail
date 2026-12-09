@@ -17,16 +17,19 @@ npx webrail init
 # 2. Discover 1,069 live websites (3,362 compiled multi-layer read & write actions)
 npx webrail discover
 
-# 3. Run direct 0-browser HTTP actions (~200ms median)
-npx webrail run github.com trending_repositories --limit 5
-npx webrail run ridge.com search_products --query "wallet" --limit 3
-npx webrail run anthropic.com list_jobs --limit 5
+# 3. Run direct 0-browser HTTP actions & real writes (~230ms median)
+npx webrail run misen.com search_products --query "10 inch frying pan" --limit 3
+npx webrail run status.openai.com get_status
+npx webrail run github.com list_releases --owner anthropics --repo claude-code --limit 3
 
-# 4. Pin contracts & run 0-network offline CI tests (~0.7ms)
+# 4. Open your account, savings, private schemas & guardrails dashboard (1 click, zero key paste)
+npx webrail dashboard
+
+# 5. Pin contracts & run 0-network offline CI tests (~0.7ms)
 npx webrail snapshot github.com trending_repositories
 npx webrail check --offline
 
-# 5. Compile any new website (JSON/GraphQL, pure SSR HTML, or multi-step HTTP chains)
+# 6. Compile any new website (JSON/GraphQL, pure SSR HTML, or multi-step HTTP chains)
 npx webrail compile https://modrinth.com/mods search_mods --actionKind read
 ```
 

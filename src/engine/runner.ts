@@ -192,15 +192,49 @@ interface CacheEntry {
   checkoutHandoffUrl?: string;
 }
 
+const LONG_TEXT_FIELDS = new Set([
+  "content",
+  "body",
+  "markdown",
+  "description",
+  "text",
+  "abstract",
+  "readme",
+  "summary",
+  "features",
+  "compensation",
+  "patch",
+  "diff",
+  "notes",
+  "bio",
+]);
+
 function compactItemsForLlm(items: ExtractedItem[]): ExtractedItem[] {
+  const isSingleDetail = items.length === 1;
   return items.map((item) => {
     const out: ExtractedItem = {};
     for (const [k, v] of Object.entries(item)) {
       if (v === null || v === undefined || v === "") continue;
       const lower = k.toLowerCase();
       if (typeof v === "string" && lower !== "url" && !lower.endsWith("url")) {
+        if (isSingleDetail && LONG_TEXT_FIELDS.has(lower)) {
+          // Single-record detail views (e.g. get_job_details, get_product, get_readme):
+          // preserve up to 12,000 chars and keep head+tail so footer fields (such as salary ranges)
+          // are never lost past a naive prefix cutoff.
+          const detailCap = 12_000;
+          if (v.length > detailCap) {
+            out[k] = `${v.slice(0, 8_500)}\n...\n${v.slice(-3_500)}`;
+            continue;
+          }
+          out[k] = v;
+          continue;
+        }
         const maxLen =
-          lower === "content" || lower === "body" || lower === "markdown" ? 4000 : 240;
+          lower === "content" || lower === "body" || lower === "markdown"
+            ? 1500
+            : LONG_TEXT_FIELDS.has(lower)
+              ? 400
+              : 240;
         if (v.length > maxLen) {
           out[k] = v.slice(0, maxLen - 3) + "...";
           continue;
