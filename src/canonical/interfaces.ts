@@ -110,6 +110,29 @@ function queryTokens(query: string): string[] {
     .filter((w) => w.length >= 2 && !RELEVANCE_STOPWORDS.has(w));
 }
 
+/**
+ * Detects non-product storefront fallback placeholders (e.g. Shopify's "Digital Gift Card"
+ * or "Shipping Protection") unless the user explicitly searched for them.
+ */
+function isStorefrontPlaceholderJunk(query: string, title: string, url?: string): boolean {
+  const qLow = query.toLowerCase();
+  const cleanUrlPath = url ? url.split("?")[0].split("#")[0].toLowerCase() : "";
+  const blob = `${title} ${cleanUrlPath}`.toLowerCase();
+  if (
+    /\b(?:e-?gift|gift\s*card|gift-card)\b/.test(blob) &&
+    !/\b(?:gift|card)\b/.test(qLow)
+  ) {
+    return true;
+  }
+  if (
+    /\b(?:shipping|package|order|route)\s+protection\b/.test(blob) &&
+    !/\b(?:protection|insurance)\b/.test(qLow)
+  ) {
+    return true;
+  }
+  return false;
+}
+
 const COMMERCE_SYNONYM_GROUPS: ReadonlyArray<ReadonlyArray<string>> = [
   ["backpack", "daypack", "rucksack", "ruck", "pack", "panel loader", "half zip", "travel bag", "bookbag", "knapsack"],
   ["pan", "skillet", "wok", "saute", "frypan", "cookware"],
@@ -409,6 +432,11 @@ export function createCanonicalNamespaces(
           },
         );
 
+        const explicitDomains = Boolean(params.domains && params.domains.length > 0);
+        const useStrictTokenFilter =
+          params.strictRelevance === true ||
+          (params.strictRelevance !== false && !explicitDomains);
+
         const seen = new Set<string>();
         const candidates: CanonicalProduct[] = [];
 
@@ -427,6 +455,12 @@ export function createCanonicalNamespaces(
 
             if (
               params.strictRelevance !== false &&
+              isStorefrontPlaceholderJunk(params.query, title, url)
+            ) {
+              continue;
+            }
+            if (
+              useStrictTokenFilter &&
               !isProductRelevantToQuery(params.query, title, vendor, url)
             ) {
               continue;

@@ -778,22 +778,36 @@ export class WebRailRunner {
             latencyMs,
             itemCount: 1,
           });
+          const SAFE_VAULT_HOST_RE = /^[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?$/i;
+          const SAFE_VAULT_REF_RE = /^[a-zA-Z0-9._-]{1,64}$/;
           let dryVaultHost = normalizeDomain(bp.domain);
           try {
-            dryVaultHost = new URL(previewUrl).hostname;
+            const parsedHost = new URL(previewUrl).hostname;
+            if (SAFE_VAULT_HOST_RE.test(parsedHost)) {
+              dryVaultHost = parsedHost;
+            }
           } catch {
             // Keep normalized domain
           }
+          const safeDryHost = SAFE_VAULT_HOST_RE.test(dryVaultHost) ? dryVaultHost : null;
           const activeVault = opts.vault ?? this.defaultVault;
           const storedRefs = new Set(activeVault.list().map((e) => e.ref));
           const vaultBindings = bp.tier1_http.vaultBindings ?? [];
           const missingVaultCmds = vaultBindings
             .filter((vb) => !storedRefs.has(vb.vaultRef))
-            .map((vb) => `npx webrail vault set ${vb.vaultRef} --host ${dryVaultHost}`);
+            .map((vb) =>
+              safeDryHost && SAFE_VAULT_REF_RE.test(vb.vaultRef)
+                ? `npx webrail vault set ${vb.vaultRef} --host ${safeDryHost}`
+                : null,
+            )
+            .filter((cmd): cmd is string => Boolean(cmd));
+          const missingVaultCount = vaultBindings.filter((vb) => !storedRefs.has(vb.vaultRef)).length;
           const dryRecoveryHint =
             missingVaultCmds.length > 0
               ? `Before running without dryRun, store required local credential(s) in Blind Local Vault (encrypted on your machine, never sent to LLMs or servers): ${missingVaultCmds.join(" && ")}`
-              : undefined;
+              : missingVaultCount > 0
+                ? "Before running without dryRun, store the required local credential(s) in Blind Local Vault via `npx webrail vault set <ref> --host <domain>`."
+                : undefined;
           return {
             ok: true,
             blueprintId: bp.id,
@@ -1242,19 +1256,26 @@ export class WebRailRunner {
     }
 
     const latencyMs = Math.round(performance.now() - start);
+    const SAFE_VAULT_HOST_RE = /^[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?$/i;
+    const SAFE_VAULT_REF_RE = /^[a-zA-Z0-9._-]{1,64}$/;
     const authSlug = bp.domain.replace(/[^a-zA-Z0-9]+/g, "_").replace(/^_+|_+$/g, "").toLowerCase();
     const hasVaultBindings = Boolean(bp.tier1_http?.vaultBindings && bp.tier1_http.vaultBindings.length > 0);
-    const authVaultRef = bp.tier1_http?.vaultBindings?.[0]?.vaultRef ?? `${authSlug}_auth`;
+    const rawVaultRef = bp.tier1_http?.vaultBindings?.[0]?.vaultRef ?? `${authSlug}_auth`;
+    const authVaultRef = SAFE_VAULT_REF_RE.test(rawVaultRef) ? rawVaultRef : "site_auth";
     let authVaultHost = normalizeDomain(bp.domain);
     if (hasVaultBindings && bp.tier1_http?.urlTemplate) {
       try {
-        authVaultHost = new URL(
+        const parsedHost = new URL(
           bp.tier1_http.urlTemplate.replace(/\{\{[^}]+\}\}/g, "placeholder"),
         ).hostname.toLowerCase();
+        if (SAFE_VAULT_HOST_RE.test(parsedHost)) {
+          authVaultHost = parsedHost;
+        }
       } catch {
         // keep domain fallback
       }
     }
+    const safeAuthHost = SAFE_VAULT_HOST_RE.test(authVaultHost) ? authVaultHost : null;
     const isAuthBlocked =
       diagnostics.some((d) => /HTTP 401\b/i.test(d)) ||
       (diagnostics.some((d) => /HTTP 403\b/i.test(d)) &&
@@ -1264,7 +1285,9 @@ export class WebRailRunner {
       ? `Authentication required by ${bp.domain} (HTTP 401/403).`
       : "Action failed verification across all execution modes.";
     const finalHint = isAuthBlocked
-      ? `Bind your credential locally (encrypted on your machine, never sent to LLMs or webrail servers): npx webrail vault set ${authVaultRef} --host ${authVaultHost}`
+      ? safeAuthHost
+        ? `Bind your credential locally (encrypted on your machine, never sent to LLMs or webrail servers): npx webrail vault set ${authVaultRef} --host ${safeAuthHost}`
+        : "Bind your credential locally (encrypted on your machine, never sent to LLMs or webrail servers) via `npx webrail vault set <ref> --host <domain>`."
       : "Re-run with debug: true to inspect transport/schema diagnostics, or re-compile via webrail_learn.";
 
     this.ledger.recordTrace({
