@@ -198,7 +198,11 @@ export const PreFlightExtractSchema = z
     "Unsafe regex pattern in preFlight extract rejected (ReDoS guard)",
   )
   .refine(
-    (v) => v.source !== "html_selector" || isSafeCssSelector(v.selectorOrPath),
+    (v) =>
+      (v.source !== "html_selector" &&
+        v.source !== "html_meta" &&
+        v.source !== "html_input") ||
+      isSafeCssSelector(v.selectorOrPath),
     "Unsafe CSS selector in preFlight extract rejected",
   );
 

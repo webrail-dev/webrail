@@ -37,6 +37,7 @@
   "scripts": {
     "build": "tsc",
     "typecheck": "tsc --noEmit",
+    "prepublishOnly": "npm run typecheck && npm run build",
     "cli": "tsx src/cli.ts",
     "mcp": "tsx src/mcp/server.ts"
   },
@@ -72,6 +73,6 @@
     "webrail"
   ],
   "engines": {
-    "node": ">=20.0.0"
+    "node": ">=20.19.0"
   }
 }

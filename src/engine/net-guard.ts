@@ -39,11 +39,14 @@ export function isPrivateOrReservedIp(ip: string): boolean {
   const stripped = ip.trim().toLowerCase().replace(/^\[|\]$/g, "");
   const ipv4Candidate = stripped.replace(/^::ffff:/, "");
   if (net.isIPv4(ipv4Candidate)) {
-    const [a, b] = ipv4Candidate.split(".").map(Number);
+    const [a, b, c, d] = ipv4Candidate.split(".").map(Number);
     if (a === 0 || a === 10 || a === 127) return true;
     if (a === 169 && b === 254) return true; // Cloud metadata & link-local
+    if (a === 168 && b === 63 && c === 129 && d === 16) return true; // Azure WireServer metadata
     if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 0 && c === 0) return true; // IETF Protocol Assignments 192.0.0.0/24
     if (a === 192 && b === 168) return true;
+    if (a === 198 && (b === 18 || b === 19)) return true; // Benchmarking 198.18.0.0/15
     if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT / Tailscale
     if (a >= 224) return true; // Multicast / reserved
     return false;
@@ -82,7 +85,7 @@ export function isPrivateOrReservedIp(ip: string): boolean {
 }
 
 function isLoopbackHost(host: string): boolean {
-  const h = host.toLowerCase().replace(/^\[|\]$/g, "");
+  const h = host.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.+$/, "");
   return (
     h === "localhost" ||
     h.endsWith(".localhost") ||

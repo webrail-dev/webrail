@@ -25,6 +25,10 @@ export interface HttpRequestOptions {
   enforcePublicHost?: boolean;
   /** Maximum response body size in bytes to defend against decompression/memory bombs (default 4MB). */
   maxResponseBytes?: number;
+  /** Optional list of header names injected from LocalBlindVault (always stripped on cross-origin redirect). */
+  vaultHeaderNames?: string[];
+  /** Optional list of query param names injected from LocalBlindVault (always stripped on cross-origin redirect). */
+  vaultQueryParamNames?: string[];
 }
 
 /**
@@ -131,27 +135,54 @@ async function readResponseBodyWithCap(
   return Buffer.concat(chunks).toString("utf-8");
 }
 
-const CROSS_ORIGIN_STRIP_HEADERS = new Set([
-  "authorization",
-  "proxy-authorization",
-  "cookie",
-  "x-api-key",
-  "x-auth-token",
-  "x-csrf-token",
-  "x-xsrf-token",
-  "webrail-agent-passport",
+/**
+ * Strict safe allowlist of headers permitted to survive a cross-origin redirect.
+ * Every credential, Vault-bound custom header (regardless of name), Cookie, Authorization,
+ * API key, CSRF token, or Agent Passport header is unconditionally stripped across origins.
+ */
+const CROSS_ORIGIN_SAFE_HEADERS = new Set([
+  "accept",
+  "accept-language",
+  "user-agent",
+  "content-type",
 ]);
 
 function stripSensitiveHeadersForCrossOrigin(
   headers: Record<string, string>,
+  vaultHeaderNames?: string[],
 ): Record<string, string> {
+  const blockedVault = new Set(
+    (vaultHeaderNames ?? []).map((h) => h.toLowerCase().trim()),
+  );
   const out: Record<string, string> = {};
   for (const [k, v] of Object.entries(headers)) {
-    if (!CROSS_ORIGIN_STRIP_HEADERS.has(k.toLowerCase().trim())) {
+    const lower = k.toLowerCase().trim();
+    if (blockedVault.has(lower)) continue;
+    if (CROSS_ORIGIN_SAFE_HEADERS.has(lower)) {
       out[k] = v;
     }
   }
   return out;
+}
+
+function stripVaultQueryParamsFromUrl(
+  rawUrl: string,
+  vaultQueryParamNames?: string[],
+): string {
+  if (!vaultQueryParamNames || vaultQueryParamNames.length === 0) return rawUrl;
+  try {
+    const u = new URL(rawUrl);
+    let mutated = false;
+    for (const key of vaultQueryParamNames) {
+      if (u.searchParams.has(key)) {
+        u.searchParams.delete(key);
+        mutated = true;
+      }
+    }
+    return mutated ? u.toString() : rawUrl;
+  } catch {
+    return rawUrl;
+  }
 }
 
 function extractTransientCookiePairs(headers: Headers): string | undefined {
@@ -238,13 +269,13 @@ async function executeHttpOnce(
   try {
     let currentUrl = opts.url;
     let currentMethod: HttpRequestOptions["method"] = opts.method;
-    let currentBody = opts.method === "POST" ? opts.body : undefined;
+    let currentBody = opts.method !== "GET" ? opts.body : undefined;
     let res: Response | null = null;
     const maxHops = 5;
 
     // Explicit hop-by-hop redirect loop (both Impit and native fetch run with manual redirects!):
     // - Validates every redirect target against SSRF guard BEFORE connecting.
-    // - Strips Authorization/Cookie/Vault headers on cross-origin redirects.
+    // - Strips ALL non-allowlisted / Vault headers and Vault query params on cross-origin redirects.
     for (let hop = 0; hop <= maxHops; hop++) {
       if (impersonate === "none") {
         res = await fetch(currentUrl, {
@@ -271,16 +302,21 @@ async function executeHttpOnce(
           throw new Error(`Exceeded maximum redirect hops (${maxHops})`);
         }
         const prevOrigin = new URL(currentUrl).origin;
-        const nextUrl = new URL(loc, currentUrl).toString();
+        let nextUrl = new URL(loc, currentUrl).toString();
         await assertSafePublicUrl(nextUrl, { allowLocalhost: !enforcePublic });
         const nextOrigin = new URL(nextUrl).origin;
         if (nextOrigin !== prevOrigin) {
-          headers = stripSensitiveHeadersForCrossOrigin(headers);
+          headers = stripSensitiveHeadersForCrossOrigin(headers, opts.vaultHeaderNames);
+          nextUrl = stripVaultQueryParamsFromUrl(nextUrl, opts.vaultQueryParamNames);
         }
         currentUrl = nextUrl;
         if (res.status === 301 || res.status === 302 || res.status === 303) {
           currentMethod = "GET";
           currentBody = undefined;
+          // Drop content-type when method downgrades to GET
+          for (const hk of Object.keys(headers)) {
+            if (hk.toLowerCase() === "content-type") delete headers[hk];
+          }
         }
         continue;
       }

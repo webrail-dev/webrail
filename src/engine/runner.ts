@@ -1,5 +1,6 @@
 import * as cheerio from "cheerio";
 import {
+  isSafeCssSelector,
   isSafeRegex,
   scrubBlueprintForPublicShare,
   type Blueprint,
@@ -611,8 +612,16 @@ export class WebRailRunner {
       opts.idempotencyKey && opts.tenantScope
         ? `${opts.tenantScope}::${opts.idempotencyKey}`
         : opts.idempotencyKey;
-    if (bp.actionKind === "write") {
-      if (scopedIdempotencyKey) {
+    const isMutatingMethod = Boolean(
+      bp.tier1_http &&
+        (bp.tier1_http.method === "PUT" ||
+          bp.tier1_http.method === "PATCH" ||
+          bp.tier1_http.method === "DELETE"),
+    );
+    const isEffectiveWrite = bp.actionKind === "write" || isMutatingMethod;
+
+    if (isEffectiveWrite || (opts.dryRun && bp.tier1_http?.method === "POST")) {
+      if (isEffectiveWrite && scopedIdempotencyKey) {
         const prior = this.ledger.checkIdempotency(scopedIdempotencyKey);
         if (prior && prior.blueprintId === bp.id) {
           const latencyMs = Math.round(performance.now() - start);
@@ -638,69 +647,120 @@ export class WebRailRunner {
         }
       }
 
-      const policyCheck = await this.ledger.evaluateWritePolicy(
-        {
-          blueprintId: bp.id,
-          domain: bp.domain,
-          intent: bp.intent,
-          params,
-          estimatedSpendUsd: opts.estimatedSpendUsd,
-          idempotencyKey: opts.idempotencyKey,
-        },
-        opts.writePolicy,
-      );
-      if (!policyCheck.allowed) {
-        const latencyMs = Math.round(performance.now() - start);
-        this.ledger.recordTrace({
-          blueprintId: bp.id,
-          domain: bp.domain,
-          intent: bp.intent,
-          actionKind: "write",
-          mode: "direct",
-          ok: false,
-          healed: false,
-          idempotencyKey: opts.idempotencyKey,
-          latencyMs,
-          itemCount: 0,
-          errorCode: policyCheck.code,
-          error: policyCheck.reason,
-        });
-        return {
-          ok: false,
-          blueprintId: bp.id,
-          version: bp.version,
-          actionKind: "write",
-          mode: "direct",
-          healed: false,
-          latencyMs,
-          llmTokensUsed: 0,
-          estimatedCostUsd: 0,
-          items: [],
-          errorCode: policyCheck.code,
-          error: policyCheck.reason,
-          recoveryHint: "Adjust writePolicy limits or provide an onApprovalRequired confirmation callback.",
-        };
+      if (isEffectiveWrite) {
+        const policyCheck = await this.ledger.evaluateWritePolicy(
+          {
+            blueprintId: bp.id,
+            domain: bp.domain,
+            intent: bp.intent,
+            params,
+            estimatedSpendUsd: opts.estimatedSpendUsd,
+            idempotencyKey: opts.idempotencyKey,
+          },
+          opts.writePolicy,
+        );
+        if (!policyCheck.allowed) {
+          const latencyMs = Math.round(performance.now() - start);
+          this.ledger.recordTrace({
+            blueprintId: bp.id,
+            domain: bp.domain,
+            intent: bp.intent,
+            actionKind: "write",
+            mode: "direct",
+            ok: false,
+            healed: false,
+            idempotencyKey: opts.idempotencyKey,
+            latencyMs,
+            itemCount: 0,
+            errorCode: policyCheck.code,
+            error: policyCheck.reason,
+          });
+          return {
+            ok: false,
+            blueprintId: bp.id,
+            version: bp.version,
+            actionKind: "write",
+            mode: "direct",
+            healed: false,
+            latencyMs,
+            llmTokensUsed: 0,
+            estimatedCostUsd: 0,
+            items: [],
+            errorCode: policyCheck.code,
+            error: policyCheck.reason,
+            recoveryHint: "Adjust writePolicy limits or provide an onApprovalRequired confirmation callback.",
+          };
+        }
       }
 
-      if (opts.dryRun && bp.tier1_http) {
-        const previewUrl = buildRequestUrl(
-          bp.tier1_http.urlTemplate,
-          bp.tier1_http.queryParams,
-          params,
-        );
-        const handoffUrl = bp.tier1_http.checkoutHandoffUrlTemplate
-          ? interpolateTemplate(
-              bp.tier1_http.checkoutHandoffUrlTemplate,
+      if (opts.dryRun) {
+        if (bp.tier1_http) {
+          const previewUrl = buildRequestUrl(
+            bp.tier1_http.urlTemplate,
+            bp.tier1_http.queryParams,
+            params,
+          );
+          const handoffUrl = bp.tier1_http.checkoutHandoffUrlTemplate
+            ? interpolateTemplate(
+                bp.tier1_http.checkoutHandoffUrlTemplate,
+                {
+                  ...params,
+                  domain: bp.domain,
+                },
+                false,
+              )
+            : bp.intent === "add_to_cart"
+              ? `https://${bp.domain}/cart`
+              : undefined;
+          const latencyMs = Math.round(performance.now() - start);
+          this.ledger.recordTrace({
+            blueprintId: bp.id,
+            domain: bp.domain,
+            intent: bp.intent,
+            actionKind: "write",
+            mode: "dry_run",
+            ok: true,
+            healed: false,
+            dryRun: true,
+            idempotencyKey: opts.idempotencyKey,
+            latencyMs,
+            itemCount: 1,
+          });
+          return {
+            ok: true,
+            blueprintId: bp.id,
+            version: bp.version,
+            actionKind: "write",
+            mode: "direct",
+            healed: false,
+            dryRun: true,
+            ...(handoffUrl ? { checkoutHandoffUrl: handoffUrl } : {}),
+            confidence: 0.99,
+            freshnessMs: 0,
+            latencyMs,
+            llmTokensUsed: 0,
+            estimatedCostUsd: 0,
+            items: [
               {
-                ...params,
-                domain: bp.domain,
+                dryRun: true,
+                method: bp.tier1_http.method,
+                targetUrl: previewUrl,
+                ...(handoffUrl ? { checkoutHandoffUrl: handoffUrl } : {}),
               },
-              false,
-            )
-          : bp.intent === "add_to_cart"
-            ? `https://${bp.domain}/cart`
-            : undefined;
+            ],
+            availableFollowUps: followUps,
+            ...(debug ? { diagnostics: [`dry-run preview validated for ${previewUrl}`] } : {}),
+          };
+        }
+        // tier2_dom-only write blueprint dryRun: NEVER launch browser or perform DOM mutations
         const latencyMs = Math.round(performance.now() - start);
+        const firstGoto = bp.tier2_dom?.steps.find(
+          (s): s is { action: "goto"; urlTemplate: string; waitUntil: "domcontentloaded" | "load" | "networkidle" } =>
+            s.action === "goto",
+        );
+        const previewDomUrl = firstGoto?.urlTemplate
+          ? interpolateTemplate(firstGoto.urlTemplate, params, true)
+          : `https://${bp.domain}`;
         this.ledger.recordTrace({
           blueprintId: bp.id,
           domain: bp.domain,
@@ -719,10 +779,9 @@ export class WebRailRunner {
           blueprintId: bp.id,
           version: bp.version,
           actionKind: "write",
-          mode: "direct",
+          mode: "browser",
           healed: false,
           dryRun: true,
-          ...(handoffUrl ? { checkoutHandoffUrl: handoffUrl } : {}),
           confidence: 0.99,
           freshnessMs: 0,
           latencyMs,
@@ -731,13 +790,13 @@ export class WebRailRunner {
           items: [
             {
               dryRun: true,
-              method: bp.tier1_http.method,
-              targetUrl: previewUrl,
-              ...(handoffUrl ? { checkoutHandoffUrl: handoffUrl } : {}),
+              method: "DOM",
+              targetUrl: previewDomUrl,
+              stepsCount: bp.tier2_dom?.steps.length ?? 0,
             },
           ],
           availableFollowUps: followUps,
-          ...(debug ? { diagnostics: [`dry-run preview validated for ${previewUrl}`] } : {}),
+          ...(debug ? { diagnostics: [`dry-run preview blocked browser mutation for ${previewDomUrl}`] } : {}),
         };
       }
     }
@@ -954,8 +1013,8 @@ export class WebRailRunner {
       diagnostics.push("direct skipped (preferredMode=browser within reprobe window)");
     }
 
-    // 2) Try Zero-LLM Declarative Browser Fallback
-    if (allowBrowser && bp.tier2_dom) {
+    // 2) Try Zero-LLM Declarative Browser Fallback (never run on dryRun writes)
+    if (allowBrowser && bp.tier2_dom && !(opts.dryRun && isEffectiveWrite)) {
       try {
         const domRes = await executeTier2Dom(
           bp.tier2_dom,
@@ -1171,6 +1230,8 @@ export class WebRailRunner {
     timeoutMs: number | undefined,
     extraHeaders: Record<string, string>,
     maxResponseBytes?: number,
+    vaultHeaderNames?: string[],
+    assertVaultHost?: (renderedUrl: string) => void,
   ): Promise<{
     params: Record<string, string | number | boolean>;
     ephemeralCookieHeader?: string;
@@ -1180,6 +1241,7 @@ export class WebRailRunner {
 
     for (const step of steps) {
       const url = buildRequestUrl(step.urlTemplate, step.queryParams, mergedParams);
+      if (assertVaultHost) assertVaultHost(url);
       const body = step.bodyTemplate
         ? interpolateTemplate(step.bodyTemplate, mergedParams, false)
         : undefined;
@@ -1196,6 +1258,7 @@ export class WebRailRunner {
         timeoutMs,
         maxResponseBytes,
         ephemeralCookieHeader: cookieHeader,
+        vaultHeaderNames,
       });
       if (resp.ephemeralCookieHeader) {
         cookieHeader = cookieHeader
@@ -1212,12 +1275,21 @@ export class WebRailRunner {
           const val = getByPath(parsed, ext.selectorOrPath);
           if (val !== undefined && val !== null) extracted = String(val);
         } else if (ext.source === "html_meta") {
+          if (!isSafeCssSelector(ext.selectorOrPath)) {
+            throw new Error("Rejected unsafe CSS selector in preFlight html_meta");
+          }
           const $ = cheerio.load(resp.body);
           extracted = $(ext.selectorOrPath).first().attr("content")?.trim();
         } else if (ext.source === "html_input") {
+          if (!isSafeCssSelector(ext.selectorOrPath)) {
+            throw new Error("Rejected unsafe CSS selector in preFlight html_input");
+          }
           const $ = cheerio.load(resp.body);
           extracted = $(ext.selectorOrPath).first().attr("value")?.trim();
         } else if (ext.source === "html_selector") {
+          if (!isSafeCssSelector(ext.selectorOrPath)) {
+            throw new Error("Rejected unsafe CSS selector in preFlight html_selector");
+          }
           const $ = cheerio.load(resp.body);
           const el = $(ext.selectorOrPath).first();
           extracted = ext.attr ? el.attr(ext.attr)?.trim() : el.text().trim();
@@ -1316,6 +1388,32 @@ export class WebRailRunner {
         }
       }
 
+      const vaultHeaderNames = Object.keys(vaultHeaders);
+      const vaultQueryParamNames = Object.keys(vaultQueryParams);
+      const bpCleanDomainForVault = normalizeDomain(bp.domain).replace(/^www\./, "");
+      const assertRenderedVaultUrl = (renderedUrl: string) => {
+        if (!t1.vaultBindings || t1.vaultBindings.length === 0) return;
+        const parsed = new URL(renderedUrl);
+        const host = parsed.hostname.toLowerCase().replace(/^www\./, "");
+        const isSameDomain =
+          host === bpCleanDomainForVault ||
+          host.endsWith(`.${bpCleanDomainForVault}`) ||
+          ((process.env.VITEST === "true" || process.env.WEBRAIL_ALLOW_LOCALHOST === "true") &&
+            (host === "127.0.0.1" || host === "localhost"));
+        if (!isSameDomain) {
+          throw new Error(
+            `VAULT_HOST_BLOCKED: Rendered URL host "${host}" does not match blueprint domain "${bpCleanDomainForVault}"`,
+          );
+        }
+        const vault = opts.vault ?? this.defaultVault;
+        const checkResolved = vault.resolveBindings(t1.vaultBindings, host);
+        if (checkResolved.blockedHostRefs.length > 0) {
+          throw new Error(
+            `VAULT_HOST_BLOCKED: Vault secret(s) blocked for rendered host "${host}": ${checkResolved.blockedHostRefs.join(", ")}`,
+          );
+        }
+      };
+
       // Optional Multi-Step Pre-Flight Chain (e.g., fetch CSRF/nonce/IDs before final request)
       let effectiveParams = { ...baseParams };
       let preFlightCookie: string | undefined;
@@ -1327,6 +1425,8 @@ export class WebRailRunner {
           opts.timeoutMs,
           vaultHeaders,
           opts.maxResponseBytes,
+          vaultHeaderNames,
+          assertRenderedVaultUrl,
         );
         effectiveParams = pf.params;
         preFlightCookie = pf.ephemeralCookieHeader;
@@ -1341,6 +1441,7 @@ export class WebRailRunner {
           ...vaultQueryParams,
         };
         const url = buildRequestUrl(t1.urlTemplate, mergedQuery, pageParams);
+        assertRenderedVaultUrl(url);
         const body = t1.bodyTemplate
           ? interpolateTemplate(t1.bodyTemplate, pageParams, false)
           : undefined;
@@ -1358,6 +1459,8 @@ export class WebRailRunner {
           maxResponseBytes: opts.maxResponseBytes,
           ephemeralCookieHeader: preFlightCookie,
           passport: opts.passport,
+          vaultHeaderNames,
+          vaultQueryParamNames,
         });
 
         const blockReason = detectBlock(resp.status, resp.body, t1.blockIndicators);
@@ -1491,6 +1594,7 @@ export class WebRailRunner {
       if (t1.postActionVerify) {
         const pv = t1.postActionVerify;
         const verifyUrl = buildRequestUrl(pv.urlTemplate, undefined, effectiveParams);
+        assertRenderedVaultUrl(verifyUrl);
         const combinedCookies = [
           preFlightCookie,
           firstPage.resp.ephemeralCookieHeader,
@@ -1505,6 +1609,7 @@ export class WebRailRunner {
           timeoutMs: opts.timeoutMs,
           ephemeralCookieHeader: combinedCookies || undefined,
           passport: opts.passport,
+          vaultHeaderNames,
         });
         if (!pvResp.ok) {
           return {
@@ -1565,8 +1670,10 @@ export class WebRailRunner {
       };
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
+      const isHostBlocked = msg.startsWith("VAULT_HOST_BLOCKED:");
       return {
         ok: false,
+        ...(isHostBlocked ? { code: "VAULT_HOST_BLOCKED" } : {}),
         reason: redactSecrets(msg, redactionValues),
       };
     }

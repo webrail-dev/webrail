@@ -55,7 +55,8 @@ export function interpolateTemplate(
   return template.replace(/\{\{\s*(json:)?([a-zA-Z0-9_]+)\s*\}\}/g, (_match, isJson, key) => {
     const val = params[key];
     if (isJson) {
-      return JSON.stringify(val === undefined || val === null ? "" : val);
+      const jsonStr = JSON.stringify(val === undefined || val === null ? "" : val);
+      return encodeUri ? encodeURIComponent(jsonStr) : jsonStr;
     }
     if (val === undefined || val === null) return "";
     const str = String(val);
@@ -69,12 +70,18 @@ export function buildRequestUrl(
   params: Record<string, string | number | boolean>,
 ): string {
   const baseUrl = interpolateTemplate(urlTemplate, params, true);
+  if (/\{\{[^}]*\}\}/.test(baseUrl)) {
+    throw new Error("Rejected URL containing unresolved template placeholder");
+  }
   if (!queryParams || Object.keys(queryParams).length === 0) {
     return baseUrl;
   }
   const url = new URL(baseUrl);
   for (const [k, tmpl] of Object.entries(queryParams)) {
     const value = interpolateTemplate(tmpl, params, false).trim();
+    if (/\{\{[^}]*\}\}/.test(value)) {
+      throw new Error(`Rejected query param "${k}" containing unresolved template placeholder`);
+    }
     if (value !== "") {
       url.searchParams.set(k, value);
     }

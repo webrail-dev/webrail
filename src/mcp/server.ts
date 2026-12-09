@@ -350,7 +350,7 @@ export function createWebRailMcpServer(
 
   server.tool(
     "webrail_run",
-    "USE FIRST instead of browsing for single-site queries or actions (~300ms direct HTTP, 10k-item local filter/rank). Supports company job boards, store search/stock/cart, GitHub Trending, HN, Techmeme, BBC, papers, and docs, with dryRun/idempotency write guardrails.",
+    "USE FIRST instead of browsing for single-site queries or actions (~300ms direct HTTP, 10k-item local filter/rank). Supports company job boards, store search/stock/cart, GitHub, HN, HuggingFace, SEC EDGAR, and docs, with dryRun/idempotency write guardrails. For shopping chains, pass the handle from search_products/webrail_fanout to list_variants, then pass the returned variantId to add_to_cart.",
     {
       domain: z.string().describe("Target website domain, e.g. ridge.com"),
       intent: z.string().describe("Compiled action intent, e.g. search_products or add_to_cart"),

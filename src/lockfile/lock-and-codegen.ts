@@ -257,7 +257,9 @@ export function generateGithubActionsWorkflow(): string {
     "          node-version: 22",
     "      - run: npm ci",
     "      - name: Verify webrail lockfile & offline VCR fixtures",
+    "        shell: bash",
     "        run: |",
+    "          set -euo pipefail",
     '          npx webrail check --lock webrail.lock --offline --format markdown | tee -a "$GITHUB_STEP_SUMMARY"',
     "",
   ].join("\n");
