@@ -139,12 +139,12 @@ async function main() {
   const [, , cmd, ...rest] = process.argv;
 
   if (cmd === "--version" || cmd === "-v" || cmd === "version") {
-    console.log("1.0.1");
+    console.log("1.0.2");
     return;
   }
 
   const usageText = [
-    "webrail CLI v1.0.1",
+    "webrail CLI v1.0.2",
     "Commands:",
     "  webrail init [claude-code|cursor|codex] [--key <apiKey>] [--email <e>] [--write]",
     "  webrail discover [--domain <d>] [--query <q>] [--intent <i>] [--limit <n>]",

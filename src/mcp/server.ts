@@ -37,7 +37,7 @@ export function createWebRailMcpServer(
   const server = new McpServer(
     {
       name: "webrail",
-      version: "1.0.1",
+      version: "1.0.2",
     },
     {
       instructions:
