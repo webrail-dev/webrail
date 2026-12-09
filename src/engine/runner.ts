@@ -618,9 +618,27 @@ export class WebRailRunner {
           bp.tier1_http.method === "PATCH" ||
           bp.tier1_http.method === "DELETE"),
     );
+    const hasNonGetPreFlight = Boolean(
+      bp.tier1_http?.preFlight?.some((pf) => pf.method && pf.method !== "GET"),
+    );
+    const hasMutatingDomStep = Boolean(
+      bp.tier2_dom?.steps.some(
+        (s) =>
+          s.action !== "goto" &&
+          s.action !== "waitForSelector" &&
+          s.action !== "waitMs",
+      ),
+    );
     const isEffectiveWrite = bp.actionKind === "write" || isMutatingMethod;
+    const dryRunBlocksMutation = Boolean(
+      opts.dryRun &&
+        (isEffectiveWrite ||
+          bp.tier1_http?.method === "POST" ||
+          hasNonGetPreFlight ||
+          hasMutatingDomStep),
+    );
 
-    if (isEffectiveWrite || (opts.dryRun && bp.tier1_http?.method === "POST")) {
+    if (isEffectiveWrite || dryRunBlocksMutation) {
       if (isEffectiveWrite && scopedIdempotencyKey) {
         const prior = this.ledger.checkIdempotency(scopedIdempotencyKey);
         if (prior && prior.blueprintId === bp.id) {
@@ -804,7 +822,7 @@ export class WebRailRunner {
     // 0C) 30s In-Memory Read Cache (0ms response on repeat read queries)
     const cacheTtlMs = opts.cacheTtlMs ?? DEFAULT_READ_CACHE_TTL_MS;
     const cKey =
-      bp.actionKind === "read" && !opts.noCache && cacheTtlMs > 0
+      !isEffectiveWrite && !opts.noCache && cacheTtlMs > 0
         ? this.cacheKey(bp.domain, bp.intent, params, limit)
         : null;
     if (cKey) {
@@ -882,7 +900,7 @@ export class WebRailRunner {
             ? `https://${bp.domain}/cart`
             : undefined;
 
-        if (bp.actionKind === "write") {
+        if (isEffectiveWrite) {
           this.ledger.recordWriteCommit(opts.estimatedSpendUsd ?? 0);
           if (scopedIdempotencyKey) {
             this.ledger.recordIdempotency(

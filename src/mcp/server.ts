@@ -12,7 +12,7 @@ import {
   rankAndSelectItems,
 } from "../canonical/interfaces.js";
 import { resolveRuntimeConnection } from "../config/user-config.js";
-import { loadLocalStats } from "../config/local-stats.js";
+import { consumeMilestoneTip, loadLocalStats } from "../config/local-stats.js";
 
 const DEFAULT_BLUEPRINTS_DIR = resolveDefaultBlueprintsDir();
 
@@ -453,6 +453,7 @@ export function createWebRailMcpServer(
       if (res.ok && res.mode === "direct") {
         const stats = loadLocalStats();
         const runSavedSec = Number(Math.max(0, (10_000 - res.latencyMs) / 1000).toFixed(1));
+        const tip = consumeMilestoneTip({ actionKind: res.actionKind });
         payload = {
           ...payload,
           savings: {
@@ -460,6 +461,7 @@ export function createWebRailMcpServer(
             totalDirectCalls: stats.directCalls,
             totalSavedMin: Number((stats.estimatedMsSaved / 60_000).toFixed(1)),
             estimatedUsdSaved: Number(stats.estimatedUsdSaved.toFixed(2)),
+            ...(tip ? { tip } : {}),
           },
         };
       }
@@ -533,6 +535,7 @@ export function createWebRailMcpServer(
           budgetMs,
         });
         const stats = loadLocalStats();
+        const tip = consumeMilestoneTip({ actionKind: "read" });
         const out = {
           ...res,
           savings: {
@@ -540,6 +543,7 @@ export function createWebRailMcpServer(
             totalDirectCalls: stats.directCalls,
             totalSavedMin: Number((stats.estimatedMsSaved / 60_000).toFixed(1)),
             estimatedUsdSaved: Number(stats.estimatedUsdSaved.toFixed(2)),
+            ...(tip ? { tip } : {}),
           },
         };
         return {
@@ -558,6 +562,7 @@ export function createWebRailMcpServer(
         budgetMs,
       });
       const stats = loadLocalStats();
+      const tip = consumeMilestoneTip({ actionKind: "read" });
       const out = {
         ...res,
         savings: {
@@ -565,6 +570,7 @@ export function createWebRailMcpServer(
           totalDirectCalls: stats.directCalls,
           totalSavedMin: Number((stats.estimatedMsSaved / 60_000).toFixed(1)),
           estimatedUsdSaved: Number(stats.estimatedUsdSaved.toFixed(2)),
+          ...(tip ? { tip } : {}),
         },
       };
       return {

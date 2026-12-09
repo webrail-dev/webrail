@@ -46,6 +46,7 @@ export function createShopifySearchBlueprint(rawDomain: string): Blueprint {
       itemsPath: "resources.results.products",
       fields: {
         title: { path: "title", transform: "trim", regexGroup: 1 },
+        handle: { path: "handle", transform: "trim", regexGroup: 1 },
         price: { path: "price", transform: "price", regexGroup: 1 },
         vendor: { path: "vendor", transform: "trim", regexGroup: 1 },
         url: {

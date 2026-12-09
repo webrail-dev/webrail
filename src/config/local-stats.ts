@@ -17,6 +17,8 @@ export interface LocalUsageStats {
   estimatedTokensSaved: number;
   estimatedUsdSaved: number;
   uniqueDomainHashes: string[];
+  ciHintShown?: boolean;
+  guardrailHintShown?: boolean;
 }
 
 export interface LocalStatSample {
@@ -80,6 +82,8 @@ export function loadLocalStats(filePath = getLocalStatsPath()): LocalUsageStats 
       uniqueDomainHashes: Array.isArray(raw.uniqueDomainHashes)
         ? raw.uniqueDomainHashes.filter((h): h is string => typeof h === "string").slice(0, MAX_DOMAIN_HASHES)
         : [],
+      ciHintShown: raw.ciHintShown === true,
+      guardrailHintShown: raw.guardrailHintShown === true,
     };
   } catch {
     return createEmptyStats(new Date().toISOString());
@@ -165,6 +169,45 @@ export function recordLocalExecutionStat(
     fs.renameSync(tmp, filePath);
   } catch {
     // Stats persistence must never interfere with execution
+  }
+}
+
+export function consumeMilestoneTip(
+  opts: { actionKind?: "read" | "write" } = {},
+  filePath = getLocalStatsPath(),
+): string | undefined {
+  if (
+    process.env.WEBRAIL_DISABLE_STATS === "1" ||
+    process.env.WEBRAIL_DISABLE_STATS === "true"
+  ) {
+    return undefined;
+  }
+  if (process.env.VITEST === "true" && !process.env.WEBRAIL_STATS_PATH) {
+    return undefined;
+  }
+  try {
+    const stats = loadLocalStats(filePath);
+    let tip: string | undefined;
+    if (opts.actionKind === "write" && !stats.guardrailHintShown) {
+      stats.guardrailHintShown = true;
+      tip =
+        "Tip: set daily write limits or Slack approval alerts via `npx webrail dashboard --tab team`.";
+    } else if (stats.directCalls >= 5 && !stats.ciHintShown) {
+      stats.ciHintShown = true;
+      tip =
+        "Tip: pin schemas into CI with `npx webrail init-ci` or inspect savings & private vault with `npx webrail dashboard`.";
+    }
+    if (!tip) return undefined;
+    fs.mkdirSync(path.dirname(filePath), { recursive: true, mode: 0o700 });
+    const tmp = `${filePath}.tmp.${process.pid}`;
+    fs.writeFileSync(tmp, JSON.stringify(stats, null, 2) + "\n", {
+      encoding: "utf-8",
+      mode: 0o600,
+    });
+    fs.renameSync(tmp, filePath);
+    return tip;
+  } catch {
+    return undefined;
   }
 }
 

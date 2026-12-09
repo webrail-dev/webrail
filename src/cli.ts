@@ -2,7 +2,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { BlueprintRegistry, normalizeDomain } from "./registry/store.js";
@@ -28,6 +28,7 @@ import {
   saveUserConfig,
 } from "./config/user-config.js";
 import {
+  consumeMilestoneTip,
   formatSavingsReceipt,
   loadLocalStats,
   resetLocalStats,
@@ -158,6 +159,7 @@ async function main() {
     "  webrail check [--lock webrail.lock] [--offline] [--live] [--format json|markdown]",
     "  webrail vault <set|list|delete> ...",
     "  webrail stats [--json] [--reset]",
+    "  webrail dashboard [--tab usage|private|writes|team] [--no-open]",
     "  webrail whoami",
     "  webrail upgrade <pro|scale>",
     "  webrail mcp",
@@ -339,8 +341,12 @@ async function main() {
         const runSaved = Math.max(0, (10_000 - result.latencyMs) / 1000).toFixed(1);
         const totalMin = (stats.estimatedMsSaved / 60_000).toFixed(1);
         console.error(
-          `[webrail] ${result.latencyMs}ms direct (saved ~${runSaved}s vs browser | total: ${stats.directCalls} direct runs, ${totalMin}m saved · npx webrail stats)`,
+          `[webrail] ${result.latencyMs}ms direct (saved ~${runSaved}s vs browser | total: ${stats.directCalls} direct runs, ${totalMin}m saved · npx webrail dashboard)`,
         );
+        const tip = consumeMilestoneTip({ actionKind: result.actionKind });
+        if (tip) {
+          console.error(`[webrail] ${tip}`);
+        }
       }
       process.exitCode = result.ok ? 0 : 1;
       return;
@@ -1000,7 +1006,84 @@ async function main() {
       console.log("#   2) Pin schemas & TS   : npx webrail codegen --domains github.com,ridge.com,anthropic.com");
       console.log("#   3) Offline CI fixture : npx webrail snapshot github.com trending_repositories && npx webrail check --offline");
       console.log("#   4) Compile a new site : npx webrail compile <url> <intent> [--private]");
-      console.log("#   5) Local savings      : npx webrail stats");
+      console.log("#   5) Open account UI    : npx webrail dashboard");
+      return;
+    }
+
+    if (cmd === "dashboard") {
+      const flags = parseFlags(rest);
+      if (!remoteUrl || !apiKey) {
+        console.error(
+          "No webrail API key configured. Run `npx webrail init` first.",
+        );
+        process.exit(1);
+      }
+      const allowedTabs = new Set(["usage", "private", "writes", "team"]);
+      const tab = flags.tab && allowedTabs.has(flags.tab) ? flags.tab : undefined;
+      const webBase = (
+        flags.url ??
+        process.env.WEBRAIL_DASHBOARD_URL ??
+        "https://webrail.dev"
+      ).replace(/\/+$/, "");
+      const resp = await fetch(
+        `${remoteUrl.replace(/\/+$/, "")}/v1/auth/dashboard-ticket`,
+        {
+          method: "POST",
+          headers: { "x-webrail-key": apiKey },
+          signal: AbortSignal.timeout(10_000),
+        },
+      );
+      const data = (await resp.json().catch(() => ({}))) as {
+        ok?: boolean;
+        ticket?: string;
+        expiresInSec?: number;
+        error?: string;
+      };
+      if (!resp.ok || !data.ok || !data.ticket) {
+        console.error(
+          data.error ?? `Could not create dashboard login ticket (HTTP ${resp.status})`,
+        );
+        process.exit(1);
+      }
+      const hashParts = [`dashboard-ticket=${encodeURIComponent(data.ticket)}`];
+      if (tab) hashParts.push(`tab=${encodeURIComponent(tab)}`);
+      const dashUrl = `${webBase}/#${hashParts.join("&")}`;
+      const skipOpen = flags["no-open"] === "true" || process.env.VITEST === "true";
+      let opened = false;
+      if (!skipOpen) {
+        try {
+          if (process.platform === "darwin") {
+            const child = spawn("open", [dashUrl], { detached: true, stdio: "ignore" });
+            child.unref();
+            opened = true;
+          } else if (process.platform === "win32") {
+            const child = spawn("cmd", ["/c", "start", "", dashUrl], {
+              detached: true,
+              stdio: "ignore",
+            });
+            child.unref();
+            opened = true;
+          } else {
+            const child = spawn("xdg-open", [dashUrl], {
+              detached: true,
+              stdio: "ignore",
+            });
+            child.unref();
+            opened = true;
+          }
+        } catch {
+          opened = false;
+        }
+      }
+      if (opened) {
+        console.log(
+          `Opened webrail dashboard (${tab ?? "usage"} tab) in your browser using a single-use ${data.expiresInSec ?? 60}s login ticket.`,
+        );
+      } else {
+        console.log(
+          `Open your webrail dashboard (single-use link, valid ${data.expiresInSec ?? 60}s):\n${dashUrl}`,
+        );
+      }
       return;
     }
 
