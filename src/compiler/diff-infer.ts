@@ -12,6 +12,7 @@ export interface DiffInferenceResult {
   queryParams: Record<string, string>;
   bodyTemplate?: string;
   inferredParams: string[];
+  inferredSampleValues?: Record<string, string>;
 }
 
 /**
@@ -27,6 +28,7 @@ export function inferDynamicParameters(
   const urlA = new URL(sampleA.url);
   const urlB = new URL(sampleB.url);
   const inferredParams = new Set<string>();
+  const inferredSampleValues: Record<string, string> = {};
 
   // 1) Diff URL path segments
   const segsA = urlA.pathname.split("/");
@@ -37,6 +39,7 @@ export function inferDynamicParameters(
       const paramName = pathParamIndex === 0 ? primaryParamName : `param${pathParamIndex + 1}`;
       pathParamIndex++;
       inferredParams.add(paramName);
+      if (!(paramName in inferredSampleValues)) inferredSampleValues[paramName] = seg;
       return `{{${paramName}}}`;
     }
     return seg;
@@ -53,6 +56,7 @@ export function inferDynamicParameters(
         queryParamIndex === 0 ? primaryParamName : k.replace(/[^a-zA-Z0-9_]/g, "_") || `param${queryParamIndex + 1}`;
       queryParamIndex++;
       inferredParams.add(paramName);
+      if (!(paramName in inferredSampleValues)) inferredSampleValues[paramName] = vA;
       queryParams[k] = `{{${paramName}}}`;
     } else {
       queryParams[k] = vA;
@@ -79,6 +83,7 @@ export function inferDynamicParameters(
               : keyHint.replace(/[^a-zA-Z0-9_]/g, "_") || `param${bodyDiffIdx + 1}`;
           bodyDiffIdx++;
           inferredParams.add(pName);
+          if (!(pName in inferredSampleValues)) inferredSampleValues[pName] = String(a);
           return `{{${pName}}}`;
         }
         if (Array.isArray(a) && Array.isArray(b)) {
@@ -110,6 +115,7 @@ export function inferDynamicParameters(
     queryParams,
     ...(bodyTemplate !== undefined ? { bodyTemplate } : {}),
     inferredParams: Array.from(inferredParams),
+    inferredSampleValues,
   };
 }
 
@@ -152,10 +158,18 @@ const CANONICAL_FIELD_ALIASES: Record<
 };
 
 const NON_TITLE_KEY_RE =
-  /^(?:id|uid|uuid|guid|key|slug|hash|etag|cursor|token|secret|password|type|kind|role|color|colour|icon|avatar|image|img|src|mime|format|version|lang|locale|timezone|tz|date|time|created|updated|modified|deleted|added|completed|due)(?:_?(?:id|at|date|time|url|uri|src|key|hash|code))?$/i;
+  /(?:^(?:id|uid|uuid|guid|key|slug|hash|etag|cursor|token|secret|password|type|kind|role|color|colour|icon|avatar|image|img|src|mime|format|version|lang|locale|timezone|tz|date|time|created|updated|modified|deleted|added|completed|due)(?:_?(?:id|at|date|time|url|uri|src|key|hash|code))?$|_(?:id|uid|uuid|guid|key|hash|token|cursor|etag|at|date|time)$|(?:Id|Uuid|Key|Hash|Token|At)$)/;
 
 const MACHINE_VALUE_RE =
   /^(?:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|[0-9a-f]{16,}|[A-Za-z0-9_-]{24,}|\d{4}-\d{2}-\d{2}(?:[T\s]\d{2}:\d{2}.*)?|\d+(?:\.\d+)?|true|false|null|none|active|inactive|pending|open|closed|ok|error|https?:\/\/\S+|\/\S+)$/i;
+
+function isLikelyOpaqueId(val: string): boolean {
+  if (/\s/.test(val)) return false;
+  if (val.length >= 10 && /[0-9]/.test(val) && /[a-z]/.test(val) && /[A-Z]/.test(val)) {
+    return true;
+  }
+  return false;
+}
 
 const CURRENCY_VALUE_RE = /^(?:[$€£¥₩₹]\s?\d[\d,]*(?:\.\d{1,2})?|\d[\d,]*(?:\.\d{1,2})?\s?(?:USD|EUR|GBP|KRW|JPY))$/i;
 
@@ -194,7 +208,7 @@ export function alignSemanticFields(
       const val = rawVal.trim();
       if (val.length < 3 || val.length > 240) continue;
       if (NON_TITLE_KEY_RE.test(rawKey)) continue;
-      if (MACHINE_VALUE_RE.test(val)) continue;
+      if (MACHINE_VALUE_RE.test(val) || isLikelyOpaqueId(val)) continue;
       if (!/[a-zA-Z\u00C0-\u024F\u3040-\u30FF\u4E00-\u9FFF\uAC00-\uD7AF]/.test(val)) continue;
       const hasSpaces = /\s/.test(val);
       const score = (hasSpaces ? 20 : 5) + Math.min(val.length, 80) * 0.1;

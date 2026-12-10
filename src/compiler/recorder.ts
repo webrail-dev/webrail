@@ -734,6 +734,7 @@ export function createSessionRecorder(
         for (const pName of diff.inferredParams) {
           const sampleVal =
             opts.sampleQuery ??
+            diff.inferredSampleValues?.[pName] ??
             urlObj.searchParams.get(pName) ??
             urlObj.searchParams.get("q") ??
             urlObj.searchParams.get("query") ??
