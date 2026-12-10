@@ -81,6 +81,8 @@ export function resolveConfiguredCdpUrl(explicit?: string): string | undefined {
 /**
  * Attaches to the user's already-running local Chrome over CDP (e.g. `http://127.0.0.1:9222`),
  * reusing their logged-in browser context in a fresh dedicated tab.
+ * Validates `/json/version`'s `webSocketDebuggerUrl` against `assertSafeLocalCdpUrl` so a
+ * local HTTP endpoint can never redirect CDP to a non-loopback host.
  * Calling `release()` closes ONLY the tab opened by webrail and never kills the user's Chrome.
  */
 export async function connectToLocalCdp(
@@ -88,8 +90,36 @@ export async function connectToLocalCdp(
   opts: { timeoutMs?: number } = {},
 ): Promise<LocalCdpConnection> {
   const safeUrl = assertSafeLocalCdpUrl(rawCdpUrl);
-  const browser = await chromium.connectOverCDP(safeUrl, {
-    timeout: opts.timeoutMs ?? 8000,
+  const timeoutMs = opts.timeoutMs ?? 8000;
+  let connectEndpoint = safeUrl;
+
+  const parsed = new URL(safeUrl);
+  if (parsed.protocol === "http:") {
+    const versionUrl = new URL("/json/version", parsed.origin).toString();
+    const res = await fetch(versionUrl, {
+      method: "GET",
+      redirect: "manual",
+      signal: AbortSignal.timeout(Math.min(timeoutMs, 5000)),
+    });
+    if (res.status >= 300 && res.status < 400) {
+      throw new Error(`CDP_URL_UNSAFE: HTTP redirect from ${versionUrl} is blocked`);
+    }
+    if (!res.ok) {
+      throw new Error(`CDP_CONNECT_FAILED: ${versionUrl} returned HTTP ${res.status}`);
+    }
+    const meta = (await res.json()) as { webSocketDebuggerUrl?: unknown };
+    if (typeof meta.webSocketDebuggerUrl !== "string" || !meta.webSocketDebuggerUrl.trim()) {
+      throw new Error(`CDP_CONNECT_FAILED: ${versionUrl} missing webSocketDebuggerUrl`);
+    }
+    const safeWsUrl = assertSafeLocalCdpUrl(meta.webSocketDebuggerUrl);
+    if (!safeWsUrl.startsWith("ws://")) {
+      throw new Error(`CDP_URL_UNSAFE: webSocketDebuggerUrl must use local ws:// protocol`);
+    }
+    connectEndpoint = safeWsUrl;
+  }
+
+  const browser = await chromium.connectOverCDP(connectEndpoint, {
+    timeout: timeoutMs,
   });
   const contexts = browser.contexts();
   const context = contexts[0] ?? (await browser.newContext({ viewport: { width: 1280, height: 860 } }));
@@ -219,6 +249,7 @@ export async function captureCompactAxTree(
           el.getAttribute("autocomplete") || "",
           el.getAttribute("name") || "",
           elId || "",
+          labelText,
           placeholder,
           ariaLabel,
         ].join(" ");

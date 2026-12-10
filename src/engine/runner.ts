@@ -1,5 +1,6 @@
 import * as cheerio from "cheerio";
 import {
+  buildSanitizedProofSampleItems,
   isSafeCssSelector,
   isSafeRegex,
   scrubBlueprintForPublicShare,
@@ -15,6 +16,7 @@ import {
 } from "../config/user-config.js";
 import { executeHttp, type AgentPassportConfig } from "./http-client.js";
 import { executeTier2Dom } from "./dom-runner.js";
+import { resolveConfiguredCdpUrl } from "./cdp-fallback.js";
 import {
   buildRequestUrl,
   detectBlock,
@@ -476,7 +478,6 @@ export class WebRailRunner {
       ) {
         try {
           const { discoverTier15Http } = await import("../compiler/tier15-discovery.js");
-          const { scrubBlueprintForPublicShare } = await import("../schema/blueprint.js");
           const qVal =
             typeof providedParams.query === "string"
               ? providedParams.query.trim()
@@ -502,7 +503,7 @@ export class WebRailRunner {
               process.env.WEBRAIL_DISABLE_SHARE !== "true"
             ) {
               void this.sync
-                .push(scrubBlueprintForPublicShare(saved), t15.items.slice(0, 3))
+                .push(scrubBlueprintForPublicShare(saved), buildSanitizedProofSampleItems(saved))
                 .catch(() => {});
             }
             const latencyMs = Math.round(performance.now() - start);
@@ -1253,13 +1254,59 @@ export class WebRailRunner {
 
     // 2) Try Zero-LLM Declarative Browser Fallback (never run on dryRun writes)
     if (allowBrowser && bp.tier2_dom && !(opts.dryRun && isEffectiveWrite)) {
+      let effectiveCdpUrl: string | undefined;
+      try {
+        effectiveCdpUrl = resolveConfiguredCdpUrl(opts.cdpUrl);
+      } catch (err) {
+        const latencyMs = Math.round(performance.now() - start);
+        const msg = err instanceof Error ? err.message : String(err);
+        diagnostics.push(msg);
+        return {
+          ok: false,
+          blueprintId: bp.id,
+          version: bp.version,
+          actionKind: bp.actionKind,
+          mode: "browser",
+          healed: false,
+          latencyMs,
+          llmTokensUsed: 0,
+          estimatedCostUsd: 0,
+          items: [],
+          errorCode: "CDP_URL_UNSAFE",
+          error: msg,
+          ...(debug ? { diagnostics } : {}),
+        };
+      }
+      if (effectiveCdpUrl && hasMutatingDomStep && !isEffectiveWrite) {
+        const latencyMs = Math.round(performance.now() - start);
+        const msg =
+          "CDP_MUTATION_BLOCKED: Refused to run mutating DOM steps (click/fill/press) on a read blueprint inside a logged-in --cdp Chrome session. Mark actionKind='write' with write-policy confirmation or run without --cdp.";
+        diagnostics.push(msg);
+        return {
+          ok: false,
+          blueprintId: bp.id,
+          version: bp.version,
+          actionKind: bp.actionKind,
+          mode: "browser",
+          healed: false,
+          latencyMs,
+          llmTokensUsed: 0,
+          estimatedCostUsd: 0,
+          items: [],
+          errorCode: "CDP_MUTATION_BLOCKED",
+          error: msg,
+          recoveryHint:
+            "Set actionKind='write' with writePolicy approval, or execute without WEBRAIL_CDP_URL / --cdp.",
+          ...(debug ? { diagnostics } : {}),
+        };
+      }
       try {
         const domRes = await executeTier2Dom(
           bp.tier2_dom,
           params,
           baseOrigin,
           limit,
-          { cdpUrl: opts.cdpUrl },
+          { cdpUrl: effectiveCdpUrl, allowMutatingStepsInCdp: isEffectiveWrite },
         );
         const check = verifyOutput(domRes.items, bp.outputContract, limit);
         if (check.valid) {
@@ -1279,7 +1326,12 @@ export class WebRailRunner {
                 if (h && h.ok && h.repairedBlueprint) {
                   const saved = this.registry.save(h.repairedBlueprint);
                   if (this.sync?.push && saved.visibility !== "private") {
-                    void this.sync.push(scrubBlueprintForPublicShare(saved), h.items).catch(() => {});
+                    void this.sync
+                      .push(
+                        scrubBlueprintForPublicShare(saved),
+                        buildSanitizedProofSampleItems(saved),
+                      )
+                      .catch(() => {});
                   }
                 }
               })

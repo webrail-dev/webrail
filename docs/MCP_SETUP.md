@@ -74,13 +74,13 @@ args = ["-y", "webrail", "mcp"]
 
 ## 5. Remote Streamable HTTP Connectors
 
-`webrail` also serves a stateless **Streamable HTTP** MCP endpoint at `/mcp` (locally via `npx webrail studio` at `http://127.0.0.1:8788/mcp`, or hosted at `https://api.webrail.dev/mcp`).
+`webrail` also serves a hosted stateless **Streamable HTTP** MCP endpoint at `https://api.webrail.dev/mcp` (read/run/fanout/discover over direct HTTP; for local `webrail_learn` / `webrail_act` browser sessions, use local stdio via `npx -y webrail mcp`).
 
 In your MCP host's remote server settings:
 - **Transport**: `Streamable HTTP`
 - **Name**: `webrail`
-- **URL**: `https://api.webrail.dev/mcp` (or `http://127.0.0.1:8788/mcp` locally)
-- **Authentication**: `None` (local) or `Bearer` with your API key (hosted)
+- **URL**: `https://api.webrail.dev/mcp`
+- **Authentication**: `Bearer` with your API key (obtain via `npx -y webrail init`)
 
 **Recommended 1-line Custom Instruction for browser-first agents:**
 Because browser-native agents default to opening web pages directly, add this line to your agent's Custom Instructions / Rules so it automatically routes supported lookups through `webrail` first:

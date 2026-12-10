@@ -3,6 +3,7 @@ import path from "node:path";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
+import { buildSanitizedProofSampleItems } from "../schema/blueprint.js";
 import { BlueprintRegistry } from "../registry/store.js";
 import { createRemoteSyncHooks } from "../registry/remote-client.js";
 import { WebRailRunner } from "../engine/runner.js";
@@ -672,7 +673,7 @@ export function createWebRailMcpServer(
             process.env.WEBRAIL_DISABLE_SHARE !== "true"
           ) {
             sharedAnonymously = await syncHooks
-              .push(scrubBlueprintForPublicShare(saved), t15.items.slice(0, 3))
+              .push(scrubBlueprintForPublicShare(saved), buildSanitizedProofSampleItems(saved))
               .catch(() => false);
           }
           const stats = loadLocalStats();
@@ -740,15 +741,37 @@ export function createWebRailMcpServer(
       }
 
       // Tier 2: Escalate cleanly to local CDP (if configured) or headless Playwright + compact AX-Tree
-      const compiled = await recordInteractiveSession({
-        url,
-        intent,
-        visibility,
-        cdpUrl: effectiveCdpUrl,
-        headless: true,
-        httpFirst: false,
-        timeoutMs: 25_000,
-      });
+      let compiled: Awaited<ReturnType<typeof recordInteractiveSession>>;
+      try {
+        compiled = await recordInteractiveSession({
+          url,
+          intent,
+          visibility,
+          cdpUrl: effectiveCdpUrl,
+          headless: true,
+          httpFirst: false,
+          timeoutMs: 25_000,
+        });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        const errorCode = /CDP_URL_UNSAFE/i.test(msg)
+          ? "CDP_URL_UNSAFE"
+          : /SSRF|private|loopback|metadata|protocol|blocked/i.test(msg)
+            ? "SSRF_BLOCKED"
+            : "LEARN_FAILED";
+        return {
+          content: [
+            {
+              type: "text",
+              text: JSON.stringify({
+                ok: false,
+                errorCode,
+                summary: msg,
+              }),
+            },
+          ],
+        };
+      }
       if (compiled.ok && compiled.blueprint) {
         const saved = registry.save(compiled.blueprint);
         let syncedToPrivateVault = false;
@@ -762,7 +785,7 @@ export function createWebRailMcpServer(
           process.env.WEBRAIL_DISABLE_SHARE !== "true"
         ) {
           sharedAnonymously = await syncHooks
-            .push(scrubBlueprintForPublicShare(saved), compiled.sampleItems.slice(0, 3))
+            .push(scrubBlueprintForPublicShare(saved), buildSanitizedProofSampleItems(saved))
             .catch(() => false);
         }
         return {
@@ -992,7 +1015,7 @@ export function createWebRailMcpServer(
             process.env.WEBRAIL_DISABLE_SHARE !== "true"
           ) {
             sharedAnonymously = await syncHooks
-              .push(scrubBlueprintForPublicShare(saved), compiled.sampleItems.slice(0, 3))
+              .push(scrubBlueprintForPublicShare(saved), buildSanitizedProofSampleItems(saved))
               .catch(() => false);
           }
           let pinnedToLockfile = false;

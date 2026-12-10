@@ -12,10 +12,14 @@ import {
 } from "../engine/extractor.js";
 import { normalizeDomain } from "../registry/store.js";
 import {
+  isSensitiveParamKey,
+  isSensitiveSecretValue,
   sanitizeBlueprint,
+  scrubBlueprintCredentials,
   type Blueprint,
   type FieldExtractRule,
 } from "../schema/blueprint.js";
+import { classifyRecordedVisibility } from "./recorder.js";
 import { alignSemanticFields } from "./diff-infer.js";
 import { inferHtmlBlueprintFromPages } from "./html-infer.js";
 import { createShopifySearchBlueprint } from "./shopify-template.js";
@@ -225,6 +229,10 @@ export async function discoverTier15Http(
   await assertSafePublicUrl(urlObj.toString(), { allowLocalhost: allowLocal });
   const domain = normalizeDomain(urlObj.hostname);
   const origin = urlObj.origin;
+  const effectiveVisibility = classifyRecordedVisibility({
+    explicitVisibility: opts.visibility,
+    hostname: urlObj.hostname,
+  });
   const isLocal =
     urlObj.hostname === "127.0.0.1" ||
     urlObj.hostname === "localhost" ||
@@ -285,7 +293,15 @@ export async function discoverTier15Http(
           const qp: Record<string, string> = {};
           const inputs: Blueprint["inputs"] = {};
           for (const [k, v] of urlObj.searchParams.entries()) {
-            if (queryInfo.key && k === queryInfo.key) {
+            if (isSensitiveParamKey(k) || isSensitiveSecretValue(v)) {
+              const safeParam = k.replace(/[^a-zA-Z0-9_]+/g, "_").replace(/^_+|_+$/g, "") || "token";
+              qp[k] = `{{${safeParam}}}`;
+              inputs[safeParam] = {
+                type: "string",
+                required: true,
+                description: `Runtime credential/token parameter (${safeParam}); never stored in blueprints.`,
+              };
+            } else if (queryInfo.key && k === queryInfo.key) {
               qp[k] = "{{query}}";
               inputs.query = {
                 type: "string",
@@ -305,7 +321,7 @@ export async function discoverTier15Http(
             itemsPath: found.path || undefined,
             fields,
             description: `Tier 1.5 direct JSON discovery for ${domain} (${urlObj.pathname})`,
-            visibility: opts.visibility,
+            visibility: effectiveVisibility,
             orgId: opts.orgId,
             inputs,
             origin,
@@ -313,6 +329,11 @@ export async function discoverTier15Http(
             limit,
           });
           if (built) {
+            const scrubbed = scrubBlueprintCredentials(built.blueprint);
+            const finalBp = sanitizeBlueprint({
+              ...scrubbed.blueprint,
+              visibility: scrubbed.scrubbedCount > 0 ? "private" : effectiveVisibility,
+            });
             const latencyMs = Math.round(performance.now() - start);
             return {
               ok: true,
@@ -320,9 +341,9 @@ export async function discoverTier15Http(
               strategy: "direct_json",
               latencyMs,
               needsBrowser: false,
-              blueprint: built.blueprint,
+              blueprint: finalBp,
               items: built.items,
-              summary: `Tier 1.5 compiled ${built.blueprint.id} via direct JSON in ${latencyMs}ms (0 browser, ${built.items.length} items).`,
+              summary: `Tier 1.5 compiled ${finalBp.id} via direct JSON in ${latencyMs}ms (0 browser, ${built.items.length} items).`,
             };
           }
         }
@@ -361,7 +382,7 @@ export async function discoverTier15Http(
         domain,
         intent: opts.intent,
         actionKind: "read",
-        visibility: opts.visibility ?? "public",
+        visibility: effectiveVisibility,
         orgId: opts.orgId,
         description: `Tier 1.5 RSS/Atom feed discovery for ${domain} (${urlObj.pathname})`,
         version: 1,
@@ -437,7 +458,7 @@ export async function discoverTier15Http(
       const shopifyBp = createShopifySearchBlueprint(domain);
       shopifyBp.intent = opts.intent;
       shopifyBp.id = `${domain}/${opts.intent}`;
-      if (opts.visibility) shopifyBp.visibility = opts.visibility;
+      shopifyBp.visibility = effectiveVisibility;
       if (opts.orgId) shopifyBp.orgId = opts.orgId;
       try {
         const suggestUrl = `${origin}/search/suggest.json?q=${encodeURIComponent(queryInfo.value)}&resources[type]=product&resources[limit]=${limit}`;
@@ -508,7 +529,7 @@ export async function discoverTier15Http(
             },
           },
           description: `Tier 1.5 auto-discovered Shopify /products.json catalog for ${domain}`,
-          visibility: opts.visibility,
+          visibility: effectiveVisibility,
           orgId: opts.orgId,
           inputs: { limit: { type: "number", required: false, default: 10 } },
           origin,
@@ -613,7 +634,7 @@ export async function discoverTier15Http(
             queryParams: qp,
             fields: cand.fields,
             description: cand.desc,
-            visibility: opts.visibility,
+            visibility: effectiveVisibility,
             orgId: opts.orgId,
             inputs,
             origin,
@@ -654,7 +675,7 @@ export async function discoverTier15Http(
     {
       intent: opts.intent,
       domain,
-      visibility: opts.visibility ?? "public",
+      visibility: effectiveVisibility,
       orgId: opts.orgId,
     },
   );
@@ -730,7 +751,7 @@ export async function discoverTier15Http(
             domain,
             intent: opts.intent,
             actionKind: "read",
-            visibility: opts.visibility ?? "public",
+            visibility: effectiveVisibility,
             orgId: opts.orgId,
             description: `Tier 1.5 RSS/Atom feed discovery for ${domain} (${feedUrl.pathname})`,
             version: 1,

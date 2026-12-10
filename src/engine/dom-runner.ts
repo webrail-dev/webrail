@@ -106,6 +106,11 @@ export interface DomRunResult {
 export interface ExecuteTier2DomOptions {
   cdpUrl?: string;
   captureAxSnapshot?: boolean;
+  /**
+   * Must be explicitly true (after write-policy verification) before executing mutating DOM steps
+   * (`click`, `fill`, `press`) inside a user's logged-in `--cdp` Chrome session.
+   */
+  allowMutatingStepsInCdp?: boolean;
 }
 
 export async function executeTier2Dom(
@@ -131,6 +136,15 @@ export async function executeTier2Dom(
   }
 
   try {
+    const hasMutatingStep = tier2.steps.some(
+      (s) => s.action === "fill" || s.action === "click" || s.action === "press",
+    );
+    if (cdpUrl && hasMutatingStep && !opts.allowMutatingStepsInCdp) {
+      throw new Error(
+        "CDP_MUTATION_BLOCKED: Refused to run mutating DOM steps (click/fill/press) on a read blueprint inside a logged-in --cdp Chrome session. Mark actionKind='write' with write-policy confirmation or run without --cdp.",
+      );
+    }
+
     for (const step of tier2.steps) {
       switch (step.action) {
         case "goto": {

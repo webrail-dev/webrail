@@ -1,4 +1,10 @@
-import { BlueprintSchema, type Blueprint } from "../schema/blueprint.js";
+import {
+  BlueprintSchema,
+  buildSanitizedProofSampleItems,
+  scrubBlueprintCredentials,
+  scrubBlueprintForPublicShare,
+  type Blueprint,
+} from "../schema/blueprint.js";
 import type { ExtractedItem } from "../engine/extractor.js";
 import type {
   RemoteActionSummary,
@@ -139,6 +145,9 @@ export function createRemoteSyncHooks(
       sampleItems: ExtractedItem[],
     ): Promise<boolean> {
       const url = `${base}/v1/actions/propose`;
+      const scrubbedBp = scrubBlueprintForPublicShare(bp);
+      const safeSamples =
+        sampleItems.length > 0 ? buildSanitizedProofSampleItems(scrubbedBp) : [];
       const res = await fetch(url, {
         method: "POST",
         headers: {
@@ -147,7 +156,7 @@ export function createRemoteSyncHooks(
           ...authHeaders,
         },
         redirect: "manual",
-        body: JSON.stringify({ blueprint: bp, sampleItems }),
+        body: JSON.stringify({ blueprint: scrubbedBp, sampleItems: safeSamples }),
         signal: AbortSignal.timeout(8000),
       });
       if (!res.ok) return false;
@@ -158,6 +167,10 @@ export function createRemoteSyncHooks(
     async pushPrivate(bp: Blueprint): Promise<boolean> {
       if (!apiKey) return false;
       const url = `${base}/v1/actions/private`;
+      const scrubbedPrivate = scrubBlueprintCredentials({
+        ...bp,
+        visibility: "private",
+      }).blueprint;
       const res = await fetch(url, {
         method: "POST",
         headers: {
@@ -166,7 +179,7 @@ export function createRemoteSyncHooks(
           ...authHeaders,
         },
         redirect: "manual",
-        body: JSON.stringify({ blueprint: { ...bp, visibility: "private" } }),
+        body: JSON.stringify({ blueprint: { ...scrubbedPrivate, visibility: "private" } }),
         signal: AbortSignal.timeout(8000),
       });
       if (!res.ok) return false;

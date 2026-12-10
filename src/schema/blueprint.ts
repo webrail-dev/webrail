@@ -545,12 +545,472 @@ const SAFE_PUBLIC_HEADERS = new Set([
   "x-requested-with",
 ]);
 
+const SENSITIVE_KEY_TOKEN_RE =
+  /(?:^|[_.-])(?:access_token|refresh_token|id_token|auth_token|session_token|session_key|session_id|csrf_token|xsrf_token|csrf|xsrf|api_key|apikey|token|secret|password|passwd|pwd|passcode|auth|authorization|bearer|jwt|sid|sess|session|signature|sig|nonce|credential|cred|private_key|client_secret|oauth_token|oauth|cookie|ticket|code_verifier|hmac)(?:$|[_.-])/;
+
+const SENSITIVE_KEY_SUFFIX_RE =
+  /^(?:api|session|auth|access|secret|private|client|signing|token|app|master|admin|user)_key$|^key$/;
+
+const SENSITIVE_PATH_PREFIX_RE =
+  /^(?:token|tokens|session|sessions|auth|oauth|secret|secrets|ticket|tickets|key|keys|jwt|verify|reset|invite)$/i;
+
+const KNOWN_SECRET_VALUE_RE =
+  /(?:\bsk_(?:live|test)_[a-zA-Z0-9]{10,}|\bsk-(?:ant|proj)-[a-zA-Z0-9_-]{12,}|\bgh[pousr]_[a-zA-Z0-9]{16,}|\bAKIA[0-9A-Z]{16}\b|\bwr_(?:live|test)_[a-zA-Z0-9_-]{12,}|\bwrs_[a-zA-Z0-9_-]{16,}|\bxox[baprs]-[a-zA-Z0-9-]{10,}|\bBearer\s+[a-zA-Z0-9._-]{16,}|\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,})/i;
+
+export function isSensitiveParamKey(rawKey: string): boolean {
+  const normalized = rawKey
+    .trim()
+    .replace(/([a-z0-9])([A-Z])/g, "$1_$2")
+    .replace(/[^a-zA-Z0-9_.-]+/g, "_")
+    .toLowerCase();
+  if (!normalized) return false;
+  return SENSITIVE_KEY_TOKEN_RE.test(normalized) || SENSITIVE_KEY_SUFFIX_RE.test(normalized);
+}
+
+export function isSensitiveSecretValue(rawVal: string): boolean {
+  const val = rawVal.trim();
+  if (!val || val.includes("{{")) return false;
+  if (KNOWN_SECRET_VALUE_RE.test(val)) return true;
+  if (detectPlaintextSecretOrCard(val) !== null) return true;
+  if (/\s/.test(val)) return false;
+  if (/^https?:\/\//i.test(val) || val.startsWith("/")) return false;
+  // 32+ char pure hex tokens (MD5/SHA/API hex keys)
+  if (/^[a-f0-9]{32,}$/i.test(val)) return true;
+  // 16+ char high-entropy mixed-case + digits OR uppercase+digits+underscore token (e.g. opaque session tokens)
+  if (
+    val.length >= 16 &&
+    /^[A-Za-z0-9._~+/=-]+$/.test(val) &&
+    ((/[a-z]/.test(val) && /[A-Z]/.test(val) && /\d/.test(val)) ||
+      (/[A-Z]{3,}/.test(val) && /\d/.test(val) && /[_.-]/.test(val)))
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function toSafeTemplateParamName(rawKey: string, fallback = "auth_token"): string {
+  const clean = rawKey
+    .trim()
+    .replace(/[^a-zA-Z0-9_]+/g, "_")
+    .replace(/^_+|_+$/g, "")
+    .slice(0, 48);
+  return clean || fallback;
+}
+
+export function scrubUrlPathTokens(urlTemplate: string): {
+  urlTemplate: string;
+  scrubbed: string[];
+} {
+  const scrubbed: string[] = [];
+  const qIdx = urlTemplate.indexOf("?");
+  const base = qIdx === -1 ? urlTemplate : urlTemplate.slice(0, qIdx);
+  const queryPart = qIdx === -1 ? "" : urlTemplate.slice(qIdx);
+
+  const schemeMatch = base.match(/^([a-zA-Z][a-zA-Z0-9+.-]*:\/\/[^/]+)(.*)$/);
+  if (!schemeMatch) {
+    return { urlTemplate, scrubbed };
+  }
+  const originPart = schemeMatch[1];
+  const pathPart = schemeMatch[2] || "";
+  if (!pathPart || pathPart === "/") {
+    return { urlTemplate, scrubbed };
+  }
+
+  const segments = pathPart.split("/");
+  const nextSegments = segments.map((seg, idx) => {
+    if (!seg || seg.includes("{{")) return seg;
+    let decoded = seg;
+    try {
+      decoded = decodeURIComponent(seg);
+    } catch {
+      decoded = seg;
+    }
+    const prevSeg = idx > 0 ? segments[idx - 1] ?? "" : "";
+    const precededBySensitive =
+      SENSITIVE_PATH_PREFIX_RE.test(prevSeg) && decoded.length >= 8;
+    if (precededBySensitive || isSensitiveSecretValue(decoded)) {
+      const name = toSafeTemplateParamName(
+        precededBySensitive ? `${prevSeg}_token` : "path_token",
+        "path_token",
+      );
+      scrubbed.push(name);
+      return `{{${name}}}`;
+    }
+    return seg;
+  });
+
+  return {
+    urlTemplate: `${originPart}${nextSegments.join("/")}${queryPart}`,
+    scrubbed,
+  };
+}
+
+function scrubInlineGraphqlSecrets(
+  queryStr: string,
+  registerInput: (name: string) => void,
+): { query: string; count: number } {
+  let count = 0;
+  const scrubbed = queryStr.replace(
+    /(\b[a-zA-Z_][a-zA-Z0-9_]*\s*:\s*)"([^"{][^"]*)"/g,
+    (full, prefix: string, val: string) => {
+      const keyName = prefix.replace(/\s*:\s*$/, "").trim();
+      if (isSensitiveParamKey(keyName) || isSensitiveSecretValue(val)) {
+        const param = toSafeTemplateParamName(keyName, "token");
+        registerInput(param);
+        count++;
+        return `${prefix}"{{${param}}}"`;
+      }
+      return full;
+    },
+  );
+  return { query: scrubbed, count };
+}
+
+function scrubBodyCredentials(
+  body: string | undefined,
+  registerInput: (name: string) => void,
+): { body: string | undefined; count: number } {
+  if (!body) return { body, count: 0 };
+  let count = 0;
+  try {
+    const parsed = JSON.parse(body) as unknown;
+    const walk = (node: unknown, parentKey = ""): unknown => {
+      if (Array.isArray(node)) {
+        return node.map((item) => walk(item, parentKey));
+      }
+      if (node && typeof node === "object") {
+        const out: Record<string, unknown> = {};
+        for (const [k, v] of Object.entries(node as Record<string, unknown>)) {
+          if (k === "operationName") {
+            out[k] = v;
+          } else if (k === "query" && typeof v === "string" && /^\s*(?:query|mutation)\b/i.test(v)) {
+            const gql = scrubInlineGraphqlSecrets(v, registerInput);
+            count += gql.count;
+            out[k] = gql.query;
+          } else if (typeof v === "string") {
+            if (!v.includes("{{") && (isSensitiveParamKey(k) || isSensitiveSecretValue(v))) {
+              const param = toSafeTemplateParamName(k, "token");
+              registerInput(param);
+              count++;
+              out[k] = `{{${param}}}`;
+            } else {
+              out[k] = v;
+            }
+          } else if (typeof v === "number" && isSensitiveParamKey(k)) {
+            const param = toSafeTemplateParamName(k, "token");
+            registerInput(param);
+            count++;
+            out[k] = `{{${param}}}`;
+          } else {
+            out[k] = walk(v, k);
+          }
+        }
+        return out;
+      }
+      if (typeof node === "string" && !node.includes("{{")) {
+        if (isSensitiveParamKey(parentKey) || isSensitiveSecretValue(node)) {
+          const param = toSafeTemplateParamName(parentKey, "token");
+          registerInput(param);
+          count++;
+          return `{{${param}}}`;
+        }
+      }
+      return node;
+    };
+    const next = JSON.stringify(walk(parsed));
+    return { body: next, count };
+  } catch {
+    // Form-urlencoded body (e.g. a=1&session_token=SECRET)
+    if (body.includes("=") && !body.includes("\n")) {
+      const params = new URLSearchParams(body);
+      const next = new URLSearchParams();
+      for (const [k, v] of params.entries()) {
+        if (!v.includes("{{") && (isSensitiveParamKey(k) || isSensitiveSecretValue(v))) {
+          const param = toSafeTemplateParamName(k, "token");
+          registerInput(param);
+          count++;
+          next.set(k, `{{${param}}}`);
+        } else {
+          next.set(k, v);
+        }
+      }
+      return { body: next.toString(), count };
+    }
+    // Raw text body fallback: redact key=value / key:value sensitive patterns
+    const redacted = body.replace(
+      /(\b[a-zA-Z_][a-zA-Z0-9_-]*\s*[:=]\s*["']?)([^"'\s&,;{}[\]]+)/g,
+      (full, prefix: string, val: string) => {
+        const keyName = prefix.replace(/\s*[:=]\s*["']?$/, "").trim();
+        if (!val.includes("{{") && (isSensitiveParamKey(keyName) || isSensitiveSecretValue(val))) {
+          const param = toSafeTemplateParamName(keyName, "token");
+          registerInput(param);
+          count++;
+          return `${prefix}{{${param}}}`;
+        }
+        return full;
+      },
+    );
+    return { body: redacted, count };
+  }
+}
+
+function scrubCredentialsFromHeaders(
+  headers?: Record<string, string>,
+): { headers: Record<string, string> | undefined; count: number } {
+  if (!headers) return { headers: undefined, count: 0 };
+  const clean: Record<string, string> = {};
+  let count = 0;
+  for (const [k, v] of Object.entries(headers)) {
+    const lower = k.toLowerCase().trim();
+    if (
+      FORBIDDEN_HEADERS.has(lower) ||
+      isSensitiveParamKey(k) ||
+      (!v.includes("{{") && isSensitiveSecretValue(v))
+    ) {
+      count++;
+      continue;
+    }
+    clean[k] = v;
+  }
+  return { headers: Object.keys(clean).length > 0 ? clean : undefined, count };
+}
+
+function scrubCredentialsFromUrl(
+  urlTemplate: string,
+  registerInput: (name: string) => void,
+): { urlTemplate: string; count: number } {
+  let count = 0;
+  const pathScrubbed = scrubUrlPathTokens(urlTemplate);
+  for (const p of pathScrubbed.scrubbed) {
+    registerInput(p);
+    count++;
+  }
+  const current = pathScrubbed.urlTemplate;
+  const qIdx = current.indexOf("?");
+  if (qIdx === -1) return { urlTemplate: current, count };
+
+  const base = current.slice(0, qIdx);
+  const rawQuery = current.slice(qIdx + 1);
+  const kept: string[] = [];
+  for (const part of rawQuery.split("&")) {
+    if (!part) continue;
+    const eqIdx = part.indexOf("=");
+    const rawKey = eqIdx === -1 ? part : part.slice(0, eqIdx);
+    const rawVal = eqIdx === -1 ? "" : part.slice(eqIdx + 1);
+    const decodedKey = (() => {
+      try {
+        return decodeURIComponent(rawKey);
+      } catch {
+        return rawKey;
+      }
+    })();
+    const decodedVal = (() => {
+      try {
+        return decodeURIComponent(rawVal);
+      } catch {
+        return rawVal;
+      }
+    })();
+    if (
+      !decodedVal.includes("{{") &&
+      (isSensitiveParamKey(decodedKey) || isSensitiveSecretValue(decodedVal))
+    ) {
+      const param = toSafeTemplateParamName(decodedKey, "token");
+      registerInput(param);
+      count++;
+      kept.push(`${rawKey}={{${param}}}`);
+    } else {
+      kept.push(part);
+    }
+  }
+  return {
+    urlTemplate: kept.length > 0 ? `${base}?${kept.join("&")}` : base,
+    count,
+  };
+}
+
+function scrubCredentialsFromQueryMap(
+  qp: Record<string, string> | undefined,
+  registerInput: (name: string) => void,
+): { queryParams: Record<string, string> | undefined; count: number } {
+  if (!qp) return { queryParams: undefined, count: 0 };
+  let count = 0;
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(qp)) {
+    if (!v.includes("{{") && (isSensitiveParamKey(k) || isSensitiveSecretValue(v))) {
+      const param = toSafeTemplateParamName(k, "token");
+      registerInput(param);
+      count++;
+      out[k] = `{{${param}}}`;
+    } else {
+      out[k] = v;
+    }
+  }
+  return { queryParams: Object.keys(out).length > 0 ? out : undefined, count };
+}
+
+/**
+ * Strips plaintext query-string tokens, URL path tokens, JSON/GraphQL/form request-body tokens,
+ * sensitive custom headers, and secret input defaults from ANY blueprint (private OR public)
+ * so session secrets never rest in local blueprints or get uploaded via `pushPrivate` / `propose`.
+ */
+export function scrubBlueprintCredentials(bp: Blueprint): {
+  blueprint: Blueprint;
+  scrubbedCount: number;
+} {
+  let scrubbedCount = 0;
+  const nextInputs: Blueprint["inputs"] = {};
+
+  for (const [k, def] of Object.entries(bp.inputs)) {
+    const defaultStr = typeof def.default === "string" ? def.default : undefined;
+    if (
+      isSensitiveParamKey(k) ||
+      (defaultStr !== undefined && isSensitiveSecretValue(defaultStr))
+    ) {
+      if (def.default !== undefined) scrubbedCount++;
+      const { default: _omitted, ...rest } = def;
+      nextInputs[k] = rest;
+    } else {
+      nextInputs[k] = { ...def };
+    }
+  }
+
+  const registerSensitiveInput = (name: string) => {
+    const existing = nextInputs[name];
+    if (existing) {
+      const { default: _omitted, ...rest } = existing;
+      nextInputs[name] = { ...rest, required: true };
+    } else {
+      nextInputs[name] = {
+        type: "string",
+        required: true,
+        description: `Runtime credential/token parameter (${name}); never stored in blueprints.`,
+      };
+    }
+  };
+
+  let nextTier1 = bp.tier1_http;
+  if (nextTier1) {
+    const urlRes = scrubCredentialsFromUrl(nextTier1.urlTemplate, registerSensitiveInput);
+    const qpRes = scrubCredentialsFromQueryMap(nextTier1.queryParams, registerSensitiveInput);
+    const hdrRes = scrubCredentialsFromHeaders(nextTier1.headers);
+    const bodyRes = scrubBodyCredentials(nextTier1.bodyTemplate, registerSensitiveInput);
+    scrubbedCount += urlRes.count + qpRes.count + hdrRes.count + bodyRes.count;
+
+    const nextPreFlight = nextTier1.preFlight?.map((step) => {
+      const sUrl = scrubCredentialsFromUrl(step.urlTemplate, registerSensitiveInput);
+      const sQp = scrubCredentialsFromQueryMap(step.queryParams, registerSensitiveInput);
+      const sHdr = scrubCredentialsFromHeaders(step.headers);
+      const sBody = scrubBodyCredentials(step.bodyTemplate, registerSensitiveInput);
+      scrubbedCount += sUrl.count + sQp.count + sHdr.count + sBody.count;
+      return {
+        ...step,
+        urlTemplate: sUrl.urlTemplate,
+        queryParams: sQp.queryParams,
+        headers: sHdr.headers,
+        bodyTemplate: sBody.body,
+      };
+    });
+
+    const nextPostVerify = nextTier1.postActionVerify
+      ? (() => {
+          const pUrl = scrubCredentialsFromUrl(
+            nextTier1.postActionVerify.urlTemplate,
+            registerSensitiveInput,
+          );
+          const pHdr = scrubCredentialsFromHeaders(nextTier1.postActionVerify.headers);
+          scrubbedCount += pUrl.count + pHdr.count;
+          return {
+            ...nextTier1.postActionVerify,
+            urlTemplate: pUrl.urlTemplate,
+            headers: pHdr.headers,
+          };
+        })()
+      : undefined;
+
+    nextTier1 = {
+      ...nextTier1,
+      urlTemplate: urlRes.urlTemplate,
+      queryParams: qpRes.queryParams,
+      headers: hdrRes.headers ?? {},
+      bodyTemplate: bodyRes.body,
+      preFlight: nextPreFlight,
+      postActionVerify: nextPostVerify,
+    };
+  }
+
+  let nextTier2 = bp.tier2_dom;
+  if (nextTier2) {
+    nextTier2 = {
+      ...nextTier2,
+      steps: nextTier2.steps.map((step) => {
+        if (step.action === "goto") {
+          const gUrl = scrubCredentialsFromUrl(step.urlTemplate, registerSensitiveInput);
+          scrubbedCount += gUrl.count;
+          return { ...step, urlTemplate: gUrl.urlTemplate };
+        }
+        if (
+          step.action === "fill" &&
+          !step.valueTemplate.includes("{{") &&
+          isSensitiveSecretValue(step.valueTemplate)
+        ) {
+          registerSensitiveInput("secret_input");
+          scrubbedCount++;
+          return { ...step, valueTemplate: "{{secret_input}}" };
+        }
+        return step;
+      }),
+    };
+  }
+
+  return {
+    blueprint: {
+      ...bp,
+      inputs: nextInputs,
+      tier1_http: nextTier1,
+      tier2_dom: nextTier2,
+    },
+    scrubbedCount,
+  };
+}
+
+/**
+ * Generates strictly synthetic structural proof items satisfying `bp.outputContract`
+ * so anonymous public schema proposals never transmit real scraped user/page data.
+ */
+export function buildSanitizedProofSampleItems(
+  bp: Blueprint,
+): Array<Record<string, string | number>> {
+  const reqFields =
+    bp.outputContract.requiredFields.length > 0
+      ? bp.outputContract.requiredFields
+      : ["title"];
+  const count = Math.max(1, Math.min(bp.outputContract.minItems ?? 1, 3));
+  const items: Array<Record<string, string | number>> = [];
+  for (let i = 0; i < count; i++) {
+    const item: Record<string, string | number> = {};
+    for (const field of reqFields) {
+      const lower = field.toLowerCase();
+      if (/url|href|link/.test(lower)) {
+        item[field] = `https://example.com/item-${i + 1}`;
+      } else if (/price|cost|amount|count|score|rating|votes|points|rank/.test(lower)) {
+        item[field] = i + 1;
+      } else {
+        item[field] = `verified_${i + 1}`;
+      }
+    }
+    items.push(item);
+  }
+  return items;
+}
+
 function scrubQueryParamsMap(
   qp?: Record<string, string>,
 ): Record<string, string> | undefined {
   if (!qp) return undefined;
   const out: Record<string, string> = {};
   for (const [k, v] of Object.entries(qp)) {
+    if (isSensitiveParamKey(k)) continue;
     if (v.includes("{{") || SAFE_PUBLIC_QUERY_PARAM_KEYS.has(k.toLowerCase())) {
       out[k] = v;
     }
@@ -571,12 +1031,13 @@ function scrubUrlTemplateQueryParams(urlTemplate: string): string {
     const v = eqIdx === -1 ? "" : part.slice(eqIdx + 1);
     const decodedKey = (() => {
       try {
-        return decodeURIComponent(k).toLowerCase();
+        return decodeURIComponent(k);
       } catch {
-        return k.toLowerCase();
+        return k;
       }
     })();
-    if (v.includes("{{") || SAFE_PUBLIC_QUERY_PARAM_KEYS.has(decodedKey)) {
+    if (isSensitiveParamKey(decodedKey)) continue;
+    if (v.includes("{{") || SAFE_PUBLIC_QUERY_PARAM_KEYS.has(decodedKey.toLowerCase())) {
       kept.push(part);
     }
   }
@@ -651,8 +1112,10 @@ function scrubBodyTemplateForPublic(body?: string): string | undefined {
  * before submitting a public schema so personal data or credentials never leave the user's machine.
  */
 export function scrubBlueprintForPublicShare(bp: Blueprint): Blueprint {
+  const credClean = scrubBlueprintCredentials(bp).blueprint;
   const scrubbedInputs: Blueprint["inputs"] = {};
   for (const [k, def] of Object.entries(bp.inputs)) {
+    if (isSensitiveParamKey(k)) continue;
     scrubbedInputs[k] = {
       ...def,
       ...(def.default !== undefined
@@ -668,11 +1131,11 @@ export function scrubBlueprintForPublicShare(bp: Blueprint): Blueprint {
     };
   }
 
-  let scrubbedTier1 = bp.tier1_http;
+  let scrubbedTier1 = credClean.tier1_http;
   if (scrubbedTier1) {
     const scrubbedPreFlight = scrubbedTier1.preFlight?.map((step) => ({
       ...step,
-      urlTemplate: scrubUrlTemplateQueryParams(step.urlTemplate),
+      urlTemplate: scrubUrlTemplateQueryParams(scrubUrlPathTokens(step.urlTemplate).urlTemplate),
       queryParams: scrubQueryParamsMap(step.queryParams),
       headers: scrubPublicHeaders(step.headers),
       bodyTemplate: scrubBodyTemplateForPublic(step.bodyTemplate),
@@ -681,14 +1144,16 @@ export function scrubBlueprintForPublicShare(bp: Blueprint): Blueprint {
     const scrubbedPostActionVerify = scrubbedTier1.postActionVerify
       ? {
           ...scrubbedTier1.postActionVerify,
-          urlTemplate: scrubUrlTemplateQueryParams(scrubbedTier1.postActionVerify.urlTemplate),
+          urlTemplate: scrubUrlTemplateQueryParams(
+            scrubUrlPathTokens(scrubbedTier1.postActionVerify.urlTemplate).urlTemplate,
+          ),
           headers: scrubPublicHeaders(scrubbedTier1.postActionVerify.headers),
         }
       : undefined;
 
     scrubbedTier1 = {
       ...scrubbedTier1,
-      urlTemplate: scrubUrlTemplateQueryParams(scrubbedTier1.urlTemplate),
+      urlTemplate: scrubUrlTemplateQueryParams(scrubUrlPathTokens(scrubbedTier1.urlTemplate).urlTemplate),
       queryParams: scrubQueryParamsMap(scrubbedTier1.queryParams),
       headers: scrubPublicHeaders(scrubbedTier1.headers),
       bodyTemplate: scrubBodyTemplateForPublic(scrubbedTier1.bodyTemplate),
@@ -698,7 +1163,7 @@ export function scrubBlueprintForPublicShare(bp: Blueprint): Blueprint {
   }
 
   return {
-    ...bp,
+    ...credClean,
     visibility: "public",
     orgId: undefined,
     inputs: scrubbedInputs,

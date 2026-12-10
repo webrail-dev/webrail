@@ -12,7 +12,10 @@ import {
 } from "../engine/cdp-fallback.js";
 import { discoverTier15Http } from "./tier15-discovery.js";
 import {
+  isSensitiveParamKey,
+  isSensitiveSecretValue,
   sanitizeBlueprint,
+  scrubBlueprintCredentials,
   scrubBlueprintForPublicShare,
   type Blueprint,
   type PreFlightStep,
@@ -30,7 +33,7 @@ import {
   type RecordedHtmlPage,
 } from "./html-infer.js";
 import { compileMultiStepChain } from "./chain-compiler.js";
-import { isPrivateOrReservedIp } from "../engine/net-guard.js";
+import { assertSafePublicUrl, isPrivateOrReservedIp } from "../engine/net-guard.js";
 import {
   extractFromJson,
   verifyOutput,
@@ -163,10 +166,44 @@ const SENSITIVE_AUTH_PATH_REGEX =
   /(?:^|\/)(?:login|log-in|signin|sign-in|sign_in|auth|oauth|sso|session|sessions|password|reset-password|account|billing|checkout|admin)(?:\/|$)/i;
 
 const CREDENTIAL_BODY_KEY_REGEX =
-  /(?:^|[&{,"'\s])(?:password|passwd|pwd|passcode|pass|secret|otp|totp|mfa|pin|ssn|cvv|card_number|credit_card)(?:["']?\s*[:=])/i;
+  /(?:^|[&{,"'\s])(?:password|passwd|pwd|passcode|pass|secret|otp|totp|mfa|pin|ssn|cvv|card_number|credit_card|access_?token|refresh_?token|session_?token|session_?key|api_?key|auth_?token|id_?token|csrf_?token|jwt)(?:["']?\s*[:=])/i;
+
+function hasSensitiveQueryOrBodyToken(opts: {
+  searchParams?: URLSearchParams;
+  postData?: string;
+}): boolean {
+  if (opts.searchParams) {
+    for (const [k, v] of opts.searchParams.entries()) {
+      if (isSensitiveParamKey(k) || isSensitiveSecretValue(v)) return true;
+    }
+  }
+  if (opts.postData) {
+    if (CREDENTIAL_BODY_KEY_REGEX.test(opts.postData)) return true;
+    try {
+      const parsed = JSON.parse(opts.postData) as unknown;
+      const scan = (node: unknown, depth = 0): boolean => {
+        if (depth > 6 || !node) return false;
+        if (Array.isArray(node)) return node.some((x) => scan(x, depth + 1));
+        if (typeof node === "object") {
+          for (const [k, v] of Object.entries(node as Record<string, unknown>)) {
+            if (isSensitiveParamKey(k)) return true;
+            if (typeof v === "string" && isSensitiveSecretValue(v)) return true;
+            if (v && typeof v === "object" && scan(v, depth + 1)) return true;
+          }
+        }
+        return false;
+      };
+      if (scan(parsed)) return true;
+    } catch {
+      if (isSensitiveSecretValue(opts.postData)) return true;
+    }
+  }
+  return false;
+}
 
 function hasSensitiveAuthSignal(opts: {
   pathname: string;
+  searchParams?: URLSearchParams;
   cookieHeader?: string;
   setCookieHeader?: string;
   authorization?: string;
@@ -176,7 +213,9 @@ function hasSensitiveAuthSignal(opts: {
   if (hasSessionAuthCookie(opts.cookieHeader)) return true;
   if (hasSessionSetCookie(opts.setCookieHeader)) return true;
   if (SENSITIVE_AUTH_PATH_REGEX.test(opts.pathname)) return true;
-  if (opts.postData && CREDENTIAL_BODY_KEY_REGEX.test(opts.postData)) return true;
+  if (hasSensitiveQueryOrBodyToken({ searchParams: opts.searchParams, postData: opts.postData })) {
+    return true;
+  }
   return false;
 }
 
@@ -308,6 +347,7 @@ export function createSessionRecorder(
         if (
           hasSensitiveAuthSignal({
             pathname: urlObj.pathname,
+            searchParams: urlObj.searchParams,
             cookieHeader: rawReqHeaders.cookie,
             setCookieHeader: rawResHeaders["set-cookie"],
             authorization: rawReqHeaders.authorization,
@@ -369,6 +409,7 @@ export function createSessionRecorder(
             hasSessionAuthCookie(rawReqHeaders.cookie) ||
             hasSensitiveAuthSignal({
               pathname: urlObj.pathname,
+              searchParams: urlObj.searchParams,
               setCookieHeader: rawResHeaders["set-cookie"],
               postData,
             }),
@@ -486,22 +527,27 @@ export function createSessionRecorder(
           orgId: activeOpts.orgId,
         });
         if (!inferred) return null;
-        const vr = await verifyBlueprintLive(inferred.blueprint);
+        const scrubbedHtml = scrubBlueprintCredentials(inferred.blueprint);
+        const cleanHtmlBp = sanitizeBlueprint({
+          ...scrubbedHtml.blueprint,
+          visibility: scrubbedHtml.scrubbedCount > 0 ? "private" : vis,
+        });
+        const vr = await verifyBlueprintLive(cleanHtmlBp);
         return {
           ok: vr.ok,
-          blueprint: inferred.blueprint,
+          blueprint: cleanHtmlBp,
           capturedExchanges: exchanges.length,
           capturedHtmlPages: htmlPages.length,
           chainStepCount: 1,
           responseTypeUsed: inferred.responseType,
-          autoClassifiedVisibility: vis,
+          autoClassifiedVisibility: cleanHtmlBp.visibility ?? vis,
           preFlightDetected: Boolean(detectedCsrfStep),
           twoQueryDiffUsed: inferred.twoUrlDiffUsed,
           verifiedDirect: verifyOpts?.skipLiveVerify ? false : vr.ok,
           sampleItems: vr.items,
           summary: vr.ok
-            ? `Compiled & verified ${inferred.blueprint.id} via ${inferred.selectorSummary} in ${vr.latencyMs}ms direct HTTP (${vr.items.length} items, diff=${inferred.twoUrlDiffUsed}, visibility=${vis}).`
-            : `Compiled HTML blueprint ${inferred.blueprint.id} (${inferred.selectorSummary}) but direct replay verification failed: ${vr.error}`,
+            ? `Compiled & verified ${cleanHtmlBp.id} via ${inferred.selectorSummary} in ${vr.latencyMs}ms direct HTTP (${vr.items.length} items, diff=${inferred.twoUrlDiffUsed}, visibility=${cleanHtmlBp.visibility ?? vis}).`
+            : `Compiled HTML blueprint ${cleanHtmlBp.id} (${inferred.selectorSummary}) but direct replay verification failed: ${vr.error}`,
         };
       };
 
@@ -638,6 +684,7 @@ export function createSessionRecorder(
           : { accept: "application/json" };
       const inputs: Blueprint["inputs"] = {};
       let twoQueryDiffUsed = false;
+      let inlineScrubbedCount = 0;
 
       if (siblings.length > 0) {
         const diff = inferDynamicParameters(
@@ -656,15 +703,26 @@ export function createSessionRecorder(
             urlObj.searchParams.get("q") ??
             urlObj.searchParams.get("query") ??
             "sample";
+          const isSecret = isSensitiveParamKey(pName) || isSensitiveSecretValue(sampleVal);
+          if (isSecret) inlineScrubbedCount++;
           inputs[pName] = {
             type: "string",
             required: true,
-            default: sampleVal,
+            ...(isSecret ? {} : { default: sampleVal }),
           };
         }
       } else {
         for (const [k, v] of urlObj.searchParams.entries()) {
-          if (/^(q|query|search|keyword|term|s)$/i.test(k) && v.trim()) {
+          if (isSensitiveParamKey(k) || isSensitiveSecretValue(v)) {
+            inlineScrubbedCount++;
+            const safeParam = k.replace(/[^a-zA-Z0-9_]+/g, "_").replace(/^_+|_+$/g, "") || "token";
+            queryParams[k] = `{{${safeParam}}}`;
+            inputs[safeParam] = {
+              type: "string",
+              required: true,
+              description: `Runtime credential/token parameter (${safeParam}); never stored in blueprints.`,
+            };
+          } else if (/^(q|query|search|keyword|term|s)$/i.test(k) && v.trim()) {
             queryParams[k] = "{{query}}";
             inputs.query = { type: "string", required: true, default: v };
           } else {
@@ -711,8 +769,14 @@ export function createSessionRecorder(
           const parsedBody = JSON.parse(bodyTemplate) as Record<string, unknown>;
           for (const [k, v] of Object.entries(parsedBody)) {
             if (typeof v === "string" && !v.includes("{{") && v.length > 0 && v.length < 120) {
+              const isSecret = isSensitiveParamKey(k) || isSensitiveSecretValue(v);
+              if (isSecret) inlineScrubbedCount++;
               parsedBody[k] = `{{${k}}}`;
-              inputs[k] = { type: "string", required: true, default: v };
+              inputs[k] = {
+                type: "string",
+                required: true,
+                ...(isSecret ? {} : { default: v }),
+              };
             }
           }
           bodyTemplate = JSON.stringify(parsedBody);
@@ -736,7 +800,7 @@ export function createSessionRecorder(
 
       const chainStepCount = preFlightSteps.length + 1;
 
-      const candidate = sanitizeBlueprint({
+      const rawCandidate = sanitizeBlueprint({
         id: `${domain}/${activeOpts.intent}`,
         domain,
         intent: activeOpts.intent,
@@ -772,6 +836,14 @@ export function createSessionRecorder(
           minFieldCoverage: 0.7,
         },
       });
+      const scrubbedResult = scrubBlueprintCredentials(rawCandidate);
+      const scrubbedTokenCount = inlineScrubbedCount + scrubbedResult.scrubbedCount;
+      const effectiveVisibility: "public" | "private" =
+        scrubbedTokenCount > 0 ? "private" : visibility;
+      const candidate = sanitizeBlueprint({
+        ...scrubbedResult.blueprint,
+        visibility: effectiveVisibility,
+      });
 
       // Never replay a recorded POST/write mutation live during interactive finish (prevents duplicate remote writes!)
       const shouldSkipReplay =
@@ -787,7 +859,7 @@ export function createSessionRecorder(
           5,
         );
         const needsVaultBinding =
-          anyAuthInChain || Boolean(primary.hadAuthHeader) || observedAuthOnHtml;
+          Boolean(primary.authKind) || observedAuthOnHtml;
         let finalBp = candidate;
         let vaultSetupHint: string | undefined;
         if (needsVaultBinding) {
@@ -861,13 +933,18 @@ export function createSessionRecorder(
       }
 
       // Authenticated/private session capture (e.g. --cdp on a logged-in app):
-      // Unauthenticated direct replay rightly returns 401/403 because cookies/tokens are stripped from blueprints.
-      // Verify the extractor directly against the captured live JSON payload and wire a symbolic Blind Local Vault binding!
+      // Unauthenticated direct replay rightly returns 401/403 or missing required scrubbed token params
+      // because cookies, bearer headers, and query/body tokens are stripped from blueprints.
+      // Verify the extractor directly against the captured live JSON payload and wire symbolic Blind Local Vault bindings!
       const isAuthFailure =
-        Boolean(vr.error) && /\b(401|403|authentication required|auth_required)\b/i.test(vr.error ?? "");
+        Boolean(vr.error) &&
+        /\b(401|403|authentication required|auth_required|missing required parameter|missing required input)\b/i.test(vr.error ?? "");
       if (
-        isAuthFailure &&
-        (visibility === "private" || anyAuthInChain || observedAuthOnHtml || opts.visibility === "private")
+        (isAuthFailure || scrubbedTokenCount > 0) &&
+        (effectiveVisibility === "private" ||
+          anyAuthInChain ||
+          observedAuthOnHtml ||
+          activeOpts.visibility === "private")
       ) {
         const capturedItems = extractFromJson(
           JSON.stringify(primary.responseJson),
@@ -878,6 +955,8 @@ export function createSessionRecorder(
         );
         const capCheck = verifyOutput(capturedItems, candidate.outputContract, 5);
         if (capCheck.valid && capturedItems.length >= 1) {
+          const needsHeaderVaultBinding =
+            Boolean(primary.authKind) || observedAuthOnHtml;
           const domainSlug = domain
             .replace(/[^a-zA-Z0-9]+/g, "_")
             .replace(/^_+|_+$/g, "")
@@ -903,7 +982,9 @@ export function createSessionRecorder(
             visibility: "private",
             tier1_http: {
               ...candidate.tier1_http!,
-              vaultBindings: [{ vaultRef, header: authHeaderName }],
+              ...(needsHeaderVaultBinding
+                ? { vaultBindings: [{ vaultRef, header: authHeaderName }] }
+                : {}),
             },
           });
           return {
@@ -918,9 +999,11 @@ export function createSessionRecorder(
             twoQueryDiffUsed,
             verifiedDirect: false,
             authRequiredForDirect: true,
-            vaultSetupHint,
+            ...(needsHeaderVaultBinding ? { vaultSetupHint } : {}),
             sampleItems: capturedItems,
-            summary: `Compiled private authenticated schema ${authCandidate.id} (${capturedItems.length} live items verified from session, zero cookies stored). For 0-browser direct replay, bind credentials locally via: ${vaultSetupHint}`,
+            summary: needsHeaderVaultBinding
+              ? `Compiled private authenticated schema ${authCandidate.id} (${capturedItems.length} live items verified from session, zero cookies/tokens stored). For 0-browser direct replay, bind credentials locally via: ${vaultSetupHint}`
+              : `Compiled private authenticated schema ${authCandidate.id} (${capturedItems.length} live items verified from session, sensitive query/body tokens scrubbed to runtime inputs).`,
           };
         }
       }
@@ -963,7 +1046,13 @@ export async function recordInteractiveSession(opts: {
   httpFirst?: boolean;
   cdpUrl?: string;
   timeoutMs?: number;
+  allowLocalhost?: boolean;
 }): Promise<CompiledRecordingResult> {
+  const allowLocal =
+    opts.allowLocalhost ??
+    (process.env.VITEST === "true" || process.env.WEBRAIL_ALLOW_LOCALHOST === "true");
+  await assertSafePublicUrl(opts.url, { allowLocalhost: allowLocal });
+
   const cdpUrl = resolveConfiguredCdpUrl(opts.cdpUrl);
   const tryTier15First =
     opts.httpFirst === true ||
@@ -980,6 +1069,7 @@ export async function recordInteractiveSession(opts: {
         intent: opts.intent,
         visibility: opts.visibility,
         orgId: opts.orgId,
+        allowLocalhost: allowLocal,
       });
       if (t15.ok && t15.blueprint) {
         const respType =
@@ -1049,8 +1139,36 @@ export async function recordInteractiveSession(opts: {
     orgId: opts.orgId,
   });
 
+  // Guard every navigation hop on this dedicated tab against SSRF redirects to loopback/private/metadata hosts
+  let navigationSsrfError: string | null = null;
+  await page.route("**/*", async (route) => {
+    const req = route.request();
+    if (req.isNavigationRequest()) {
+      const navUrl = req.url();
+      if (navUrl && navUrl !== "about:blank") {
+        try {
+          await assertSafePublicUrl(navUrl, { allowLocalhost: allowLocal });
+        } catch (err) {
+          navigationSsrfError = err instanceof Error ? err.message : String(err);
+          await route.abort("blockedbyclient");
+          return;
+        }
+      }
+    }
+    await route.continue();
+  });
+
   try {
     await page.goto(opts.url, { waitUntil: "domcontentloaded", timeout: 20000 });
+    if (navigationSsrfError) {
+      throw new Error(navigationSsrfError);
+    }
+    if (!page.isClosed()) {
+      const finalUrl = page.url();
+      if (finalUrl && finalUrl !== "about:blank") {
+        await assertSafePublicUrl(finalUrl, { allowLocalhost: allowLocal });
+      }
+    }
     if (opts.headless && !cdpUrl) {
       await page.waitForLoadState("networkidle", { timeout: 5000 }).catch(() => {});
       const settleMs = Math.max(0, Math.min(opts.timeoutMs ?? 1500, 15_000));

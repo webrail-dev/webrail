@@ -24,7 +24,7 @@ const PAYMENT_FIELD_RE =
   /(?:cc-number|cc-csc|cc-exp|card[-_ ]?num|credit[-_ ]?card|cvv|cvc|security[-_ ]?code)/i;
 
 const FINAL_PAYMENT_SUBMIT_RE =
-  /\b(?:place\s+(?:your\s+)?order|pay\s+now|complete\s+(?:your\s+)?(?:purchase|order|payment)|confirm\s+(?:and\s+)?pay|submit\s+payment|authorize\s+payment|buy\s+now)\b/i;
+  /\b(?:place\s+(?:your\s+)?order|pay\s+now|pay\s+\$?\d|complete\s+(?:your\s+)?(?:purchase|order|payment)|confirm\s+(?:and\s+)?pay|confirm\s+(?:your\s+)?order|submit\s+(?:your\s+)?(?:payment|order)|authorize\s+payment|buy\s+now)\b/i;
 
 const ALLOWED_PRESS_KEYS = new Set([
   "Enter",
@@ -242,8 +242,30 @@ export class ActSessionManager {
       actionKind: opts.actionKind,
     });
 
+    // Guard every navigation hop on this dedicated tab against SSRF redirects to loopback/private/metadata hosts
+    let navigationSsrfError: string | null = null;
+    await page.route("**/*", async (route) => {
+      const req = route.request();
+      if (req.isNavigationRequest()) {
+        const navUrl = req.url();
+        if (navUrl && navUrl !== "about:blank") {
+          try {
+            await assertSafePublicUrl(navUrl, { allowLocalhost: allowLocal });
+          } catch (err) {
+            navigationSsrfError = err instanceof Error ? err.message : String(err);
+            await route.abort("blockedbyclient");
+            return;
+          }
+        }
+      }
+      await route.continue();
+    });
+
     try {
       await page.goto(opts.url, { waitUntil: "domcontentloaded", timeout: 20_000 });
+      if (navigationSsrfError) {
+        throw new Error(navigationSsrfError);
+      }
       await page.waitForTimeout(450);
     } catch (err) {
       recorder.detach();
@@ -254,8 +276,8 @@ export class ActSessionManager {
       }
       return {
         ok: false,
-        errorCode: "NAVIGATION_FAILED",
-        error: err instanceof Error ? err.message : String(err),
+        errorCode: navigationSsrfError ? "SSRF_BLOCKED" : "NAVIGATION_FAILED",
+        error: navigationSsrfError ?? (err instanceof Error ? err.message : String(err)),
       };
     }
 
@@ -371,24 +393,58 @@ export class ActSessionManager {
               checkoutHandoffUrl: page.url(),
             };
           }
-          const fieldMeta = await loc
-            .evaluate((el) =>
-              [
-                el.getAttribute("autocomplete") || "",
-                el.getAttribute("name") || "",
-                el.getAttribute("id") || "",
-                el.getAttribute("placeholder") || "",
-                el.getAttribute("aria-label") || "",
-              ].join(" "),
-            )
-            .catch(() => "");
-          if (PAYMENT_FIELD_RE.test(fieldMeta)) {
+          const fieldInfo = await loc
+            .evaluate((el) => {
+              const id = el.getAttribute("id") || "";
+              let labelText = "";
+              if (id) {
+                const lbl = document.querySelector(`label[for="${CSS.escape(id)}"]`);
+                if (lbl) labelText = (lbl.textContent || "").replace(/\s+/g, " ").trim();
+              }
+              const form = el.closest("form");
+              const submitEl = form?.querySelector(
+                'button[type="submit"], button:not([type]), input[type="submit"]',
+              ) as HTMLElement | null;
+              const formSubmitLabel = submitEl
+                ? [
+                    submitEl.getAttribute("aria-label") || "",
+                    submitEl.getAttribute("title") || "",
+                    submitEl.innerText || submitEl.textContent || "",
+                    (submitEl as HTMLInputElement).value || "",
+                  ]
+                    .join(" ")
+                    .replace(/\s+/g, " ")
+                    .trim()
+                : "";
+              return {
+                meta: [
+                  el.getAttribute("autocomplete") || "",
+                  el.getAttribute("name") || "",
+                  id,
+                  labelText,
+                  el.getAttribute("placeholder") || "",
+                  el.getAttribute("aria-label") || "",
+                ].join(" "),
+                formSubmitLabel,
+              };
+            })
+            .catch(() => ({ meta: "", formSubmitLabel: "" }));
+          if (PAYMENT_FIELD_RE.test(fieldInfo.meta)) {
             return {
               ok: false,
               sessionId: session.id,
               errorCode: "ZERO_PCI_BLOCKED",
               error:
                 "ZERO_PCI_BLOCKED: Refused to fill a payment card / CVV input field. Hand off the checkout URL to the user.",
+              checkoutHandoffUrl: page.url(),
+            };
+          }
+          if (opts.submit && FINAL_PAYMENT_SUBMIT_RE.test(fieldInfo.formSubmitLabel)) {
+            return {
+              ok: false,
+              sessionId: session.id,
+              errorCode: "PAYMENT_HANDOFF_REQUIRED",
+              error: `Refused to auto-submit final payment form ("${fieldInfo.formSubmitLabel.slice(0, 60)}"). Hand off the live checkout URL to the user to complete payment safely.`,
               checkoutHandoffUrl: page.url(),
             };
           }
@@ -401,6 +457,7 @@ export class ActSessionManager {
             .evaluate((el) =>
               [
                 el.getAttribute("aria-label") || "",
+                el.getAttribute("title") || "",
                 (el as HTMLElement).innerText || el.textContent || "",
                 (el as HTMLInputElement).value || "",
               ]
@@ -432,6 +489,42 @@ export class ActSessionManager {
             errorCode: "INVALID_KEY",
             error: `Key "${key}" is not allowed. Permitted keys: ${Array.from(ALLOWED_PRESS_KEYS).join(", ")}.`,
           };
+        }
+        if (key === "Enter" || key === "Space") {
+          const activeLabel = await page
+            .evaluate(() => {
+              const el = document.activeElement as HTMLElement | null;
+              if (!el) return "";
+              const parts = [
+                el.getAttribute("aria-label") || "",
+                el.getAttribute("title") || "",
+                el.innerText || el.textContent || "",
+                (el as HTMLInputElement).value || "",
+              ];
+              const form = el.closest("form");
+              const sub = form?.querySelector(
+                'button[type="submit"], button:not([type]), input[type="submit"]',
+              ) as HTMLElement | null;
+              if (sub) {
+                parts.push(
+                  sub.getAttribute("aria-label") || "",
+                  sub.getAttribute("title") || "",
+                  sub.innerText || sub.textContent || "",
+                  (sub as HTMLInputElement).value || "",
+                );
+              }
+              return parts.join(" ").replace(/\s+/g, " ").trim();
+            })
+            .catch(() => "");
+          if (FINAL_PAYMENT_SUBMIT_RE.test(activeLabel)) {
+            return {
+              ok: false,
+              sessionId: session.id,
+              errorCode: "PAYMENT_HANDOFF_REQUIRED",
+              error: `Refused to submit final payment via keyboard (${key}). Hand off the live checkout URL to the user to complete payment safely.`,
+              checkoutHandoffUrl: page.url(),
+            };
+          }
         }
         await page.keyboard.press(key);
       } else if (opts.action === "scroll") {

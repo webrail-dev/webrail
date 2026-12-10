@@ -7,7 +7,7 @@ import { fileURLToPath } from "node:url";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { BlueprintRegistry, normalizeDomain } from "./registry/store.js";
 import { WebRailRunner } from "./engine/runner.js";
-import type { Blueprint } from "./schema/blueprint.js";
+import { buildSanitizedProofSampleItems, type Blueprint } from "./schema/blueprint.js";
 import { closeSharedBrowser } from "./engine/dom-runner.js";
 import { createWebRailMcpServer } from "./mcp/server.js";
 import { createRemoteSyncHooks } from "./registry/remote-client.js";
@@ -714,7 +714,7 @@ async function main() {
           flags["no-share"] !== "true"
         ) {
           sharedAnonymously = await syncHooks
-            .push(scrubBlueprintForPublicShare(saved), [{ title: "verified" }])
+            .push(scrubBlueprintForPublicShare(saved), buildSanitizedProofSampleItems(saved))
             .catch(() => false);
         }
         const pinRes =
@@ -846,6 +846,85 @@ async function main() {
       const server = createWebRailMcpServer(DEFAULT_BLUEPRINTS_DIR);
       const transport = new StdioServerTransport();
       await server.connect(transport);
+      return;
+    }
+
+    if (cmd === "registry") {
+      const serverSpec = "./server/registry-server.js";
+      const mod = (await import(serverSpec).catch(() => null)) as
+        | { createRegistryServer?: (o: Record<string, unknown>) => { start: () => Promise<{ url: string }>; stop: () => Promise<void>; storage: { kind: string; list: (f: Record<string, unknown>) => Promise<unknown[]> } } }
+        | null;
+      if (!mod?.createRegistryServer) {
+        console.error(
+          "Hosted registry server module is not included in the thin client package.",
+        );
+        process.exit(1);
+      }
+      const flags = parseFlags(rest);
+      const port = Number(flags.port ?? process.env.PORT ?? 8787);
+      const host =
+        flags.host ??
+        process.env.HOST ??
+        (process.env.PORT || process.env.NODE_ENV === "production"
+          ? "0.0.0.0"
+          : "127.0.0.1");
+      const quorum = Number(flags.quorum ?? process.env.QUORUM ?? 1);
+      const databaseUrl = flags.databaseUrl ?? process.env.DATABASE_URL;
+      const requireAuth =
+        flags["require-auth"] === "true" ||
+        process.env.REQUIRE_AUTH === "true" ||
+        process.env.REQUIRE_AUTH === "1";
+      const enableCanary =
+        flags.canary === "true" ||
+        process.env.ENABLE_CANARY === "true" ||
+        process.env.ENABLE_CANARY === "1";
+      const enableDriftWorker =
+        flags["drift-worker"] === "true" ||
+        process.env.ENABLE_DRIFT_WORKER === "true" ||
+        process.env.ENABLE_DRIFT_WORKER === "1";
+
+      const stripeSecretKey = process.env.STRIPE_SECRET_KEY?.trim();
+      const srv = mod.createRegistryServer({
+        registryDir: DEFAULT_BLUEPRINTS_DIR,
+        databaseUrl,
+        host,
+        port,
+        quorumThreshold: quorum,
+        requireAuth,
+        enableServerCanaryVerify: enableCanary,
+        enableDriftWorker,
+        allowedOrigins: process.env.ALLOWED_ORIGINS?.trim() || "*",
+        stripeWebhookSecret: process.env.STRIPE_WEBHOOK_SECRET?.trim(),
+        stripeCheckout: stripeSecretKey
+          ? {
+              secretKey: stripeSecretKey,
+              pricePro: process.env.STRIPE_PRICE_PRO?.trim(),
+              priceScale: process.env.STRIPE_PRICE_SCALE?.trim(),
+              successUrl: process.env.STRIPE_SUCCESS_URL?.trim(),
+              cancelUrl: process.env.STRIPE_CANCEL_URL?.trim(),
+            }
+          : undefined,
+      });
+
+      const started = await srv.start();
+      const count = (await srv.storage.list({ visibility: "public" })).length;
+      console.log(
+        `webrail shared registry listening at ${started.url} (storage=${srv.storage.kind}, ${count} blueprints, quorum=${quorum}, auth=${requireAuth}, driftWorker=${enableDriftWorker})`,
+      );
+
+      let shuttingDown = false;
+      const shutdown = async (sig: string) => {
+        if (shuttingDown) return;
+        shuttingDown = true;
+        console.log(`Received ${sig}, draining webrail registry server...`);
+        try {
+          await srv.stop();
+        } finally {
+          process.exit(0);
+        }
+      };
+      process.once("SIGTERM", () => void shutdown("SIGTERM"));
+      process.once("SIGINT", () => void shutdown("SIGINT"));
       return;
     }
 
