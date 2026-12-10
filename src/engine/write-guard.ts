@@ -82,6 +82,7 @@ export class ExecutionLedger {
   private traces: AuditLedgerEntry[] = [];
   private idempotencyStore = new Map<string, StoredIdempotentResult>();
   private dailyWrites = new Map<string, { count: number; spendUsd: number }>();
+  private pendingWrites = new Map<string, { count: number; spendUsd: number }>();
 
   constructor(opts?: number | { maxTraces?: number; persistPath?: string | null }) {
     if (typeof opts === "number") {
@@ -164,48 +165,78 @@ export class ExecutionLedger {
   async evaluateWritePolicy(
     ctx: WriteApprovalContext,
     policy?: WritePolicyConfig,
-  ): Promise<{ allowed: boolean; reason?: string; code?: string }> {
+  ): Promise<{
+    allowed: boolean;
+    reason?: string;
+    code?: string;
+    releaseReservation?: () => void;
+  }> {
     if (!policy) return { allowed: true };
     this.reloadFromDisk();
     const day = this.todayKey();
     const current = this.dailyWrites.get(day) ?? { count: 0, spendUsd: 0 };
+    const pending = this.pendingWrites.get(day) ?? { count: 0, spendUsd: 0 };
     const spend = ctx.estimatedSpendUsd ?? 0;
+    const effectiveCount = current.count + pending.count;
+    const effectiveSpend = current.spendUsd + pending.spendUsd;
 
     if (
       policy.maxWritesPerDay !== undefined &&
-      current.count >= policy.maxWritesPerDay
+      effectiveCount >= policy.maxWritesPerDay
     ) {
       return {
         allowed: false,
         code: "POLICY_DAILY_WRITE_LIMIT",
-        reason: `Daily write limit reached (${current.count}/${policy.maxWritesPerDay}).`,
+        reason: `Daily write limit reached (${effectiveCount}/${policy.maxWritesPerDay}).`,
       };
     }
 
     if (
       policy.maxAmountUsdPerDay !== undefined &&
-      current.spendUsd + spend > policy.maxAmountUsdPerDay
+      effectiveSpend + spend > policy.maxAmountUsdPerDay
     ) {
       return {
         allowed: false,
         code: "POLICY_DAILY_SPEND_LIMIT",
-        reason: `Daily spend limit exceeded ($${(current.spendUsd + spend).toFixed(2)} > $${policy.maxAmountUsdPerDay.toFixed(2)}).`,
+        reason: `Daily spend limit exceeded ($${(effectiveSpend + spend).toFixed(2)} > $${policy.maxAmountUsdPerDay.toFixed(2)}).`,
       };
     }
+
+    pending.count += 1;
+    pending.spendUsd = Number((pending.spendUsd + spend).toFixed(4));
+    this.pendingWrites.set(day, pending);
+    let released = false;
+    const releaseReservation = () => {
+      if (released) return;
+      released = true;
+      const cur = this.pendingWrites.get(day);
+      if (!cur) return;
+      cur.count = Math.max(0, cur.count - 1);
+      cur.spendUsd = Number(Math.max(0, cur.spendUsd - spend).toFixed(4));
+      if (cur.count === 0 && cur.spendUsd === 0) this.pendingWrites.delete(day);
+    };
 
     if (
       policy.approvalThresholdUsd !== undefined &&
       spend >= policy.approvalThresholdUsd
     ) {
       if (!policy.onApprovalRequired) {
+        releaseReservation();
         return {
           allowed: false,
           code: "POLICY_APPROVAL_REQUIRED",
           reason: `Write amount $${spend.toFixed(2)} requires human approval callback (threshold $${policy.approvalThresholdUsd.toFixed(2)}).`,
         };
       }
-      const approved = await policy.onApprovalRequired(ctx);
+      let approved = false;
+      try {
+        approved = await policy.onApprovalRequired(ctx);
+      } catch (err) {
+        releaseReservation();
+        throw err;
+      }
       if (!approved) {
+        releaseReservation();
         return {
           allowed: false,
           code: "POLICY_APPROVAL_DENIED",
@@ -214,7 +245,7 @@ export class ExecutionLedger {
       }
     }
 
-    return { allowed: true };
+    return { allowed: true, releaseReservation };
   }
 
   recordWriteCommit(estimatedSpendUsd = 0): void {

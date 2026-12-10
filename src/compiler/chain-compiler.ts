@@ -279,6 +279,10 @@ export function compileMultiStepChain(
       const prodIdx = m.producer.exchangeIdx;
       // Avoid duplicate chain links to the exact same pathname unless it's a genuinely earlier step
       if (prodIdx === cur.idx) continue;
+      // Enforce maxUpstreamHops BEFORE recording replacements so no orphan {{stepN_*}} placeholder is emitted
+      if (!includedStepIndices.has(prodIdx) && includedStepIndices.size >= maxUpstreamHops) {
+        continue;
+      }
 
       const paramName = nextParamName(prodIdx, m.producer.fieldName);
       const extracts = stepExtracts.get(prodIdx) ?? [];
@@ -296,12 +300,12 @@ export function compileMultiStepChain(
       reps.push({ value: m.producer.value, paramName, where: m.where, key: m.key });
       stepParamReplacements.set(cur.idx, reps);
 
-      if (includedStepIndices.size < maxUpstreamHops) {
+      if (!includedStepIndices.has(prodIdx)) {
         includedStepIndices.add(prodIdx);
-        if (!visited.has(prodIdx)) {
-          visited.add(prodIdx);
-          queue.push({ idx: prodIdx, depth: cur.depth + 1 });
-        }
+      }
+      if (!visited.has(prodIdx)) {
+        visited.add(prodIdx);
+        queue.push({ idx: prodIdx, depth: cur.depth + 1 });
       }
     }
   }

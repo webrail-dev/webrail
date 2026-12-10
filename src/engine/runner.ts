@@ -14,7 +14,12 @@ import {
   resolveDefaultBlueprintsDir,
   resolveRuntimeConnection,
 } from "../config/user-config.js";
-import { executeHttp, type AgentPassportConfig } from "./http-client.js";
+import {
+  executeHttp,
+  selectTransientCookieHeader,
+  type AgentPassportConfig,
+  type TransientCookie,
+} from "./http-client.js";
 import { executeTier2Dom } from "./dom-runner.js";
 import { resolveConfiguredCdpUrl } from "./cdp-fallback.js";
 import {
@@ -25,6 +30,7 @@ import {
   extractFromJsonLd,
   extractFromNextData,
   getByPath,
+  interpolateBodyTemplate,
   interpolateTemplate,
   resolveParams,
   verifyOutput,
@@ -84,9 +90,9 @@ function formatSafeVaultSetCommand(
   const cleanRef = typeof ref === "string" ? ref.trim() : "";
   const cleanHost = typeof host === "string" ? host.trim().toLowerCase() : "";
   if (SAFE_VAULT_REF_RE.test(cleanRef) && SAFE_VAULT_HOST_RE.test(cleanHost)) {
-    return `npx webrail vault set ${cleanRef} --host ${cleanHost}`;
+    return `npx webrail vault set ${cleanRef} --host ${cleanHost} <secret>`;
   }
-  return "npx webrail vault set <ref> --host <domain>";
+  return "npx webrail vault set <ref> --host <domain> <secret>";
 }
 
 export type ExecutionMode = "direct" | "browser" | "healed";
@@ -333,11 +339,12 @@ export class WebRailRunner {
   private cacheKey(
     domain: string,
     intent: string,
+    version: number,
     params: ParamsMap,
     limit: number,
   ): string {
     const keys = Object.keys(params).sort();
-    return JSON.stringify([domain, intent, limit, keys.map((k) => [k, params[k]])]);
+    return JSON.stringify([domain, intent, version, limit, keys.map((k) => [k, params[k]])]);
   }
 
   async run(
@@ -800,6 +807,10 @@ export class WebRailRunner {
     const hasNonGetPreFlight = Boolean(
       bp.tier1_http?.preFlight?.some((pf) => pf.method && pf.method !== "GET"),
     );
+    const hasNonGetPostVerify = Boolean(
+      bp.tier1_http?.postActionVerify &&
+        (bp.tier1_http.postActionVerify.method as string) !== "GET",
+    );
     const hasMutatingDomStep = Boolean(
       bp.tier2_dom?.steps.some(
         (s) =>
@@ -808,15 +819,22 @@ export class WebRailRunner {
           s.action !== "waitMs",
       ),
     );
-    const isEffectiveWrite = bp.actionKind === "write" || isMutatingMethod;
+    const isEffectiveWrite =
+      bp.actionKind === "write" ||
+      isMutatingMethod ||
+      hasNonGetPreFlight ||
+      hasNonGetPostVerify;
     const dryRunBlocksMutation = Boolean(
       opts.dryRun &&
         (isEffectiveWrite ||
           bp.tier1_http?.method === "POST" ||
           hasNonGetPreFlight ||
+          hasNonGetPostVerify ||
           hasMutatingDomStep),
     );
 
+    let releaseWriteReservation: (() => void) | undefined;
+    try {
     if (isEffectiveWrite || dryRunBlocksMutation) {
       if (isEffectiveWrite && scopedIdempotencyKey) {
         const prior = this.ledger.checkIdempotency(scopedIdempotencyKey);
@@ -888,6 +906,7 @@ export class WebRailRunner {
             recoveryHint: "Adjust writePolicy limits or provide an onApprovalRequired confirmation callback.",
           };
         }
+        releaseWriteReservation = policyCheck.releaseReservation;
       }
 
       if (opts.dryRun) {
@@ -1036,11 +1055,19 @@ export class WebRailRunner {
       }
     }
 
-    // 0C) 30s In-Memory Read Cache (0ms response on repeat read queries)
+    // 0C) 30s In-Memory Read Cache (0ms response on repeat public unauthenticated read queries only;
+    // never share cached results across private blueprints, Vault credentials, CDP sessions, or tenants!)
     const cacheTtlMs = opts.cacheTtlMs ?? DEFAULT_READ_CACHE_TTL_MS;
+    const isAuthenticatedOrScopedRead =
+      bp.visibility === "private" ||
+      Boolean(bp.tier1_http?.vaultBindings && bp.tier1_http.vaultBindings.length > 0) ||
+      Boolean(opts.vault) ||
+      Boolean(opts.cdpUrl) ||
+      Boolean(process.env.WEBRAIL_CDP_URL?.trim()) ||
+      Boolean(opts.tenantScope);
     const cKey =
-      !isEffectiveWrite && !opts.noCache && cacheTtlMs > 0
-        ? this.cacheKey(bp.domain, bp.intent, params, limit)
+      !isEffectiveWrite && !isAuthenticatedOrScopedRead && !opts.noCache && cacheTtlMs > 0
+        ? this.cacheKey(bp.domain, bp.intent, bp.version, params, limit)
         : null;
     if (cKey) {
       const cached = this.readCache.get(cKey);
@@ -1198,6 +1225,41 @@ export class WebRailRunner {
       if (directRes.code === "AUTH_REQUIRED") {
         directAuthRequired = true;
       }
+      if (directRes.remoteWriteSent || directRes.code === "WRITE_OUTCOME_UNCERTAIN") {
+        const latencyMs = Math.round(performance.now() - start);
+        this.ledger.recordTrace({
+          blueprintId: bp.id,
+          domain: bp.domain,
+          intent: bp.intent,
+          actionKind: bp.actionKind,
+          mode: "direct",
+          ok: false,
+          healed: false,
+          idempotencyKey: opts.idempotencyKey,
+          latencyMs,
+          itemCount: 0,
+          errorCode: "WRITE_OUTCOME_UNCERTAIN",
+          error: directRes.reason,
+          diagnostics: debug ? diagnostics : undefined,
+        });
+        return {
+          ok: false,
+          blueprintId: bp.id,
+          version: bp.version,
+          actionKind: bp.actionKind,
+          mode: "direct",
+          healed: false,
+          latencyMs,
+          llmTokensUsed: 0,
+          estimatedCostUsd: 0.0002,
+          items: [],
+          errorCode: "WRITE_OUTCOME_UNCERTAIN",
+          error: directRes.reason,
+          recoveryHint:
+            "The remote write request was already transmitted before post-action/schema verification failed. Stopped automatic fallback/retry to prevent duplicate writes; verify remote state before retrying.",
+          ...(debug ? { diagnostics } : {}),
+        };
+      }
       if (directRes.code === "VAULT_SECRET_MISSING" || directRes.code === "VAULT_HOST_BLOCKED") {
         const latencyMs = Math.round(performance.now() - start);
         const firstRef = bp.tier1_http?.vaultBindings?.[0]?.vaultRef;
@@ -1336,6 +1398,18 @@ export class WebRailRunner {
                 }
               })
               .catch(() => {});
+          }
+          if (isEffectiveWrite) {
+            this.ledger.recordWriteCommit(opts.estimatedSpendUsd ?? 0);
+            if (scopedIdempotencyKey) {
+              this.ledger.recordIdempotency(
+                scopedIdempotencyKey,
+                bp.id,
+                domRes.items,
+                undefined,
+                undefined,
+              );
+            }
           }
           if (vcrMode === "record" && vcrStore) {
             vcrStore.save(bp.domain, bp.intent, params, limit, {
@@ -1519,6 +1593,9 @@ export class WebRailRunner {
       availableFollowUps: followUps,
       ...(debug ? { diagnostics } : {}),
     };
+    } finally {
+      releaseWriteReservation?.();
+    }
   }
 
   private async runPreFlightSteps(
@@ -1532,21 +1609,22 @@ export class WebRailRunner {
     assertVaultHost?: (renderedUrl: string) => void,
   ): Promise<{
     params: Record<string, string | number | boolean>;
-    ephemeralCookieHeader?: string;
+    cookieJar: TransientCookie[];
   }> {
     const mergedParams = { ...params };
-    let cookieHeader: string | undefined;
+    const cookieJar: TransientCookie[] = [];
 
     for (const step of steps) {
       const url = buildRequestUrl(step.urlTemplate, step.queryParams, mergedParams);
       if (assertVaultHost) assertVaultHost(url);
       const body = step.bodyTemplate
-        ? interpolateTemplate(step.bodyTemplate, mergedParams, false)
+        ? interpolateBodyTemplate(step.bodyTemplate, mergedParams)
         : undefined;
       const interpolatedStepHeaders: Record<string, string> = {};
       for (const [k, v] of Object.entries(step.headers ?? {})) {
         interpolatedStepHeaders[k] = interpolateTemplate(v, mergedParams, false);
       }
+      const stepCookies = selectTransientCookieHeader(cookieJar, url);
       const resp = await executeHttp({
         method: step.method,
         url,
@@ -1555,13 +1633,11 @@ export class WebRailRunner {
         impersonate,
         timeoutMs,
         maxResponseBytes,
-        ephemeralCookieHeader: cookieHeader,
+        ephemeralCookieHeader: stepCookies,
         vaultHeaderNames,
       });
-      if (resp.ephemeralCookieHeader) {
-        cookieHeader = cookieHeader
-          ? `${cookieHeader}; ${resp.ephemeralCookieHeader}`
-          : resp.ephemeralCookieHeader;
+      if (resp.ephemeralCookies && resp.ephemeralCookies.length > 0) {
+        cookieJar.push(...resp.ephemeralCookies);
       }
       if (!resp.ok) {
         throw new Error(`Pre-flight HTTP ${resp.status} at ${url}`);
@@ -1605,7 +1681,7 @@ export class WebRailRunner {
       }
     }
 
-    return { params: mergedParams, ephemeralCookieHeader: cookieHeader };
+    return { params: mergedParams, cookieJar };
   }
 
   private async tryDirect(
@@ -1622,7 +1698,7 @@ export class WebRailRunner {
         transport: string;
         postActionVerified?: boolean;
       }
-    | { ok: false; reason: string; code?: string }
+    | { ok: false; reason: string; code?: string; remoteWriteSent?: boolean }
   > {
     const t1 = bp.tier1_http!;
     const redactionValues: string[] = [];
@@ -1714,7 +1790,7 @@ export class WebRailRunner {
 
       // Optional Multi-Step Pre-Flight Chain (e.g., fetch CSRF/nonce/IDs before final request)
       let effectiveParams = { ...baseParams };
-      let preFlightCookie: string | undefined;
+      const cookieJar: TransientCookie[] = [];
       if (t1.preFlight && t1.preFlight.length > 0) {
         const pf = await this.runPreFlightSteps(
           t1.preFlight,
@@ -1727,8 +1803,15 @@ export class WebRailRunner {
           assertRenderedVaultUrl,
         );
         effectiveParams = pf.params;
-        preFlightCookie = pf.ephemeralCookieHeader;
+        cookieJar.push(...pf.cookieJar);
       }
+
+      const isWriteRequest =
+        bp.actionKind === "write" ||
+        t1.method === "PUT" ||
+        t1.method === "PATCH" ||
+        t1.method === "DELETE" ||
+        Boolean(t1.preFlight?.some((s) => s.method && s.method !== "GET"));
 
       const fetchPage = async (
         pageParams: Record<string, string | number | boolean>,
@@ -1741,12 +1824,13 @@ export class WebRailRunner {
         const url = buildRequestUrl(t1.urlTemplate, mergedQuery, pageParams);
         assertRenderedVaultUrl(url);
         const body = t1.bodyTemplate
-          ? interpolateTemplate(t1.bodyTemplate, pageParams, false)
+          ? interpolateBodyTemplate(t1.bodyTemplate, pageParams)
           : undefined;
         const interpolatedHeaders: Record<string, string> = {};
         for (const [k, v] of Object.entries(t1.headers ?? {})) {
           interpolatedHeaders[k] = interpolateTemplate(v, pageParams, false);
         }
+        const scopedCookieHeader = selectTransientCookieHeader(cookieJar, url);
         const resp = await executeHttp({
           method: t1.method,
           url,
@@ -1755,20 +1839,30 @@ export class WebRailRunner {
           impersonate: t1.impersonate,
           timeoutMs: opts.timeoutMs,
           maxResponseBytes: opts.maxResponseBytes,
-          ephemeralCookieHeader: preFlightCookie,
+          ephemeralCookieHeader: scopedCookieHeader,
           passport: opts.passport,
           vaultHeaderNames,
           vaultQueryParamNames,
         });
+        if (resp.ephemeralCookies && resp.ephemeralCookies.length > 0) {
+          cookieJar.push(...resp.ephemeralCookies);
+        }
+
+        if (resp.status === 401) {
+          return {
+            ok: false as const,
+            code: "AUTH_REQUIRED" as const,
+            reason: `HTTP 401 authentication required (${resp.latencyMs}ms)`,
+          };
+        }
 
         const blockReason = detectBlock(resp.status, resp.body, t1.blockIndicators);
         if (blockReason) {
           const isAuth =
-            resp.status === 401 ||
-            (resp.status === 403 &&
-              !/Just a moment|cf-challenge|captcha|Robot Check|Access Denied/i.test(
-                resp.body.slice(0, 8000),
-              ));
+            resp.status === 403 &&
+            !/Just a moment|cf-challenge|captcha|Robot Check|Access Denied/i.test(
+              resp.body.slice(0, 8000),
+            );
           return {
             ok: false as const,
             code: isAuth ? ("AUTH_REQUIRED" as const) : undefined,
@@ -1883,35 +1977,34 @@ export class WebRailRunner {
       if (!check.valid) {
         return {
           ok: false,
+          ...(isWriteRequest && firstPage.resp.ok
+            ? { code: "WRITE_OUTCOME_UNCERTAIN", remoteWriteSent: true }
+            : {}),
           reason: `Schema verification failed: ${check.reason}`,
         };
       }
 
-      // Optional Post-Action Verifier (e.g. GET /cart.js after POST /cart/add.js using transient session cookie)
+      // Optional Post-Action Verifier (e.g. GET /cart.js after POST /cart/add.js using origin-scoped transient cookie jar)
       let postActionVerified: boolean | undefined;
       if (t1.postActionVerify) {
         const pv = t1.postActionVerify;
         const verifyUrl = buildRequestUrl(pv.urlTemplate, undefined, effectiveParams);
         assertRenderedVaultUrl(verifyUrl);
-        const combinedCookies = [
-          preFlightCookie,
-          firstPage.resp.ephemeralCookieHeader,
-        ]
-          .filter(Boolean)
-          .join("; ");
+        const scopedVerifyCookie = selectTransientCookieHeader(cookieJar, verifyUrl);
         const pvResp = await executeHttp({
-          method: pv.method,
+          method: "GET",
           url: verifyUrl,
           headers: { ...(pv.headers ?? {}), ...vaultHeaders },
           impersonate: t1.impersonate,
           timeoutMs: opts.timeoutMs,
-          ephemeralCookieHeader: combinedCookies || undefined,
+          ephemeralCookieHeader: scopedVerifyCookie,
           passport: opts.passport,
           vaultHeaderNames,
         });
         if (!pvResp.ok) {
           return {
             ok: false,
+            ...(isWriteRequest ? { code: "WRITE_OUTCOME_UNCERTAIN", remoteWriteSent: true } : {}),
             reason: `Post-action verification HTTP ${pvResp.status} at ${verifyUrl}`,
           };
         }
@@ -1922,6 +2015,7 @@ export class WebRailRunner {
           if (!Number.isFinite(num) || num < pv.minNumericValue) {
             return {
               ok: false,
+              ...(isWriteRequest ? { code: "WRITE_OUTCOME_UNCERTAIN", remoteWriteSent: true } : {}),
               reason: `Post-action verify failed: ${pv.assertPath}=${actual} < ${pv.minNumericValue}`,
             };
           }
@@ -1929,6 +2023,7 @@ export class WebRailRunner {
         if (pv.equalsValue !== undefined && actual !== pv.equalsValue) {
           return {
             ok: false,
+            ...(isWriteRequest ? { code: "WRITE_OUTCOME_UNCERTAIN", remoteWriteSent: true } : {}),
             reason: `Post-action verify failed: ${pv.assertPath}=${actual} !== ${pv.equalsValue}`,
           };
         }
@@ -1952,6 +2047,7 @@ export class WebRailRunner {
           if (!matchedLine) {
             return {
               ok: false,
+              ...(isWriteRequest ? { code: "WRITE_OUTCOME_UNCERTAIN", remoteWriteSent: true } : {}),
               reason: `Post-action verify failed: variant ${wantedVariant} (qty>=${wantedQty}) not found in verified cart`,
             };
           }

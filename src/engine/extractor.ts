@@ -64,6 +64,52 @@ export function interpolateTemplate(
   });
 }
 
+/**
+ * Safely interpolates a request body template. When the template is a JSON object/array,
+ * string placeholders embedded inside JSON quotes (`"{{query}}"`) are JSON-escaped so
+ * quotes, backslashes, or newlines (e.g. `13" screen`) never produce malformed JSON.
+ */
+export function interpolateBodyTemplate(
+  template: string,
+  params: Record<string, string | number | boolean>,
+): string {
+  const trimmed = template.trimStart();
+  const looksJson = trimmed.startsWith("{") || trimmed.startsWith("[");
+  if (!looksJson) {
+    return interpolateTemplate(template, params, false);
+  }
+  return template.replace(/\{\{\s*(json:)?([a-zA-Z0-9_]+)\s*\}\}/g, (match, isJson, key, offset: number, full: string) => {
+    const val = params[key];
+    if (isJson) {
+      return JSON.stringify(val === undefined || val === null ? "" : val);
+    }
+    if (val === undefined || val === null) return "";
+    // Check if placeholder sits inside a JSON string literal ("...{{key}}...")
+    const before = full.slice(0, offset);
+    let inString = false;
+    let escaped = false;
+    for (let i = 0; i < before.length; i++) {
+      const ch = before[i];
+      if (escaped) {
+        escaped = false;
+        continue;
+      }
+      if (ch === "\\" && inString) {
+        escaped = true;
+        continue;
+      }
+      if (ch === '"') inString = !inString;
+    }
+    if (inString) {
+      return JSON.stringify(String(val)).slice(1, -1);
+    }
+    if (typeof val === "number" || typeof val === "boolean") {
+      return String(val);
+    }
+    return JSON.stringify(String(val));
+  });
+}
+
 export function buildRequestUrl(
   urlTemplate: string,
   queryParams: Record<string, string> | undefined,
@@ -289,6 +335,14 @@ export function applyTransform(
       const num = Number(m[1]);
       return Number.isFinite(num) ? num : null;
     }
+    case "price_cents": {
+      const cleaned = str.replace(/,/g, "");
+      const m = cleaned.match(/(\d+(?:\.\d{1,2})?)/);
+      if (!m) return null;
+      const num = Number(m[1]);
+      if (!Number.isFinite(num)) return null;
+      return cleaned.includes(".") ? num : Number((num / 100).toFixed(2));
+    }
     case "number": {
       const cleaned = str.replace(/,/g, "");
       const m = cleaned.match(/-?\d+(?:\.\d+)?/);
@@ -512,7 +566,8 @@ export function extractFromHtml(
   limit?: number,
   dedupeBy?: string,
 ): ExtractedItem[] {
-  const $ = cheerio.load(html);
+  const isXmlDoc = /^<(?:rss|feed|\?xml)\b/i.test(html.trimStart());
+  const $ = cheerio.load(html, isXmlDoc ? { xmlMode: true } : undefined);
   const candidateSelectors = [itemSelector, ...(fallbackItemSelectors ?? [])];
   for (const sel of candidateSelectors) {
     if (!isSafeCssSelector(sel)) {
@@ -595,7 +650,8 @@ export function extractFromJsonLd(
   limit?: number,
   dedupeBy?: string,
 ): ExtractedItem[] {
-  const $ = cheerio.load(html);
+  const isXmlDoc = /^<(?:rss|feed|\?xml)\b/i.test(html.trimStart());
+  const $ = cheerio.load(html, isXmlDoc ? { xmlMode: true } : undefined);
   const candidates: unknown[] = [];
   $('script[type="application/ld+json"]').each((_i, el) => {
     const raw = $(el).text().trim();
@@ -654,7 +710,8 @@ export function extractFromNextData(
   limit?: number,
   dedupeBy?: string,
 ): ExtractedItem[] {
-  const $ = cheerio.load(html);
+  const isXmlDoc = /^<(?:rss|feed|\?xml)\b/i.test(html.trimStart());
+  const $ = cheerio.load(html, isXmlDoc ? { xmlMode: true } : undefined);
   const raw = $("script#__NEXT_DATA__").first().text().trim();
   if (!raw) return [];
   return extractFromJson(raw, itemsPath, fields, baseOrigin, limit, dedupeBy);
@@ -672,6 +729,10 @@ export function detectBlock(
   body: string,
   blockIndicators: string[],
 ): string | null {
+  if (status === 401) {
+    // HTTP 401 indicates missing authentication, not an anti-bot/CAPTCHA wall
+    return null;
+  }
   if (status === 403 || status === 429 || status === 503) {
     return `HTTP ${status} anti-bot/rate-limit block`;
   }

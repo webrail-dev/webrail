@@ -169,6 +169,7 @@ export const FieldExtractRuleSchema = z.object({
       "trim",
       "number",
       "price",
+      "price_cents",
       "url",
       "boolean",
       "base64_decode",
@@ -235,7 +236,7 @@ export const VaultBindingSchema = z.object({
 });
 
 export const PostActionVerifySchema = z.object({
-  method: z.enum(["GET", "POST"]).default("GET"),
+  method: z.literal("GET").default("GET"),
   urlTemplate: z.string().min(1),
   headers: z.record(z.string(), z.string()).optional(),
   responseType: z.enum(["json", "html"]).default("json"),
@@ -963,9 +964,25 @@ export function scrubBlueprintCredentials(bp: Blueprint): {
     };
   }
 
+  let nextDescription = bp.description;
+  if (nextDescription) {
+    // Scrub embedded URL/path tokens or query tokens that may have been copied into description text
+    const scrubbedDesc = nextDescription.replace(/\/[^\s)'"`]+/g, (pathMatch) => {
+      const fakeUrl = `https://placeholder.local${pathMatch}`;
+      const res = scrubCredentialsFromUrl(fakeUrl, () => {});
+      if (res.count > 0) {
+        scrubbedCount += res.count;
+        return res.urlTemplate.replace(/^https:\/\/placeholder\.local/, "");
+      }
+      return pathMatch;
+    });
+    nextDescription = scrubbedDesc;
+  }
+
   return {
     blueprint: {
       ...bp,
+      description: nextDescription,
       inputs: nextInputs,
       tier1_http: nextTier1,
       tier2_dom: nextTier2,

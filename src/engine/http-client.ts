@@ -56,6 +56,15 @@ export function buildHonestUserAgent(domain: string): string {
   return `WebrailAgent/1.0 (+https://webrail.dev/site/${clean})`;
 }
 
+export interface TransientCookie {
+  name: string;
+  value: string;
+  host: string;
+  domain?: string;
+  path: string;
+  secure: boolean;
+}
+
 export interface HttpResponse {
   status: number;
   ok: boolean;
@@ -65,6 +74,8 @@ export interface HttpResponse {
   transport: "impit-chrome" | "impit-firefox" | "native-fetch";
   /** Transient cookie pairs parsed from Set-Cookie response headers for immediate post-action verification only. */
   ephemeralCookieHeader?: string;
+  /** Origin/Path/Secure-scoped transient cookies for safe multi-step HTTP chains. */
+  ephemeralCookies?: TransientCookie[];
 }
 
 let chromeClientNoRedirect: Impit | null = null;
@@ -183,6 +194,94 @@ function stripVaultQueryParamsFromUrl(
   } catch {
     return rawUrl;
   }
+}
+
+function parseTransientCookies(
+  headers: Headers,
+  responseUrl: string,
+): TransientCookie[] {
+  const rawList: string[] =
+    typeof headers.getSetCookie === "function"
+      ? headers.getSetCookie()
+      : headers.get("set-cookie")
+        ? [headers.get("set-cookie")!]
+        : [];
+  let parsedUrl: URL;
+  try {
+    parsedUrl = new URL(responseUrl);
+  } catch {
+    return [];
+  }
+  const respHost = parsedUrl.hostname.toLowerCase();
+  const cookies: TransientCookie[] = [];
+  for (const raw of rawList) {
+    const parts = raw.split(";").map((p) => p.trim()).filter(Boolean);
+    const first = parts[0];
+    if (!first) continue;
+    const eq = first.indexOf("=");
+    if (eq <= 0) continue;
+    const name = first.slice(0, eq).trim();
+    const value = first.slice(eq + 1).trim();
+    if (!name) continue;
+
+    let domain: string | undefined;
+    let cookiePath = "/";
+    let secure = false;
+    for (let i = 1; i < parts.length; i++) {
+      const attr = parts[i];
+      const aEq = attr.indexOf("=");
+      const aKey = (aEq === -1 ? attr : attr.slice(0, aEq)).trim().toLowerCase();
+      const aVal = aEq === -1 ? "" : attr.slice(aEq + 1).trim();
+      if (aKey === "secure") secure = true;
+      else if (aKey === "path" && aVal.startsWith("/")) cookiePath = aVal;
+      else if (aKey === "domain" && aVal) {
+        const cleanDom = aVal.replace(/^\.+/, "").toLowerCase();
+        if (cleanDom && (respHost === cleanDom || respHost.endsWith(`.${cleanDom}`))) {
+          domain = cleanDom;
+        }
+      }
+    }
+    cookies.push({
+      name,
+      value,
+      host: respHost,
+      domain,
+      path: cookiePath,
+      secure,
+    });
+  }
+  return cookies;
+}
+
+export function selectTransientCookieHeader(
+  jar: TransientCookie[],
+  targetUrl: string,
+): string | undefined {
+  if (jar.length === 0) return undefined;
+  let u: URL;
+  try {
+    u = new URL(targetUrl);
+  } catch {
+    return undefined;
+  }
+  const targetHost = u.hostname.toLowerCase();
+  const isHttps = u.protocol === "https:";
+  const targetPath = u.pathname || "/";
+  const selected = new Map<string, string>();
+  for (const c of jar) {
+    if (c.secure && !isHttps) continue;
+    const hostOk = c.domain
+      ? targetHost === c.domain || targetHost.endsWith(`.${c.domain}`)
+      : targetHost === c.host;
+    if (!hostOk) continue;
+    const pathOk =
+      targetPath === c.path ||
+      c.path === "/" ||
+      targetPath.startsWith(c.path.endsWith("/") ? c.path : `${c.path}/`);
+    if (!pathOk) continue;
+    selected.set(c.name, `${c.name}=${c.value}`);
+  }
+  return selected.size > 0 ? Array.from(selected.values()).join("; ") : undefined;
 }
 
 function extractTransientCookiePairs(headers: Headers): string | undefined {
@@ -344,6 +443,7 @@ async function executeHttpOnce(
             ? "impit-chrome"
             : "impit-firefox",
       ephemeralCookieHeader: extractTransientCookiePairs(res.headers as unknown as Headers),
+      ephemeralCookies: parseTransientCookies(res.headers as unknown as Headers, currentUrl),
     };
   } finally {
     clearTimeout(timer);

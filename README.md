@@ -40,7 +40,7 @@ npx webrail compile https://app.example.com/dashboard list_items --private --cdp
 
 Connect `webrail` with 5 lean tools (~2,300 schema tokens):
 
-- `webrail_discover`: List or search compiled direct-HTTP actions across 1,070 sites (3,363 live-verified multi-layer actions; compact directory when unfiltered, full input schemas per domain)
+- `webrail_discover`: List or search compiled direct-HTTP actions across 1,070 sites (3,363 compiled multi-layer actions; compact directory when unfiltered, full input schemas per domain)
 - `webrail_run`: Run a compiled read or verified write (`filter`, `offset`, `sortBy`, `dryRun`, `idempotencyKey`); local MCP auto-discovers unseen public sites via Tier 1.5 direct HTTP on run 1 with 0 browser
 - `webrail_fanout`: Query multiple stores or company job boards in parallel in one ~400ms call with BM25-lite IDF relevance ranking and diversity
 - `webrail_learn`: Compile a public URL locally via Tier 1.5 browserless HTTP auto-discovery first (~300ms), escalating cleanly to Tier 2 Playwright or local `--cdp` with a compact accessibility snapshot when a site requires a browser
@@ -86,7 +86,7 @@ See runnable framework examples on GitHub ([`examples/`](https://github.com/webr
 - **Blind Local Vault**: Credentials stay AES-256-GCM encrypted on your machine (`~/.webrail/vault.enc.json`), support host-scoped bindings, and are stripped from every shared schema.
 - **Write Guardrails**: Supports `--dry-run`, `--idempotency-key` deduplication, spend/write limits, and post-action verification.
 - **Respects Bot Walls (No Bypass)**: Never uses CAPTCHA-solving farms or anti-bot bypasses. Verified non-bypassed boundaries include Amazon `/product-reviews` (login-gated), Best Buy `/product/*` (Akamai HTTP/2 block; search works cleanly), and Reddit search (human verification challenge).
-- **Data Policy**: Anonymous public schemas help improve webrail. Authenticated, internal, and private sites stay strictly isolated to your org.
+- **Data Policy**: Anonymous public schemas help improve webrail. Authenticated and private sites stay strictly isolated to your org.
 
 ## License
 

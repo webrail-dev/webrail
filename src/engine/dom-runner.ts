@@ -15,6 +15,7 @@ import {
 } from "./extractor.js";
 
 let sharedBrowser: Browser | null = null;
+let sharedBrowserLaunchPromise: Promise<Browser> | null = null;
 let warmContext: BrowserContext | null = null;
 
 const CHROME_UA =
@@ -49,19 +50,30 @@ export async function launchChromiumWithFallback(opts: {
 }
 
 export async function getSharedBrowser(): Promise<Browser> {
-  if (!sharedBrowser || !sharedBrowser.isConnected()) {
-    warmContext = null;
-    const inContainer = fs.existsSync("/.dockerenv");
-    const args = ["--disable-blink-features=AutomationControlled"];
-    if (inContainer || process.env.WEBRAIL_CHROMIUM_NO_SANDBOX === "true") {
-      args.push("--no-sandbox");
-    }
-    sharedBrowser = await launchChromiumWithFallback({
-      headless: true,
-      args,
-    });
+  if (sharedBrowser && sharedBrowser.isConnected()) {
+    return sharedBrowser;
   }
-  return sharedBrowser;
+  if (sharedBrowserLaunchPromise) {
+    return sharedBrowserLaunchPromise;
+  }
+  warmContext = null;
+  const inContainer = fs.existsSync("/.dockerenv");
+  const args = ["--disable-blink-features=AutomationControlled"];
+  if (inContainer || process.env.WEBRAIL_CHROMIUM_NO_SANDBOX === "true") {
+    args.push("--no-sandbox");
+  }
+  sharedBrowserLaunchPromise = launchChromiumWithFallback({
+    headless: true,
+    args,
+  })
+    .then((b) => {
+      sharedBrowser = b;
+      return b;
+    })
+    .finally(() => {
+      sharedBrowserLaunchPromise = null;
+    });
+  return sharedBrowserLaunchPromise;
 }
 
 async function getWarmContext(): Promise<BrowserContext> {

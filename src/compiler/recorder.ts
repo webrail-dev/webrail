@@ -17,6 +17,7 @@ import {
   sanitizeBlueprint,
   scrubBlueprintCredentials,
   scrubBlueprintForPublicShare,
+  scrubUrlPathTokens,
   type Blueprint,
   type PreFlightStep,
 } from "../schema/blueprint.js";
@@ -799,6 +800,14 @@ export function createSessionRecorder(
       });
 
       const chainStepCount = preFlightSteps.length + 1;
+      const safePathForDesc = (() => {
+        try {
+          const scrubbed = scrubUrlPathTokens(urlTemplate).urlTemplate;
+          return new URL(scrubbed.replace(/\{\{[^}]+\}\}/g, "param")).pathname;
+        } catch {
+          return "/action";
+        }
+      })();
 
       const rawCandidate = sanitizeBlueprint({
         id: `${domain}/${activeOpts.intent}`,
@@ -809,8 +818,8 @@ export function createSessionRecorder(
         orgId: activeOpts.orgId,
         description:
           chainStepCount > 1
-            ? `Compiled ${chainStepCount}-step HTTP chain via webrail compile (${primary.method} ${urlObj.pathname})`
-            : `Compiled via webrail compile (${primary.method} ${urlObj.pathname})`,
+            ? `Compiled ${chainStepCount}-step HTTP chain via webrail compile (${primary.method} ${safePathForDesc})`
+            : `Compiled via webrail compile (${primary.method} ${safePathForDesc})`,
         version: 1,
         updatedAt: new Date().toISOString(),
         source: "learned",
@@ -845,10 +854,12 @@ export function createSessionRecorder(
         visibility: effectiveVisibility,
       });
 
-      // Never replay a recorded POST/write mutation live during interactive finish (prevents duplicate remote writes!)
+      // Never replay a recorded write/POST mutation live by default (prevents duplicate remote writes
+      // across both CLI `webrail compile --actionKind write` and MCP `webrail_act finish`).
+      const hasWritePreFlight = preFlightSteps.some((s) => s.method && s.method !== "GET");
       const shouldSkipReplay =
-        Boolean(verifyOpts?.skipLiveVerify) ||
-        (actionKind === "write" && verifyOpts?.skipLiveVerify !== false && Boolean(verifyOpts?.intent));
+        verifyOpts?.skipLiveVerify === true ||
+        ((actionKind === "write" || hasWritePreFlight) && verifyOpts?.skipLiveVerify !== false);
 
       if (shouldSkipReplay) {
         const capturedItems = extractFromJson(
@@ -882,8 +893,8 @@ export function createSessionRecorder(
               ? domain.toLowerCase()
               : null;
           vaultSetupHint = safeHost
-            ? `npx webrail vault set ${vaultRef} --host ${safeHost}`
-            : "npx webrail vault set <ref> --host <domain>";
+            ? `npx webrail vault set ${vaultRef} --host ${safeHost} <secret>`
+            : "npx webrail vault set <ref> --host <domain> <secret>";
           finalBp = sanitizeBlueprint({
             ...candidate,
             visibility: "private",
@@ -975,8 +986,8 @@ export function createSessionRecorder(
               ? domain.toLowerCase()
               : null;
           const vaultSetupHint = safeHost
-            ? `npx webrail vault set ${vaultRef} --host ${safeHost}`
-            : "npx webrail vault set <ref> --host <domain>";
+            ? `npx webrail vault set ${vaultRef} --host ${safeHost} <secret>`
+            : "npx webrail vault set <ref> --host <domain> <secret>";
           const authCandidate = sanitizeBlueprint({
             ...candidate,
             visibility: "private",
@@ -1055,7 +1066,7 @@ export async function recordInteractiveSession(opts: {
 
   const cdpUrl = resolveConfiguredCdpUrl(opts.cdpUrl);
   const tryTier15First =
-    opts.httpFirst === true ||
+    opts.httpFirst ??
     (opts.headless === true &&
       opts.actionKind !== "write" &&
       opts.visibility !== "private" &&
@@ -1139,20 +1150,20 @@ export async function recordInteractiveSession(opts: {
     orgId: opts.orgId,
   });
 
-  // Guard every navigation hop on this dedicated tab against SSRF redirects to loopback/private/metadata hosts
+  // Guard ALL http(s) requests (navigation + subresources/fetch/XHR) on this dedicated tab against SSRF
   let navigationSsrfError: string | null = null;
   await page.route("**/*", async (route) => {
     const req = route.request();
-    if (req.isNavigationRequest()) {
-      const navUrl = req.url();
-      if (navUrl && navUrl !== "about:blank") {
-        try {
-          await assertSafePublicUrl(navUrl, { allowLocalhost: allowLocal });
-        } catch (err) {
+    const reqUrl = req.url();
+    if (reqUrl && /^https?:\/\//i.test(reqUrl)) {
+      try {
+        await assertSafePublicUrl(reqUrl, { allowLocalhost: allowLocal });
+      } catch (err) {
+        if (req.isNavigationRequest()) {
           navigationSsrfError = err instanceof Error ? err.message : String(err);
-          await route.abort("blockedbyclient");
-          return;
         }
+        await route.abort("blockedbyclient");
+        return;
       }
     }
     await route.continue();

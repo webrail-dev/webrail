@@ -37,7 +37,21 @@ export interface WebRailUserConfig {
   keyPrefix?: string;
   tier?: "free" | "pro" | "scale";
   email?: string;
+  /** Per-registry-origin credential map so switching --registry / WEBRAIL_REGISTRY_URL never leaks another origin's key. */
+  keysByOrigin?: Record<
+    string,
+    { apiKey: string; keyPrefix?: string; tier?: "free" | "pro" | "scale" }
+  >;
   updatedAt?: string;
+}
+
+export function normalizeRegistryOrigin(rawUrl?: string): string | undefined {
+  if (!rawUrl || !rawUrl.trim()) return undefined;
+  try {
+    return new URL(rawUrl.trim()).origin.toLowerCase();
+  } catch {
+    return rawUrl.trim().replace(/\/+$/, "").toLowerCase();
+  }
 }
 
 export function getUserConfigPath(): string {
@@ -62,9 +76,49 @@ export function saveUserConfig(
   configPath = getUserConfigPath(),
 ): WebRailUserConfig {
   const prev = loadUserConfig(configPath);
+  const nextKeysByOrigin = {
+    ...(prev.keysByOrigin ?? {}),
+    ...(patch.keysByOrigin ?? {}),
+  };
+  const prevOrigin = normalizeRegistryOrigin(prev.registryUrl);
+  if (prevOrigin && prev.apiKey && !nextKeysByOrigin[prevOrigin]) {
+    nextKeysByOrigin[prevOrigin] = {
+      apiKey: prev.apiKey,
+      keyPrefix: prev.keyPrefix,
+      tier: prev.tier,
+    };
+  }
+  const targetOrigin = normalizeRegistryOrigin(patch.registryUrl ?? prev.registryUrl);
+  const originChanged = Boolean(patch.registryUrl && prevOrigin && targetOrigin && targetOrigin !== prevOrigin);
+
+  let nextApiKey = patch.apiKey;
+  let nextKeyPrefix = patch.keyPrefix;
+  let nextTier = patch.tier;
+  if (nextApiKey && targetOrigin) {
+    nextKeysByOrigin[targetOrigin] = {
+      apiKey: nextApiKey,
+      keyPrefix: nextKeyPrefix ?? nextApiKey.slice(0, 14),
+      tier: nextTier ?? "free",
+    };
+  } else if (originChanged) {
+    // Switching to a different registry origin MUST NOT carry over the previous origin's API key!
+    const existingForOrigin = targetOrigin ? nextKeysByOrigin[targetOrigin] : undefined;
+    nextApiKey = existingForOrigin?.apiKey;
+    nextKeyPrefix = existingForOrigin?.keyPrefix;
+    nextTier = existingForOrigin?.tier;
+  } else {
+    nextApiKey = patch.apiKey !== undefined ? patch.apiKey : prev.apiKey;
+    nextKeyPrefix = patch.keyPrefix !== undefined ? patch.keyPrefix : prev.keyPrefix;
+    nextTier = patch.tier !== undefined ? patch.tier : prev.tier;
+  }
+
   const next: WebRailUserConfig = {
     ...prev,
     ...patch,
+    apiKey: nextApiKey,
+    keyPrefix: nextKeyPrefix,
+    tier: nextTier,
+    ...(Object.keys(nextKeysByOrigin).length > 0 ? { keysByOrigin: nextKeysByOrigin } : {}),
     updatedAt: new Date().toISOString(),
   };
   fs.mkdirSync(path.dirname(configPath), { recursive: true, mode: 0o700 });
@@ -88,9 +142,21 @@ export function resolveRuntimeConnection(configPath = getUserConfigPath()): {
   config: WebRailUserConfig;
 } {
   const config = loadUserConfig(configPath);
-  const registryUrl =
-    process.env.WEBRAIL_REGISTRY_URL?.trim() || config.registryUrl?.trim() || undefined;
-  const apiKey =
-    process.env.WEBRAIL_API_KEY?.trim() || config.apiKey?.trim() || undefined;
-  return { registryUrl, apiKey, config };
+  const envUrl = process.env.WEBRAIL_REGISTRY_URL?.trim() || undefined;
+  const envKey = process.env.WEBRAIL_API_KEY?.trim() || undefined;
+  const registryUrl = envUrl || config.registryUrl?.trim() || undefined;
+
+  if (envKey) {
+    return { registryUrl, apiKey: envKey, config };
+  }
+  const activeOrigin = normalizeRegistryOrigin(registryUrl);
+  const savedOrigin = normalizeRegistryOrigin(config.registryUrl);
+  if (activeOrigin && config.keysByOrigin?.[activeOrigin]?.apiKey) {
+    return { registryUrl, apiKey: config.keysByOrigin[activeOrigin].apiKey, config };
+  }
+  if (!activeOrigin || activeOrigin === savedOrigin) {
+    return { registryUrl, apiKey: config.apiKey?.trim() || undefined, config };
+  }
+  // Never send a saved API key from one registry origin to a different WEBRAIL_REGISTRY_URL origin
+  return { registryUrl, apiKey: undefined, config };
 }

@@ -3,7 +3,10 @@ import path from "node:path";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
-import { buildSanitizedProofSampleItems } from "../schema/blueprint.js";
+import {
+  buildSanitizedProofSampleItems,
+  type Blueprint,
+} from "../schema/blueprint.js";
 import { BlueprintRegistry } from "../registry/store.js";
 import { createRemoteSyncHooks } from "../registry/remote-client.js";
 import { WebRailRunner } from "../engine/runner.js";
@@ -21,21 +24,67 @@ import { consumeMilestoneTip, loadLocalStats } from "../config/local-stats.js";
 
 const DEFAULT_BLUEPRINTS_DIR = resolveDefaultBlueprintsDir();
 
+export interface HostedOrgLookup {
+  getPrivate(domain: string, intent: string): Promise<Blueprint | undefined>;
+  listPrivate(filter?: { domain?: string; intent?: string }): Promise<Blueprint[]>;
+}
+
+export interface HostedWriteGuardHooks {
+  beforeWrite(
+    bp: Blueprint,
+    params: Record<string, string | number | boolean>,
+    idempotencyKey?: string,
+  ): Promise<
+    | { allowed: true }
+    | {
+        allowed: false;
+        idempotentReplay?: boolean;
+        cachedResponse?: Record<string, unknown>;
+        errorCode: string;
+        error: string;
+      }
+  >;
+  afterRun(
+    bp: Blueprint,
+    result: {
+      ok: boolean;
+      mode: string;
+      latencyMs: number;
+      errorCode?: string;
+      error?: string;
+      payload?: Record<string, unknown>;
+    },
+    idempotencyKey?: string,
+  ): Promise<void>;
+}
+
 export function createWebRailMcpServer(
   registryDir = DEFAULT_BLUEPRINTS_DIR,
   opts?: {
     allowLearn?: boolean;
     allowAutoHeal?: boolean;
+    allowBrowserFallback?: boolean;
+    disableRemoteSync?: boolean;
     sharedRegistry?: BlueprintRegistry;
     tenantScope?: string;
+    hostedOrgLookup?: HostedOrgLookup;
+    hostedWriteGuard?: HostedWriteGuardHooks;
   },
 ) {
   const allowLearn = opts?.allowLearn ?? true;
   const allowAutoHeal = opts?.allowAutoHeal ?? true;
+  const allowBrowserFallback = opts?.allowBrowserFallback ?? true;
   const tenantScope = opts?.tenantScope;
+  const hostedOrgLookup = opts?.hostedOrgLookup;
+  const hostedWriteGuard = opts?.hostedWriteGuard;
   const registry = opts?.sharedRegistry ?? new BlueprintRegistry(registryDir);
-  const { registryUrl: remoteUrl, apiKey } = resolveRuntimeConnection();
-  const syncHooks = remoteUrl ? createRemoteSyncHooks(remoteUrl, apiKey) : undefined;
+  const { registryUrl: remoteUrl, apiKey } = opts?.disableRemoteSync
+    ? { registryUrl: undefined, apiKey: undefined }
+    : resolveRuntimeConnection();
+  const syncHooks =
+    !opts?.disableRemoteSync && remoteUrl
+      ? createRemoteSyncHooks(remoteUrl, apiKey)
+      : undefined;
   const runner = new WebRailRunner(registry, syncHooks);
   const canonical = createCanonicalNamespaces(registry, runner);
   const actSessions = new ActSessionManager();
@@ -188,6 +237,7 @@ export function createWebRailMcpServer(
 
       const byId = new Map<string, Record<string, unknown>>();
       for (const bp of registry.list({ domain: cleanDomain, intent: cleanIntent })) {
+        if (bp.visibility === "private" && hostedOrgLookup) continue;
         byId.set(bp.id, {
           id: bp.id,
           domain: bp.domain,
@@ -199,6 +249,25 @@ export function createWebRailMcpServer(
           preferredMode: bp.telemetry.preferredMode,
           avgDirectMs: bp.telemetry.avgTier1Ms,
         });
+      }
+      if (hostedOrgLookup) {
+        const orgPrivate = await hostedOrgLookup
+          .listPrivate({ domain: cleanDomain, intent: cleanIntent })
+          .catch(() => []);
+        for (const bp of orgPrivate) {
+          byId.set(bp.id, {
+            id: bp.id,
+            domain: bp.domain,
+            intent: bp.intent,
+            actionKind: bp.actionKind,
+            visibility: "private",
+            version: bp.version,
+            description: bp.description,
+            inputs: bp.inputs,
+            preferredMode: bp.telemetry.preferredMode,
+            avgDirectMs: bp.telemetry.avgTier1Ms,
+          });
+        }
       }
       if (syncHooks?.list) {
         const remote = await syncHooks
@@ -425,11 +494,79 @@ export function createWebRailMcpServer(
     }) => {
       const f = filter?.trim();
       const needsFullScan = Boolean(f || offset > 0 || (sortBy && sortBy !== "source_order"));
-      const res = await runner.run(domain, intent, params, {
+
+      // Resolve org-private blueprint overlay on hosted /mcp without mutating sharedMcpRegistry
+      let activeRunner = runner;
+      let targetBp: Blueprint | undefined;
+      if (hostedOrgLookup) {
+        const privBp = await hostedOrgLookup.getPrivate(domain, intent).catch(() => undefined);
+        if (privBp) {
+          targetBp = privBp;
+          const overlayRegistry = Object.create(registry) as BlueprintRegistry;
+          overlayRegistry.get = (d: string, i: string) =>
+            d.toLowerCase().replace(/^www\./, "") === privBp.domain.toLowerCase().replace(/^www\./, "") &&
+            i === privBp.intent
+              ? privBp
+              : registry.get(d, i);
+          overlayRegistry.save = (b: Blueprint) => b;
+          overlayRegistry.recordTelemetry = (b: Blueprint) => b;
+          activeRunner = new WebRailRunner(overlayRegistry, undefined);
+        }
+      }
+      if (!targetBp) {
+        targetBp = registry.get(domain, intent);
+      }
+
+      const isHostedWrite = Boolean(
+        hostedWriteGuard &&
+          !dryRun &&
+          targetBp &&
+          (targetBp.actionKind === "write" ||
+            targetBp.tier1_http?.method === "PUT" ||
+            targetBp.tier1_http?.method === "PATCH" ||
+            targetBp.tier1_http?.method === "DELETE" ||
+            Boolean(targetBp.tier1_http?.preFlight?.some((pf) => pf.method && pf.method !== "GET"))),
+      );
+
+      if (isHostedWrite && hostedWriteGuard && targetBp) {
+        const gate = await hostedWriteGuard.beforeWrite(targetBp, params, idempotencyKey);
+        if (!gate.allowed) {
+          if (gate.idempotentReplay && gate.cachedResponse) {
+            return {
+              content: [
+                {
+                  type: "text",
+                  text: JSON.stringify({
+                    ...gate.cachedResponse,
+                    idempotentReplay: true,
+                  }),
+                },
+              ],
+            };
+          }
+          return {
+            content: [
+              {
+                type: "text",
+                text: JSON.stringify({
+                  ok: false,
+                  blueprintId: targetBp.id,
+                  actionKind: targetBp.actionKind,
+                  errorCode: gate.errorCode,
+                  error: gate.error,
+                }),
+              },
+            ],
+          };
+        }
+      }
+
+      const res = await activeRunner.run(domain, intent, params, {
         limit: needsFullScan ? INTERNAL_SCAN_LIMIT : limit,
         dryRun,
         idempotencyKey,
         tenantScope,
+        allowBrowserFallback,
         autoHeal: allowAutoHeal ? autoHeal : false,
         autoTier15OnMiss: allowLearn,
         debug,
@@ -470,6 +607,23 @@ export function createWebRailMcpServer(
           selection: ranked.meta,
         };
       }
+
+      if (hostedWriteGuard && targetBp) {
+        await hostedWriteGuard
+          .afterRun(
+            targetBp,
+            {
+              ok: res.ok,
+              mode: res.mode,
+              latencyMs: res.latencyMs,
+              errorCode: res.errorCode,
+              error: res.error,
+              payload,
+            },
+            isHostedWrite ? idempotencyKey : undefined,
+          )
+          .catch(() => {});
+      }
       if (res.ok && res.mode === "direct") {
         const stats = loadLocalStats();
         const runSavedSec = Number(Math.max(0, (10_000 - res.latencyMs) / 1000).toFixed(1));
@@ -506,8 +660,9 @@ export function createWebRailMcpServer(
       query: z.string().describe("Search query, e.g. 'wallet' or 'engineer'"),
       domains: z
         .array(z.string())
+        .max(25)
         .optional()
-        .describe("Optional list of domains to fan out across (defaults to fastest direct domains)"),
+        .describe("Optional list of up to 25 domains to fan out across (defaults to fastest direct domains)"),
       maxPrice: z.number().optional().describe("Optional max price filter (commerce only)"),
       remoteOnly: z.boolean().optional().describe("Optional remote filter (jobs only)"),
       sortBy: z
@@ -605,7 +760,6 @@ export function createWebRailMcpServer(
     {
       url: z.string().url().describe("Live URL showing the target list/search results"),
       intent: z.string().describe("Intent name to register, e.g. search_products"),
-      queryParamName: z.string().optional().describe("Query param key to generalize, e.g. query"),
       querySampleValue: z.string().optional().describe("Sample query string present in the URL"),
       visibility: z
         .enum(["public", "private"])
@@ -615,7 +769,6 @@ export function createWebRailMcpServer(
         .string()
         .optional()
         .describe("Optional loopback-only local Chrome CDP URL (e.g. http://127.0.0.1:9222) to reuse an already-logged-in session"),
-      requiredFields: z.array(z.string()).default(["title", "url"]),
     },
     {
       title: "Compile website blueprint",

@@ -24,6 +24,7 @@ import {
 import { createCanonicalNamespaces } from "./canonical/interfaces.js";
 import {
   getUserConfigPath,
+  normalizeRegistryOrigin,
   resolveRuntimeConnection,
   saveUserConfig,
 } from "./config/user-config.js";
@@ -458,7 +459,7 @@ async function main() {
       if (sub === "set") {
         if (!ref || !value) {
           console.error(
-            "Usage: webrail vault set <ref> [secretValue] [--host <domain>] (or set WEBRAIL_VAULT_VALUE env)",
+            "Usage: webrail vault set <ref> <secretValue> --host <domain> (or set WEBRAIL_VAULT_VALUE env)",
           );
           process.exit(1);
         }
@@ -468,6 +469,13 @@ async function main() {
               .map((h) => h.trim())
               .filter(Boolean)
           : undefined;
+        if (!allowedHosts || allowedHosts.length === 0) {
+          console.error(
+            "Error: --host <domain> is required when storing a vault secret so credentials can never be sent to unintended domains.\n" +
+              "Usage: webrail vault set <ref> <secretValue> --host <domain>",
+          );
+          process.exit(1);
+        }
         const meta = vault.set(ref, value, { allowedHosts });
         console.log(
           JSON.stringify(
@@ -634,12 +642,13 @@ async function main() {
     if (cmd === "check") {
       const flags = parseFlags(rest);
       const lockPath = path.resolve(flags.lock ?? "webrail.lock");
+      const isOfflineCheck = flags.offline === "true";
       const res = await checkLockfile(lockPath, registry, {
         liveProbe: flags.live === "true",
-        offlineReplay: flags.offline === "true",
+        offlineReplay: isOfflineCheck,
         fixturesDir: flags.fixtures ? path.resolve(flags.fixtures) : undefined,
         runner,
-        syncHooks,
+        syncHooks: isOfflineCheck ? undefined : syncHooks,
       });
       if (flags.format === "markdown" || flags.format === "md") {
         process.stdout.write(formatLockCheckMarkdown(res));
@@ -936,12 +945,28 @@ async function main() {
         flags.offline === "true"
           ? undefined
           : (flags.registry ?? remoteUrl ?? "https://api.webrail.dev").replace(/\/+$/, "");
-      let activeKey = apiKey;
-      let activePrefix = conn.config.keyPrefix;
-      let activeTier = conn.config.tier ?? "free";
+      const targetOrigin = normalizeRegistryOrigin(targetRegistry);
+      const savedOrigin = normalizeRegistryOrigin(conn.config.registryUrl);
+      const existingOriginKey = targetOrigin
+        ? conn.config.keysByOrigin?.[targetOrigin]
+        : undefined;
+      let activeKey =
+        existingOriginKey?.apiKey ??
+        (targetOrigin && savedOrigin && targetOrigin === savedOrigin ? apiKey : undefined);
+      let activePrefix =
+        existingOriginKey?.keyPrefix ??
+        (targetOrigin && savedOrigin && targetOrigin === savedOrigin
+          ? conn.config.keyPrefix
+          : undefined);
+      let activeTier =
+        existingOriginKey?.tier ??
+        (targetOrigin && savedOrigin && targetOrigin === savedOrigin
+          ? conn.config.tier ?? "free"
+          : "free");
       let activeLimit: number | undefined;
       let provisioned = false;
       let linkedExistingKey = false;
+      let onlineProvisionFailed = false;
 
       if (targetRegistry) {
         if (flags.key) {
@@ -1030,8 +1055,9 @@ async function main() {
                 lastErr = null;
                 break;
               } else {
+                onlineProvisionFailed = true;
                 console.error(
-                  `Warning: could not provision free key from ${targetRegistry}: ${data.error ?? `HTTP ${resp.status}`}`,
+                  `Error: could not provision free key from ${targetRegistry}: ${data.error ?? `HTTP ${resp.status}`}`,
                 );
                 lastErr = null;
                 break;
@@ -1044,9 +1070,16 @@ async function main() {
             }
           }
           if (lastErr) {
+            onlineProvisionFailed = true;
             console.error(
-              `Warning: could not reach ${targetRegistry}: ${lastErr instanceof Error ? lastErr.message : String(lastErr)}`,
+              `Error: could not reach ${targetRegistry}: ${lastErr instanceof Error ? lastErr.message : String(lastErr)}`,
             );
+          }
+          if (onlineProvisionFailed) {
+            console.error(
+              `Offline starter mode remains usable locally (${registry.list().length} starter action(s)). Retry online setup with: npx -y webrail init${flags.registry ? ` --registry ${flags.registry}` : ""}`,
+            );
+            process.exit(1);
           }
         } else {
           saveUserConfig({ registryUrl: targetRegistry });

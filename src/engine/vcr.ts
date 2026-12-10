@@ -3,6 +3,17 @@ import path from "node:path";
 import crypto from "node:crypto";
 import type { ExtractedItem, ParamsMap } from "./extractor.js";
 import { normalizeDomain } from "../registry/store.js";
+import { isSensitiveParamKey, isSensitiveSecretValue } from "../schema/blueprint.js";
+
+function scrubSensitiveParamsForVcr(params: ParamsMap): ParamsMap {
+  const clean: ParamsMap = {};
+  for (const [k, v] of Object.entries(params)) {
+    if (isSensitiveParamKey(k)) continue;
+    if (typeof v === "string" && isSensitiveSecretValue(v)) continue;
+    clean[k] = v;
+  }
+  return clean;
+}
 
 export type VcrMode = "off" | "record" | "replay";
 
@@ -57,7 +68,7 @@ export class VcrFixtureStore {
       /[^a-zA-Z0-9._-]/g,
       "_",
     );
-    const hash = stableParamsHash(params, limit);
+    const hash = stableParamsHash(scrubSensitiveParamsForVcr(params), limit);
     return {
       fullPath: path.join(this.dir, `${safeId}__${hash}.json`),
       hash,
@@ -107,13 +118,14 @@ export class VcrFixtureStore {
     limit: number,
     fixture: Omit<VcrFixture, "recordedAt" | "paramsHash" | "limit" | "params">,
   ): string {
-    const { fullPath, hash } = this.filePath(domain, intent, params, limit);
+    const safeParams = scrubSensitiveParamsForVcr(params);
+    const { fullPath, hash } = this.filePath(domain, intent, safeParams, limit);
     fs.mkdirSync(this.dir, { recursive: true });
     const record: VcrFixture = {
       ...fixture,
       recordedAt: new Date().toISOString(),
       paramsHash: hash,
-      params,
+      params: safeParams,
       limit,
     };
     fs.writeFileSync(fullPath, JSON.stringify(record, null, 2) + "\n", "utf-8");

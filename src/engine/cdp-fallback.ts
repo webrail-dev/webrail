@@ -1,4 +1,27 @@
 import { chromium, type Browser, type BrowserContext, type Page } from "playwright";
+import {
+  isSensitiveParamKey,
+  isSensitiveSecretValue,
+  scrubUrlPathTokens,
+} from "../schema/blueprint.js";
+
+function scrubUrlForAxSnapshot(rawUrl: string): string {
+  if (!rawUrl || rawUrl === "about:blank") return rawUrl;
+  try {
+    const pathScrubbed = scrubUrlPathTokens(rawUrl).urlTemplate;
+    const u = new URL(pathScrubbed);
+    let mutated = pathScrubbed !== rawUrl;
+    for (const [k, v] of Array.from(u.searchParams.entries())) {
+      if (isSensitiveParamKey(k) || isSensitiveSecretValue(v)) {
+        u.searchParams.set(k, "[REDACTED]");
+        mutated = true;
+      }
+    }
+    return mutated ? u.toString() : rawUrl;
+  } catch {
+    return rawUrl;
+  }
+}
 
 export interface CompactAxNode {
   ref: string;
@@ -147,7 +170,8 @@ export async function captureCompactAxTree(
   opts: { maxNodes?: number } = {},
 ): Promise<CompactAxSnapshot> {
   const maxNodes = Math.max(10, Math.min(opts.maxNodes ?? 80, 200));
-  const url = page.url();
+  const rawUrl = page.url();
+  const url = scrubUrlForAxSnapshot(rawUrl);
   const title = await page.title().catch(() => "");
 
   const rawData = await page
@@ -306,7 +330,10 @@ export async function captureCompactAxTree(
     }, maxNodes)
     .catch(() => ({ nodes: [] as CompactAxNode[], visibleTextSnippet: "" }));
 
-  const nodes: CompactAxNode[] = rawData.nodes;
+  const nodes: CompactAxNode[] = rawData.nodes.map((n) => ({
+    ...n,
+    ...(n.href ? { href: scrubUrlForAxSnapshot(n.href) } : {}),
+  }));
   const visibleTextSnippet = rawData.visibleTextSnippet || undefined;
 
   const lines = [

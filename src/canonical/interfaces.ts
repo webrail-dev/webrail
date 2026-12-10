@@ -209,13 +209,25 @@ export async function fanoutRun(
   } = {},
 ): Promise<FanoutOutcome> {
   const start = performance.now();
+  // Deduplicate and cap total fan-out targets to prevent unbounded single-call amplification
+  const MAX_FANOUT_TARGETS = 25;
+  const dedupedTargets: FanoutTarget[] = [];
+  const seenTargets = new Set<string>();
+  for (const t of targets) {
+    const key = `${t.domain.toLowerCase().trim()}::${t.intent}`;
+    if (seenTargets.has(key)) continue;
+    seenTargets.add(key);
+    dedupedTargets.push(t);
+    if (dedupedTargets.length >= MAX_FANOUT_TARGETS) break;
+  }
+  const activeTargets = dedupedTargets;
   const adaptiveDefaultBudget = opts.expectedMedianMs
     ? Math.min(8000, Math.max(4000, Math.round(opts.expectedMedianMs * 2.5)))
     : 5000;
   const budgetMs = opts.budgetMs ?? adaptiveDefaultBudget;
   const quorumRatio = Math.min(1, Math.max(0.5, opts.quorumRatio ?? 0.8));
   const quorumGraceMs = opts.quorumGraceMs ?? 1200;
-  const quorumTargetCount = Math.max(1, Math.ceil(targets.length * quorumRatio));
+  const quorumTargetCount = Math.max(1, Math.ceil(activeTargets.length * quorumRatio));
 
   const completedDomains: string[] = [];
   const droppedStragglers: string[] = [];
@@ -223,7 +235,7 @@ export async function fanoutRun(
   const results: Array<{ domain: string; intent: string; result: RunResult }> = [];
   const items: Array<ExtractedItem & { _domain: string; _blueprintId: string }> = [];
 
-  if (targets.length === 0) {
+  if (activeTargets.length === 0) {
     return {
       ok: false,
       totalLatencyMs: 0,
@@ -239,12 +251,21 @@ export async function fanoutRun(
 
   // Pre-warm any missing remote blueprints BEFORE starting the execution budgetMs timer
   // so cold-start registry sync never drops fast upstream sites as stragglers.
-  await Promise.race([
-    Promise.allSettled(
-      targets.map((t) => runner.ensureBlueprint(t.domain, t.intent)),
-    ),
-    new Promise<void>((r) => setTimeout(r, 12_000)),
-  ]);
+  // Always clear the pre-warm timer when settled so CLI/Node processes exit immediately.
+  let prewarmTimer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      Promise.allSettled(
+        activeTargets.map((t) => runner.ensureBlueprint(t.domain, t.intent)),
+      ),
+      new Promise<void>((r) => {
+        prewarmTimer = setTimeout(r, 12_000);
+        if (typeof prewarmTimer.unref === "function") prewarmTimer.unref();
+      }),
+    ]);
+  } finally {
+    if (prewarmTimer) clearTimeout(prewarmTimer);
+  }
 
   let settledCount = 0;
   let adaptiveQuorumTriggered = false;
@@ -265,8 +286,9 @@ export async function fanoutRun(
     };
 
     const hardTimer = setTimeout(done, budgetMs);
+    if (typeof hardTimer.unref === "function") hardTimer.unref();
 
-    targets.forEach((target, idx) => {
+    activeTargets.forEach((target, idx) => {
       runner
         .run(target.domain, target.intent, target.params ?? {}, {
           ...opts,
@@ -293,7 +315,7 @@ export async function fanoutRun(
           if (finished) return;
           settledMap.set(idx, { target, result });
           settledCount++;
-          if (settledCount >= targets.length) {
+          if (settledCount >= activeTargets.length) {
             done();
             return;
           }
@@ -301,7 +323,7 @@ export async function fanoutRun(
           // when the caller explicitly requests specific domains, wait up to budgetMs for all of them.
           if (
             !opts.requireAllTargets &&
-            targets.length >= 4 &&
+            activeTargets.length >= 4 &&
             settledCount >= quorumTargetCount &&
             !graceTimer
           ) {
@@ -309,12 +331,13 @@ export async function fanoutRun(
               adaptiveQuorumTriggered = true;
               done();
             }, quorumGraceMs);
+            if (typeof graceTimer.unref === "function") graceTimer.unref();
           }
         });
     });
   });
 
-  targets.forEach((target, idx) => {
+  activeTargets.forEach((target, idx) => {
     const entry = settledMap.get(idx);
     if (!entry) {
       droppedStragglers.push(target.domain);

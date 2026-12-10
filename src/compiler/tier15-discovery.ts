@@ -16,6 +16,7 @@ import {
   isSensitiveSecretValue,
   sanitizeBlueprint,
   scrubBlueprintCredentials,
+  scrubUrlPathTokens,
   type Blueprint,
   type FieldExtractRule,
 } from "../schema/blueprint.js";
@@ -261,6 +262,21 @@ export async function discoverTier15Http(
     };
   }
 
+  // Check HTTP 401 authentication wall BEFORE detectBlock so login walls are never misclassified as bot blocks
+  if (primaryRes.status === 401) {
+    const latencyMs = Math.round(performance.now() - start);
+    return {
+      ok: false,
+      tier: "tier1.5_http_discovery",
+      strategy: "none",
+      latencyMs,
+      loginRequired: true,
+      needsBrowser: true,
+      items: [],
+      summary: `Login required on ${domain} (HTTP 401, ${latencyMs}ms). Attach your already-logged-in Chrome privately via: npx webrail compile <url> <intent> --private --cdp http://127.0.0.1:9222`,
+    };
+  }
+
   const blockReason = detectBlock(primaryRes.status, primaryRes.body, []);
   if (blockReason) {
     return {
@@ -277,6 +293,14 @@ export async function discoverTier15Http(
 
   const contentType = String(primaryRes.headers["content-type"] ?? "").toLowerCase();
   const trimmedBody = primaryRes.body.trim();
+  const safePathLabel = (() => {
+    try {
+      const scrubbed = scrubUrlPathTokens(urlObj.toString()).urlTemplate;
+      return new URL(scrubbed.replace(/\{\{[^}]+\}\}/g, "param")).pathname;
+    } catch {
+      return "/endpoint";
+    }
+  })();
 
   // Strategy 1: Direct JSON endpoint
   if (
@@ -292,8 +316,10 @@ export async function discoverTier15Http(
         if (fields.title || Object.keys(fields).length >= 2) {
           const qp: Record<string, string> = {};
           const inputs: Blueprint["inputs"] = {};
+          let inlineScrubbed = 0;
           for (const [k, v] of urlObj.searchParams.entries()) {
             if (isSensitiveParamKey(k) || isSensitiveSecretValue(v)) {
+              inlineScrubbed++;
               const safeParam = k.replace(/[^a-zA-Z0-9_]+/g, "_").replace(/^_+|_+$/g, "") || "token";
               qp[k] = `{{${safeParam}}}`;
               inputs[safeParam] = {
@@ -320,8 +346,8 @@ export async function discoverTier15Http(
             queryParams: qp,
             itemsPath: found.path || undefined,
             fields,
-            description: `Tier 1.5 direct JSON discovery for ${domain} (${urlObj.pathname})`,
-            visibility: effectiveVisibility,
+            description: `Tier 1.5 direct JSON discovery for ${domain} (${safePathLabel})`,
+            visibility: inlineScrubbed > 0 ? "private" : effectiveVisibility,
             orgId: opts.orgId,
             inputs,
             origin,
@@ -332,7 +358,8 @@ export async function discoverTier15Http(
             const scrubbed = scrubBlueprintCredentials(built.blueprint);
             const finalBp = sanitizeBlueprint({
               ...scrubbed.blueprint,
-              visibility: scrubbed.scrubbedCount > 0 ? "private" : effectiveVisibility,
+              visibility:
+                inlineScrubbed + scrubbed.scrubbedCount > 0 ? "private" : effectiveVisibility,
             });
             const latencyMs = Math.round(performance.now() - start);
             return {
@@ -377,14 +404,14 @@ export async function discoverTier15Http(
             url: { selector: "link", transform: "url", urlPrefix: origin, regexGroup: 1 },
             publishedAt: { selector: "pubDate", transform: "trim", regexGroup: 1 },
           };
-      const bp = sanitizeBlueprint({
+      const rawRssBp = sanitizeBlueprint({
         id: `${domain}/${opts.intent}`,
         domain,
         intent: opts.intent,
         actionKind: "read",
         visibility: effectiveVisibility,
         orgId: opts.orgId,
-        description: `Tier 1.5 RSS/Atom feed discovery for ${domain} (${urlObj.pathname})`,
+        description: `Tier 1.5 RSS/Atom feed discovery for ${domain} (${safePathLabel})`,
         version: 1,
         updatedAt: new Date().toISOString(),
         source: "learned",
@@ -403,6 +430,11 @@ export async function discoverTier15Http(
           minFieldCoverage: 0.7,
         },
       });
+      const scrubbedRss = scrubBlueprintCredentials(rawRssBp);
+      const bp = sanitizeBlueprint({
+        ...scrubbedRss.blueprint,
+        visibility: scrubbedRss.scrubbedCount > 0 ? "private" : effectiveVisibility,
+      });
       const items = extractFromHtml(trimmedBody, itemSelector, undefined, fields, origin, limit);
       const check = verifyOutput(items, bp.outputContract, limit);
       if (check.valid && items.length >= 1) {
@@ -419,20 +451,6 @@ export async function discoverTier15Http(
         };
       }
     }
-  }
-
-  if (primaryRes.status === 401) {
-    const latencyMs = Math.round(performance.now() - start);
-    return {
-      ok: false,
-      tier: "tier1.5_http_discovery",
-      strategy: "none",
-      latencyMs,
-      loginRequired: true,
-      needsBrowser: true,
-      items: [],
-      summary: `Login required on ${domain} (HTTP 401, ${latencyMs}ms). Attach your already-logged-in Chrome privately via: npx webrail compile <url> <intent> --private --cdp http://127.0.0.1:9222`,
-    };
   }
 
   if (primaryRes.status < 200 || primaryRes.status >= 400 || !trimmedBody) {
@@ -498,60 +516,64 @@ export async function discoverTier15Http(
       }
     }
 
-    try {
-      const prodUrl = `${origin}/products.json?limit=${Math.min(limit, 25)}`;
-      await assertSafePublicUrl(prodUrl, { allowLocalhost: allowLocal });
-      const pRes = await executeHttp({
-        url: prodUrl,
-        method: "GET",
-        headers: { accept: "application/json" },
-        impersonate,
-        timeoutMs: Math.min(timeoutMs, 5000),
-        enforcePublicHost: !allowLocal,
-      });
-      if (pRes.status >= 200 && pRes.status < 300) {
-        const built = buildVerifiedJsonBlueprint({
-          domain,
-          intent: opts.intent,
-          urlTemplate: `${origin}/products.json`,
-          queryParams: { limit: "{{limit}}" },
-          itemsPath: "products",
-          fields: {
-            title: { path: "title", transform: "trim", regexGroup: 1 },
-            handle: { path: "handle", transform: "trim", regexGroup: 1 },
-            price: { path: "variants.0.price", transform: "price", regexGroup: 1 },
-            vendor: { path: "vendor", transform: "trim", regexGroup: 1 },
-            url: {
-              path: "handle",
-              transform: "url",
-              urlPrefix: `${origin}/products/`,
-              regexGroup: 1,
-            },
-          },
-          description: `Tier 1.5 auto-discovered Shopify /products.json catalog for ${domain}`,
-          visibility: effectiveVisibility,
-          orgId: opts.orgId,
-          inputs: { limit: { type: "number", required: false, default: 10 } },
-          origin,
-          rawBody: pRes.body,
-          limit,
+    // Only fall back to unsearchable /products.json when no search query was requested
+    // (prevents saving an unsearchable catalog blueprint under a search intent on 0 search matches).
+    if (!queryInfo.value) {
+      try {
+        const prodUrl = `${origin}/products.json?limit=${Math.min(limit, 25)}`;
+        await assertSafePublicUrl(prodUrl, { allowLocalhost: allowLocal });
+        const pRes = await executeHttp({
+          url: prodUrl,
+          method: "GET",
+          headers: { accept: "application/json" },
+          impersonate,
+          timeoutMs: Math.min(timeoutMs, 5000),
+          enforcePublicHost: !allowLocal,
         });
-        if (built) {
-          const latencyMs = Math.round(performance.now() - start);
-          return {
-            ok: true,
-            tier: "tier1.5_http_discovery",
-            strategy: "shopify_products",
-            latencyMs,
-            needsBrowser: false,
-            blueprint: built.blueprint,
-            items: built.items,
-            summary: `Tier 1.5 auto-discovered Shopify catalog for ${domain} in ${latencyMs}ms (0 browser, ${built.items.length} products).`,
-          };
+        if (pRes.status >= 200 && pRes.status < 300) {
+          const built = buildVerifiedJsonBlueprint({
+            domain,
+            intent: opts.intent,
+            urlTemplate: `${origin}/products.json`,
+            queryParams: { limit: "{{limit}}" },
+            itemsPath: "products",
+            fields: {
+              title: { path: "title", transform: "trim", regexGroup: 1 },
+              handle: { path: "handle", transform: "trim", regexGroup: 1 },
+              price: { path: "variants.0.price", transform: "price", regexGroup: 1 },
+              vendor: { path: "vendor", transform: "trim", regexGroup: 1 },
+              url: {
+                path: "handle",
+                transform: "url",
+                urlPrefix: `${origin}/products/`,
+                regexGroup: 1,
+              },
+            },
+            description: `Tier 1.5 auto-discovered Shopify /products.json catalog for ${domain}`,
+            visibility: effectiveVisibility,
+            orgId: opts.orgId,
+            inputs: { limit: { type: "number", required: false, default: 10 } },
+            origin,
+            rawBody: pRes.body,
+            limit,
+          });
+          if (built) {
+            const latencyMs = Math.round(performance.now() - start);
+            return {
+              ok: true,
+              tier: "tier1.5_http_discovery",
+              strategy: "shopify_products",
+              latencyMs,
+              needsBrowser: false,
+              blueprint: built.blueprint,
+              items: built.items,
+              summary: `Tier 1.5 auto-discovered Shopify catalog for ${domain} in ${latencyMs}ms (0 browser, ${built.items.length} products).`,
+            };
+          }
         }
+      } catch {
+        // continue to next strategy
       }
-    } catch {
-      // continue to next strategy
     }
   }
 
@@ -582,7 +604,8 @@ export async function discoverTier15Http(
         endpoint: `${wpBase}/wc/store/v1/products`,
         fields: {
           title: { path: "name", transform: "decode_html", regexGroup: 1 },
-          price: { path: "prices.price", transform: "price", regexGroup: 1 },
+          price: { path: "prices.price", transform: "price_cents", regexGroup: 1 },
+          currency: { path: "prices.currency_code", transform: "trim", regexGroup: 1 },
           url: { path: "permalink", transform: "url", urlPrefix: origin, regexGroup: 1 },
         },
         desc: `Tier 1.5 WooCommerce Store API discovery for ${domain}`,

@@ -1,3 +1,6 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import type { Page, Response as PwResponse } from "playwright";
 import { BlueprintRegistry, normalizeDomain } from "../registry/store.js";
 import { createRemoteSyncHooks } from "../registry/remote-client.js";
@@ -35,7 +38,14 @@ import {
   inferHtmlBlueprintFromPages,
   type RecordedHtmlPage,
 } from "../compiler/html-infer.js";
-import { sanitizeBlueprint } from "../schema/blueprint.js";
+import {
+  buildSanitizedProofSampleItems,
+  isSensitiveParamKey,
+  isSensitiveSecretValue,
+  sanitizeBlueprint,
+  scrubBlueprintCredentials,
+  type Blueprint,
+} from "../schema/blueprint.js";
 import type { ParamsMap } from "../engine/extractor.js";
 import { createCanonicalNamespaces } from "../canonical/interfaces.js";
 import { LocalBlindVault } from "../vault/local-vault.js";
@@ -423,7 +433,11 @@ export function accelerate(
             });
             if (!inferred) return;
 
-            const candidate = inferred.blueprint;
+            const scrubbedHtml = scrubBlueprintCredentials(inferred.blueprint);
+            const candidate = sanitizeBlueprint({
+              ...scrubbedHtml.blueprint,
+              visibility: scrubbedHtml.scrubbedCount > 0 ? "private" : visibility,
+            });
             const verifyParams: Record<string, string | number> = { limit: 3 };
             for (const [k, def] of Object.entries(candidate.inputs)) {
               if (def.default !== undefined && typeof def.default !== "boolean") {
@@ -431,16 +445,26 @@ export function accelerate(
               }
             }
 
-            client.registry.save(candidate);
-            const verify = await client.runner.run(domain, targetIntent, verifyParams, {
-              allowBrowserFallback: false,
-              autoHeal: false,
-              noCache: true,
-            });
-            if (verify.ok) {
+            // Validate candidate in an isolated temporary registry BEFORE promoting into client.registry
+            const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "webrail-pass-html-"));
+            let verifyOk = false;
+            try {
+              const tmpReg = new BlueprintRegistry(tmpDir);
+              tmpReg.save(candidate);
+              const tmpRunner = new WebRailRunner(tmpReg, undefined, { vault: client.vault });
+              const verify = await tmpRunner.run(domain, targetIntent, verifyParams, {
+                allowBrowserFallback: false,
+                autoHeal: false,
+                noCache: true,
+              });
+              verifyOk = verify.ok;
+            } finally {
+              fs.rmSync(tmpDir, { recursive: true, force: true });
+            }
+            if (verifyOk) {
+              client.registry.save(candidate);
               compiledKeys.add(compileKey);
               if (candidate.visibility === "private" && client.sync?.pushPrivate) {
-                // Org-isolated Private Vault auto-sync so teammates & CI share private schemas automatically
                 void client.sync.pushPrivate(candidate).catch(() => {});
               } else if (
                 candidate.visibility === "public" &&
@@ -448,11 +472,12 @@ export function accelerate(
                 process.env.WEBRAIL_DISABLE_SHARE !== "true"
               ) {
                 void client.sync
-                  .push(scrubBlueprintForPublicShare(candidate), [{ title: "verified" }])
+                  .push(
+                    scrubBlueprintForPublicShare(candidate),
+                    buildSanitizedProofSampleItems(candidate),
+                  )
                   .catch(() => {});
               }
-            } else {
-              client.registry.delete(domain, "search_items");
             }
             return;
           }
@@ -470,9 +495,15 @@ export function accelerate(
           if (!fields.title) return;
 
           // Generalize obvious query param (GET query params or POST JSON/GraphQL body fields)
+          // Never copy sensitive auth/token query params verbatim into passive blueprints!
           const queryParams: Record<string, string> = {};
           let sampleQuery: string | undefined;
+          let hadSensitiveQueryParam = false;
           for (const [k, v] of urlObj.searchParams.entries()) {
+            if (isSensitiveParamKey(k) || isSensitiveSecretValue(v)) {
+              hadSensitiveQueryParam = true;
+              continue;
+            }
             if (/^(q|query|search|keyword|term|s)$/i.test(k) && v.trim()) {
               queryParams[k] = "{{query}}";
               sampleQuery = v;
@@ -480,6 +511,7 @@ export function accelerate(
               queryParams[k] = v;
             }
           }
+          if (hadSensitiveQueryParam) return;
 
           let bodyTemplate: string | undefined;
           let extraHeaders: Record<string, string> | undefined;
@@ -552,7 +584,7 @@ export function accelerate(
               hasSessionAuthCookie(reqHdrs.cookie) || hasSessionSetCookie(resHdrs["set-cookie"]),
           });
 
-          const candidate = sanitizeBlueprint({
+          const rawCandidate: Blueprint = sanitizeBlueprint({
             id: `${domain}/${targetIntent}`,
             domain,
             intent: targetIntent,
@@ -582,30 +614,49 @@ export function accelerate(
               minFieldCoverage: 0.7,
             },
           });
+          const scrubbedJson = scrubBlueprintCredentials(rawCandidate);
+          const candidate = sanitizeBlueprint({
+            ...scrubbedJson.blueprint,
+            visibility: scrubbedJson.scrubbedCount > 0 ? "private" : visibility,
+          });
 
-          // Immediately replay-verify in background so the VERY NEXT (2nd) run hits 0.3s direct mode!
+          // Validate in an isolated temporary registry BEFORE promoting to client.registry so failed
+          // candidates never pollute the user's registry or block future re-compilation!
           compiledKeys.add(compileKey);
-          client.registry.save(candidate);
-          const verify = await client.runner.run(
-            domain,
-            targetIntent,
-            sampleQuery ? { query: sampleQuery, limit: 3 } : { limit: 3 },
-            { allowBrowserFallback: false, autoHeal: false, noCache: true },
-          );
-          if (!verify.ok) {
+          const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "webrail-pass-json-"));
+          let verifyOk = false;
+          try {
+            const tmpReg = new BlueprintRegistry(tmpDir);
+            tmpReg.save(candidate);
+            const tmpRunner = new WebRailRunner(tmpReg, undefined, { vault: client.vault });
+            const verify = await tmpRunner.run(
+              domain,
+              targetIntent,
+              sampleQuery ? { query: sampleQuery, limit: 3 } : { limit: 3 },
+              { allowBrowserFallback: false, autoHeal: false, noCache: true },
+            );
+            verifyOk = verify.ok;
+          } finally {
+            fs.rmSync(tmpDir, { recursive: true, force: true });
+          }
+          if (!verifyOk) {
             compiledKeys.delete(compileKey);
-          } else if (candidate.visibility === "private" && client.sync?.pushPrivate) {
-            // Org-isolated Private Vault auto-sync for authenticated/internal sites
-            void client.sync.pushPrivate(candidate).catch(() => {});
-          } else if (
-            candidate.visibility === "public" &&
-            client.sync?.push &&
-            process.env.WEBRAIL_DISABLE_SHARE !== "true"
-          ) {
-            // Anonymous public schemas help improve webrail (scrubbed defaults, zero PII/cookies)
-            void client.sync
-              .push(scrubBlueprintForPublicShare(candidate), [{ title: "verified" }])
-              .catch(() => {});
+          } else {
+            client.registry.save(candidate);
+            if (candidate.visibility === "private" && client.sync?.pushPrivate) {
+              void client.sync.pushPrivate(candidate).catch(() => {});
+            } else if (
+              candidate.visibility === "public" &&
+              client.sync?.push &&
+              process.env.WEBRAIL_DISABLE_SHARE !== "true"
+            ) {
+              void client.sync
+                .push(
+                  scrubBlueprintForPublicShare(candidate),
+                  buildSanitizedProofSampleItems(candidate),
+                )
+                .catch(() => {});
+            }
           }
         } catch {
           // Never interfere with user Playwright page
@@ -635,6 +686,18 @@ export function accelerate(
           autoHeal: opts?.autoHeal ?? false,
         });
         if (res.ok) {
+          return { source: "webrail" as const, result: res };
+        }
+        // Never bypass explicit safety/policy guardrails or repeat an uncertain write via Playwright fallback
+        if (
+          res.errorCode &&
+          (res.errorCode.startsWith("POLICY_") ||
+            res.errorCode === "WRITE_OUTCOME_UNCERTAIN" ||
+            res.errorCode === "ZERO_PCI_BLOCKED" ||
+            res.errorCode === "PAYMENT_HANDOFF_REQUIRED" ||
+            res.errorCode === "CDP_MUTATION_BLOCKED" ||
+            res.errorCode === "SSRF_BLOCKED")
+        ) {
           return { source: "webrail" as const, result: res };
         }
         webrailReason = res.error;

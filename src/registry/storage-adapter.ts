@@ -150,6 +150,25 @@ export interface BlueprintStorageAdapter {
     decision: "approved" | "rejected",
     decidedBy: string,
   ): Promise<WriteApprovalRecord | null>;
+  claimHostedIdempotency?(
+    orgId: string,
+    blueprintId: string,
+    idempotencyKey: string,
+  ): Promise<
+    | { claimed: true }
+    | { claimed: false; status: "in_progress" | "completed"; response?: Record<string, unknown> }
+  >;
+  completeHostedIdempotency?(
+    orgId: string,
+    blueprintId: string,
+    idempotencyKey: string,
+    response: Record<string, unknown>,
+  ): Promise<void>;
+  releaseHostedIdempotency?(
+    orgId: string,
+    blueprintId: string,
+    idempotencyKey: string,
+  ): Promise<void>;
   close(): Promise<void>;
 }
 
@@ -575,6 +594,47 @@ export class FileBlueprintStore implements BlueprintStorageAdapter {
     item.decidedAt = new Date().toISOString();
     this.writeJsonFile("write-approvals.json", list);
     return item;
+  }
+
+  private readonly hostedIdempotency = new Map<
+    string,
+    { status: "in_progress" | "completed"; response?: Record<string, unknown> }
+  >();
+
+  async claimHostedIdempotency(
+    orgId: string,
+    blueprintId: string,
+    idempotencyKey: string,
+  ): Promise<
+    | { claimed: true }
+    | { claimed: false; status: "in_progress" | "completed"; response?: Record<string, unknown> }
+  > {
+    const key = `${orgId}::${blueprintId}::${idempotencyKey}`;
+    const existing = this.hostedIdempotency.get(key);
+    if (existing) {
+      return { claimed: false, status: existing.status, response: existing.response };
+    }
+    this.hostedIdempotency.set(key, { status: "in_progress" });
+    return { claimed: true };
+  }
+
+  async completeHostedIdempotency(
+    orgId: string,
+    blueprintId: string,
+    idempotencyKey: string,
+    response: Record<string, unknown>,
+  ): Promise<void> {
+    const key = `${orgId}::${blueprintId}::${idempotencyKey}`;
+    this.hostedIdempotency.set(key, { status: "completed", response });
+  }
+
+  async releaseHostedIdempotency(
+    orgId: string,
+    blueprintId: string,
+    idempotencyKey: string,
+  ): Promise<void> {
+    const key = `${orgId}::${blueprintId}::${idempotencyKey}`;
+    this.hostedIdempotency.delete(key);
   }
 
   async close(): Promise<void> {

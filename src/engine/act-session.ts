@@ -24,7 +24,7 @@ const PAYMENT_FIELD_RE =
   /(?:cc-number|cc-csc|cc-exp|card[-_ ]?num|credit[-_ ]?card|cvv|cvc|security[-_ ]?code)/i;
 
 const FINAL_PAYMENT_SUBMIT_RE =
-  /\b(?:place\s+(?:your\s+)?order|pay\s+now|pay\s+\$?\d|complete\s+(?:your\s+)?(?:purchase|order|payment)|confirm\s+(?:and\s+)?pay|confirm\s+(?:your\s+)?order|submit\s+(?:your\s+)?(?:payment|order)|authorize\s+payment|buy\s+now)\b/i;
+  /(?:\b(?:place\s+(?:your\s+)?order|pay\s+now|pay\s+\$?\d|complete\s+(?:your\s+)?(?:purchase|order|payment)|confirm\s+(?:and\s+)?pay|confirm\s+(?:your\s+)?order|submit\s+(?:your\s+)?(?:payment|order)|authorize\s+payment|buy\s+now|pagar\s+ahora|realizar\s+pedido|jetzt\s+kaufen|kostenpflichtig\s+bestellen)\b|결제\s*하기|결제\s*완료|바로\s*결제|주문\s*하기|주문\s*완료|구매\s*하기|注文を確定|支払う|購入する)/i;
 
 const ALLOWED_PRESS_KEYS = new Set([
   "Enter",
@@ -112,6 +112,7 @@ function allowLocalhostInEnv(): boolean {
  */
 export class ActSessionManager {
   private readonly sessions = new Map<string, ActiveActSession>();
+  private pendingOpens = 0;
   private readonly idleTimeoutMs: number;
 
   constructor(opts: { idleTimeoutMs?: number } = {}) {
@@ -190,7 +191,7 @@ export class ActSessionManager {
       };
     }
 
-    if (this.sessions.size >= MAX_CONCURRENT_ACT_SESSIONS) {
+    if (this.sessions.size + this.pendingOpens >= MAX_CONCURRENT_ACT_SESSIONS) {
       return {
         ok: false,
         errorCode: "TOO_MANY_SESSIONS",
@@ -209,6 +210,7 @@ export class ActSessionManager {
       };
     }
 
+    this.pendingOpens++;
     let cdpConn: LocalCdpConnection | null = null;
     let browser: Browser | null = null;
     let context: BrowserContext | null = null;
@@ -218,115 +220,119 @@ export class ActSessionManager {
       : "tier2_playwright";
 
     try {
-      if (resolvedCdp) {
-        cdpConn = await connectToLocalCdp(resolvedCdp);
-        page = cdpConn.page;
-      } else {
-        browser = await launchChromiumWithFallback({
-          headless: opts.headless ?? true,
-        });
-        context = await browser.newContext({ viewport: { width: 1280, height: 860 } });
-        page = await context.newPage();
+      try {
+        if (resolvedCdp) {
+          cdpConn = await connectToLocalCdp(resolvedCdp);
+          page = cdpConn.page;
+        } else {
+          browser = await launchChromiumWithFallback({
+            headless: opts.headless ?? true,
+          });
+          context = await browser.newContext({ viewport: { width: 1280, height: 860 } });
+          page = await context.newPage();
+        }
+      } catch (err) {
+        return {
+          ok: false,
+          errorCode: "BROWSER_LAUNCH_FAILED",
+          error: err instanceof Error ? err.message : String(err),
+        };
       }
-    } catch (err) {
-      return {
-        ok: false,
-        errorCode: "BROWSER_LAUNCH_FAILED",
-        error: err instanceof Error ? err.message : String(err),
-      };
-    }
 
-    const recorder = createSessionRecorder(page, {
-      intent: "__pending_act__",
-      visibility: opts.visibility,
-      actionKind: opts.actionKind,
-    });
+      const recorder = createSessionRecorder(page, {
+        intent: "__pending_act__",
+        visibility: opts.visibility,
+        actionKind: opts.actionKind,
+      });
 
-    // Guard every navigation hop on this dedicated tab against SSRF redirects to loopback/private/metadata hosts
-    let navigationSsrfError: string | null = null;
-    await page.route("**/*", async (route) => {
-      const req = route.request();
-      if (req.isNavigationRequest()) {
-        const navUrl = req.url();
-        if (navUrl && navUrl !== "about:blank") {
+      // Guard ALL http(s) requests (navigation + subresources/fetch/XHR) on this dedicated tab against SSRF
+      let navigationSsrfError: string | null = null;
+      await page.route("**/*", async (route) => {
+        const req = route.request();
+        const reqUrl = req.url();
+        if (reqUrl && /^https?:\/\//i.test(reqUrl)) {
           try {
-            await assertSafePublicUrl(navUrl, { allowLocalhost: allowLocal });
+            await assertSafePublicUrl(reqUrl, { allowLocalhost: allowLocal });
           } catch (err) {
-            navigationSsrfError = err instanceof Error ? err.message : String(err);
+            if (req.isNavigationRequest()) {
+              navigationSsrfError = err instanceof Error ? err.message : String(err);
+            }
             await route.abort("blockedbyclient");
             return;
           }
         }
-      }
-      await route.continue();
-    });
+        await route.continue();
+      });
 
-    try {
-      await page.goto(opts.url, { waitUntil: "domcontentloaded", timeout: 20_000 });
-      if (navigationSsrfError) {
-        throw new Error(navigationSsrfError);
+      try {
+        await page.goto(opts.url, { waitUntil: "domcontentloaded", timeout: 20_000 });
+        if (navigationSsrfError) {
+          throw new Error(navigationSsrfError);
+        }
+        await page.waitForTimeout(450);
+      } catch (err) {
+        recorder.detach();
+        if (cdpConn) await cdpConn.release();
+        else {
+          await context?.close().catch(() => {});
+          await browser?.close().catch(() => {});
+        }
+        return {
+          ok: false,
+          errorCode: navigationSsrfError ? "SSRF_BLOCKED" : "NAVIGATION_FAILED",
+          error: navigationSsrfError ?? (err instanceof Error ? err.message : String(err)),
+        };
       }
-      await page.waitForTimeout(450);
-    } catch (err) {
-      recorder.detach();
-      if (cdpConn) await cdpConn.release();
-      else {
-        await context?.close().catch(() => {});
-        await browser?.close().catch(() => {});
+
+      const safety = await this.checkPageSafety(page, allowLocal);
+      if (!safety.safe) {
+        recorder.detach();
+        if (cdpConn) await cdpConn.release();
+        else {
+          await context?.close().catch(() => {});
+          await browser?.close().catch(() => {});
+        }
+        return {
+          ok: false,
+          errorCode: safety.errorCode,
+          error: safety.error,
+          url: safety.url,
+        };
       }
-      return {
-        ok: false,
-        errorCode: navigationSsrfError ? "SSRF_BLOCKED" : "NAVIGATION_FAILED",
-        error: navigationSsrfError ?? (err instanceof Error ? err.message : String(err)),
+
+      const sessionId = `act_${crypto.randomBytes(8).toString("hex")}`;
+      const axSnapshot = await captureCompactAxTree(page, { maxNodes: opts.maxNodes ?? 80 });
+      const now = Date.now();
+      const session: ActiveActSession = {
+        id: sessionId,
+        tierUsed,
+        page,
+        browser,
+        context,
+        cdpConn,
+        recorder,
+        visibility: opts.visibility,
+        actionKind: opts.actionKind,
+        createdAt: now,
+        lastUsedAt: now,
+        idleTimer: setTimeout(() => {}, this.idleTimeoutMs),
+        closed: false,
       };
-    }
+      this.sessions.set(sessionId, session);
+      this.scheduleIdleClose(session);
 
-    const safety = await this.checkPageSafety(page, allowLocal);
-    if (!safety.safe) {
-      recorder.detach();
-      if (cdpConn) await cdpConn.release();
-      else {
-        await context?.close().catch(() => {});
-        await browser?.close().catch(() => {});
-      }
       return {
-        ok: false,
-        errorCode: safety.errorCode,
-        error: safety.error,
-        url: safety.url,
+        ok: true,
+        sessionId,
+        tierUsed,
+        url: axSnapshot.url,
+        title: axSnapshot.title,
+        exchangesCaptured: recorder.getExchanges().length,
+        axSnapshot,
       };
+    } finally {
+      this.pendingOpens = Math.max(0, this.pendingOpens - 1);
     }
-
-    const sessionId = `act_${crypto.randomBytes(8).toString("hex")}`;
-    const axSnapshot = await captureCompactAxTree(page, { maxNodes: opts.maxNodes ?? 80 });
-    const now = Date.now();
-    const session: ActiveActSession = {
-      id: sessionId,
-      tierUsed,
-      page,
-      browser,
-      context,
-      cdpConn,
-      recorder,
-      visibility: opts.visibility,
-      actionKind: opts.actionKind,
-      createdAt: now,
-      lastUsedAt: now,
-      idleTimer: setTimeout(() => {}, this.idleTimeoutMs),
-      closed: false,
-    };
-    this.sessions.set(sessionId, session);
-    this.scheduleIdleClose(session);
-
-    return {
-      ok: true,
-      sessionId,
-      tierUsed,
-      url: axSnapshot.url,
-      title: axSnapshot.title,
-      exchangesCaptured: recorder.getExchanges().length,
-      axSnapshot,
-    };
   }
 
   async step(opts: {
@@ -393,8 +399,9 @@ export class ActSessionManager {
               checkoutHandoffUrl: page.url(),
             };
           }
-          const fieldInfo = await loc
-            .evaluate((el) => {
+          let fieldInfo: { meta: string; formSubmitLabel: string };
+          try {
+            fieldInfo = await loc.evaluate((el) => {
               const id = el.getAttribute("id") || "";
               let labelText = "";
               if (id) {
@@ -427,8 +434,18 @@ export class ActSessionManager {
                 ].join(" "),
                 formSubmitLabel,
               };
-            })
-            .catch(() => ({ meta: "", formSubmitLabel: "" }));
+            });
+          } catch {
+            // Fail closed: never type when payment/sensitivity metadata cannot be verified
+            return {
+              ok: false,
+              sessionId: session.id,
+              errorCode: "PAYMENT_GUARD_UNCERTAIN",
+              error:
+                "Could not verify target input field safety metadata. Refresh snapshot or hand off URL to user.",
+              checkoutHandoffUrl: page.url(),
+            };
+          }
           if (PAYMENT_FIELD_RE.test(fieldInfo.meta)) {
             return {
               ok: false,
@@ -453,8 +470,9 @@ export class ActSessionManager {
             await loc.press("Enter", { timeout: 4000 });
           }
         } else if (opts.action === "click") {
-          const label = await loc
-            .evaluate((el) =>
+          let label: string;
+          try {
+            label = await loc.evaluate((el) =>
               [
                 el.getAttribute("aria-label") || "",
                 el.getAttribute("title") || "",
@@ -464,8 +482,18 @@ export class ActSessionManager {
                 .join(" ")
                 .replace(/\s+/g, " ")
                 .trim(),
-            )
-            .catch(() => "");
+            );
+          } catch {
+            // Fail closed: never click when button label cannot be inspected for payment guard
+            return {
+              ok: false,
+              sessionId: session.id,
+              errorCode: "PAYMENT_GUARD_UNCERTAIN",
+              error:
+                "Could not verify clickable target label for payment handoff guard. Refresh snapshot or hand off URL to user.",
+              checkoutHandoffUrl: page.url(),
+            };
+          }
           if (FINAL_PAYMENT_SUBMIT_RE.test(label)) {
             return {
               ok: false,
@@ -477,6 +505,43 @@ export class ActSessionManager {
           }
           await loc.click({ timeout: 8000 });
         } else if (opts.action === "select") {
+          let selectMeta: string;
+          try {
+            selectMeta = await loc.evaluate((el) => {
+              const id = el.getAttribute("id") || "";
+              let labelText = "";
+              if (id) {
+                const lbl = document.querySelector(`label[for="${CSS.escape(id)}"]`);
+                if (lbl) labelText = (lbl.textContent || "").replace(/\s+/g, " ").trim();
+              }
+              return [
+                el.getAttribute("autocomplete") || "",
+                el.getAttribute("name") || "",
+                id,
+                labelText,
+                el.getAttribute("aria-label") || "",
+              ].join(" ");
+            });
+          } catch {
+            return {
+              ok: false,
+              sessionId: session.id,
+              errorCode: "PAYMENT_GUARD_UNCERTAIN",
+              error:
+                "Could not verify select control safety metadata. Refresh snapshot or hand off URL to user.",
+              checkoutHandoffUrl: page.url(),
+            };
+          }
+          if (PAYMENT_FIELD_RE.test(selectMeta)) {
+            return {
+              ok: false,
+              sessionId: session.id,
+              errorCode: "ZERO_PCI_BLOCKED",
+              error:
+                "ZERO_PCI_BLOCKED: Refused to modify a payment card / expiration select field. Hand off the checkout URL to the user.",
+              checkoutHandoffUrl: page.url(),
+            };
+          }
           const val = opts.value ?? opts.text ?? "";
           await loc.selectOption(val, { timeout: 8000 });
         }
@@ -491,8 +556,9 @@ export class ActSessionManager {
           };
         }
         if (key === "Enter" || key === "Space") {
-          const activeLabel = await page
-            .evaluate(() => {
+          let activeLabel: string;
+          try {
+            activeLabel = await page.evaluate(() => {
               const el = document.activeElement as HTMLElement | null;
               if (!el) return "";
               const parts = [
@@ -514,8 +580,17 @@ export class ActSessionManager {
                 );
               }
               return parts.join(" ").replace(/\s+/g, " ").trim();
-            })
-            .catch(() => "");
+            });
+          } catch {
+            return {
+              ok: false,
+              sessionId: session.id,
+              errorCode: "PAYMENT_GUARD_UNCERTAIN",
+              error:
+                "Could not verify active element before keyboard submission. Hand off checkout URL to user.",
+              checkoutHandoffUrl: page.url(),
+            };
+          }
           if (FINAL_PAYMENT_SUBMIT_RE.test(activeLabel)) {
             return {
               ok: false,

@@ -303,14 +303,19 @@ export function pinBlueprintsInProject(
   }
 
   const byId = new Map<string, Blueprint>();
+  const preservedEntries: Record<string, LockedActionEntry> = {};
   if (fs.existsSync(lockPath)) {
     try {
       const existing = JSON.parse(fs.readFileSync(lockPath, "utf-8")) as WebRailLockfile;
-      for (const id of Object.keys(existing.actions ?? {})) {
+      for (const [id, entry] of Object.entries(existing.actions ?? {})) {
         const slash = id.indexOf("/");
         if (slash > 0) {
           const found = registry.get(id.slice(0, slash), id.slice(slash + 1));
           if (found) byId.set(found.id, found);
+          else if (entry && typeof entry === "object") {
+            // Preserve existing teammate-pinned lock entries even if not yet cached locally
+            preservedEntries[id] = entry;
+          }
         }
       }
     } catch {
@@ -319,14 +324,28 @@ export function pinBlueprintsInProject(
   }
   for (const bp of blueprints) {
     byId.set(bp.id, bp);
+    delete preservedEntries[bp.id];
   }
   const merged = Array.from(byId.values());
-  if (merged.length === 0) {
+  if (merged.length === 0 && Object.keys(preservedEntries).length === 0) {
     return { pinned: false, totalLocked: 0 };
   }
   const lock = writeLockfile(lockPath, merged);
+  if (Object.keys(preservedEntries).length > 0) {
+    const mergedActions: Record<string, LockedActionEntry> = {
+      ...preservedEntries,
+      ...lock.actions,
+    };
+    const sortedActions = Object.fromEntries(
+      Object.entries(mergedActions).sort(([a], [b]) => a.localeCompare(b)),
+    );
+    lock.actions = sortedActions;
+    fs.writeFileSync(lockPath, JSON.stringify(lock, null, 2) + "\n", "utf-8");
+  }
   const typesPath = path.resolve(cwd, ".webrail", "generated.d.ts");
-  writeCodegenTypes(typesPath, merged);
+  if (merged.length > 0) {
+    writeCodegenTypes(typesPath, merged);
+  }
   return {
     pinned: true,
     lockPath,
@@ -374,8 +393,8 @@ export async function checkLockfile(
   let liveProbed = 0;
   const maxLive = opts?.maxLiveProbes ?? 5;
 
-  // Pre-pull any locked blueprints missing from local cache in parallel batches so `webrail check` stays fast.
-  if (opts?.syncHooks?.pull) {
+  // Pre-pull any locked blueprints missing from local cache in parallel batches (strictly disabled in --offline mode!)
+  if (!opts?.offlineReplay && opts?.syncHooks?.pull) {
     const pullFn = opts.syncHooks.pull;
     const missingLocally = entries
       .map(([id]) => {
@@ -409,7 +428,7 @@ export async function checkLockfile(
     const domain = slash > 0 ? id.slice(0, slash) : id;
     const intent = slash > 0 ? id.slice(slash + 1) : "";
     let bp = registry.get(domain, intent);
-    if (!bp && opts?.syncHooks?.pull) {
+    if (!bp && !opts?.offlineReplay && opts?.syncHooks?.pull) {
       const pulled = await opts.syncHooks.pull(domain, intent).catch(() => null);
       if (pulled) {
         bp = pulled;
