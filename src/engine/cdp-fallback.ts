@@ -66,6 +66,71 @@ export interface PersistentProfileConnection {
   release: () => Promise<void>;
 }
 
+const PROFILE_CHANNEL_FILE = ".webrail-channel";
+const PROFILE_LOCK_FILE = ".webrail-profile.lock";
+type SupportedBrowserChannel = "chromium" | "chrome" | "msedge";
+
+function isPidAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    return code === "EPERM";
+  }
+}
+
+function acquireProfileLock(profileDir: string): () => void {
+  const lockPath = path.join(profileDir, PROFILE_LOCK_FILE);
+  const tryCreate = () => {
+    const fd = fs.openSync(lockPath, "wx", 0o600);
+    try {
+      fs.writeFileSync(fd, JSON.stringify({ pid: process.pid, at: Date.now() }), "utf-8");
+    } finally {
+      fs.closeSync(fd);
+    }
+  };
+  try {
+    tryCreate();
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code !== "EEXIST") throw err;
+    // Check if lock holder PID is still alive
+    let holderPid = 0;
+    try {
+      const raw = JSON.parse(fs.readFileSync(lockPath, "utf-8")) as { pid?: number };
+      holderPid = Number(raw.pid ?? 0);
+    } catch {
+      holderPid = 0;
+    }
+    if (holderPid > 0 && isPidAlive(holderPid)) {
+      throw new Error(
+        `PROFILE_IN_USE: The webrail browser profile (${profileDir}) is already open (pid ${holderPid}). Close the active session or 'webrail login' window and retry.`,
+      );
+    }
+    // Stale lock from a crashed process — remove and retry once
+    fs.rmSync(lockPath, { force: true });
+    try {
+      tryCreate();
+    } catch {
+      throw new Error(
+        `PROFILE_IN_USE: The webrail browser profile (${profileDir}) is already open. Close the active session or 'webrail login' window and retry.`,
+      );
+    }
+  }
+  let unlocked = false;
+  return () => {
+    if (unlocked) return;
+    unlocked = true;
+    try {
+      fs.rmSync(lockPath, { force: true });
+    } catch {
+      // ignore unlock errors
+    }
+  };
+}
+
 export function getDefaultChromeProfileDir(): string {
   const override = process.env.WEBRAIL_CHROME_PROFILE_DIR?.trim();
   if (override) return path.resolve(override);
@@ -74,7 +139,7 @@ export function getDefaultChromeProfileDir(): string {
 
 /**
  * Returns true ONLY when the user has explicitly signed in via `webrail login` on this machine
- * (creating `~/.webrail/chrome-profile`) and ephemeral mode is not forced.
+ * (creating `~/.webrail/chrome-profile` with real browser profile data) and ephemeral mode is not forced.
  * On fresh backend servers, CI runners, and Docker containers, this is always `false`.
  */
 export function hasSavedChromeProfile(profileDir?: string): boolean {
@@ -87,7 +152,9 @@ export function hasSavedChromeProfile(profileDir?: string): boolean {
   const dir = profileDir ? path.resolve(profileDir) : getDefaultChromeProfileDir();
   try {
     if (!fs.existsSync(dir)) return false;
-    const entries = fs.readdirSync(dir);
+    const entries = fs
+      .readdirSync(dir)
+      .filter((name) => name !== PROFILE_LOCK_FILE && name !== ".DS_Store");
     return entries.length > 0;
   } catch {
     return false;
@@ -105,14 +172,23 @@ export function wipeSavedChromeProfile(profileDir?: string): { wiped: boolean; p
 
 /**
  * Launches a Chromium persistent context backed by `~/.webrail/chrome-profile` (owner-only 0700).
- * Never exposes a localhost remote debugging TCP port.
- * Headless by default; ONLY `webrail login` passes `headless: false`.
+ * Always uses the SAME full browser binary (`channel: "chromium"`, falling back to `"chrome"` / `"msedge"`,
+ * pinned in `.webrail-channel`) for both headed `webrail login` and headless reuse so cookie encryption
+ * stays 100% compatible across headed -> headless sessions.
+ * Enables Chromium's OS sandbox outside containers and never exposes a localhost debugging TCP port.
  */
 export async function launchPersistentProfilePage(opts: {
   headless?: boolean;
   profileDir?: string;
+  /** When true, fails closed with PROFILE_NOT_FOUND instead of creating an empty profile folder. */
+  requireExisting?: boolean;
 } = {}): Promise<PersistentProfileConnection> {
   const profileDir = opts.profileDir ? path.resolve(opts.profileDir) : getDefaultChromeProfileDir();
+  if (opts.requireExisting && !hasSavedChromeProfile(profileDir)) {
+    throw new Error(
+      `PROFILE_NOT_FOUND: No saved webrail browser profile found at ${profileDir}. Run \`npx webrail login [url]\` once in your terminal to sign in first.`,
+    );
+  }
   fs.mkdirSync(profileDir, { recursive: true, mode: 0o700 });
   try {
     fs.chmodSync(profileDir, 0o700);
@@ -120,53 +196,77 @@ export async function launchPersistentProfilePage(opts: {
     // ignore on platforms without POSIX chmod
   }
 
+  const releaseLock = acquireProfileLock(profileDir);
   const inContainer = fs.existsSync("/.dockerenv");
+  const disableSandbox = inContainer || process.env.WEBRAIL_CHROMIUM_NO_SANDBOX === "true";
   const args = ["--disable-blink-features=AutomationControlled"];
-  if (inContainer || process.env.WEBRAIL_CHROMIUM_NO_SANDBOX === "true") {
+  if (disableSandbox) {
     args.push("--no-sandbox");
   }
-  const launchOpts = {
+  const baseLaunchOpts = {
     headless: opts.headless ?? true,
+    chromiumSandbox: !disableSandbox,
     viewport: { width: 1280, height: 860 },
     args,
   };
 
-  let context: BrowserContext;
+  // Pin the browser channel so headed `webrail login` and headless reuse always launch the exact same binary
+  // (avoids Playwright's default headless-shell vs full-chromium cookie encryption mismatch!).
+  const channelFile = path.join(profileDir, PROFILE_CHANNEL_FILE);
+  let pinnedChannel: SupportedBrowserChannel | null = null;
   try {
-    context = await chromium.launchPersistentContext(profileDir, launchOpts);
-  } catch (firstErr) {
-    const msg = firstErr instanceof Error ? firstErr.message : String(firstErr);
-    if (/SingletonLock|profile.*in use|user data directory is already in use|ProcessSingleton/i.test(msg)) {
-      throw new Error(
-        `PROFILE_IN_USE: The webrail browser profile (${profileDir}) is already open. Close the open 'webrail login' browser window and retry.`,
-      );
+    const rawCh = fs.readFileSync(channelFile, "utf-8").trim();
+    if (rawCh === "chromium" || rawCh === "chrome" || rawCh === "msedge") {
+      pinnedChannel = rawCh;
     }
-    if (!/executable doesn't exist|browserType\.launch/i.test(msg)) {
-      throw firstErr;
-    }
-    let fallbackCtx: BrowserContext | null = null;
-    for (const channel of ["chrome", "msedge"] as const) {
+  } catch {
+    pinnedChannel = null;
+  }
+  const candidateChannels: SupportedBrowserChannel[] = pinnedChannel
+    ? [pinnedChannel, ...(["chromium", "chrome", "msedge"] as const).filter((c) => c !== pinnedChannel)]
+    : ["chromium", "chrome", "msedge"];
+
+  let context: BrowserContext | null = null;
+  let usedChannel: SupportedBrowserChannel | null = null;
+  let lastErr: unknown = null;
+  try {
+    for (const channel of candidateChannels) {
       try {
-        fallbackCtx = await chromium.launchPersistentContext(profileDir, {
-          ...launchOpts,
+        context = await chromium.launchPersistentContext(profileDir, {
+          ...baseLaunchOpts,
           channel,
         });
+        usedChannel = channel;
         break;
       } catch (chErr) {
+        lastErr = chErr;
         const chMsg = chErr instanceof Error ? chErr.message : String(chErr);
         if (/SingletonLock|profile.*in use|user data directory is already in use|ProcessSingleton/i.test(chMsg)) {
           throw new Error(
             `PROFILE_IN_USE: The webrail browser profile (${profileDir}) is already open. Close the open 'webrail login' browser window and retry.`,
           );
         }
+        if (!/executable doesn't exist|browserType\.launch|not found|failed to launch|channel/i.test(chMsg)) {
+          throw chErr;
+        }
       }
     }
-    if (!fallbackCtx) {
+    if (!context) {
+      const msg = lastErr instanceof Error ? lastErr.message : String(lastErr ?? "");
       throw new Error(
-        "No Chromium/Chrome browser found on this machine. Install Google Chrome or run: npx playwright install chromium",
+        `No Chromium/Chrome browser found on this machine (${msg}). Install Google Chrome or run: npx playwright install chromium`,
       );
     }
-    context = fallbackCtx;
+    if (usedChannel && usedChannel !== pinnedChannel) {
+      try {
+        fs.writeFileSync(channelFile, `${usedChannel}\n`, { encoding: "utf-8", mode: 0o600 });
+      } catch {
+        // non-fatal
+      }
+    }
+  } catch (err) {
+    releaseLock();
+    throw err;
   }
 
   const page = context.pages()[0] ?? (await context.newPage());
@@ -174,7 +274,11 @@ export async function launchPersistentProfilePage(opts: {
   const release = async () => {
     if (released) return;
     released = true;
-    await context.close().catch(() => {});
+    try {
+      await context!.close().catch(() => {});
+    } finally {
+      releaseLock();
+    }
   };
 
   return { context, page, profileDir, release };
@@ -589,6 +693,11 @@ export async function installPageSsrfGuards(
     }
     try {
       await assertSafePublicUrl(reqUrl, { allowLocalhost: allowLocal });
+      // For newly spawned popups, arm CDP Fetch BEFORE continuing hop 1 so even a
+      // public -> 302 -> loopback redirect on a popup is intercepted before 1 byte leaves Chrome.
+      if (reqPage && reqPage !== page && !attachedPages.has(reqPage)) {
+        await attachCdpFetchGuard(reqPage).catch(() => {});
+      }
       await route.continue().catch(() => {});
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);

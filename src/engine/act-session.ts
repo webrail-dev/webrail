@@ -26,24 +26,31 @@ const SAFE_REF_RE = /^e\d{1,3}$/;
 
 const ZERO_WIDTH_OR_BIDI_RE = /[\u200B-\u200F\u202A-\u202E\u2060\uFEFF\u00AD]/g;
 
-// Common Cyrillic & Greek homoglyphs mapped to ASCII Latin before payment/Zero-PCI checks
+// Common Cyrillic (lower + upper) & Greek homoglyphs mapped to ASCII Latin before payment/Zero-PCI checks
 const CONFUSABLE_MAP: Record<string, string> = {
   а: "a", е: "e", о: "o", р: "p", с: "c", х: "x", у: "y", і: "i", ѕ: "s", ј: "j",
   к: "k", м: "m", н: "h", т: "t", в: "b",
-  Α: "a", Ε: "e", Ο: "o", Ρ: "p", Τ: "t", Χ: "x", Υ: "y", Ι: "i", Κ: "k", Μ: "m", Ν: "n",
+  А: "a", В: "b", Е: "e", К: "k", М: "m", Н: "h", О: "o", Р: "p", С: "c", Т: "t",
+  У: "y", Х: "x", І: "i", Ѕ: "s", Ј: "j",
+  Α: "a", Β: "b", Ε: "e", Η: "h", Ι: "i", Κ: "k", Μ: "m", Ν: "n", Ο: "o", Ρ: "p",
+  Τ: "t", Χ: "x", Υ: "y",
   α: "a", ε: "e", ο: "o", ρ: "p", ι: "i", κ: "k", ν: "v", τ: "t", χ: "x",
 };
+const CONFUSABLE_RE = new RegExp(`[${Object.keys(CONFUSABLE_MAP).join("")}]`, "g");
 
 function normalizeForGuard(raw: string): string {
   const folded = raw
     .normalize("NFKC")
     .replace(ZERO_WIDTH_OR_BIDI_RE, "")
-    .replace(/[аеорсхуіѕјкмнтвΑΕΟΡΤΧΥΙΚΜΝαεοριικντχ]/g, (ch) => CONFUSABLE_MAP[ch] ?? ch)
+    .replace(CONFUSABLE_RE, (ch) => CONFUSABLE_MAP[ch] ?? ch)
     .toLowerCase()
     .replace(/\s+/g, " ")
     .trim();
   return folded;
 }
+
+const NON_PAYMENT_AUTH_CODE_RE =
+  /(?:2fa|mfa|otp|totp|authenticator|sms[-_ ]?code|email[-_ ]?code|verification[-_ ]?code|login[-_ ]?code|one[-_ ]?time|backup[-_ ]?code)/i;
 
 const PAYMENT_FIELD_RE =
   /(?:cc-number|cc-csc|cc-exp|cc[_-]?num|card[-_ ]?num|credit[-_ ]?card|debit[-_ ]?card|cardholder|cvv|cvc|csc|verification[-_ ]?value|security[-_ ]?code|\bpan\b|expir(?:ation|y)[-_ ]?(?:date|month|year)|카드\s*번호|보안\s*코드|유효\s*기간|카드\s*비밀번호|カード番号|セキュリティコード|有効期限|卡号|安全码|有效期|kartennummer|prüfziffer|ablaufdatum|numéro\s*de\s*carte|número\s*de\s*tarjeta|código\s*de\s*seguridad)/i;
@@ -342,6 +349,7 @@ export class ActSessionManager {
         } else if (shouldUseProfile) {
           profileConn = await launchPersistentProfilePage({
             headless: opts.headless ?? true,
+            requireExisting: true,
           });
           page = profileConn.page;
         } else {
@@ -684,12 +692,24 @@ export class ActSessionManager {
               const tag = el.tagName.toLowerCase();
               const inputType = (el.getAttribute("type") || "").toLowerCase();
               const role = (el.getAttribute("role") || "").toLowerCase();
-              const isActionControl =
-                tag === "button" ||
-                (tag === "input" && (inputType === "submit" || inputType === "button" || inputType === "image")) ||
-                role === "button" ||
-                tag === "a";
               const form = el.closest("form");
+              const inNavRegion = Boolean(el.closest("nav, header, footer")) && !form;
+              const isActionControl =
+                !inNavRegion &&
+                (tag === "button" ||
+                  (tag === "input" &&
+                    (inputType === "submit" ||
+                      inputType === "button" ||
+                      inputType === "image" ||
+                      inputType === "radio")) ||
+                  role === "button" ||
+                  role === "link" ||
+                  role === "menuitem" ||
+                  role === "tab" ||
+                  role === "option" ||
+                  role === "switch" ||
+                  role === "radio" ||
+                  tag === "a");
               const isSubmitButton =
                 (tag === "button" && (!inputType || inputType === "submit")) ||
                 (tag === "input" && (inputType === "submit" || inputType === "image"));
@@ -704,11 +724,14 @@ export class ActSessionManager {
                 .filter(Boolean);
               const label = rawLabelParts.join(" ").trim();
 
+              const nonPayAuthRe = new RegExp(args.nonPayAuthSrc, "i");
+              const isPaymentInputMeta = (m: string) => payFieldRe.test(m) && !nonPayAuthRe.test(m);
+
               let formHasPayment = false;
               if (form) {
                 const inputs = form.querySelectorAll("input, select, textarea");
                 for (let i = 0; i < inputs.length; i++) {
-                  if (payFieldRe.test(readFieldMeta(inputs[i]))) {
+                  if (isPaymentInputMeta(readFieldMeta(inputs[i]))) {
                     formHasPayment = true;
                     break;
                   }
@@ -729,7 +752,7 @@ export class ActSessionManager {
               if (!pageHasPaymentField) {
                 const allInputs = document.querySelectorAll("input, select, textarea");
                 for (let i = 0; i < allInputs.length; i++) {
-                  if (payFieldRe.test(readFieldMeta(allInputs[i]))) {
+                  if (isPaymentInputMeta(readFieldMeta(allInputs[i]))) {
                     pageHasPaymentField = true;
                     break;
                   }
@@ -759,6 +782,7 @@ export class ActSessionManager {
             }, {
               payFieldSrc: PAYMENT_FIELD_RE.source,
               payIframeSrc: PAYMENT_IFRAME_HOST_RE.source,
+              nonPayAuthSrc: NON_PAYMENT_AUTH_CODE_RE.source,
             });
             const onCheckoutUrl = CHECKOUT_URL_RE.test(page.url());
             clickCtx = {

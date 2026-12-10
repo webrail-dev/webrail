@@ -1184,7 +1184,10 @@ export async function recordInteractiveSession(opts: {
     cdpConn = await connectToLocalCdp(cdpUrl);
     page = cdpConn.page;
   } else if (useProfile) {
-    profileConn = await launchPersistentProfilePage({ headless: opts.headless ?? true });
+    profileConn = await launchPersistentProfilePage({
+      headless: opts.headless ?? true,
+      requireExisting: true,
+    });
     page = profileConn.page;
   } else {
     browser = await launchChromiumWithFallback({ headless: opts.headless ?? false });

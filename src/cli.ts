@@ -1036,6 +1036,7 @@ async function main() {
               const resp = await fetch(`${targetRegistry}/v1/keys/signup`, {
                 method: "POST",
                 headers: { "content-type": "application/json" },
+                redirect: "error",
                 body: JSON.stringify({
                   label: flags.label ?? `${target}-cli`,
                   email: flags.email,
@@ -1199,9 +1200,9 @@ async function main() {
         );
         return;
       }
-      if (process.env.CI === "true" && flags.force !== "true") {
+      if ((process.env.CI === "true" || process.env.CI === "1") && flags.force !== "true") {
         console.error(
-          "Refused to open an interactive browser window in CI (CI=true). Use Blind Local Vault (`webrail vault set`) for headless backend/CI credentials.",
+          "Refused to open an interactive browser window in CI (CI=true/1). Use Blind Local Vault (`webrail vault set`) for headless backend/CI credentials.",
         );
         process.exit(1);
       }
@@ -1217,19 +1218,24 @@ async function main() {
           `Cookies stay strictly on your machine and are reused headlessly by webrail_act / webrail_learn.`,
       );
       const conn = await launchPersistentProfilePage({ headless: false, profileDir });
+      let onSigInt: (() => void) | undefined;
       try {
         if (startUrl) {
           await conn.page.goto(startUrl, { waitUntil: "domcontentloaded", timeout: 30_000 }).catch(() => {});
         }
         await new Promise<void>((resolve) => {
-          conn.context.once("close", () => resolve());
-          const onSigInt = () => {
-            process.off("SIGINT", onSigInt);
+          let done = false;
+          const finish = () => {
+            if (done) return;
+            done = true;
             resolve();
           };
-          process.on("SIGINT", onSigInt);
+          conn.context.once("close", finish);
+          onSigInt = finish;
+          process.once("SIGINT", finish);
         });
       } finally {
+        if (onSigInt) process.off("SIGINT", onSigInt);
         await conn.release();
       }
       console.log(

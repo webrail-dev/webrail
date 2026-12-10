@@ -149,7 +149,7 @@ export async function executeTier2Dom(
     page = cdpConn.page;
     browserMode = "cdp";
   } else if (opts.useProfile) {
-    profileConn = await launchPersistentProfilePage({ headless: true });
+    profileConn = await launchPersistentProfilePage({ headless: true, requireExisting: true });
     page = profileConn.page;
     browserMode = "profile";
   } else {

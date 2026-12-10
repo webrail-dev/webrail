@@ -668,8 +668,6 @@ export class FileBlueprintStore implements BlueprintStorageAdapter {
     dayStart.setUTCHours(0, 0, 0, 0);
     const dayStartMs = dayStart.getTime();
     const now = Date.now();
-    const staleInProgressCutoff = now - 5 * 60 * 1000;
-
     let reservedCount = 0;
     for (const r of this.hostedWriteReservations.values()) {
       if (r.orgId !== orgId || r.createdAt < dayStartMs) continue;
@@ -677,7 +675,7 @@ export class FileBlueprintStore implements BlueprintStorageAdapter {
         r.status === "completed" ||
         r.status === "uncertain" ||
         r.status === "failed_transmitted" ||
-        (r.status === "in_progress" && r.createdAt >= staleInProgressCutoff)
+        r.status === "in_progress"
       ) {
         reservedCount++;
       }
