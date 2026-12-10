@@ -32,6 +32,7 @@ import {
   inferDynamicParameters,
   isSafeRecordedDefaultValue,
   resolveSafeRecordedDefault,
+  SAFE_RECORDED_DEFAULT_KEY_RE,
   synthesizePreFlightCsrfStep,
 } from "./diff-infer.js";
 import {
@@ -813,18 +814,22 @@ export function createSessionRecorder(
         preFlightDetected = true;
       }
 
-      // Also generalize single-sample POST string input fields (e.g. note/query) if not already diffed or chained,
-      // while preserving protocol/RPC/GraphQL structural constants (`operationName`, `action`, `type`, GraphQL query bodies)
-      // verbatim in `bodyTemplate` so default no-arg replay works and strictly scrubbing any secret/PII fields.
+      // Generalize single-sample POST string fields safely:
+      // 1) Any secret/PII key or value is parameterized with NO default (strictly scrubbed).
+      // 2) Safe search/filter keys (excluding GraphQL documents) are parameterized with a safe default.
+      // 3) All other non-sensitive structural constants (operationName, action, storeId, currency,
+      //    indexName, country, channel, GraphQL query bodies, etc.) stay verbatim in `bodyTemplate`
+      //    so default no-arg replay works reliably.
       if (primary.method === "POST" && bodyTemplate && Object.keys(inputs).length === 0) {
-        const SINGLE_POST_CONSTANT_KEY_RE =
-          /^(?:operationName|operation|action|type|method|op|cmd|command|event|kind|mode|format|version|resource|entity|table|collection|namespace|rpc|procedure|handler|intent)$/i;
+        const SINGLE_POST_WRITE_CONTENT_KEY_RE =
+          /^(?:name|title|text|body|note|content|description|message|summary|comment|label|subject|value|input)$/i;
         const looksLikeSinglePostPii = (val: string): boolean => {
           const t = val.trim();
           return (
             t.includes("@") ||
             /^\d{4,}$/.test(t) ||
-            /\d{3}[-.\s]\d{2,4}[-.\s]\d{3,4}/.test(t) ||
+            /\d{3}[-.\s]?\d{2,4}[-.\s]?\d{3,4}/.test(t) ||
+            /^\+?\d[\d\s().-]{6,}\d$/.test(t) ||
             /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(t)
           );
         };
@@ -852,16 +857,18 @@ export function createSessionRecorder(
               };
               continue;
             }
-            if (SINGLE_POST_CONSTANT_KEY_RE.test(k) || isGraphQlDoc) {
-              // Keep non-sensitive protocol/RPC discriminator & GraphQL query document verbatim in bodyTemplate
-              continue;
+            if (
+              !isGraphQlDoc &&
+              (SAFE_RECORDED_DEFAULT_KEY_RE.test(k) ||
+                (desiredKind === "write" && SINGLE_POST_WRITE_CONTENT_KEY_RE.test(k)))
+            ) {
+              parsedBody[k] = `{{${k}}}`;
+              inputs[k] = {
+                type: "string",
+                required: true,
+                default: resolved.defaultValue,
+              };
             }
-            parsedBody[k] = `{{${k}}}`;
-            inputs[k] = {
-              type: "string",
-              required: true,
-              default: resolved.defaultValue,
-            };
           }
           bodyTemplate = JSON.stringify(parsedBody);
         } catch {

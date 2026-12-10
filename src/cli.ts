@@ -144,12 +144,12 @@ async function main() {
   const [, , cmd, ...rest] = process.argv;
 
   if (cmd === "--version" || cmd === "-v" || cmd === "version") {
-    console.log("1.1.2");
+    console.log("1.1.3");
     return;
   }
 
   const usageText = [
-    "webrail CLI v1.1.2",
+    "webrail CLI v1.1.3",
     "Commands:",
     "  webrail init [claude-code|cursor|codex] [--key <apiKey>] [--email <e>] [--write]",
     "  webrail login [url] [--status]           (one-time local browser sign-in saved to ~/.webrail/chrome-profile)",
