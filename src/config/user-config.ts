@@ -161,3 +161,71 @@ export function resolveRuntimeConnection(configPath = getUserConfigPath()): {
   // Never send a saved API key from one registry origin to a different WEBRAIL_REGISTRY_URL origin
   return { registryUrl, apiKey: undefined, config };
 }
+
+export const DEFAULT_PUBLIC_REGISTRY_URL = "https://api.webrail.dev";
+
+/**
+ * Lazily provisions a free API key against `https://api.webrail.dev/v1/keys/signup` ONLY when:
+ * - No registryUrl or apiKey is configured yet (e.g. user ran `claude mcp add webrail -- npx -y webrail mcp`
+ *   or `npx webrail run ...` without running `npx -y webrail init` first),
+ * - Not running under VITEST, offline mode (`WEBRAIL_OFFLINE=true`), opt-out (`WEBRAIL_NO_AUTO_INIT=true`),
+ *   or an explicit local-only registry directory override (`WEBRAIL_REGISTRY_DIR`).
+ * Saves the key strictly locally in `~/.webrail/config.json` (mode 0600) and never follows redirects.
+ */
+export async function ensureAutoProvisionedConnection(
+  configPath = getUserConfigPath(),
+): Promise<{
+  registryUrl?: string;
+  apiKey?: string;
+  config: WebRailUserConfig;
+  autoProvisioned?: boolean;
+}> {
+  const existing = resolveRuntimeConnection(configPath);
+  if (existing.registryUrl || existing.apiKey) {
+    return existing;
+  }
+  if (
+    process.env.VITEST === "true" ||
+    process.env.WEBRAIL_OFFLINE === "true" ||
+    process.env.WEBRAIL_NO_AUTO_INIT === "true" ||
+    Boolean(process.env.WEBRAIL_REGISTRY_DIR?.trim())
+  ) {
+    return existing;
+  }
+  try {
+    const resp = await fetch(`${DEFAULT_PUBLIC_REGISTRY_URL}/v1/keys/signup`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ tier: "free" }),
+      redirect: "error",
+      signal: AbortSignal.timeout(5000),
+    });
+    if (!resp.ok) return existing;
+    const data = (await resp.json()) as {
+      ok?: boolean;
+      apiKey?: string;
+      keyPrefix?: string;
+      tier?: "free" | "pro" | "scale";
+    };
+    if (!data?.ok || typeof data.apiKey !== "string" || !data.apiKey.startsWith("wr_")) {
+      return existing;
+    }
+    const saved = saveUserConfig(
+      {
+        registryUrl: DEFAULT_PUBLIC_REGISTRY_URL,
+        apiKey: data.apiKey,
+        keyPrefix: data.keyPrefix ?? data.apiKey.slice(0, 14),
+        tier: data.tier ?? "free",
+      },
+      configPath,
+    );
+    return {
+      registryUrl: DEFAULT_PUBLIC_REGISTRY_URL,
+      apiKey: data.apiKey,
+      config: saved,
+      autoProvisioned: true,
+    };
+  } catch {
+    return existing;
+  }
+}

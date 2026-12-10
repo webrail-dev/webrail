@@ -75,7 +75,7 @@ const ANALYTICS_BLOCKLIST = [
 ];
 
 const NOISE_PATH_REGEX =
-  /\/(feature[-_]?flags?|config|metrics|telemetry|analytics|translations?|settings|context|consent|cookies?|browsing_context|ravenconfig|revenuesourcemaps|envelope|session|health|ping|_assets\/|tags\/|header-lazy|country_regions)/i;
+  /\/(feature[-_]?flags?|config|metrics|telemetry|analytics|translations?|settings|context|consent|cookies?|browsing_context|ravenconfig|revenuesourcemaps|envelope|session|health|ping|_assets\/|tags\/|header-lazy|country_regions|manifest\.json|site\.webmanifest|asset-manifest\.json|browserconfig\.xml)/i;
 
 const DATA_ENDPOINT_HINT_REGEX =
   /\/(search|suggest|products?|jobs?|items?|catalog|listings?|repos?|repositories|packages?|mods?|projects?|articles?|stories|papers?|books?|issues?|graphql|query)\b/i;

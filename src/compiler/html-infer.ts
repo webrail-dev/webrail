@@ -260,22 +260,57 @@ function inferRepeatingCardSelector(
 
     if (!bestTitleSel) continue;
 
-    // Check URL link extraction
+    // Check URL link extraction: prefer anchor inside the title heading or a safe semantic/path-prefixed
+    // non-author link over generic first `a[href]` (zero `:has()` selectors to stay ReDoS-safe).
+    const AUTHOR_OR_TAG_HREF_RE = /^\/(?:user|users|author|authors|organization|org|orgs|tag|tags|category|categories)\//i;
     let urlSel: string | null = null;
-    const urlProbes = bestTitleSel.endsWith(" a") || bestTitleSel === "a[href]"
-      ? [bestTitleSel, "a[href]"]
-      : ["a[href]"];
+    const dynamicPathProbes: string[] = [];
+    const pathPrefixCounts = new Map<string, number>();
+    for (const card of sample) {
+      const anchors = $(card).find("a[href]").toArray();
+      const seenCardPrefixes = new Set<string>();
+      for (const a of anchors) {
+        const href = $(a).attr("href")?.trim() ?? "";
+        if (!href || href.startsWith("#") || href.toLowerCase().startsWith("javascript:")) continue;
+        if (AUTHOR_OR_TAG_HREF_RE.test(href)) continue;
+        const m = /^(\/[a-z0-9_-]{2,24}\/)/i.exec(href);
+        if (m && !seenCardPrefixes.has(m[1])) {
+          seenCardPrefixes.add(m[1]);
+          pathPrefixCounts.set(m[1], (pathPrefixCounts.get(m[1]) ?? 0) + 1);
+        }
+      }
+    }
+    for (const [pfx, cnt] of pathPrefixCounts.entries()) {
+      if (cnt >= Math.ceil(sample.length * 0.7)) {
+        dynamicPathProbes.push(`a[href^="${pfx}"]`);
+      }
+    }
+
+    const urlProbes =
+      bestTitleSel.endsWith(" a") || bestTitleSel === "a[href]"
+        ? [bestTitleSel, ...dynamicPathProbes, "a[href]"]
+        : [
+            `${bestTitleSel} a[href]`,
+            'a[class*="title"][href]',
+            'a[class*="name"][href]',
+            ...dynamicPathProbes,
+            "a[href]",
+          ];
     for (const up of urlProbes) {
       let validHrefCount = 0;
+      let nonAuthorHrefCount = 0;
       for (const card of sample) {
         const href = $(card).find(up).first().attr("href")?.trim();
         if (href && !href.startsWith("#") && !href.toLowerCase().startsWith("javascript:")) {
           validHrefCount++;
+          if (!AUTHOR_OR_TAG_HREF_RE.test(href)) nonAuthorHrefCount++;
         }
       }
       if (validHrefCount >= Math.ceil(sample.length * 0.6)) {
-        urlSel = up;
-        break;
+        if (up !== "a[href]" || nonAuthorHrefCount >= Math.ceil(sample.length * 0.5) || !urlSel) {
+          urlSel = up;
+          if (nonAuthorHrefCount >= Math.ceil(sample.length * 0.5)) break;
+        }
       }
     }
 

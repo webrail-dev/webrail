@@ -23,6 +23,7 @@ import {
 } from "./lockfile/lock-and-codegen.js";
 import { createCanonicalNamespaces } from "./canonical/interfaces.js";
 import {
+  ensureAutoProvisionedConnection,
   getUserConfigPath,
   normalizeRegistryOrigin,
   resolveRuntimeConnection,
@@ -175,7 +176,10 @@ async function main() {
   }
 
   const registry = new BlueprintRegistry(DEFAULT_BLUEPRINTS_DIR);
-  const conn = resolveRuntimeConnection();
+  const autoProvisionCmds = new Set(["discover", "run", "fanout", "codegen"]);
+  const conn = autoProvisionCmds.has(cmd)
+    ? await ensureAutoProvisionedConnection()
+    : resolveRuntimeConnection();
   const remoteUrl = conn.registryUrl;
   const apiKey = conn.apiKey;
   const orgId = process.env.WEBRAIL_ORG_ID;

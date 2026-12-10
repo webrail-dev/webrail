@@ -19,7 +19,10 @@ import {
   rankAndSelectItems,
 } from "../canonical/interfaces.js";
 import { pinBlueprintsInProject } from "../lockfile/lock-and-codegen.js";
-import { resolveRuntimeConnection } from "../config/user-config.js";
+import {
+  ensureAutoProvisionedConnection,
+  resolveRuntimeConnection,
+} from "../config/user-config.js";
 import { consumeMilestoneTip, loadLocalStats } from "../config/local-stats.js";
 
 const DEFAULT_BLUEPRINTS_DIR = resolveDefaultBlueprintsDir();
@@ -85,13 +88,35 @@ export function createWebRailMcpServer(
   const { registryUrl: remoteUrl, apiKey } = opts?.disableRemoteSync
     ? { registryUrl: undefined, apiKey: undefined }
     : resolveRuntimeConnection();
-  const syncHooks =
+  let syncHooks =
     !opts?.disableRemoteSync && remoteUrl
       ? createRemoteSyncHooks(remoteUrl, apiKey)
       : undefined;
   const runner = new WebRailRunner(registry, syncHooks);
   const canonical = createCanonicalNamespaces(registry, runner);
   const actSessions = new ActSessionManager();
+
+  // Single-flight lazy auto-provisioning for local stdio MCP users who ran
+  // `claude mcp add webrail -- npx -y webrail mcp` without running `npx -y webrail init` first.
+  let autoConnectPromise: Promise<void> | null = null;
+  const ensureRemoteCatalogConnected = async (): Promise<void> => {
+    if (syncHooks || opts?.disableRemoteSync || hostedOrgLookup) return;
+    if (!autoConnectPromise) {
+      autoConnectPromise = (async () => {
+        const fresh = resolveRuntimeConnection();
+        const conn = fresh.registryUrl
+          ? fresh
+          : await ensureAutoProvisionedConnection();
+        if (conn.registryUrl) {
+          syncHooks = createRemoteSyncHooks(conn.registryUrl, conn.apiKey);
+          runner.setSyncHooks(syncHooks);
+        }
+      })().finally(() => {
+        if (!syncHooks) autoConnectPromise = null;
+      });
+    }
+    await autoConnectPromise;
+  };
 
   const server = new McpServer(
     {
@@ -129,6 +154,7 @@ export function createWebRailMcpServer(
       openWorldHint: false,
     },
     async ({ domain, query, intent, limit, offset }) => {
+      await ensureRemoteCatalogConnected();
       const cleanQuery = query?.trim() || undefined;
       const cleanDomain = domain?.trim() || undefined;
       const cleanIntent = intent?.trim() || undefined;
@@ -430,6 +456,12 @@ export function createWebRailMcpServer(
                 offset,
                 hasMore: offset + compactActions.length < totalMatches,
                 actions: compactActions,
+                ...(!syncHooks && !hostedOrgLookup && totalMatches <= 10
+                  ? {
+                      setupHint:
+                        "Showing local starter blueprints only (remote catalog not connected). Run `npx -y webrail init` to connect all 1,070 sites (3,363 actions).",
+                    }
+                  : {}),
               },
               null,
               2,
@@ -496,6 +528,7 @@ export function createWebRailMcpServer(
       autoHeal,
       debug,
     }) => {
+      await ensureRemoteCatalogConnected();
       const f = filter?.trim();
       const needsFullScan = Boolean(f || offset > 0 || (sortBy && sortBy !== "source_order"));
 
@@ -734,6 +767,7 @@ export function createWebRailMcpServer(
       offset,
       budgetMs,
     }) => {
+      await ensureRemoteCatalogConnected();
       if (category === "commerce") {
         const commerceSort =
           sortBy === "newest" ? "relevance" : sortBy;
@@ -860,6 +894,7 @@ export function createWebRailMcpServer(
         }).catch(() => null);
         if (t15?.ok && t15.blueprint) {
           const saved = registry.save(t15.blueprint);
+          await ensureRemoteCatalogConnected();
           let syncedToPrivateVault = false;
           let sharedAnonymously = false;
           if (saved.visibility === "private" && syncHooks?.pushPrivate) {
@@ -872,6 +907,14 @@ export function createWebRailMcpServer(
             sharedAnonymously = await syncHooks
               .push(scrubBlueprintForPublicShare(saved), buildSanitizedProofSampleItems(saved))
               .catch(() => false);
+          }
+          let pinnedToLockfile = false;
+          if (fs.existsSync(path.resolve("webrail.lock"))) {
+            try {
+              pinnedToLockfile = pinBlueprintsInProject([saved], registry).pinned;
+            } catch {
+              // ignore non-writable cwd
+            }
           }
           const stats = loadLocalStats();
           return {
@@ -888,6 +931,7 @@ export function createWebRailMcpServer(
                   visibility: saved.visibility,
                   syncedToPrivateVault,
                   sharedAnonymously,
+                  pinnedToLockfile,
                   tier1Verified: true,
                   summary: t15.summary,
                   sampleItems: t15.items.slice(0, 3),
@@ -1251,6 +1295,7 @@ export function createWebRailMcpServer(
 
         const compiled = finished.compiled;
         if (compiled?.ok && compiled.blueprint) {
+          await ensureRemoteCatalogConnected();
           const { scrubBlueprintForPublicShare } = await import("../compiler/recorder.js");
           const saved = registry.save(compiled.blueprint);
           let syncedToPrivateVault = false;

@@ -297,7 +297,7 @@ function computeConfidence(
 
 export class WebRailRunner {
   private readonly registry: BlueprintRegistry;
-  private readonly sync?: RemoteSyncHooks;
+  private sync?: RemoteSyncHooks;
   private readonly readCache = new Map<string, CacheEntry>();
   private readonly inFlightWrites = new Map<string, Promise<RunResult>>();
   readonly ledger: ExecutionLedger;
@@ -324,6 +324,11 @@ export class WebRailRunner {
     }
     this.ledger = opts?.ledger ?? globalExecutionLedger;
     this.defaultVault = opts?.vault ?? new LocalBlindVault();
+  }
+
+  /** Attaches or refreshes remote catalog sync hooks after lazy free-key auto-provisioning. */
+  setSyncHooks(hooks: RemoteSyncHooks): void {
+    this.sync = hooks;
   }
 
   private getFollowUps(domain: string, currentIntent: string): FollowUpHint[] {
