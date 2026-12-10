@@ -33,6 +33,8 @@ export function isSafeRecordedDefaultValue(rawVal: string): boolean {
   if (val.includes("@")) return false;
   if (!/^[a-zA-Z0-9 _.-]+$/.test(val)) return false;
   if (/^\d+$/.test(val)) return false;
+  if (/\d{3}[-.\s]?\d{2,4}[-.\s]?\d{3,4}/.test(val)) return false;
+  if (/^\+?\d[\d\s().-]{6,}\d$/.test(val)) return false;
   if (UUID_DEFAULT_RE.test(val)) return false;
   if (
     val.length >= 10 &&

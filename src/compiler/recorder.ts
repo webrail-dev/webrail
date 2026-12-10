@@ -813,26 +813,55 @@ export function createSessionRecorder(
         preFlightDetected = true;
       }
 
-      // Also generalize single-sample POST string input fields (e.g. note/query) if not already diffed or chained
+      // Also generalize single-sample POST string input fields (e.g. note/query) if not already diffed or chained,
+      // while preserving protocol/RPC/GraphQL structural constants (`operationName`, `action`, `type`, GraphQL query bodies)
+      // verbatim in `bodyTemplate` so default no-arg replay works and strictly scrubbing any secret/PII fields.
       if (primary.method === "POST" && bodyTemplate && Object.keys(inputs).length === 0) {
+        const SINGLE_POST_CONSTANT_KEY_RE =
+          /^(?:operationName|operation|action|type|method|op|cmd|command|event|kind|mode|format|version|resource|entity|table|collection|namespace|rpc|procedure|handler|intent)$/i;
+        const looksLikeSinglePostPii = (val: string): boolean => {
+          const t = val.trim();
+          return (
+            t.includes("@") ||
+            /^\d{4,}$/.test(t) ||
+            /\d{3}[-.\s]\d{2,4}[-.\s]\d{3,4}/.test(t) ||
+            /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(t)
+          );
+        };
         try {
           const parsedBody = JSON.parse(bodyTemplate) as Record<string, unknown>;
           for (const [k, v] of Object.entries(parsedBody)) {
-            if (typeof v === "string" && !v.includes("{{") && v.length > 0 && v.length < 120) {
-              const resolved = resolveSafeRecordedDefault({
-                paramName: k,
-                origKey: k,
-                sampleVal: v,
-                recordedVal: v,
-              });
-              if (resolved.isSecret) inlineScrubbedCount++;
+            if (typeof v !== "string" || v.includes("{{") || v.length === 0 || v.length >= 120) {
+              continue;
+            }
+            const isGraphQlDoc =
+              /^(?:query|mutation|subscription|graphql)$/i.test(k) && /\{[\s\S]*\}/.test(v);
+            const resolved = resolveSafeRecordedDefault({
+              paramName: k,
+              origKey: k,
+              sampleVal: v,
+              recordedVal: v,
+            });
+            const isSecretOrPii = resolved.isSecret || looksLikeSinglePostPii(v);
+            if (isSecretOrPii) {
+              inlineScrubbedCount++;
               parsedBody[k] = `{{${k}}}`;
               inputs[k] = {
                 type: "string",
                 required: true,
-                ...(resolved.isSecret ? {} : { default: resolved.defaultValue }),
               };
+              continue;
             }
+            if (SINGLE_POST_CONSTANT_KEY_RE.test(k) || isGraphQlDoc) {
+              // Keep non-sensitive protocol/RPC discriminator & GraphQL query document verbatim in bodyTemplate
+              continue;
+            }
+            parsedBody[k] = `{{${k}}}`;
+            inputs[k] = {
+              type: "string",
+              required: true,
+              default: resolved.defaultValue,
+            };
           }
           bodyTemplate = JSON.stringify(parsedBody);
         } catch {

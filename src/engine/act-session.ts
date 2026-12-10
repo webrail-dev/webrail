@@ -110,6 +110,9 @@ function isStrictOrPaymentCardMeta(norm: string): boolean {
   return CARD_TERM_RE.test(norm);
 }
 
+const NON_PAYMENT_BOARD_CARD_RE =
+  /\b(?:title|comment|description|note|rename|search|add|create|edit|move|archive)\b.*\bcard\b|\bcard\s+(?:name|title|description|comment)\b/i;
+
 function classifyPaymentInput(
   rawMeta: string,
   ctx: {
@@ -127,7 +130,8 @@ function classifyPaymentInput(
   if (
     STANDALONE_CARD_LABEL_RE.test(norm) &&
     !NON_PAYMENT_CARD_PHRASE_RE.test(norm) &&
-    (ctx.onCheckoutUrl || ctx.pageHasPaymentIframe || ctx.pageHasStrictCardField || ctx.pageHasPaymentContextText)
+    (ctx.onCheckoutUrl ||
+      ((ctx.pageHasPaymentIframe || ctx.pageHasStrictCardField) && !NON_PAYMENT_BOARD_CARD_RE.test(norm)))
   ) {
     return true;
   }
@@ -826,12 +830,18 @@ export class ActSessionManager {
                 }
                 const wrapLabel = node.closest("label");
                 const wrapTxt = wrapLabel ? (wrapLabel.textContent || "").replace(/\s+/g, " ").trim() : "";
+                const prevSib = node.previousElementSibling;
+                const sibTxt =
+                  !lblTxt && !wrapTxt && prevSib && prevSib.tagName === "LABEL" && !prevSib.getAttribute("for")
+                    ? (prevSib.textContent || "").replace(/\s+/g, " ").trim()
+                    : "";
                 return [
                   node.getAttribute("autocomplete") || "",
                   node.getAttribute("name") || "",
                   nid,
                   lblTxt,
                   wrapTxt,
+                  sibTxt,
                   node.getAttribute("placeholder") || "",
                   node.getAttribute("aria-label") || "",
                 ].join(" ");
@@ -943,12 +953,18 @@ export class ActSessionManager {
                 }
                 const wrapLabel = node.closest("label");
                 const wrapTxt = wrapLabel ? (wrapLabel.textContent || "").replace(/\s+/g, " ").trim() : "";
+                const prevSib = node.previousElementSibling;
+                const sibTxt =
+                  !lblTxt && !wrapTxt && prevSib && prevSib.tagName === "LABEL" && !prevSib.getAttribute("for")
+                    ? (prevSib.textContent || "").replace(/\s+/g, " ").trim()
+                    : "";
                 return [
                   node.getAttribute("autocomplete") || "",
                   node.getAttribute("name") || "",
                   nid,
                   lblTxt,
                   wrapTxt,
+                  sibTxt,
                   node.getAttribute("placeholder") || "",
                   node.getAttribute("aria-label") || "",
                 ].join(" ");
@@ -1146,12 +1162,18 @@ export class ActSessionManager {
                 }
                 const wrapLabel = node.closest("label");
                 const wrapTxt = wrapLabel ? (wrapLabel.textContent || "").replace(/\s+/g, " ").trim() : "";
+                const prevSib = node.previousElementSibling;
+                const sibTxt =
+                  !lblTxt && !wrapTxt && prevSib && prevSib.tagName === "LABEL" && !prevSib.getAttribute("for")
+                    ? (prevSib.textContent || "").replace(/\s+/g, " ").trim()
+                    : "";
                 return [
                   node.getAttribute("autocomplete") || "",
                   node.getAttribute("name") || "",
                   nid,
                   lblTxt,
                   wrapTxt,
+                  sibTxt,
                   node.getAttribute("placeholder") || "",
                   node.getAttribute("aria-label") || "",
                 ].join(" ");
