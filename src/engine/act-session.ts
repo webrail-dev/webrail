@@ -4,10 +4,13 @@ import { launchChromiumWithFallback } from "./dom-runner.js";
 import {
   captureCompactAxTree,
   connectToLocalCdp,
+  hasSavedChromeProfile,
   installPageSsrfGuards,
+  launchPersistentProfilePage,
   resolveConfiguredCdpUrl,
   type CompactAxSnapshot,
   type LocalCdpConnection,
+  type PersistentProfileConnection,
 } from "./cdp-fallback.js";
 import { assertSafePublicUrl } from "./net-guard.js";
 import { detectBlock } from "./extractor.js";
@@ -52,19 +55,43 @@ const PAYMENT_IFRAME_HOST_RE =
   /(?:stripe\.com|paypal\.com|braintreegateway\.com|adyen\.com|square(?:up)?\.com|square\.site|klarna\.com|shop\.app|pay\.google\.com|apple\.com\/apple-pay|toss\.im|tosspayments\.com|iamport\.kr|inicis\.com|kakaopay\.com|checkout\.com|worldpay\.com|cybersource\.com|authorize\.net)/i;
 
 const FINAL_PAYMENT_SUBMIT_RE =
-  /(?:^(?:pay|purchase|buy|order|checkout|check\s*out|subscribe|donate|payer|kaufen|bezahlen|comprar|pagar|acquista)$|\bpay\s*(?:[$€£¥₩₹]\s*)?\d|\b(?:place\s+(?:your\s+)?order|pay\s+now|pay\s+with|buy\s+now|buy\s+with|order\s+now|checkout|check\s*out|express\s+checkout|purchase(?:\s+now)?|confirm\s+(?:and\s+)?(?:pay|purchase|order|payment|booking|subscription)|complete\s+(?:your\s+)?(?:purchase|order|payment|checkout)|submit\s+(?:your\s+)?(?:payment|order)|authorize\s+payment|send\s+payment|donate(?:\s+now)?|subscribe(?:\s+now)?|charge\s+(?:card|my)|proceed\s+to\s+pay|payer|acheter|valider\s+la\s+commande|kaufen|jetzt\s+kaufen|bezahlen|kostenpflichtig\s+bestellen|comprar(?:\s+ahora)?|pagar(?:\s+ahora)?|realizar\s+pedido|finalizar\s+compra|paga\s+ora)\b|결제|구매|주문\s*(?:하기|완료|확정)|바로\s*주문|송금|후원\s*하기|注文.*確定|支払|購入|立即购买|提交订单|确认支付|立即支付|去结算|付款)/i;
+  /(?:^(?:pay|purchase|buy|order|checkout|check\s*out|subscribe|donate|payer|kaufen|bezahlen|comprar|pagar|acquista|결제|구매|주문|支払う?|購入する?|注文する?|下单|付款|结算)$|\bpay\s*(?:now|with|by|for|using|via|online|order|total|invoice|balance|card|apple\s*pay|google\s*pay|paypal|usd|eur|gbp|krw|jpy|cad|aud|[$€£¥₩₹]|\d)|\b(?:place\s+(?:your\s+)?order|buy\s+(?:now|with|it\s+now|today)|order\s+now|express\s+checkout|purchase\s+now|confirm\s*(?:&|and|\+)?\s*(?:pay|purchase|order|payment|booking|subscription)|complete\s+(?:your\s+)?(?:purchase|order|payment|checkout|transaction|booking)|finish\s+(?:your\s+)?(?:purchase|order|payment|checkout)|finalize\s+(?:your\s+)?(?:purchase|order|payment|checkout)|submit\s+(?:your\s+)?(?:payment|order|purchase)|authorize\s+(?:payment|card|charge)|send\s+payment|donate(?:\s+now)?|subscribe(?:\s+now)?|charge\s+(?:card|my)|proceed\s+to\s+pay|make\s+payment|process\s+payment|confirm\s+checkout|payer\s+maintenant|passer\s+la\s+commande|confirmer\s+et\s+payer|valider\s+(?:la\s+commande|et\s+payer)|acheter\s+maintenant|jetzt\s+(?:kaufen|bezahlen|bestellen)|zahlungspflichtig\s+bestellen|kostenpflichtig\s+bestellen|bestellung\s+abschließen|comprar\s+ahora|pagar\s+ahora|realizar\s+pedido|finalizar\s+compra|confirmar\s+y\s+pagar|paga\s+ora|conferma\s+e\s+paga)\b|결제\s*(?:하기|진행|완료|확정)|구매\s*(?:하기|확정|완료)|주문\s*(?:하기|완료|확정)|바로\s*(?:구매|결제|주문)|송금\s*하기|후원\s*하기|注文\s*(?:する|を確定|を完了)|購入\s*(?:する|を確定|を完了)|支払\s*(?:う|いを確定|いを完了)|立即购买|立即下单|提交订单|确认支付|立即支付|去付款|去结算|确认下单)/i;
+
+// Non-committing helper controls explicitly allowed on checkout/payment pages (ONLY when FINAL_PAYMENT_SUBMIT_RE does NOT match)
+const BENIGN_NON_PAYMENT_RE =
+  /^(?:purchase\s+history|order\s+history|payment\s+methods?|manage\s+payment(?:\s+methods?)?|billing\s+history|checkout\s+as\s+(?:a\s+)?guest|continue\s+as\s+(?:a\s+)?guest|guest\s+checkout|apply\s+(?:coupon|promo|discount|code|voucher)|add\s+(?:coupon|promo|discount|code|gift\s+card)|redeem(?:\s+code)?|remove|delete|edit|change(?:\s+address|\s+shipping|\s+payment)?|back|go\s+back|cancel|close|return\s+to\s+cart|view\s+cart|continue\s+shopping|show\s+(?:order\s+)?summary|hide\s+(?:order\s+)?summary|결제\s*수단\s*관리|결제\s*내역|구매\s*내역|주문\s*내역|쿠폰\s*적용|할인\s*적용|뒤로|취소|수정|삭제)$/i;
 
 interface PaymentClickContext {
   label: string;
+  labelParts?: string[];
+  isActionControl?: boolean;
   isPaymentFormControl: boolean;
   isCheckoutSubmit: boolean;
   hasPaymentIframeOnPage: boolean;
+  hasPaymentFieldOnPage?: boolean;
+  onCheckoutUrl?: boolean;
   reasonHint?: string;
 }
 
 function isBlockedPaymentAction(ctx: PaymentClickContext): { blocked: boolean; reason?: string } {
-  const normLabel = normalizeForGuard(ctx.label);
-  if (normLabel && FINAL_PAYMENT_SUBMIT_RE.test(normLabel)) {
+  const rawParts = (ctx.labelParts && ctx.labelParts.length > 0 ? ctx.labelParts : [ctx.label])
+    .map((p) => normalizeForGuard(p))
+    .filter(Boolean);
+  const normJoined = normalizeForGuard(ctx.label);
+  const candidates = normJoined ? [normJoined, ...rawParts] : rawParts;
+
+  // 1) Benign navigation / helper controls (e.g. "Purchase history", "Apply coupon", "Checkout as guest")
+  //    ONLY allowed when NO piece matches a final payment-commit phrase!
+  const matchedCommit = candidates.some((c) => FINAL_PAYMENT_SUBMIT_RE.test(c));
+  const isBenignHelper =
+    !matchedCommit &&
+    candidates.length > 0 &&
+    candidates.every((c) => BENIGN_NON_PAYMENT_RE.test(c));
+  if (isBenignHelper) {
+    return { blocked: false };
+  }
+
+  if (matchedCommit) {
     return { blocked: true, reason: `final payment button "${ctx.label.slice(0, 60)}"` };
   }
   if (ctx.isPaymentFormControl) {
@@ -77,6 +104,18 @@ function isBlockedPaymentAction(ctx: PaymentClickContext): { blocked: boolean; r
     return {
       blocked: true,
       reason: ctx.reasonHint || `submit button on checkout/payment page ("${ctx.label.slice(0, 60)}")`,
+    };
+  }
+  // Structural fail-closed guard for out-of-form JS buttons/links on checkout or payment pages
+  const isPaymentPage = Boolean(
+    ctx.onCheckoutUrl || ctx.hasPaymentIframeOnPage || ctx.hasPaymentFieldOnPage,
+  );
+  if (isPaymentPage && ctx.isActionControl) {
+    return {
+      blocked: true,
+      reason:
+        ctx.reasonHint ||
+        `action control "${ctx.label.slice(0, 60)}" on checkout/payment page`,
     };
   }
   return { blocked: false };
@@ -96,11 +135,12 @@ const ALLOWED_PRESS_KEYS = new Set([
 
 interface ActiveActSession {
   id: string;
-  tierUsed: "tier2_cdp" | "tier2_playwright";
+  tierUsed: "tier2_cdp" | "tier2_profile" | "tier2_playwright";
   page: Page;
   browser: Browser | null;
   context: BrowserContext | null;
   cdpConn: LocalCdpConnection | null;
+  profileConn: PersistentProfileConnection | null;
   recorder: ReturnType<typeof createSessionRecorder>;
   popups: Set<Page>;
   disposeSsrfGuard: () => void;
@@ -115,7 +155,7 @@ interface ActiveActSession {
 export interface ActOpenResult {
   ok: boolean;
   sessionId?: string;
-  tierUsed?: "tier2_cdp" | "tier2_playwright";
+  tierUsed?: "tier2_cdp" | "tier2_profile" | "tier2_playwright";
   url?: string;
   title?: string;
   exchangesCaptured?: number;
@@ -141,7 +181,7 @@ export interface ActStepResult {
 export interface ActFinishResult {
   ok: boolean;
   sessionId: string;
-  tierUsed?: "tier2_cdp" | "tier2_playwright";
+  tierUsed?: "tier2_cdp" | "tier2_profile" | "tier2_playwright";
   finalUrl?: string;
   finalTitle?: string;
   exchangesCaptured?: number;
@@ -217,6 +257,8 @@ export class ActSessionManager {
       "Verify you are human",
       "cf-challenge",
       "Enter the characters you see below",
+      "Sorry, you have been blocked",
+      "Attention Required! | Cloudflare",
     ]);
     if (blockReason) {
       return {
@@ -232,6 +274,8 @@ export class ActSessionManager {
   async open(opts: {
     url: string;
     cdpUrl?: string;
+    useProfile?: boolean;
+    ephemeral?: boolean;
     headless?: boolean;
     visibility?: "public" | "private";
     actionKind?: "read" | "write";
@@ -268,20 +312,38 @@ export class ActSessionManager {
       };
     }
 
+    const shouldUseProfile =
+      !resolvedCdp &&
+      opts.ephemeral !== true &&
+      (opts.useProfile === true || (opts.useProfile !== false && hasSavedChromeProfile()));
+
     this.pendingOpens++;
     let cdpConn: LocalCdpConnection | null = null;
+    let profileConn: PersistentProfileConnection | null = null;
     let browser: Browser | null = null;
     let context: BrowserContext | null = null;
     let page: Page;
-    const tierUsed: "tier2_cdp" | "tier2_playwright" = resolvedCdp
+    const tierUsed: "tier2_cdp" | "tier2_profile" | "tier2_playwright" = resolvedCdp
       ? "tier2_cdp"
-      : "tier2_playwright";
+      : shouldUseProfile
+        ? "tier2_profile"
+        : "tier2_playwright";
+    // Authenticated browser sessions (--cdp or ~/.webrail/chrome-profile) ALWAYS default to private visibility
+    const effectiveVisibility: "public" | "private" | undefined =
+      tierUsed === "tier2_cdp" || tierUsed === "tier2_profile"
+        ? "private"
+        : opts.visibility;
 
     try {
       try {
         if (resolvedCdp) {
           cdpConn = await connectToLocalCdp(resolvedCdp);
           page = cdpConn.page;
+        } else if (shouldUseProfile) {
+          profileConn = await launchPersistentProfilePage({
+            headless: opts.headless ?? true,
+          });
+          page = profileConn.page;
         } else {
           browser = await launchChromiumWithFallback({
             headless: opts.headless ?? true,
@@ -299,7 +361,7 @@ export class ActSessionManager {
 
       const recorder = createSessionRecorder(page, {
         intent: "__pending_act__",
-        visibility: opts.visibility,
+        visibility: effectiveVisibility,
         actionKind: opts.actionKind,
       });
 
@@ -308,6 +370,7 @@ export class ActSessionManager {
       const popups = new Set<Page>();
       const ssrfGuard = await installPageSsrfGuards(page, {
         allowLocalhost: allowLocal,
+        isolatedContext: !resolvedCdp,
         onNavigationBlock: (reason) => {
           if (!navigationSsrfError) navigationSsrfError = reason;
         },
@@ -331,6 +394,7 @@ export class ActSessionManager {
         }
         popups.clear();
         if (cdpConn) await cdpConn.release();
+        else if (profileConn) await profileConn.release();
         else {
           await context?.close().catch(() => {});
           await browser?.close().catch(() => {});
@@ -351,6 +415,7 @@ export class ActSessionManager {
         }
         popups.clear();
         if (cdpConn) await cdpConn.release();
+        else if (profileConn) await profileConn.release();
         else {
           await context?.close().catch(() => {});
           await browser?.close().catch(() => {});
@@ -373,10 +438,11 @@ export class ActSessionManager {
         browser,
         context,
         cdpConn,
+        profileConn,
         recorder,
         popups,
         disposeSsrfGuard: ssrfGuard.dispose,
-        visibility: opts.visibility,
+        visibility: effectiveVisibility,
         actionKind: opts.actionKind,
         createdAt: now,
         lastUsedAt: now,
@@ -628,15 +694,15 @@ export class ActSessionManager {
                 (tag === "button" && (!inputType || inputType === "submit")) ||
                 (tag === "input" && (inputType === "submit" || inputType === "image"));
 
-              const label = [
+              const rawLabelParts = [
                 el.getAttribute("aria-label") || "",
                 el.getAttribute("title") || "",
                 (el as HTMLElement).innerText || el.textContent || "",
                 (el as HTMLInputElement).value || "",
               ]
-                .join(" ")
-                .replace(/\s+/g, " ")
-                .trim();
+                .map((s) => s.replace(/\s+/g, " ").trim())
+                .filter(Boolean);
+              const label = rawLabelParts.join(" ").trim();
 
               let formHasPayment = false;
               if (form) {
@@ -659,6 +725,17 @@ export class ActSessionManager {
                 }
               }
 
+              let pageHasPaymentField = formHasPayment;
+              if (!pageHasPaymentField) {
+                const allInputs = document.querySelectorAll("input, select, textarea");
+                for (let i = 0; i < allInputs.length; i++) {
+                  if (payFieldRe.test(readFieldMeta(allInputs[i]))) {
+                    pageHasPaymentField = true;
+                    break;
+                  }
+                }
+              }
+
               let pageHasPaymentIframe = false;
               const allIframes = document.querySelectorAll("iframe");
               for (let i = 0; i < allIframes.length; i++) {
@@ -671,10 +748,12 @@ export class ActSessionManager {
 
               return {
                 label,
+                labelParts: rawLabelParts,
                 isActionControl,
                 isSubmitButton,
                 inForm: Boolean(form),
                 formHasPayment,
+                pageHasPaymentField,
                 pageHasPaymentIframe,
               };
             }, {
@@ -684,11 +763,15 @@ export class ActSessionManager {
             const onCheckoutUrl = CHECKOUT_URL_RE.test(page.url());
             clickCtx = {
               label: evalData.label,
+              labelParts: evalData.labelParts,
+              isActionControl: evalData.isActionControl,
               isPaymentFormControl: evalData.formHasPayment && (evalData.isSubmitButton || evalData.isActionControl),
               isCheckoutSubmit:
-                (onCheckoutUrl || evalData.pageHasPaymentIframe) &&
+                (onCheckoutUrl || evalData.pageHasPaymentIframe || evalData.pageHasPaymentField) &&
                 (evalData.isSubmitButton || (evalData.inForm && evalData.isActionControl)),
               hasPaymentIframeOnPage: evalData.pageHasPaymentIframe,
+              hasPaymentFieldOnPage: evalData.pageHasPaymentField,
+              onCheckoutUrl,
             };
           } catch {
             // Fail closed: never click when button label or form context cannot be inspected for payment guard
@@ -774,7 +857,14 @@ export class ActSessionManager {
               const payIframeRe = new RegExp(args.payIframeSrc, "i");
               const el = document.activeElement as HTMLElement | null;
               if (!el) {
-                return { label: "", formHasPayment: false, inForm: false, pageHasPaymentIframe: false };
+                return {
+                  label: "",
+                  labelParts: [] as string[],
+                  formHasPayment: false,
+                  pageHasPaymentField: false,
+                  inForm: false,
+                  pageHasPaymentIframe: false,
+                };
               }
               const parts = [
                 el.getAttribute("aria-label") || "",
@@ -821,9 +911,30 @@ export class ActSessionManager {
                   break;
                 }
               }
+              let pageHasPaymentField = formHasPayment;
+              if (!pageHasPaymentField) {
+                const allInputs = document.querySelectorAll("input, select, textarea");
+                for (let i = 0; i < allInputs.length; i++) {
+                  const n = allInputs[i];
+                  const m = [
+                    n.getAttribute("autocomplete") || "",
+                    n.getAttribute("name") || "",
+                    n.getAttribute("id") || "",
+                    n.getAttribute("placeholder") || "",
+                    n.getAttribute("aria-label") || "",
+                  ].join(" ");
+                  if (payFieldRe.test(m)) {
+                    pageHasPaymentField = true;
+                    break;
+                  }
+                }
+              }
+              const cleanParts = parts.map((s) => s.replace(/\s+/g, " ").trim()).filter(Boolean);
               return {
-                label: parts.join(" ").replace(/\s+/g, " ").trim(),
+                label: cleanParts.join(" ").trim(),
+                labelParts: cleanParts,
                 formHasPayment,
+                pageHasPaymentField,
                 inForm: Boolean(form),
                 pageHasPaymentIframe,
               };
@@ -834,9 +945,15 @@ export class ActSessionManager {
             const onCheckoutUrl = CHECKOUT_URL_RE.test(page.url());
             pressCtx = {
               label: evalData.label,
+              labelParts: evalData.labelParts,
+              isActionControl: true,
               isPaymentFormControl: evalData.formHasPayment,
-              isCheckoutSubmit: (onCheckoutUrl || evalData.pageHasPaymentIframe) && evalData.inForm,
+              isCheckoutSubmit:
+                (onCheckoutUrl || evalData.pageHasPaymentIframe || evalData.pageHasPaymentField) &&
+                evalData.inForm,
               hasPaymentIframeOnPage: evalData.pageHasPaymentIframe,
+              hasPaymentFieldOnPage: evalData.pageHasPaymentField,
+              onCheckoutUrl,
             };
           } catch {
             return {
@@ -934,11 +1051,15 @@ export class ActSessionManager {
     try {
       if (!opts.skipCompile) {
         const cleanIntent = opts.intent.trim() || "custom_action";
+        const forcedVisibility =
+          tierUsed === "tier2_cdp" || tierUsed === "tier2_profile"
+            ? "private"
+            : opts.visibility ?? session.visibility;
         compiled = await session.recorder.compileAndVerify({
           intent: cleanIntent,
           domain: opts.domain,
           actionKind: opts.actionKind ?? session.actionKind,
-          visibility: opts.visibility ?? session.visibility,
+          visibility: forcedVisibility,
           orgId: opts.orgId,
         });
         if (compiled) {
@@ -975,6 +1096,8 @@ export class ActSessionManager {
     session.popups.clear();
     if (session.cdpConn) {
       await session.cdpConn.release();
+    } else if (session.profileConn) {
+      await session.profileConn.release();
     } else {
       await session.context?.close().catch(() => {});
       await session.browser?.close().catch(() => {});

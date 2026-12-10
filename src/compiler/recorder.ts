@@ -8,8 +8,10 @@ import {
   captureCompactAxTree,
   connectToLocalCdp,
   installPageSsrfGuards,
+  launchPersistentProfilePage,
   resolveConfiguredCdpUrl,
   type CompactAxSnapshot,
+  type PersistentProfileConnection,
 } from "../engine/cdp-fallback.js";
 import { discoverTier15Http } from "./tier15-discovery.js";
 import {
@@ -122,7 +124,7 @@ export interface CompiledRecordingResult {
   authRequiredForDirect?: boolean;
   /** Safe local CLI command to bind credentials in Blind Local Vault for 0-browser direct replay. */
   vaultSetupHint?: string;
-  tierUsed?: "tier1.5_http_discovery" | "tier2_cdp" | "tier2_playwright";
+  tierUsed?: "tier1.5_http_discovery" | "tier2_cdp" | "tier2_profile" | "tier2_playwright";
   axSnapshot?: CompactAxSnapshot;
   sampleItems: ExtractedItem[];
   summary: string;
@@ -1090,6 +1092,7 @@ export async function recordInteractiveSession(opts: {
   headless?: boolean;
   httpFirst?: boolean;
   cdpUrl?: string;
+  useProfile?: boolean;
   timeoutMs?: number;
   allowLocalhost?: boolean;
 }): Promise<CompiledRecordingResult> {
@@ -1099,12 +1102,16 @@ export async function recordInteractiveSession(opts: {
   await assertSafePublicUrl(opts.url, { allowLocalhost: allowLocal });
 
   const cdpUrl = resolveConfiguredCdpUrl(opts.cdpUrl);
+  const useProfile = !cdpUrl && opts.useProfile === true;
+  const effectiveVisibility: "public" | "private" | undefined =
+    cdpUrl || useProfile ? "private" : opts.visibility;
   const tryTier15First =
     opts.httpFirst ??
     (opts.headless === true &&
       opts.actionKind !== "write" &&
-      opts.visibility !== "private" &&
-      !cdpUrl);
+      effectiveVisibility !== "private" &&
+      !cdpUrl &&
+      !useProfile);
 
   // Tier 1.5: Try browserless HTTP auto-discovery FIRST (~300-500ms, 0 browser launched)
   if (tryTier15First) {
@@ -1162,15 +1169,23 @@ export async function recordInteractiveSession(opts: {
     }
   }
 
-  // Tier 2: Local CDP attach (reuses user's logged-in Chrome) or Playwright Chromium
+  // Tier 2: Local CDP attach, saved `~/.webrail/chrome-profile`, or ephemeral Playwright Chromium
   let cdpConn: Awaited<ReturnType<typeof connectToLocalCdp>> | null = null;
+  let profileConn: PersistentProfileConnection | null = null;
   let browser: import("playwright").Browser | null = null;
   let page: import("playwright").Page;
-  const tierUsed: "tier2_cdp" | "tier2_playwright" = cdpUrl ? "tier2_cdp" : "tier2_playwright";
+  const tierUsed: "tier2_cdp" | "tier2_profile" | "tier2_playwright" = cdpUrl
+    ? "tier2_cdp"
+    : useProfile
+      ? "tier2_profile"
+      : "tier2_playwright";
 
   if (cdpUrl) {
     cdpConn = await connectToLocalCdp(cdpUrl);
     page = cdpConn.page;
+  } else if (useProfile) {
+    profileConn = await launchPersistentProfilePage({ headless: opts.headless ?? true });
+    page = profileConn.page;
   } else {
     browser = await launchChromiumWithFallback({ headless: opts.headless ?? false });
     const ctx = await browser.newContext({ viewport: { width: 1280, height: 860 } });
@@ -1180,7 +1195,7 @@ export async function recordInteractiveSession(opts: {
   const recorder = createSessionRecorder(page, {
     intent: opts.intent,
     actionKind: opts.actionKind,
-    visibility: opts.visibility,
+    visibility: effectiveVisibility,
     orgId: opts.orgId,
   });
 
@@ -1189,6 +1204,7 @@ export async function recordInteractiveSession(opts: {
   const openedPopups = new Set<import("playwright").Page>();
   const ssrfGuard = await installPageSsrfGuards(page, {
     allowLocalhost: allowLocal,
+    isolatedContext: !cdpUrl,
     onNavigationBlock: (reason) => {
       if (!navigationSsrfError) navigationSsrfError = reason;
     },
@@ -1249,6 +1265,8 @@ export async function recordInteractiveSession(opts: {
     openedPopups.clear();
     if (cdpConn) {
       await cdpConn.release();
+    } else if (profileConn) {
+      await profileConn.release();
     } else if (browser) {
       await browser.close().catch(() => {});
     }

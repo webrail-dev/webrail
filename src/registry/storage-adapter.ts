@@ -169,6 +169,18 @@ export interface BlueprintStorageAdapter {
     blueprintId: string,
     idempotencyKey: string,
   ): Promise<void>;
+  reserveHostedWriteSlot?(
+    orgId: string,
+    blueprintId: string,
+    dailyLimit: number,
+  ): Promise<
+    | { allowed: true; slotId: string }
+    | { allowed: false; used: number; limit: number }
+  >;
+  finalizeHostedWriteSlot?(
+    slotId: string,
+    outcome: "completed" | "uncertain" | "failed_transmitted" | "aborted_before_send",
+  ): Promise<void>;
   close(): Promise<void>;
 }
 
@@ -640,6 +652,71 @@ export class FileBlueprintStore implements BlueprintStorageAdapter {
   ): Promise<void> {
     const key = `${orgId}::${blueprintId}::${idempotencyKey}`;
     this.hostedIdempotency.delete(key);
+  }
+
+  private readonly hostedWriteReservations = new Map<
+    string,
+    { orgId: string; blueprintId: string; status: string; createdAt: number }
+  >();
+
+  async reserveHostedWriteSlot(
+    orgId: string,
+    blueprintId: string,
+    dailyLimit: number,
+  ): Promise<{ allowed: true; slotId: string } | { allowed: false; used: number; limit: number }> {
+    const dayStart = new Date();
+    dayStart.setUTCHours(0, 0, 0, 0);
+    const dayStartMs = dayStart.getTime();
+    const now = Date.now();
+    const staleInProgressCutoff = now - 5 * 60 * 1000;
+
+    let reservedCount = 0;
+    for (const r of this.hostedWriteReservations.values()) {
+      if (r.orgId !== orgId || r.createdAt < dayStartMs) continue;
+      if (
+        r.status === "completed" ||
+        r.status === "uncertain" ||
+        r.status === "failed_transmitted" ||
+        (r.status === "in_progress" && r.createdAt >= staleInProgressCutoff)
+      ) {
+        reservedCount++;
+      }
+    }
+    const legacyAuditLogs = await this.listAuditLogs(orgId, 1000, dayStart.toISOString());
+    const legacyCount = legacyAuditLogs.filter(
+      (l) =>
+        !l.traceId.startsWith("rsv_") &&
+        l.actionKind === "write" &&
+        l.ok &&
+        (l.mode === "direct" || l.mode === "browser" || l.mode === "healed"),
+    ).length;
+
+    const used = reservedCount + legacyCount;
+    if (used >= dailyLimit) {
+      return { allowed: false, used, limit: dailyLimit };
+    }
+    const slotId = `rsv_${crypto.randomBytes(8).toString("hex")}`;
+    this.hostedWriteReservations.set(slotId, {
+      orgId,
+      blueprintId,
+      status: "in_progress",
+      createdAt: now,
+    });
+    return { allowed: true, slotId };
+  }
+
+  async finalizeHostedWriteSlot(
+    slotId: string,
+    outcome: "completed" | "uncertain" | "failed_transmitted" | "aborted_before_send",
+  ): Promise<void> {
+    if (outcome === "aborted_before_send") {
+      this.hostedWriteReservations.delete(slotId);
+      return;
+    }
+    const cur = this.hostedWriteReservations.get(slotId);
+    if (cur) {
+      cur.status = outcome;
+    }
   }
 
   async close(): Promise<void> {

@@ -5,8 +5,10 @@ import { assertSafePublicUrl } from "./net-guard.js";
 import {
   captureCompactAxTree,
   connectToLocalCdp,
+  launchPersistentProfilePage,
   resolveConfiguredCdpUrl,
   type CompactAxSnapshot,
+  type PersistentProfileConnection,
 } from "./cdp-fallback.js";
 import {
   extractFromHtml,
@@ -111,16 +113,18 @@ export interface DomRunResult {
   html: string;
   finalUrl: string;
   latencyMs: number;
-  browserMode: "playwright" | "cdp";
+  browserMode: "playwright" | "cdp" | "profile";
   axSnapshot?: CompactAxSnapshot;
 }
 
 export interface ExecuteTier2DomOptions {
   cdpUrl?: string;
+  /** Opt-in to reuse the local `~/.webrail/chrome-profile` created by `webrail login` (headless). */
+  useProfile?: boolean;
   captureAxSnapshot?: boolean;
   /**
    * Must be explicitly true (after write-policy verification) before executing mutating DOM steps
-   * (`click`, `fill`, `press`) inside a user's logged-in `--cdp` Chrome session.
+   * (`click`, `fill`, `press`) inside a logged-in `--cdp` Chrome or `--profile` session.
    */
   allowMutatingStepsInCdp?: boolean;
 }
@@ -134,14 +138,20 @@ export async function executeTier2Dom(
 ): Promise<DomRunResult> {
   const start = performance.now();
   const cdpUrl = resolveConfiguredCdpUrl(opts.cdpUrl);
+  const isAuthenticatedSession = Boolean(cdpUrl || opts.useProfile);
   let cdpConn: Awaited<ReturnType<typeof connectToLocalCdp>> | null = null;
+  let profileConn: PersistentProfileConnection | null = null;
   let page: import("playwright").Page;
-  let browserMode: "playwright" | "cdp" = "playwright";
+  let browserMode: "playwright" | "cdp" | "profile" = "playwright";
 
   if (cdpUrl) {
     cdpConn = await connectToLocalCdp(cdpUrl);
     page = cdpConn.page;
     browserMode = "cdp";
+  } else if (opts.useProfile) {
+    profileConn = await launchPersistentProfilePage({ headless: true });
+    page = profileConn.page;
+    browserMode = "profile";
   } else {
     const context = await getWarmContext();
     page = await context.newPage();
@@ -151,9 +161,9 @@ export async function executeTier2Dom(
     const hasMutatingStep = tier2.steps.some(
       (s) => s.action === "fill" || s.action === "click" || s.action === "press",
     );
-    if (cdpUrl && hasMutatingStep && !opts.allowMutatingStepsInCdp) {
+    if (isAuthenticatedSession && hasMutatingStep && !opts.allowMutatingStepsInCdp) {
       throw new Error(
-        "CDP_MUTATION_BLOCKED: Refused to run mutating DOM steps (click/fill/press) on a read blueprint inside a logged-in --cdp Chrome session. Mark actionKind='write' with write-policy confirmation or run without --cdp.",
+        "CDP_MUTATION_BLOCKED: Refused to run mutating DOM steps (click/fill/press) on a read blueprint inside a logged-in browser session. Mark actionKind='write' with write-policy confirmation or run without --cdp/--profile.",
       );
     }
 
@@ -232,6 +242,8 @@ export async function executeTier2Dom(
   } finally {
     if (cdpConn) {
       await cdpConn.release();
+    } else if (profileConn) {
+      await profileConn.release();
     } else {
       await page.close().catch(() => {});
     }

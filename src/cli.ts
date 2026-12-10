@@ -141,19 +141,21 @@ async function main() {
   const [, , cmd, ...rest] = process.argv;
 
   if (cmd === "--version" || cmd === "-v" || cmd === "version") {
-    console.log("1.1.0");
+    console.log("1.1.1");
     return;
   }
 
   const usageText = [
-    "webrail CLI v1.1.0",
+    "webrail CLI v1.1.1",
     "Commands:",
     "  webrail init [claude-code|cursor|codex] [--key <apiKey>] [--email <e>] [--write]",
+    "  webrail login [url] [--status]           (one-time local browser sign-in saved to ~/.webrail/chrome-profile)",
+    "  webrail logout                           (wipe saved local ~/.webrail/chrome-profile cookies)",
     "  webrail discover [--domain <d>] [--query <q>] [--intent <i>] [--limit <n>]",
-    "  webrail run <domain> <intent> [--query <q>] [--limit <n>] [--dry-run] [--idempotency-key <k>] [--cdp <http://127.0.0.1:9222>] [--debug]",
+    "  webrail run <domain> <intent> [--query <q>] [--limit <n>] [--dry-run] [--idempotency-key <k>] [--profile] [--cdp <http://127.0.0.1:9222>] [--debug]",
     "  webrail commerce search <query> [--domains a,b] [--maxPrice 100] [--sortBy price_asc]",
     "  webrail jobs search [query] [--domains a,b] [--remote]",
-    "  webrail compile <url> <intent> [--actionKind read|write] [--private] [--no-lock] [--browser] [--headless] [--cdp <http://127.0.0.1:9222>]",
+    "  webrail compile <url> <intent> [--actionKind read|write] [--private] [--no-lock] [--browser] [--headless] [--profile] [--cdp <http://127.0.0.1:9222>]",
     "  webrail codegen [--domains a,b] [--lock webrail.lock] [--out .webrail/generated.d.ts]",
     "  webrail snapshot <domain> <intent> [--query <q>] [--fixtures .webrail/fixtures]",
     "  webrail init-ci [--out .github/workflows/webrail-check.yml] [--force]",
@@ -327,6 +329,7 @@ async function main() {
       const dryRun = flags["dry-run"] === "true";
       const idempotencyKey = flags["idempotency-key"];
       const cdpUrl = flags.cdp && flags.cdp !== "true" ? flags.cdp : undefined;
+      const useProfile = flags.profile === "true";
       const maxWritesPerDay = flags["max-writes"] ? Number(flags["max-writes"]) : undefined;
       const result = await runner.run(domain, intent, flags, {
         limit,
@@ -336,6 +339,7 @@ async function main() {
         dryRun,
         idempotencyKey,
         cdpUrl,
+        useProfile,
         autoTier15OnMiss: flags["no-discover"] !== "true",
         writePolicy: maxWritesPerDay !== undefined ? { maxWritesPerDay } : undefined,
       });
@@ -673,29 +677,33 @@ async function main() {
       );
       const isHeadless = flags.headless === "true";
       const cdpUrl = flags.cdp && flags.cdp !== "true" ? flags.cdp : undefined;
+      const useProfile = !cdpUrl && flags.profile === "true";
       // Tier 1.5 browserless HTTP auto-discovery runs FIRST by default for read actions
-      // unless the user explicitly requested --browser, --cdp, or interactive write recording.
+      // unless the user explicitly requested --browser, --cdp, --profile, or interactive write recording.
       const httpFirst =
         flags["http-first"] === "true" ||
-        (flags.browser !== "true" && !cdpUrl && flags.actionKind !== "write");
+        (flags.browser !== "true" && !cdpUrl && !useProfile && flags.actionKind !== "write");
       console.error(
         cdpUrl
           ? `Attaching to local Chrome via CDP (${cdpUrl}) at ${url} to compile "${intent}"...`
-          : httpFirst
-            ? `Running Tier 1.5 browserless HTTP discovery on ${url} for "${intent}" (escalating to Tier 2 only if needed)...`
-            : isHeadless
-              ? `Capturing ${url} headlessly to compile "${intent}"...`
-              : `Opening Chromium at ${url}. Perform "${intent}" once, then close the tab to compile your zero-eval blueprint...`,
+          : useProfile
+            ? `Using local saved profile (~/.webrail/chrome-profile) headlessly at ${url} to compile "${intent}"...`
+            : httpFirst
+              ? `Running Tier 1.5 browserless HTTP discovery on ${url} for "${intent}" (escalating to Tier 2 only if needed)...`
+              : isHeadless
+                ? `Capturing ${url} headlessly to compile "${intent}"...`
+                : `Opening Chromium at ${url}. Perform "${intent}" once, then close the tab to compile your zero-eval blueprint...`,
       );
       const recorded = await recordInteractiveSession({
         url,
         intent,
         actionKind: flags.actionKind === "write" ? "write" : flags.actionKind === "read" ? "read" : undefined,
-        visibility: flags.private === "true" ? "private" : undefined,
-        headless: isHeadless,
+        visibility: flags.private === "true" || useProfile ? "private" : undefined,
+        headless: useProfile ? (flags.browser === "true" ? false : true) : isHeadless,
         httpFirst,
         cdpUrl,
-        timeoutMs: flags.timeout ? Number(flags.timeout) : isHeadless ? 1500 : 120_000,
+        useProfile,
+        timeoutMs: flags.timeout ? Number(flags.timeout) : isHeadless || useProfile ? 2000 : 120_000,
       });
       if (recorded.ok && recorded.blueprint) {
         const saved = registry.save(recorded.blueprint);
@@ -1164,6 +1172,99 @@ async function main() {
       console.log("#   3) Offline CI fixture : npx webrail snapshot github.com trending_repositories && npx webrail check --offline");
       console.log("#   4) Compile a new site : npx webrail compile <url> <intent> [--private]");
       console.log("#   5) Open account UI    : npx webrail dashboard");
+      return;
+    }
+
+    if (cmd === "login") {
+      const flags = parseFlags(rest);
+      const {
+        getDefaultChromeProfileDir,
+        hasSavedChromeProfile,
+        launchPersistentProfilePage,
+      } = await import("./engine/cdp-fallback.js");
+      const { assertSafePublicUrl } = await import("./engine/net-guard.js");
+      const profileDir = getDefaultChromeProfileDir();
+      if (flags.status === "true") {
+        console.log(
+          JSON.stringify(
+            {
+              ok: true,
+              loggedInProfileExists: hasSavedChromeProfile(profileDir),
+              profileDir,
+              hint: "Run `npx webrail login [url]` to sign in locally, or `npx webrail logout` to wipe saved cookies.",
+            },
+            null,
+            2,
+          ),
+        );
+        return;
+      }
+      if (process.env.CI === "true" && flags.force !== "true") {
+        console.error(
+          "Refused to open an interactive browser window in CI (CI=true). Use Blind Local Vault (`webrail vault set`) for headless backend/CI credentials.",
+        );
+        process.exit(1);
+      }
+      const startUrl = rest.find((t) => !t.startsWith("--"));
+      if (startUrl) {
+        const allowLocal =
+          process.env.VITEST === "true" || process.env.WEBRAIL_ALLOW_LOCALHOST === "true";
+        await assertSafePublicUrl(startUrl, { allowLocalhost: allowLocal });
+      }
+      console.error(
+        `Opening local webrail browser profile (${profileDir}, mode 0700, no debug port).\n` +
+          `Sign into the sites you want your local agent to access, then close the browser window.\n` +
+          `Cookies stay strictly on your machine and are reused headlessly by webrail_act / webrail_learn.`,
+      );
+      const conn = await launchPersistentProfilePage({ headless: false, profileDir });
+      try {
+        if (startUrl) {
+          await conn.page.goto(startUrl, { waitUntil: "domcontentloaded", timeout: 30_000 }).catch(() => {});
+        }
+        await new Promise<void>((resolve) => {
+          conn.context.once("close", () => resolve());
+          const onSigInt = () => {
+            process.off("SIGINT", onSigInt);
+            resolve();
+          };
+          process.on("SIGINT", onSigInt);
+        });
+      } finally {
+        await conn.release();
+      }
+      console.log(
+        JSON.stringify(
+          {
+            ok: true,
+            profileDir,
+            saved: hasSavedChromeProfile(profileDir),
+            nextStep:
+              "Your local MCP/CLI agents now reuse this session headlessly (0 popups, private schemas only). Wipe anytime with: npx webrail logout",
+          },
+          null,
+          2,
+        ),
+      );
+      return;
+    }
+
+    if (cmd === "logout") {
+      const { wipeSavedChromeProfile } = await import("./engine/cdp-fallback.js");
+      const res = wipeSavedChromeProfile();
+      console.log(
+        JSON.stringify(
+          {
+            ok: true,
+            wiped: res.wiped,
+            profileDir: res.profileDir,
+            message: res.wiped
+              ? "Removed saved local webrail browser profile and cookies."
+              : "No saved local webrail browser profile found.",
+          },
+          null,
+          2,
+        ),
+      );
       return;
     }
 

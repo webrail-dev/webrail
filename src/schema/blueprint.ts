@@ -559,6 +559,39 @@ const SENSITIVE_PATH_PREFIX_RE =
 const KNOWN_SECRET_VALUE_RE =
   /(?:\bsk_(?:live|test)_[a-zA-Z0-9]{10,}|\bsk-(?:ant|proj)-[a-zA-Z0-9_-]{12,}|\bgh[pousr]_[a-zA-Z0-9]{16,}|\bAKIA[0-9A-Z]{16}\b|\bwr_(?:live|test)_[a-zA-Z0-9_-]{12,}|\bwrs_[a-zA-Z0-9_-]{16,}|\bxox[baprs]-[a-zA-Z0-9-]{10,}|\bBearer\s+[a-zA-Z0-9._-]{16,}|\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,})/i;
 
+const BENIGN_CODE_PARAM_KEYS = new Set([
+  "country_code",
+  "zip_code",
+  "postal_code",
+  "post_code",
+  "currency_code",
+  "lang_code",
+  "language_code",
+  "locale_code",
+  "region_code",
+  "state_code",
+  "area_code",
+  "airport_code",
+  "iata_code",
+  "icao_code",
+  "status_code",
+  "http_code",
+  "error_code",
+  "promo_code",
+  "coupon_code",
+  "discount_code",
+  "referral_code",
+  "sku_code",
+  "product_code",
+  "item_code",
+  "category_code",
+  "sort_code",
+  "branch_code",
+  "naics_code",
+  "sic_code",
+  "hs_code",
+]);
+
 export function isSensitiveParamKey(rawKey: string): boolean {
   const normalized = rawKey
     .trim()
@@ -566,6 +599,7 @@ export function isSensitiveParamKey(rawKey: string): boolean {
     .replace(/[^a-zA-Z0-9_.-]+/g, "_")
     .toLowerCase();
   if (!normalized) return false;
+  if (BENIGN_CODE_PARAM_KEYS.has(normalized)) return false;
   return SENSITIVE_KEY_TOKEN_RE.test(normalized) || SENSITIVE_KEY_SUFFIX_RE.test(normalized);
 }
 

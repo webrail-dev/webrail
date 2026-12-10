@@ -167,6 +167,8 @@ export interface RunOptions {
   maxResponseBytes?: number;
   /** Optional loopback-only Chrome DevTools Protocol URL (e.g. http://127.0.0.1:9222) for Tier 2 browser fallback. */
   cdpUrl?: string;
+  /** Opt-in to reuse the local `~/.webrail/chrome-profile` created by `webrail login` (headless). */
+  useProfile?: boolean;
   /** When true (local CLI / local stdio MCP), automatically try Tier 1.5 browserless HTTP discovery on blueprint misses for read intents. */
   autoTier15OnMiss?: boolean;
 }
@@ -1314,8 +1316,14 @@ export class WebRailRunner {
       diagnostics.push("direct skipped (preferredMode=browser within reprobe window)");
     }
 
-    // 2) Try Zero-LLM Declarative Browser Fallback (never run on dryRun writes)
-    if (allowBrowser && bp.tier2_dom && !(opts.dryRun && isEffectiveWrite)) {
+    // 2) Try Zero-LLM Declarative Browser Fallback
+    // Never run browser fallback on dryRun writes, after an authenticated/transmitted write failed with 401/403,
+    // or when a non-GET HTTP request already failed and tier2_dom would execute mutating click/fill/press steps.
+    const blockBrowserAfterHttpMutation =
+      directFailed &&
+      ((isEffectiveWrite && directAuthRequired) ||
+        (bp.tier1_http && bp.tier1_http.method !== "GET" && hasMutatingDomStep));
+    if (allowBrowser && bp.tier2_dom && !(opts.dryRun && isEffectiveWrite) && !blockBrowserAfterHttpMutation) {
       let effectiveCdpUrl: string | undefined;
       try {
         effectiveCdpUrl = resolveConfiguredCdpUrl(opts.cdpUrl);
@@ -1339,11 +1347,13 @@ export class WebRailRunner {
           ...(debug ? { diagnostics } : {}),
         };
       }
+      const useProfileSession = !effectiveCdpUrl && opts.useProfile === true;
+      const isAuthBrowserSession = Boolean(effectiveCdpUrl || useProfileSession);
       const cdpMutationAuthorized = Boolean(isEffectiveWrite && opts.writePolicy);
-      if (effectiveCdpUrl && hasMutatingDomStep && !cdpMutationAuthorized) {
+      if (isAuthBrowserSession && hasMutatingDomStep && !cdpMutationAuthorized) {
         const latencyMs = Math.round(performance.now() - start);
         const msg =
-          "CDP_MUTATION_BLOCKED: Refused to run mutating DOM steps (click/fill/press) inside a logged-in --cdp Chrome session without actionKind='write' and explicit writePolicy confirmation.";
+          "CDP_MUTATION_BLOCKED: Refused to run mutating DOM steps (click/fill/press) inside a logged-in browser session without actionKind='write' and explicit writePolicy confirmation.";
         diagnostics.push(msg);
         return {
           ok: false,
@@ -1359,7 +1369,7 @@ export class WebRailRunner {
           errorCode: "CDP_MUTATION_BLOCKED",
           error: msg,
           recoveryHint:
-            "Set actionKind='write' with explicit writePolicy approval, or execute without WEBRAIL_CDP_URL / --cdp.",
+            "Set actionKind='write' with explicit writePolicy approval, or execute without WEBRAIL_CDP_URL / --cdp / --profile.",
           ...(debug ? { diagnostics } : {}),
         };
       }
@@ -1369,7 +1379,11 @@ export class WebRailRunner {
           params,
           baseOrigin,
           limit,
-          { cdpUrl: effectiveCdpUrl, allowMutatingStepsInCdp: cdpMutationAuthorized },
+          {
+            cdpUrl: effectiveCdpUrl,
+            useProfile: useProfileSession,
+            allowMutatingStepsInCdp: cdpMutationAuthorized,
+          },
         );
         const check = verifyOutput(domRes.items, bp.outputContract, limit);
         if (check.valid) {
@@ -1464,8 +1478,9 @@ export class WebRailRunner {
     }
 
     // 3) Automatic Self-Healing (1 Playwright trace -> re-compile -> verify -> promote v+1)
-    // Never trigger unauthenticated browser self-heal on auth failures (401/403) or write actions.
-    if (autoHeal && !directAuthRequired && bp.actionKind !== "write") {
+    // Never trigger unauthenticated browser self-heal on auth failures (401/403), write actions,
+    // or failed non-GET HTTP requests whose tier2_dom contains mutating click/fill/press steps.
+    if (autoHeal && !directAuthRequired && !blockBrowserAfterHttpMutation && bp.actionKind !== "write") {
       diagnostics.push("triggering automatic self-healing compiler...");
       const healer = await loadHealer();
       if (!healer) {
@@ -1848,6 +1863,7 @@ export class WebRailRunner {
           maxResponseBytes: opts.maxResponseBytes,
           ephemeralCookieHeader: scopedCookieHeader,
           passport: opts.passport,
+          retryOnThrottle: !isWriteRequest && t1.method === "GET",
           vaultHeaderNames,
           vaultQueryParamNames,
         });
@@ -1939,8 +1955,8 @@ export class WebRailRunner {
       let allItems = [...firstPage.items];
       let totalHttpMs = firstPage.resp.latencyMs;
 
-      // Adaptive Multi-Page Pagination (when limit exceeds single-page results)
-      if (t1.pagination && allItems.length < limit && firstPage.items.length > 0) {
+      // Adaptive Multi-Page Pagination (never paginate write actions to prevent duplicate mutations)
+      if (t1.pagination && !isWriteRequest && allItems.length < limit && firstPage.items.length > 0) {
         const pg = t1.pagination;
         const seenKeys = new Set<string>(
           allItems.map((it) =>

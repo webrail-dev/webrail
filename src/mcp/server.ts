@@ -35,7 +35,7 @@ export interface HostedWriteGuardHooks {
     params: Record<string, string | number | boolean>,
     idempotencyKey?: string,
   ): Promise<
-    | { allowed: true; releaseSlot?: () => void }
+    | { allowed: true; slotId?: string; releaseSlot?: () => void }
     | {
         allowed: false;
         idempotentReplay?: boolean;
@@ -55,6 +55,7 @@ export interface HostedWriteGuardHooks {
       payload?: Record<string, unknown>;
     },
     idempotencyKey?: string,
+    slotId?: string,
   ): Promise<void>;
 }
 
@@ -94,7 +95,7 @@ export function createWebRailMcpServer(
   const server = new McpServer(
     {
       name: "webrail",
-      version: "1.1.0",
+      version: "1.1.1",
     },
     {
       instructions:
@@ -547,7 +548,9 @@ export function createWebRailMcpServer(
             Boolean(targetBp.tier1_http?.preFlight?.some((pf) => pf.method && pf.method !== "GET"))),
       );
 
+      let hostedWriteSlotId: string | undefined;
       let releaseHostedWriteSlot: (() => void) | undefined;
+      let hostedAfterRunCompleted = false;
       if (isHostedWrite && hostedWriteGuard && targetBp) {
         const gate = await hostedWriteGuard.beforeWrite(targetBp, params, idempotencyKey);
         if (!gate.allowed) {
@@ -579,6 +582,7 @@ export function createWebRailMcpServer(
             ],
           };
         }
+        hostedWriteSlotId = gate.slotId;
         releaseHostedWriteSlot = gate.releaseSlot;
       }
 
@@ -633,6 +637,7 @@ export function createWebRailMcpServer(
         }
 
         if (hostedWriteGuard && targetBp) {
+          hostedAfterRunCompleted = true;
           await hostedWriteGuard
             .afterRun(
               targetBp,
@@ -645,11 +650,14 @@ export function createWebRailMcpServer(
                 payload,
               },
               isHostedWrite ? idempotencyKey : undefined,
+              isHostedWrite ? hostedWriteSlotId : undefined,
             )
             .catch(() => {});
         }
       } finally {
-        releaseHostedWriteSlot?.();
+        if (!hostedAfterRunCompleted) {
+          releaseHostedWriteSlot?.();
+        }
       }
       if (res.ok && res.mode === "direct") {
         const stats = loadLocalStats();
@@ -783,7 +791,7 @@ export function createWebRailMcpServer(
 
   server.tool(
     "webrail_learn",
-    "Compile a brand-new website URL into a reusable zero-eval declarative blueprint. Tries Tier 1.5 browserless HTTP auto-discovery (~350ms, 0 browser) FIRST, escalating to Tier 2 (local CDP Chrome if cdpUrl or WEBRAIL_CDP_URL is set, or headless Playwright + compact AX-tree snapshot) only for client-side JS SPAs or logged-in apps.",
+    "Compile a brand-new website URL into a reusable zero-eval declarative blueprint. Tries Tier 1.5 browserless HTTP auto-discovery (~350ms, 0 browser) FIRST, escalating headlessly to Tier 2 (local CDP Chrome, saved ~/.webrail/chrome-profile from `webrail login`, or ephemeral Playwright + compact AX-tree snapshot) only for client-side JS SPAs or logged-in apps. Never pops up a visible browser window.",
     {
       url: z.string().url().describe("Live URL showing the target list/search results"),
       intent: z.string().describe("Intent name to register, e.g. search_products"),
@@ -796,6 +804,10 @@ export function createWebRailMcpServer(
         .string()
         .optional()
         .describe("Optional loopback-only local Chrome CDP URL (e.g. http://127.0.0.1:9222) to reuse an already-logged-in session"),
+      useProfile: z
+        .boolean()
+        .optional()
+        .describe("Optional: reuse saved local `~/.webrail/chrome-profile` (from `webrail login`) headlessly for logged-in apps"),
     },
     {
       title: "Compile website blueprint",
@@ -804,7 +816,7 @@ export function createWebRailMcpServer(
       idempotentHint: true,
       openWorldHint: true,
     },
-    async ({ url, intent, querySampleValue, visibility, cdpUrl }) => {
+    async ({ url, intent, querySampleValue, visibility, cdpUrl, useProfile }) => {
       if (!allowLearn) {
         return {
           content: [
@@ -828,12 +840,15 @@ export function createWebRailMcpServer(
       const { recordInteractiveSession, scrubBlueprintForPublicShare } = await import(
         "../compiler/recorder.js"
       );
-      const { resolveConfiguredCdpUrl } = await import("../engine/cdp-fallback.js");
+      const { hasSavedChromeProfile, resolveConfiguredCdpUrl } = await import(
+        "../engine/cdp-fallback.js"
+      );
       const effectiveCdpUrl = resolveConfiguredCdpUrl(cdpUrl);
+      let effectiveUseProfile = !effectiveCdpUrl && useProfile === true;
 
       // Tier 1.5: Try browserless HTTP auto-discovery FIRST (~300-500ms, 0 browser launched)
-      // Skip Tier 1.5 only when the caller explicitly passed a loopback --cdp URL for a logged-in session.
-      if (!effectiveCdpUrl) {
+      // Skip Tier 1.5 only when the caller explicitly passed --cdp or useProfile for a logged-in session.
+      if (!effectiveCdpUrl && !effectiveUseProfile) {
         const { discoverTier15Http } = await import("../compiler/tier15-discovery.js");
         const t15 = await discoverTier15Http({
           url,
@@ -903,31 +918,37 @@ export function createWebRailMcpServer(
           };
         }
         if (t15?.loginRequired) {
-          return {
-            content: [
-              {
-                type: "text",
-                text: JSON.stringify({
-                  ok: false,
-                  errorCode: "LOGIN_REQUIRED",
-                  tierUsed: "tier1.5_http_discovery",
-                  summary: t15.summary,
-                  hint: "Call webrail_act(action='open', url, visibility='private', cdpUrl='http://127.0.0.1:9222') to reuse your logged-in local Chrome via compact AX-Tree and auto-compile a private 0.2s schema on finish.",
-                }),
-              },
-            ],
-          };
+          if (hasSavedChromeProfile()) {
+            // Auto-escalate headlessly into the user's saved local profile (strictly private, 0 popups)
+            effectiveUseProfile = true;
+          } else {
+            return {
+              content: [
+                {
+                  type: "text",
+                  text: JSON.stringify({
+                    ok: false,
+                    errorCode: "LOGIN_REQUIRED",
+                    tierUsed: "tier1.5_http_discovery",
+                    summary: t15.summary,
+                    hint: "Run `npx webrail login` once in your terminal to sign into this site locally, then retry — or call webrail_act(action='open', url, visibility='private', cdpUrl='http://127.0.0.1:9222').",
+                  }),
+                },
+              ],
+            };
+          }
         }
       }
 
-      // Tier 2: Escalate cleanly to local CDP (if configured) or headless Playwright + compact AX-Tree
+      // Tier 2: Escalate cleanly to local CDP, saved `~/.webrail/chrome-profile`, or headless Playwright + compact AX-Tree
       let compiled: Awaited<ReturnType<typeof recordInteractiveSession>>;
       try {
         compiled = await recordInteractiveSession({
           url,
           intent,
-          visibility,
+          visibility: effectiveUseProfile || effectiveCdpUrl ? "private" : visibility,
           cdpUrl: effectiveCdpUrl,
+          useProfile: effectiveUseProfile,
           headless: true,
           httpFirst: false,
           timeoutMs: 25_000,
@@ -1017,7 +1038,7 @@ export function createWebRailMcpServer(
 
   server.tool(
     "webrail_act",
-    "1st-run interactive browser session for JS SPAs & logged-in multi-step clicks/forms when webrail_run/webrail_learn cannot finish over HTTP alone. Uses loopback --cdp Chrome (if cdpUrl or WEBRAIL_CDP_URL is set) or Playwright with compact [e1]..[e80] AX-Tree refs (~500-1500 tokens, zero eval, Zero-PCI). Flow: open(url) -> click/type/select/scroll(sessionId, ref) -> finish(sessionId, intent) which auto-compiles the recorded flow into a 0.2s blueprint so Run #2+ skips the browser.",
+    "1st-run headless interactive browser session for JS SPAs & logged-in multi-step clicks/forms when webrail_run/webrail_learn cannot finish over HTTP alone. Uses loopback --cdp Chrome (if cdpUrl or WEBRAIL_CDP_URL is set), saved local `~/.webrail/chrome-profile` (from `webrail login`, headless), or ephemeral Playwright with compact [e1]..[e80] AX-Tree refs (~500-1500 tokens, zero eval). Zero-PCI: blocks payment card entry and final payment/checkout submissions, returning checkoutHandoffUrl so the human completes payment safely. Flow: open(url) -> click/type/select/scroll(sessionId, ref) -> finish(sessionId, intent) which auto-compiles the recorded flow into a 0.2s blueprint so Run #2+ skips the browser.",
     {
       action: z
         .enum(["open", "click", "type", "select", "press", "scroll", "snapshot", "finish", "close"])
@@ -1028,6 +1049,10 @@ export function createWebRailMcpServer(
         .string()
         .optional()
         .describe("Optional loopback-only local Chrome CDP URL (e.g. http://127.0.0.1:9222) to reuse an already-logged-in session"),
+      useProfile: z
+        .boolean()
+        .optional()
+        .describe("Optional: true to force `~/.webrail/chrome-profile` (from `webrail login`), false for clean ephemeral session"),
       ref: z.string().optional().describe("Element ref from latest AX-Tree snapshot (e.g. 'e12') for click/type/select"),
       text: z.string().optional().describe("Text to fill for action='type' (credit card numbers are blocked by Zero-PCI)"),
       value: z.string().optional().describe("Option value/label for action='select'"),
@@ -1053,6 +1078,7 @@ export function createWebRailMcpServer(
       sessionId,
       url,
       cdpUrl,
+      useProfile,
       ref,
       text,
       value,
@@ -1097,6 +1123,7 @@ export function createWebRailMcpServer(
         const opened = await actSessions.open({
           url,
           cdpUrl,
+          useProfile,
           visibility,
           actionKind,
         });

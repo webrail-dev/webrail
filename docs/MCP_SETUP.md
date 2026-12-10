@@ -7,9 +7,11 @@
 - `webrail_learn` : compile a new website URL via Tier 1.5 browserless HTTP auto-discovery first (~350ms), escalating to Tier 2 Playwright or your logged-in local Chrome (`cdpUrl` / `WEBRAIL_CDP_URL`) with a compact `[e1]..[eN]` accessibility snapshot only when needed
 - `webrail_act` : 1st-run interactive browser session for JS SPAs and logged-in multi-step clicks/forms (`open` -> `click`/`type`/`select`/`scroll` using compact `[e1]..[e80]` AX-Tree refs over loopback `--cdp` Chrome or Playwright, zero eval, Zero-PCI) that auto-compiles the recorded flow into a 0.2s blueprint on `finish` so run 2+ skips the browser completely
 
-### Optional: Attach Your Logged-In Local Chrome (`--cdp` / `WEBRAIL_CDP_URL`)
+### Optional: Signed-In Apps (`webrail login` or `--cdp`)
 
-For authenticated or internal apps, launch Chrome with remote debugging bound strictly to localhost (`--remote-debugging-port=9222`) and set `WEBRAIL_CDP_URL=http://127.0.0.1:9222` in your MCP server `env` (or pass `--cdp http://127.0.0.1:9222` in the CLI). `webrail` only allows loopback CDP hosts, opens and closes a single tab without shutting down your browser, strips all session cookies from compiled schemas, and syncs private schemas to your org workspace.
+For authenticated or internal apps, run `npx webrail login [url]` once in your local terminal to sign in via an isolated browser profile (`~/.webrail/chrome-profile`, `0700` owner-only, no debug port). After you close that window, `webrail_act` and `webrail_learn` reuse your session **headlessly** (zero surprise browser popups on backends or CI; wipe anytime with `npx webrail logout`).
+
+Prefer attaching to an already-running Chrome? Launch Chrome with `--remote-debugging-port=9222` and set `WEBRAIL_CDP_URL=http://127.0.0.1:9222` (or `--cdp http://127.0.0.1:9222`). `webrail` only allows loopback CDP hosts, closes only its own tab without shutting down your browser, strips all session cookies/tokens from compiled schemas, blocks final payment clicks (Zero-PCI handoff), and syncs private schemas strictly to your org workspace.
 
 ---
 

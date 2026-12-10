@@ -1,4 +1,7 @@
-import { chromium, type Browser, type BrowserContext, type Page } from "playwright";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { chromium, type Browser, type BrowserContext, type CDPSession, type Page } from "playwright";
 import { assertSafePublicUrl } from "./net-guard.js";
 import {
   isSensitiveParamKey,
@@ -53,6 +56,128 @@ export interface LocalCdpConnection {
   cdpUrl: string;
   /** Closes ONLY the tab opened by webrail and disconnects cleanly without killing user's Chrome. */
   release: () => Promise<void>;
+}
+
+export interface PersistentProfileConnection {
+  context: BrowserContext;
+  page: Page;
+  profileDir: string;
+  /** Closes the persistent browser context cleanly without deleting saved cookies. */
+  release: () => Promise<void>;
+}
+
+export function getDefaultChromeProfileDir(): string {
+  const override = process.env.WEBRAIL_CHROME_PROFILE_DIR?.trim();
+  if (override) return path.resolve(override);
+  return path.join(os.homedir(), ".webrail", "chrome-profile");
+}
+
+/**
+ * Returns true ONLY when the user has explicitly signed in via `webrail login` on this machine
+ * (creating `~/.webrail/chrome-profile`) and ephemeral mode is not forced.
+ * On fresh backend servers, CI runners, and Docker containers, this is always `false`.
+ */
+export function hasSavedChromeProfile(profileDir?: string): boolean {
+  if (
+    process.env.WEBRAIL_EPHEMERAL === "true" ||
+    process.env.WEBRAIL_NO_PROFILE === "true"
+  ) {
+    return false;
+  }
+  const dir = profileDir ? path.resolve(profileDir) : getDefaultChromeProfileDir();
+  try {
+    if (!fs.existsSync(dir)) return false;
+    const entries = fs.readdirSync(dir);
+    return entries.length > 0;
+  } catch {
+    return false;
+  }
+}
+
+export function wipeSavedChromeProfile(profileDir?: string): { wiped: boolean; profileDir: string } {
+  const dir = profileDir ? path.resolve(profileDir) : getDefaultChromeProfileDir();
+  if (!fs.existsSync(dir)) {
+    return { wiped: false, profileDir: dir };
+  }
+  fs.rmSync(dir, { recursive: true, force: true });
+  return { wiped: true, profileDir: dir };
+}
+
+/**
+ * Launches a Chromium persistent context backed by `~/.webrail/chrome-profile` (owner-only 0700).
+ * Never exposes a localhost remote debugging TCP port.
+ * Headless by default; ONLY `webrail login` passes `headless: false`.
+ */
+export async function launchPersistentProfilePage(opts: {
+  headless?: boolean;
+  profileDir?: string;
+} = {}): Promise<PersistentProfileConnection> {
+  const profileDir = opts.profileDir ? path.resolve(opts.profileDir) : getDefaultChromeProfileDir();
+  fs.mkdirSync(profileDir, { recursive: true, mode: 0o700 });
+  try {
+    fs.chmodSync(profileDir, 0o700);
+  } catch {
+    // ignore on platforms without POSIX chmod
+  }
+
+  const inContainer = fs.existsSync("/.dockerenv");
+  const args = ["--disable-blink-features=AutomationControlled"];
+  if (inContainer || process.env.WEBRAIL_CHROMIUM_NO_SANDBOX === "true") {
+    args.push("--no-sandbox");
+  }
+  const launchOpts = {
+    headless: opts.headless ?? true,
+    viewport: { width: 1280, height: 860 },
+    args,
+  };
+
+  let context: BrowserContext;
+  try {
+    context = await chromium.launchPersistentContext(profileDir, launchOpts);
+  } catch (firstErr) {
+    const msg = firstErr instanceof Error ? firstErr.message : String(firstErr);
+    if (/SingletonLock|profile.*in use|user data directory is already in use|ProcessSingleton/i.test(msg)) {
+      throw new Error(
+        `PROFILE_IN_USE: The webrail browser profile (${profileDir}) is already open. Close the open 'webrail login' browser window and retry.`,
+      );
+    }
+    if (!/executable doesn't exist|browserType\.launch/i.test(msg)) {
+      throw firstErr;
+    }
+    let fallbackCtx: BrowserContext | null = null;
+    for (const channel of ["chrome", "msedge"] as const) {
+      try {
+        fallbackCtx = await chromium.launchPersistentContext(profileDir, {
+          ...launchOpts,
+          channel,
+        });
+        break;
+      } catch (chErr) {
+        const chMsg = chErr instanceof Error ? chErr.message : String(chErr);
+        if (/SingletonLock|profile.*in use|user data directory is already in use|ProcessSingleton/i.test(chMsg)) {
+          throw new Error(
+            `PROFILE_IN_USE: The webrail browser profile (${profileDir}) is already open. Close the open 'webrail login' browser window and retry.`,
+          );
+        }
+      }
+    }
+    if (!fallbackCtx) {
+      throw new Error(
+        "No Chromium/Chrome browser found on this machine. Install Google Chrome or run: npx playwright install chromium",
+      );
+    }
+    context = fallbackCtx;
+  }
+
+  const page = context.pages()[0] ?? (await context.newPage());
+  let released = false;
+  const release = async () => {
+    if (released) return;
+    released = true;
+    await context.close().catch(() => {});
+  };
+
+  return { context, page, profileDir, release };
 }
 
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
@@ -372,12 +497,14 @@ export async function captureCompactAxTree(
 }
 
 /**
- * Installs full-surface SSRF guards on a Playwright/CDP Page:
- * - Blocks http(s) requests (including ping/beacon/fetch/XHR/subresources) to non-public hosts
- * - Intercepts 3xx redirects hop-by-hop when allowLocalhost=false so public -> loopback redirects fail closed
- * - Blocks ws:// and wss:// WebSocket connections to non-public hosts
- * - Guards and tracks any popup tabs spawned by this page so unsafe popups are closed immediately
- *   and all popups are torn down when the parent session closes.
+ * Installs full-surface SSRF guards on a Playwright/CDP Page using Chromium's native
+ * CDP Fetch domain (zero Node.js `route.fetch()` TLS downgrade, zero proxy bypass):
+ * - Intercepts ALL http(s) requests AND every redirect hop (1-hop, 2-hop, N-hop) and subresource
+ *   (document, fetch, XHR, ping/beacon, img, script, EventSource, sub_frame) inside Chrome before
+ *   any packet leaves the browser.
+ * - Guards popup tabs (`window.open` / `target=_blank`) on their very first navigation request via
+ *   context-level routing scoped strictly to `page` and newly spawned popups (never pre-existing user tabs).
+ * - Blocks ws:// and wss:// WebSocket connections to non-public hosts on `page`, popups, and isolated contexts.
  */
 export async function installPageSsrfGuards(
   page: Page,
@@ -385,95 +512,127 @@ export async function installPageSsrfGuards(
     allowLocalhost: boolean;
     onNavigationBlock?: (reason: string) => void;
     onPopup?: (popup: Page) => void;
+    /** True when the context is dedicated to webrail (not user's shared --cdp Chrome). */
+    isolatedContext?: boolean;
   },
 ): Promise<{ dispose: () => void }> {
   const allowLocal = opts.allowLocalhost;
+  const context = page.context();
+  const preExistingOtherPages = new Set<Page>(
+    context.pages().filter((p) => p !== page),
+  );
+  const cdpSessions: CDPSession[] = [];
+  const attachedPages = new WeakSet<Page>();
+  let disposed = false;
 
-  await page.route("**/*", async (route) => {
+  const attachCdpFetchGuard = async (targetPage: Page): Promise<boolean> => {
+    if (disposed || attachedPages.has(targetPage)) return true;
+    attachedPages.add(targetPage);
+    try {
+      const cdp = await targetPage.context().newCDPSession(targetPage);
+      cdpSessions.push(cdp);
+      await cdp.send("Fetch.enable", {
+        patterns: [{ urlPattern: "*", requestStage: "Request" }],
+      });
+      cdp.on("Fetch.requestPaused", async (ev) => {
+        if (disposed) {
+          await cdp.send("Fetch.continueRequest", { requestId: ev.requestId }).catch(() => {});
+          return;
+        }
+        const reqUrl = ev.request?.url ?? "";
+        if (!reqUrl || !/^https?:\/\//i.test(reqUrl)) {
+          await cdp.send("Fetch.continueRequest", { requestId: ev.requestId }).catch(() => {});
+          return;
+        }
+        try {
+          await assertSafePublicUrl(reqUrl, { allowLocalhost: allowLocal });
+          await cdp.send("Fetch.continueRequest", { requestId: ev.requestId }).catch(() => {});
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          if (ev.resourceType === "Document") {
+            opts.onNavigationBlock?.(msg);
+          }
+          await cdp
+            .send("Fetch.failRequest", {
+              requestId: ev.requestId,
+              errorReason: "BlockedByClient",
+            })
+            .catch(() => {});
+        }
+      });
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
+  const cdpAttached = await attachCdpFetchGuard(page);
+
+  // Context-level route intercepts popup FIRST requests before they ever hit the network
+  // while continuing pre-existing user tabs in --cdp untouched and preserving native Chrome TLS.
+  const ctxRouteHandler = async (route: import("playwright").Route) => {
     const req = route.request();
     const reqUrl = req.url();
     if (!reqUrl || !/^https?:\/\//i.test(reqUrl)) {
       await route.continue().catch(() => {});
       return;
     }
+    let reqPage: Page | null = null;
+    try {
+      reqPage = req.frame().page();
+    } catch {
+      reqPage = null;
+    }
+    if (reqPage && preExistingOtherPages.has(reqPage)) {
+      await route.continue().catch(() => {});
+      return;
+    }
     try {
       await assertSafePublicUrl(reqUrl, { allowLocalhost: allowLocal });
+      await route.continue().catch(() => {});
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       if (req.isNavigationRequest()) {
         opts.onNavigationBlock?.(msg);
       }
       await route.abort("blockedbyclient").catch(() => {});
-      return;
     }
-
-    if (allowLocal) {
-      await route.continue().catch(() => {});
-      return;
+  };
+  await context.route("**/*", ctxRouteHandler).catch(async () => {
+    if (!cdpAttached) {
+      await page.route("**/*", ctxRouteHandler).catch(() => {});
     }
-
-    // Check 3xx redirect hops manually when allowLocalhost=false so Chromium never follows a public->private 302
-    const rType = req.resourceType();
-    if (
-      rType === "document" ||
-      rType === "fetch" ||
-      rType === "xhr" ||
-      rType === "ping" ||
-      rType === "other" ||
-      rType === "sub_frame"
-    ) {
-      try {
-        const res = await route.fetch({ maxRedirects: 0, timeout: 15_000 });
-        const st = res.status();
-        if (st >= 300 && st < 400) {
-          const loc = res.headers()["location"];
-          if (loc) {
-            const nextUrl = new URL(loc, reqUrl).toString();
-            try {
-              await assertSafePublicUrl(nextUrl, { allowLocalhost: false });
-            } catch (err) {
-              const msg = err instanceof Error ? err.message : String(err);
-              if (req.isNavigationRequest()) {
-                opts.onNavigationBlock?.(msg);
-              }
-              await route.abort("blockedbyclient").catch(() => {});
-              return;
-            }
-          }
-        }
-        await route.fulfill({ response: res }).catch(() => {});
-        return;
-      } catch {
-        await route.abort("failed").catch(() => {});
-        return;
-      }
-    }
-
-    await route.continue().catch(() => {});
   });
 
-  if (typeof page.routeWebSocket === "function") {
-    await page.routeWebSocket("**/*", async (ws) => {
-      const wsUrl = ws.url();
-      const httpEquiv = wsUrl.replace(/^ws:/i, "http:").replace(/^wss:/i, "https:");
-      try {
-        await assertSafePublicUrl(httpEquiv, { allowLocalhost: allowLocal });
-        ws.connectToServer();
-      } catch {
-        ws.close({ code: 1008, reason: "SSRF_BLOCKED" }).catch(() => {});
-      }
-    });
+  const attachWsGuard = async (target: Page | BrowserContext) => {
+    if (typeof target.routeWebSocket === "function") {
+      await target.routeWebSocket("**/*", async (ws) => {
+        const wsUrl = ws.url();
+        const httpEquiv = wsUrl.replace(/^ws:/i, "http:").replace(/^wss:/i, "https:");
+        try {
+          await assertSafePublicUrl(httpEquiv, { allowLocalhost: allowLocal });
+          ws.connectToServer();
+        } catch {
+          ws.close({ code: 1008, reason: "SSRF_BLOCKED" }).catch(() => {});
+        }
+      });
+    }
+  };
+
+  if (opts.isolatedContext) {
+    await attachWsGuard(context);
+  } else {
+    await attachWsGuard(page);
   }
 
   const popupHandler = (popup: Page) => {
     opts.onPopup?.(popup);
     void (async () => {
       try {
-        await installPageSsrfGuards(popup, {
-          allowLocalhost: allowLocal,
-          onNavigationBlock: opts.onNavigationBlock,
-          onPopup: opts.onPopup,
-        });
+        await attachCdpFetchGuard(popup);
+        if (!opts.isolatedContext) {
+          await attachWsGuard(popup);
+        }
         const popUrl = popup.url();
         if (popUrl && popUrl !== "about:blank") {
           await assertSafePublicUrl(popUrl, { allowLocalhost: allowLocal });
@@ -487,7 +646,14 @@ export async function installPageSsrfGuards(
 
   return {
     dispose: () => {
+      disposed = true;
       page.off("popup", popupHandler);
+      void context.unroute("**/*", ctxRouteHandler).catch(() => {});
+      for (const cdp of cdpSessions) {
+        void cdp.send("Fetch.disable").catch(() => {});
+        void cdp.detach().catch(() => {});
+      }
+      cdpSessions.length = 0;
     },
   };
 }
