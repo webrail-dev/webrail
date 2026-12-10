@@ -209,6 +209,8 @@ export interface RunResult {
   errorCode?: string;
   error?: string;
   recoveryHint?: string;
+  /** False when execution failed locally before any remote HTTP/browser request was transmitted. */
+  remoteRequestSent?: boolean;
   suggestedNextCall?: SuggestedNextCall;
   diagnostics?: string[];
 }
@@ -720,6 +722,7 @@ export class WebRailRunner {
         items: [],
         errorCode: "MISSING_REQUIRED_PARAM",
         error: `Missing required parameter(s): ${missingRequired.join(", ")}`,
+        remoteRequestSent: false,
         recoveryHint,
         ...(suggestedNextCall ? { suggestedNextCall } : {}),
         availableFollowUps: this.getFollowUps(bp.domain, bp.intent),
@@ -727,7 +730,31 @@ export class WebRailRunner {
       };
     }
 
-    const params = resolveParams(bp.inputs, providedParams);
+    let params: Record<string, string | number | boolean>;
+    try {
+      params = resolveParams(bp.inputs, providedParams);
+    } catch (err) {
+      const latencyMs = Math.round(performance.now() - start);
+      const msg = err instanceof Error ? err.message : String(err);
+      return {
+        ok: false,
+        blueprintId: bp.id,
+        version: bp.version,
+        actionKind: bp.actionKind,
+        mode: "direct",
+        healed: false,
+        latencyMs,
+        llmTokensUsed: 0,
+        estimatedCostUsd: 0,
+        items: [],
+        errorCode: "INVALID_PARAM",
+        error: msg,
+        remoteRequestSent: false,
+        recoveryHint: "Fix parameter types/values and retry.",
+        availableFollowUps: this.getFollowUps(bp.domain, bp.intent),
+        ...(debug ? { diagnostics } : {}),
+      };
+    }
     const limit =
       opts.limit ??
       (typeof params.limit === "number"
@@ -1119,6 +1146,7 @@ export class WebRailRunner {
 
     let directFailed = false;
     let directAuthRequired = false;
+    let anyRemoteRequestSent = false;
 
     // 1) Try Direct HTTP Wire (0 browser RAM, 0 LLM tokens)
     if (bp.tier1_http && !shouldSkipDirect) {
@@ -1129,6 +1157,9 @@ export class WebRailRunner {
         limit,
         opts,
       );
+      if (directRes.ok || ("anyRequestSent" in directRes && directRes.anyRequestSent)) {
+        anyRemoteRequestSent = true;
+      }
       if (directRes.ok) {
         const latencyMs = Math.round(performance.now() - start);
         this.registry.recordTelemetry(bp, {
@@ -1257,6 +1288,7 @@ export class WebRailRunner {
           items: [],
           errorCode: "WRITE_OUTCOME_UNCERTAIN",
           error: directRes.reason,
+          remoteRequestSent: true,
           recoveryHint:
             "The remote write request was already transmitted before post-action/schema verification failed. Stopped automatic fallback/retry to prevent duplicate writes; verify remote state before retrying.",
           ...(debug ? { diagnostics } : {}),
@@ -1305,6 +1337,7 @@ export class WebRailRunner {
           items: [],
           errorCode: directRes.code,
           error: directRes.reason,
+          remoteRequestSent: Boolean(directRes.anyRequestSent),
           recoveryHint:
             directRes.code === "VAULT_HOST_BLOCKED"
               ? `Inspect blueprint URLs or explicitly scope vault secret via: ${safeVaultCmd}`
@@ -1344,6 +1377,7 @@ export class WebRailRunner {
           items: [],
           errorCode: "CDP_URL_UNSAFE",
           error: msg,
+          remoteRequestSent: anyRemoteRequestSent,
           ...(debug ? { diagnostics } : {}),
         };
       }
@@ -1368,6 +1402,7 @@ export class WebRailRunner {
           items: [],
           errorCode: "CDP_MUTATION_BLOCKED",
           error: msg,
+          remoteRequestSent: anyRemoteRequestSent,
           recoveryHint:
             "Set actionKind='write' with explicit writePolicy approval, or execute without WEBRAIL_CDP_URL / --cdp / --profile.",
           ...(debug ? { diagnostics } : {}),
@@ -1385,6 +1420,7 @@ export class WebRailRunner {
             allowMutatingStepsInCdp: cdpMutationAuthorized,
           },
         );
+        anyRemoteRequestSent = true;
         const check = verifyOutput(domRes.items, bp.outputContract, limit);
         if (check.valid) {
           const latencyMs = Math.round(performance.now() - start);
@@ -1471,9 +1507,37 @@ export class WebRailRunner {
         }
         diagnostics.push(`browser mode verification failed: ${check.reason}`);
       } catch (err) {
-        diagnostics.push(
-          `browser mode threw: ${err instanceof Error ? err.message : String(err)}`,
-        );
+        const msg = err instanceof Error ? err.message : String(err);
+        if (/PROFILE_NOT_FOUND|PROFILE_IN_USE/i.test(msg)) {
+          const latencyMs = Math.round(performance.now() - start);
+          const errorCode = /PROFILE_NOT_FOUND/i.test(msg)
+            ? "PROFILE_NOT_FOUND"
+            : "PROFILE_IN_USE";
+          return {
+            ok: false,
+            blueprintId: bp.id,
+            version: bp.version,
+            actionKind: bp.actionKind,
+            mode: "browser",
+            healed: false,
+            latencyMs,
+            llmTokensUsed: 0,
+            estimatedCostUsd: 0,
+            items: [],
+            errorCode,
+            error: msg,
+            remoteRequestSent: anyRemoteRequestSent,
+            recoveryHint:
+              errorCode === "PROFILE_NOT_FOUND"
+                ? "Run `npx webrail login [url]` once in your terminal to sign in first."
+                : "Close the open webrail login or browser session and retry.",
+            ...(debug ? { diagnostics } : {}),
+          };
+        }
+        if (!/CDP_MUTATION_BLOCKED|SSRF_BLOCKED/i.test(msg)) {
+          anyRemoteRequestSent = true;
+        }
+        diagnostics.push(`browser mode threw: ${msg}`);
       }
     }
 
@@ -1605,6 +1669,7 @@ export class WebRailRunner {
       items: [],
       errorCode: finalCode,
       error: finalError,
+      remoteRequestSent: anyRemoteRequestSent,
       recoveryHint: finalHint,
       availableFollowUps: followUps,
       ...(debug ? { diagnostics } : {}),
@@ -1623,6 +1688,7 @@ export class WebRailRunner {
     maxResponseBytes?: number,
     vaultHeaderNames?: string[],
     assertVaultHost?: (renderedUrl: string) => void,
+    onStepTransport?: (method: string) => void,
   ): Promise<{
     params: Record<string, string | number | boolean>;
     cookieJar: TransientCookie[];
@@ -1651,6 +1717,7 @@ export class WebRailRunner {
         maxResponseBytes,
         ephemeralCookieHeader: stepCookies,
         vaultHeaderNames,
+        onBeforeTransport: () => onStepTransport?.(step.method),
       });
       if (resp.ephemeralCookies && resp.ephemeralCookies.length > 0) {
         cookieJar.push(...resp.ephemeralCookies);
@@ -1714,7 +1781,7 @@ export class WebRailRunner {
         transport: string;
         postActionVerified?: boolean;
       }
-    | { ok: false; reason: string; code?: string; remoteWriteSent?: boolean }
+    | { ok: false; reason: string; code?: string; remoteWriteSent?: boolean; anyRequestSent?: boolean }
   > {
     const t1 = bp.tier1_http!;
     const redactionValues: string[] = [];
@@ -1725,6 +1792,7 @@ export class WebRailRunner {
       t1.method === "DELETE" ||
       Boolean(t1.preFlight?.some((s) => s.method && s.method !== "GET"));
     let writeTransmitted = false;
+    let anyRequestSent = false;
     try {
       // Blind Local Vault symbolic resolution (strictly in-memory)
       let vaultHeaders: Record<string, string> = {};
@@ -1815,9 +1883,6 @@ export class WebRailRunner {
       let effectiveParams = { ...baseParams };
       const cookieJar: TransientCookie[] = [];
       if (t1.preFlight && t1.preFlight.length > 0) {
-        if (t1.preFlight.some((s) => s.method && s.method !== "GET")) {
-          writeTransmitted = true;
-        }
         const pf = await this.runPreFlightSteps(
           t1.preFlight,
           effectiveParams,
@@ -1827,6 +1892,12 @@ export class WebRailRunner {
           opts.maxResponseBytes,
           vaultHeaderNames,
           assertRenderedVaultUrl,
+          (stepMethod) => {
+            anyRequestSent = true;
+            if (stepMethod && stepMethod !== "GET") {
+              writeTransmitted = true;
+            }
+          },
         );
         effectiveParams = pf.params;
         cookieJar.push(...pf.cookieJar);
@@ -1850,9 +1921,6 @@ export class WebRailRunner {
           interpolatedHeaders[k] = interpolateTemplate(v, pageParams, false);
         }
         const scopedCookieHeader = selectTransientCookieHeader(cookieJar, url);
-        if (isWriteRequest) {
-          writeTransmitted = true;
-        }
         const resp = await executeHttp({
           method: t1.method,
           url,
@@ -1866,6 +1934,12 @@ export class WebRailRunner {
           retryOnThrottle: !isWriteRequest && t1.method === "GET",
           vaultHeaderNames,
           vaultQueryParamNames,
+          onBeforeTransport: () => {
+            anyRequestSent = true;
+            if (isWriteRequest) {
+              writeTransmitted = true;
+            }
+          },
         });
         if (resp.ephemeralCookies && resp.ephemeralCookies.length > 0) {
           cookieJar.push(...resp.ephemeralCookies);
@@ -1948,6 +2022,7 @@ export class WebRailRunner {
           ok: false,
           code: isUncertainWrite ? "WRITE_OUTCOME_UNCERTAIN" : firstPage.code,
           ...(isUncertainWrite ? { remoteWriteSent: true } : {}),
+          anyRequestSent,
           reason: redactSecrets(firstPage.reason, redactionValues),
         };
       }
@@ -2005,6 +2080,7 @@ export class WebRailRunner {
           ...(isWriteRequest && firstPage.resp.ok
             ? { code: "WRITE_OUTCOME_UNCERTAIN", remoteWriteSent: true }
             : {}),
+          anyRequestSent,
           reason: `Schema verification failed: ${check.reason}`,
         };
       }
@@ -2030,6 +2106,7 @@ export class WebRailRunner {
           return {
             ok: false,
             ...(isWriteRequest ? { code: "WRITE_OUTCOME_UNCERTAIN", remoteWriteSent: true } : {}),
+            anyRequestSent,
             reason: `Post-action verification HTTP ${pvResp.status} at ${verifyUrl}`,
           };
         }
@@ -2041,6 +2118,7 @@ export class WebRailRunner {
             return {
               ok: false,
               ...(isWriteRequest ? { code: "WRITE_OUTCOME_UNCERTAIN", remoteWriteSent: true } : {}),
+              anyRequestSent,
               reason: `Post-action verify failed: ${pv.assertPath}=${actual} < ${pv.minNumericValue}`,
             };
           }
@@ -2049,6 +2127,7 @@ export class WebRailRunner {
           return {
             ok: false,
             ...(isWriteRequest ? { code: "WRITE_OUTCOME_UNCERTAIN", remoteWriteSent: true } : {}),
+            anyRequestSent,
             reason: `Post-action verify failed: ${pv.assertPath}=${actual} !== ${pv.equalsValue}`,
           };
         }
@@ -2073,6 +2152,7 @@ export class WebRailRunner {
             return {
               ok: false,
               ...(isWriteRequest ? { code: "WRITE_OUTCOME_UNCERTAIN", remoteWriteSent: true } : {}),
+              anyRequestSent,
               reason: `Post-action verify failed: variant ${wantedVariant} (qty>=${wantedQty}) not found in verified cart`,
             };
           }
@@ -2090,13 +2170,16 @@ export class WebRailRunner {
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       const isHostBlocked = msg.startsWith("VAULT_HOST_BLOCKED:");
+      // If a write was ALREADY transmitted before a post-action error (e.g. postActionVerify VAULT_HOST_BLOCKED),
+      // writeTransmitted MUST take precedence so hosted quota and idempotency keys are NEVER refunded/released.
       return {
         ok: false,
-        ...(isHostBlocked
-          ? { code: "VAULT_HOST_BLOCKED" }
-          : writeTransmitted
-            ? { code: "WRITE_OUTCOME_UNCERTAIN", remoteWriteSent: true }
+        ...(writeTransmitted
+          ? { code: "WRITE_OUTCOME_UNCERTAIN", remoteWriteSent: true }
+          : isHostBlocked
+            ? { code: "VAULT_HOST_BLOCKED" }
             : {}),
+        anyRequestSent,
         reason: redactSecrets(msg, redactionValues),
       };
     }

@@ -52,6 +52,7 @@ export interface HostedWriteGuardHooks {
       latencyMs: number;
       errorCode?: string;
       error?: string;
+      remoteRequestSent?: boolean;
       payload?: Record<string, unknown>;
     },
     idempotencyKey?: string,
@@ -95,7 +96,7 @@ export function createWebRailMcpServer(
   const server = new McpServer(
     {
       name: "webrail",
-      version: "1.1.1",
+      version: "1.1.2",
     },
     {
       instructions:
@@ -647,6 +648,7 @@ export function createWebRailMcpServer(
                 latencyMs: res.latencyMs,
                 errorCode: res.errorCode,
                 error: res.error,
+                remoteRequestSent: res.remoteRequestSent,
                 payload,
               },
               isHostedWrite ? idempotencyKey : undefined,
@@ -922,6 +924,18 @@ export function createWebRailMcpServer(
             // Auto-escalate headlessly into the user's saved local profile (strictly private, 0 popups)
             effectiveUseProfile = true;
           } else {
+            const { createHumanHandoff } = await import("../engine/handoff-store.js");
+            const isCi = process.env.CI === "true" || process.env.CI === "1";
+            const allowLocal =
+              process.env.VITEST === "true" || process.env.WEBRAIL_ALLOW_LOCALHOST === "true";
+            const rec = !isCi
+              ? await createHumanHandoff({
+                  url,
+                  reason: t15.summary || "Authentication required",
+                  kind: "login",
+                  allowLocalhost: allowLocal,
+                }).catch(() => null)
+              : null;
             return {
               content: [
                 {
@@ -929,9 +943,13 @@ export function createWebRailMcpServer(
                   text: JSON.stringify({
                     ok: false,
                     errorCode: "LOGIN_REQUIRED",
+                    humanActionRequired: true,
+                    ...(rec ? { handoffId: rec.id, resumeCommand: `npx webrail resume ${rec.id}` } : {}),
                     tierUsed: "tier1.5_http_discovery",
                     summary: t15.summary,
-                    hint: "Run `npx webrail login` once in your terminal to sign into this site locally, then retry — or call webrail_act(action='open', url, visibility='private', cdpUrl='http://127.0.0.1:9222').",
+                    hint: rec
+                      ? `Run \`npx webrail resume ${rec.id}\` (or \`npx webrail login\`) once in your terminal to sign in locally, then retry.`
+                      : "Run `npx webrail login` once in your terminal to sign into this site locally, then retry.",
                   }),
                 },
               ],
@@ -955,11 +973,15 @@ export function createWebRailMcpServer(
         });
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
-        const errorCode = /CDP_URL_UNSAFE/i.test(msg)
-          ? "CDP_URL_UNSAFE"
-          : /SSRF|private|loopback|metadata|protocol|blocked/i.test(msg)
-            ? "SSRF_BLOCKED"
-            : "LEARN_FAILED";
+        const errorCode = /PROFILE_NOT_FOUND/i.test(msg)
+          ? "PROFILE_NOT_FOUND"
+          : /PROFILE_IN_USE/i.test(msg)
+            ? "PROFILE_IN_USE"
+            : /CDP_URL_UNSAFE/i.test(msg)
+              ? "CDP_URL_UNSAFE"
+              : /SSRF|private|loopback|metadata|protocol|blocked/i.test(msg)
+                ? "SSRF_BLOCKED"
+                : "LEARN_FAILED";
         return {
           content: [
             {
@@ -1038,11 +1060,11 @@ export function createWebRailMcpServer(
 
   server.tool(
     "webrail_act",
-    "1st-run headless interactive browser session for JS SPAs & logged-in multi-step clicks/forms when webrail_run/webrail_learn cannot finish over HTTP alone. Uses loopback --cdp Chrome (if cdpUrl or WEBRAIL_CDP_URL is set), saved local `~/.webrail/chrome-profile` (from `webrail login`, headless), or ephemeral Playwright with compact [e1]..[e80] AX-Tree refs (~500-1500 tokens, zero eval). Zero-PCI: blocks payment card entry and final payment/checkout submissions, returning checkoutHandoffUrl so the human completes payment safely. Flow: open(url) -> click/type/select/scroll(sessionId, ref) -> finish(sessionId, intent) which auto-compiles the recorded flow into a 0.2s blueprint so Run #2+ skips the browser.",
+    "1st-run headless interactive browser session for JS SPAs & logged-in multi-step clicks/forms when webrail_run/webrail_learn cannot finish over HTTP alone. Uses loopback --cdp Chrome (if cdpUrl or WEBRAIL_CDP_URL is set), saved local `~/.webrail/chrome-profile` (from `webrail login` or `webrail resume`, headless), or ephemeral Playwright with compact [e1]..[e80] AX-Tree refs (~500-1500 tokens, zero eval). Supports `action='batch'` with up to 12 declarative steps in ONE call (zero JS eval, full per-step guards). Zero-PCI: blocks payment card entry and final payment/checkout submissions, returning checkoutHandoffUrl. CAPTCHA/verification walls stop cleanly and return `resumeCommand` (`npx webrail resume <id>`) so the human can verify locally and continue seamlessly. Flow: open(url) -> click/type/select/batch(sessionId, ...) -> finish(sessionId, intent) which auto-compiles a 0.2s blueprint for Run #2+.",
     {
       action: z
-        .enum(["open", "click", "type", "select", "press", "scroll", "snapshot", "finish", "close"])
-        .describe("Session action: open -> click/type/select/press/scroll/snapshot -> finish (auto-compiles blueprint) or close"),
+        .enum(["open", "click", "type", "select", "press", "scroll", "batch", "snapshot", "finish", "close"])
+        .describe("Session action: open -> click/type/select/press/scroll/batch/snapshot -> finish (auto-compiles blueprint) or close"),
       sessionId: z.string().optional().describe("Active sessionId returned by action='open'"),
       url: z.string().url().optional().describe("Target URL for action='open'"),
       cdpUrl: z
@@ -1059,6 +1081,22 @@ export function createWebRailMcpServer(
       key: z.string().optional().describe("Keyboard key for action='press' (Enter, Tab, Escape, ArrowDown, ArrowUp, Backspace)"),
       submit: z.boolean().optional().describe("Press Enter after typing (action='type')"),
       direction: z.enum(["down", "up"]).optional().describe("Scroll direction for action='scroll'"),
+      steps: z
+        .array(
+          z.object({
+            action: z.enum(["click", "type", "select", "press", "scroll", "wait"]),
+            ref: z.string().optional(),
+            text: z.string().optional(),
+            value: z.string().optional(),
+            key: z.string().optional(),
+            submit: z.boolean().optional(),
+            direction: z.enum(["down", "up"]).optional(),
+            ms: z.number().int().min(50).max(3000).optional(),
+          }),
+        )
+        .max(12)
+        .optional()
+        .describe("Declarative step list (1-12 guarded steps, zero JS eval) for action='batch'"),
       intent: z.string().optional().describe("Blueprint intent name to compile on action='finish', e.g. create_project"),
       actionKind: z.enum(["read", "write"]).optional().describe("Action kind hint ('read' or 'write')"),
       visibility: z
@@ -1085,6 +1123,7 @@ export function createWebRailMcpServer(
       key,
       submit,
       direction,
+      steps,
       intent,
       actionKind,
       visibility,
@@ -1149,6 +1188,9 @@ export function createWebRailMcpServer(
                   : {}),
                 ...(opened.errorCode ? { errorCode: opened.errorCode } : {}),
                 ...(opened.error ? { error: opened.error } : {}),
+                ...(opened.humanActionRequired ? { humanActionRequired: true } : {}),
+                ...(opened.handoffId ? { handoffId: opened.handoffId } : {}),
+                ...(opened.resumeCommand ? { resumeCommand: opened.resumeCommand } : {}),
                 ...(opened.ok
                   ? {
                       nextHint:
@@ -1292,6 +1334,54 @@ export function createWebRailMcpServer(
         };
       }
 
+      if (action === "batch") {
+        const batched = await actSessions.batch({
+          sessionId,
+          steps: steps ?? [],
+        });
+        return {
+          content: [
+            {
+              type: "text",
+              text: JSON.stringify({
+                ok: batched.ok,
+                sessionId: batched.sessionId,
+                completedSteps: batched.completedSteps,
+                totalSteps: batched.totalSteps,
+                ...(batched.failedStepIndex !== undefined
+                  ? { failedStepIndex: batched.failedStepIndex }
+                  : {}),
+                ...(batched.postActionBlocked ? { postActionBlocked: true } : {}),
+                ...(batched.blockedAfterStepIndex !== undefined
+                  ? { blockedAfterStepIndex: batched.blockedAfterStepIndex }
+                  : {}),
+                ...(batched.url ? { url: batched.url } : {}),
+                ...(batched.title ? { title: batched.title } : {}),
+                ...(batched.exchangesCaptured !== undefined
+                  ? { exchangesCaptured: batched.exchangesCaptured }
+                  : {}),
+                ...(batched.message ? { message: batched.message } : {}),
+                ...(batched.axSnapshot
+                  ? {
+                      nodeCount: batched.axSnapshot.nodeCount,
+                      estimatedTokens: batched.axSnapshot.estimatedTokens,
+                      axTree: batched.axSnapshot.compactText,
+                    }
+                  : {}),
+                ...(batched.errorCode ? { errorCode: batched.errorCode } : {}),
+                ...(batched.error ? { error: batched.error } : {}),
+                ...(batched.checkoutHandoffUrl
+                  ? { checkoutHandoffUrl: batched.checkoutHandoffUrl }
+                  : {}),
+                ...(batched.humanActionRequired ? { humanActionRequired: true } : {}),
+                ...(batched.handoffId ? { handoffId: batched.handoffId } : {}),
+                ...(batched.resumeCommand ? { resumeCommand: batched.resumeCommand } : {}),
+              }),
+            },
+          ],
+        };
+      }
+
       const stepped = await actSessions.step({
         sessionId,
         action,
@@ -1327,6 +1417,9 @@ export function createWebRailMcpServer(
               ...(stepped.checkoutHandoffUrl
                 ? { checkoutHandoffUrl: stepped.checkoutHandoffUrl }
                 : {}),
+              ...(stepped.humanActionRequired ? { humanActionRequired: true } : {}),
+              ...(stepped.handoffId ? { handoffId: stepped.handoffId } : {}),
+              ...(stepped.resumeCommand ? { resumeCommand: stepped.resumeCommand } : {}),
             }),
           },
         ],

@@ -15,12 +15,14 @@ import {
 import { assertSafePublicUrl } from "./net-guard.js";
 import { detectBlock } from "./extractor.js";
 import { isLikelyPaymentCard } from "../vault/local-vault.js";
+import { createHumanHandoff } from "./handoff-store.js";
 import {
   createSessionRecorder,
   type CompiledRecordingResult,
 } from "../compiler/recorder.js";
 
 const MAX_CONCURRENT_ACT_SESSIONS = 3;
+const MAX_BATCH_STEPS = 12;
 const DEFAULT_IDLE_TIMEOUT_MS = 5 * 60 * 1000; // 5 minutes
 const SAFE_REF_RE = /^e\d{1,3}$/;
 
@@ -50,7 +52,28 @@ function normalizeForGuard(raw: string): string {
 }
 
 const NON_PAYMENT_AUTH_CODE_RE =
-  /(?:2fa|mfa|otp|totp|authenticator|sms[-_ ]?code|email[-_ ]?code|verification[-_ ]?code|login[-_ ]?code|one[-_ ]?time|backup[-_ ]?code)/i;
+  /(?:2fa|mfa|otp|totp|authenticator|sms[-_ ]?code|email[-_ ]?code|login[-_ ]?code|one[-_ ]?time|backup[-_ ]?code)/i;
+
+const AFFIRMATIVE_2FA_PAGE_RE =
+  /(?:2fa|two[- ]?factor|two[- ]?step|multi[- ]?factor|mfa|one[- ]?time(?:\s+(?:code|passcode|password))?|otp|totp|authenticator|sms[-_ ]?code|text[-_ ]?message[-_ ]?code|verify\s+your\s+(?:identity|account|login|sign[- ]?in|email|phone)|verification\s+code|sign[- ]?in\s+code|login\s+code|resend\s+code|2단계\s*인증|인증\s*코드|본인\s*확인)/i;
+
+const PAGE_PAYMENT_CONTEXT_RE =
+  /(?:credit\s+card|debit\s+card|saved\s+card|stored\s+card|card\s+on\s+file|card\s+ending\s+in|ending\s+in\s+\d{4}|\bvisa\b|\bmastercard\b|\bamex\b|american\s+express|billing\s+(?:address|details|info)|order\s+total|payment\s+(?:method|details|info)|checkout|charge\s+my\s+card|\bcvv\b|\bcvc\b|\bcsc\b|신용카드|체크카드|결제\s*수단|카드\s*결제)/i;
+
+const COMMIT_ACTION_NAV_RE =
+  /^(?:confirm|continue|complete|finish|proceed|submit|next|place|pay|order|buy|checkout|purchase|subscribe|donate|확인|계속|완료|진행|제출)\b/i;
+
+const CARD_TERM_RE =
+  /\b(?:card|cvc|cvv|csc|cc[-_](?:num|number|csc|cvv|cvc|exp|name|type)|credit|debit|pan|expir(?:ation|y))\b|카드|カード|卡号/i;
+
+// Strictly unambiguous payment card fields (always blocked regardless of page context)
+const STRICT_PAYMENT_FIELD_RE =
+  /(?:cc-number|cc-csc|cc-exp|cc[_-]?num|card[-_ ]?num|credit[-_ ]?card|debit[-_ ]?card|cardholder|cvv|cvc|csc|verification[-_ ]?value|\bpan\b|expir(?:ation|y)[-_ ]?(?:date|month|year)|카드\s*번호|유효\s*기간|카드\s*비밀번호|カード番号|有効期限|卡号|有效期|kartennummer|prüfziffer|ablaufdatum|numéro\s*de\s*carte|número\s*de\s*tarjeta)/i;
+
+// Ambiguous "security code" fields: blocked as payment CVV whenever ANY payment/checkout signal
+// or card term is present, while permitted on pure 2FA/login pages with zero payment signals.
+const AMBIGUOUS_SECURITY_CODE_RE =
+  /(?:security[-_ ]?code|보안\s*코드|セキュリティコード|安全码|código\s*de\s*seguridad)/i;
 
 const PAYMENT_FIELD_RE =
   /(?:cc-number|cc-csc|cc-exp|cc[_-]?num|card[-_ ]?num|credit[-_ ]?card|debit[-_ ]?card|cardholder|cvv|cvc|csc|verification[-_ ]?value|security[-_ ]?code|\bpan\b|expir(?:ation|y)[-_ ]?(?:date|month|year)|카드\s*번호|보안\s*코드|유효\s*기간|카드\s*비밀번호|カード番号|セキュリティコード|有効期限|卡号|安全码|有效期|kartennummer|prüfziffer|ablaufdatum|numéro\s*de\s*carte|número\s*de\s*tarjeta|código\s*de\s*seguridad)/i;
@@ -67,6 +90,79 @@ const FINAL_PAYMENT_SUBMIT_RE =
 // Non-committing helper controls explicitly allowed on checkout/payment pages (ONLY when FINAL_PAYMENT_SUBMIT_RE does NOT match)
 const BENIGN_NON_PAYMENT_RE =
   /^(?:purchase\s+history|order\s+history|payment\s+methods?|manage\s+payment(?:\s+methods?)?|billing\s+history|checkout\s+as\s+(?:a\s+)?guest|continue\s+as\s+(?:a\s+)?guest|guest\s+checkout|apply\s+(?:coupon|promo|discount|code|voucher)|add\s+(?:coupon|promo|discount|code|gift\s+card)|redeem(?:\s+code)?|remove|delete|edit|change(?:\s+address|\s+shipping|\s+payment)?|back|go\s+back|cancel|close|return\s+to\s+cart|view\s+cart|continue\s+shopping|show\s+(?:order\s+)?summary|hide\s+(?:order\s+)?summary|결제\s*수단\s*관리|결제\s*내역|구매\s*내역|주문\s*내역|쿠폰\s*적용|할인\s*적용|뒤로|취소|수정|삭제)$/i;
+
+function classifyPaymentInput(
+  rawMeta: string,
+  ctx: {
+    onCheckoutUrl: boolean;
+    pageHasPaymentIframe: boolean;
+    pageHasStrictCardField: boolean;
+    pageHasPaymentContextText: boolean;
+    pageHasAffirmative2fa: boolean;
+  },
+): boolean {
+  const norm = normalizeForGuard(rawMeta);
+  if (STRICT_PAYMENT_FIELD_RE.test(norm) || CARD_TERM_RE.test(norm)) {
+    return true;
+  }
+  if (AMBIGUOUS_SECURITY_CODE_RE.test(norm)) {
+    // Fail-closed by default: permit ambiguous "Security code" ONLY when there are ZERO
+    // payment/checkout/card signals AND affirmative 2FA/login authentication evidence exists.
+    const anyPaymentSignal =
+      ctx.onCheckoutUrl ||
+      ctx.pageHasPaymentIframe ||
+      ctx.pageHasStrictCardField ||
+      ctx.pageHasPaymentContextText;
+    const hasAffirmative2fa =
+      NON_PAYMENT_AUTH_CODE_RE.test(norm) || ctx.pageHasAffirmative2fa;
+    return anyPaymentSignal || !hasAffirmative2fa;
+  }
+  return false;
+}
+
+function summarizePagePaymentContext(opts: {
+  pageUrl: string;
+  pageTextSample: string;
+  allInputMetas: string[];
+  formInputMetas: string[];
+  formHasPaymentIframe: boolean;
+  pageHasPaymentIframe: boolean;
+}) {
+  const onCheckoutUrl = CHECKOUT_URL_RE.test(opts.pageUrl);
+  const normPageText = normalizeForGuard(opts.pageTextSample);
+  let urlPath = "";
+  try {
+    urlPath = normalizeForGuard(new URL(opts.pageUrl).pathname);
+  } catch {
+    urlPath = "";
+  }
+  const pageHasPaymentContextText = PAGE_PAYMENT_CONTEXT_RE.test(normPageText);
+  const pageHasAffirmative2fa =
+    AFFIRMATIVE_2FA_PAGE_RE.test(normPageText) || AFFIRMATIVE_2FA_PAGE_RE.test(urlPath);
+  const pageHasStrictCardField = opts.allInputMetas.some((m) => {
+    const n = normalizeForGuard(m);
+    return STRICT_PAYMENT_FIELD_RE.test(n) || CARD_TERM_RE.test(n);
+  });
+  const baseCtx = {
+    onCheckoutUrl,
+    pageHasPaymentIframe: opts.pageHasPaymentIframe,
+    pageHasStrictCardField,
+    pageHasPaymentContextText,
+    pageHasAffirmative2fa,
+  };
+  const formHasPayment =
+    opts.formHasPaymentIframe ||
+    opts.formInputMetas.some((m) => classifyPaymentInput(m, baseCtx));
+  const pageHasPaymentField =
+    formHasPayment ||
+    pageHasStrictCardField ||
+    opts.allInputMetas.some((m) => classifyPaymentInput(m, baseCtx));
+  return {
+    ...baseCtx,
+    formHasPayment,
+    pageHasPaymentField,
+  };
+}
 
 interface PaymentClickContext {
   label: string;
@@ -151,6 +247,8 @@ interface ActiveActSession {
   recorder: ReturnType<typeof createSessionRecorder>;
   popups: Set<Page>;
   disposeSsrfGuard: () => void;
+  lastNavBlock: { code: "SSRF_BLOCKED" | "POPUP_BLOCKED"; reason: string } | null;
+  opQueue: Promise<void>;
   visibility?: "public" | "private";
   actionKind?: "read" | "write";
   createdAt: number;
@@ -170,6 +268,9 @@ export interface ActOpenResult {
   errorCode?: string;
   error?: string;
   checkoutHandoffUrl?: string;
+  humanActionRequired?: boolean;
+  handoffId?: string;
+  resumeCommand?: string;
 }
 
 export interface ActStepResult {
@@ -183,6 +284,30 @@ export interface ActStepResult {
   errorCode?: string;
   error?: string;
   checkoutHandoffUrl?: string;
+  humanActionRequired?: boolean;
+  handoffId?: string;
+  resumeCommand?: string;
+  /** True if the DOM action executed before a post-action safety or popup block occurred. */
+  stepExecuted?: boolean;
+}
+
+export interface ActBatchStep {
+  action: "click" | "type" | "select" | "press" | "scroll" | "wait";
+  ref?: string;
+  text?: string;
+  value?: string;
+  key?: string;
+  submit?: boolean;
+  direction?: "down" | "up";
+  ms?: number;
+}
+
+export interface ActBatchResult extends ActStepResult {
+  completedSteps: number;
+  totalSteps: number;
+  failedStepIndex?: number;
+  postActionBlocked?: boolean;
+  blockedAfterStepIndex?: number;
 }
 
 export interface ActFinishResult {
@@ -238,10 +363,47 @@ export class ActSessionManager {
     }
   }
 
+  private consumeLastNavBlock(
+    session: ActiveActSession,
+  ): { code: "SSRF_BLOCKED" | "POPUP_BLOCKED"; reason: string } | null {
+    const cur = session.lastNavBlock;
+    session.lastNavBlock = null;
+    return cur;
+  }
+
+  private async withSessionLock<T>(
+    session: ActiveActSession,
+    fn: () => Promise<T>,
+  ): Promise<T> {
+    const prev = session.opQueue;
+    let release!: () => void;
+    session.opQueue = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    await prev;
+    try {
+      return await fn();
+    } finally {
+      release();
+    }
+  }
+
   private async checkPageSafety(
     page: Page,
     allowLocal: boolean,
-  ): Promise<{ safe: true } | { safe: false; errorCode: string; error: string; url: string }> {
+    tierUsed: "tier2_cdp" | "tier2_profile" | "tier2_playwright" = "tier2_playwright",
+  ): Promise<
+    | { safe: true }
+    | {
+        safe: false;
+        errorCode: string;
+        error: string;
+        url: string;
+        humanActionRequired?: boolean;
+        handoffId?: string;
+        resumeCommand?: string;
+      }
+  > {
     const currentUrl = page.url();
     if (currentUrl && currentUrl !== "about:blank") {
       try {
@@ -268,10 +430,38 @@ export class ActSessionManager {
       "Attention Required! | Cloudflare",
     ]);
     if (blockReason) {
+      if (tierUsed === "tier2_cdp") {
+        return {
+          safe: false,
+          errorCode: "BLOCKED",
+          humanActionRequired: true,
+          error: `Target presented a human verification / anti-bot challenge (${blockReason}). webrail stops cleanly without bypassing challenges. Complete verification directly in your open --cdp Chrome browser window (this session uses external Chrome, not ~/.webrail/chrome-profile), then retry.`,
+          url: currentUrl,
+        };
+      }
+      const isCi = process.env.CI === "true" || process.env.CI === "1";
+      let handoffId: string | undefined;
+      let resumeCommand: string | undefined;
+      if (!isCi && currentUrl && /^https?:\/\//i.test(currentUrl)) {
+        const rec = await createHumanHandoff({
+          url: currentUrl,
+          reason: blockReason,
+          kind: "verification",
+          allowLocalhost: allowLocal,
+        }).catch(() => null);
+        if (rec) {
+          handoffId = rec.id;
+          resumeCommand = `npx webrail resume ${rec.id}`;
+        }
+      }
       return {
         safe: false,
         errorCode: "BLOCKED",
-        error: `Target presented a human verification / anti-bot challenge (${blockReason}). webrail stops cleanly without bypassing challenges.`,
+        humanActionRequired: true,
+        ...(handoffId ? { handoffId, resumeCommand } : {}),
+        error: resumeCommand
+          ? `Target presented a human verification / anti-bot challenge (${blockReason}). webrail stops cleanly without bypassing challenges. Complete verification in a visible browser via \`${resumeCommand}\`, then retry.`
+          : `Target presented a human verification / anti-bot challenge (${blockReason}). webrail stops cleanly without bypassing challenges.`,
         url: currentUrl,
       };
     }
@@ -360,10 +550,16 @@ export class ActSessionManager {
           page = await context.newPage();
         }
       } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        const errorCode = /PROFILE_NOT_FOUND/i.test(msg)
+          ? "PROFILE_NOT_FOUND"
+          : /PROFILE_IN_USE/i.test(msg)
+            ? "PROFILE_IN_USE"
+            : "BROWSER_LAUNCH_FAILED";
         return {
           ok: false,
-          errorCode: "BROWSER_LAUNCH_FAILED",
-          error: err instanceof Error ? err.message : String(err),
+          errorCode,
+          error: msg,
         };
       }
 
@@ -375,12 +571,19 @@ export class ActSessionManager {
 
       // Guard ALL http(s)/ws(s)/redirect/popup traffic on this dedicated tab against SSRF
       let navigationSsrfError: string | null = null;
+      const sessionHolder: { current: ActiveActSession | null } = { current: null };
       const popups = new Set<Page>();
       const ssrfGuard = await installPageSsrfGuards(page, {
         allowLocalhost: allowLocal,
         isolatedContext: !resolvedCdp,
         onNavigationBlock: (reason) => {
           if (!navigationSsrfError) navigationSsrfError = reason;
+          if (sessionHolder.current && !sessionHolder.current.lastNavBlock) {
+            sessionHolder.current.lastNavBlock = {
+              code: reason.startsWith("POPUP_BLOCKED:") ? "POPUP_BLOCKED" : "SSRF_BLOCKED",
+              reason,
+            };
+          }
         },
         onPopup: (popup) => {
           popups.add(popup);
@@ -414,7 +617,7 @@ export class ActSessionManager {
         };
       }
 
-      const safety = await this.checkPageSafety(page, allowLocal);
+      const safety = await this.checkPageSafety(page, allowLocal, tierUsed);
       if (!safety.safe) {
         ssrfGuard.dispose();
         recorder.detach();
@@ -433,6 +636,9 @@ export class ActSessionManager {
           errorCode: safety.errorCode,
           error: safety.error,
           url: safety.url,
+          ...(safety.humanActionRequired ? { humanActionRequired: true } : {}),
+          ...(safety.handoffId ? { handoffId: safety.handoffId } : {}),
+          ...(safety.resumeCommand ? { resumeCommand: safety.resumeCommand } : {}),
         };
       }
 
@@ -450,6 +656,8 @@ export class ActSessionManager {
         recorder,
         popups,
         disposeSsrfGuard: ssrfGuard.dispose,
+        lastNavBlock: null,
+        opQueue: Promise.resolve(),
         visibility: effectiveVisibility,
         actionKind: opts.actionKind,
         createdAt: now,
@@ -457,6 +665,7 @@ export class ActSessionManager {
         idleTimer: setTimeout(() => {}, this.idleTimeoutMs),
         closed: false,
       };
+      sessionHolder.current = session;
       this.sessions.set(sessionId, session);
       this.scheduleIdleClose(session);
 
@@ -485,9 +694,38 @@ export class ActSessionManager {
     direction?: "down" | "up";
     maxNodes?: number;
     allowLocalhost?: boolean;
+    /** Internal: skip re-stamping `[data-wr-ref]` mid-batch so remaining batch refs stay valid. */
+    skipSnapshot?: boolean;
   }): Promise<ActStepResult> {
     const session = this.sessions.get(opts.sessionId);
     if (!session || session.closed) {
+      return {
+        ok: false,
+        sessionId: opts.sessionId,
+        errorCode: "SESSION_NOT_FOUND",
+        error: "Interactive session not found or already closed. Call open first.",
+      };
+    }
+    return this.withSessionLock(session, () => this.stepUnlocked(session, opts));
+  }
+
+  private async stepUnlocked(
+    session: ActiveActSession,
+    opts: {
+      sessionId: string;
+      action: "click" | "type" | "select" | "press" | "scroll" | "snapshot";
+      ref?: string;
+      text?: string;
+      value?: string;
+      key?: string;
+      submit?: boolean;
+      direction?: "down" | "up";
+      maxNodes?: number;
+      allowLocalhost?: boolean;
+      skipSnapshot?: boolean;
+    },
+  ): Promise<ActStepResult> {
+    if (session.closed) {
       return {
         ok: false,
         sessionId: opts.sessionId,
@@ -499,6 +737,8 @@ export class ActSessionManager {
     this.scheduleIdleClose(session);
     const allowLocal = opts.allowLocalhost ?? allowLocalhostInEnv();
     const { page, recorder } = session;
+    session.lastNavBlock = null;
+    let domActionExecuted = false;
 
     try {
       if (opts.action === "click" || opts.action === "type" || opts.action === "select") {
@@ -541,13 +781,15 @@ export class ActSessionManager {
           let fieldInfo: {
             meta: string;
             formSubmitLabel: string;
-            formHasPaymentControls: boolean;
+            formInputMetas: string[];
+            allInputMetas: string[];
+            formHasPaymentIframe: boolean;
             pageHasPaymentIframe: boolean;
+            pageTextSample: string;
           };
           try {
-            fieldInfo = await loc.evaluate((el, args) => {
-              const payFieldRe = new RegExp(args.payFieldSrc, "i");
-              const payIframeRe = new RegExp(args.payIframeSrc, "i");
+            fieldInfo = await loc.evaluate((el, payIframeSrc) => {
+              const payIframeRe = new RegExp(payIframeSrc, "i");
               const readFieldMeta = (node: Element) => {
                 const nid = node.getAttribute("id") || "";
                 let lblTxt = "";
@@ -582,45 +824,28 @@ export class ActSessionManager {
                     .replace(/\s+/g, " ")
                     .trim()
                 : "";
-              let formHasPaymentControls = false;
-              if (form) {
-                const inputs = form.querySelectorAll("input, select, textarea");
-                for (let i = 0; i < inputs.length; i++) {
-                  if (payFieldRe.test(readFieldMeta(inputs[i]))) {
-                    formHasPaymentControls = true;
-                    break;
-                  }
-                }
-                if (!formHasPaymentControls) {
-                  const iframes = form.querySelectorAll("iframe");
-                  for (let i = 0; i < iframes.length; i++) {
-                    const src = (iframes[i].getAttribute("src") || "") + " " + (iframes[i].getAttribute("name") || "");
-                    if (payIframeRe.test(src)) {
-                      formHasPaymentControls = true;
-                      break;
-                    }
-                  }
-                }
-              }
-              let pageHasPaymentIframe = false;
-              const allIframes = document.querySelectorAll("iframe");
-              for (let i = 0; i < allIframes.length; i++) {
-                const src = (allIframes[i].getAttribute("src") || "") + " " + (allIframes[i].getAttribute("name") || "");
-                if (payIframeRe.test(src)) {
-                  pageHasPaymentIframe = true;
-                  break;
-                }
-              }
+              const allInputMetas = Array.from(
+                document.querySelectorAll("input, select, textarea"),
+              ).map(readFieldMeta);
+              const formInputMetas = form
+                ? Array.from(form.querySelectorAll("input, select, textarea")).map(readFieldMeta)
+                : [];
+              const hasPayIframe = (root: ParentNode) =>
+                Array.from(root.querySelectorAll("iframe")).some((f) =>
+                  payIframeRe.test((f.getAttribute("src") || "") + " " + (f.getAttribute("name") || "")),
+                );
+              const pageTextSample =
+                (document.title || "") + " " + (document.body?.innerText || "").slice(0, 3000);
               return {
                 meta: readFieldMeta(el),
                 formSubmitLabel,
-                formHasPaymentControls,
-                pageHasPaymentIframe,
+                formInputMetas,
+                allInputMetas,
+                formHasPaymentIframe: form ? hasPayIframe(form) : false,
+                pageHasPaymentIframe: hasPayIframe(document),
+                pageTextSample,
               };
-            }, {
-              payFieldSrc: PAYMENT_FIELD_RE.source,
-              payIframeSrc: PAYMENT_IFRAME_HOST_RE.source,
-            });
+            }, PAYMENT_IFRAME_HOST_RE.source);
           } catch {
             // Fail closed: never type when payment/sensitivity metadata cannot be verified
             return {
@@ -632,7 +857,15 @@ export class ActSessionManager {
               checkoutHandoffUrl: page.url(),
             };
           }
-          if (PAYMENT_FIELD_RE.test(normalizeForGuard(fieldInfo.meta))) {
+          const pagePayCtx = summarizePagePaymentContext({
+            pageUrl: page.url(),
+            pageTextSample: fieldInfo.pageTextSample,
+            allInputMetas: fieldInfo.allInputMetas,
+            formInputMetas: fieldInfo.formInputMetas,
+            formHasPaymentIframe: fieldInfo.formHasPaymentIframe,
+            pageHasPaymentIframe: fieldInfo.pageHasPaymentIframe,
+          });
+          if (classifyPaymentInput(fieldInfo.meta, pagePayCtx)) {
             return {
               ok: false,
               sessionId: session.id,
@@ -643,12 +876,16 @@ export class ActSessionManager {
             };
           }
           if (opts.submit) {
-            const onCheckoutUrl = CHECKOUT_URL_RE.test(page.url());
             const payVerdict = isBlockedPaymentAction({
               label: fieldInfo.formSubmitLabel,
-              isPaymentFormControl: fieldInfo.formHasPaymentControls,
-              isCheckoutSubmit: onCheckoutUrl || fieldInfo.pageHasPaymentIframe,
-              hasPaymentIframeOnPage: fieldInfo.pageHasPaymentIframe,
+              isPaymentFormControl: pagePayCtx.formHasPayment,
+              isCheckoutSubmit:
+                pagePayCtx.onCheckoutUrl ||
+                pagePayCtx.pageHasPaymentIframe ||
+                pagePayCtx.pageHasPaymentField,
+              hasPaymentIframeOnPage: pagePayCtx.pageHasPaymentIframe,
+              hasPaymentFieldOnPage: pagePayCtx.pageHasPaymentField,
+              onCheckoutUrl: pagePayCtx.onCheckoutUrl,
             });
             if (payVerdict.blocked) {
               return {
@@ -661,15 +898,15 @@ export class ActSessionManager {
             }
           }
           await loc.fill(text, { timeout: 8000 });
+          domActionExecuted = true;
           if (opts.submit) {
             await loc.press("Enter", { timeout: 4000 });
           }
         } else if (opts.action === "click") {
           let clickCtx: PaymentClickContext;
           try {
-            const evalData = await loc.evaluate((el, args) => {
-              const payFieldRe = new RegExp(args.payFieldSrc, "i");
-              const payIframeRe = new RegExp(args.payIframeSrc, "i");
+            const evalData = await loc.evaluate((el, payIframeSrc) => {
+              const payIframeRe = new RegExp(payIframeSrc, "i");
               const readFieldMeta = (node: Element) => {
                 const nid = node.getAttribute("id") || "";
                 let lblTxt = "";
@@ -693,23 +930,32 @@ export class ActSessionManager {
               const inputType = (el.getAttribute("type") || "").toLowerCase();
               const role = (el.getAttribute("role") || "").toLowerCase();
               const form = el.closest("form");
-              const inNavRegion = Boolean(el.closest("nav, header, footer")) && !form;
-              const isActionControl =
-                !inNavRegion &&
-                (tag === "button" ||
-                  (tag === "input" &&
-                    (inputType === "submit" ||
-                      inputType === "button" ||
-                      inputType === "image" ||
-                      inputType === "radio")) ||
-                  role === "button" ||
-                  role === "link" ||
-                  role === "menuitem" ||
-                  role === "tab" ||
-                  role === "option" ||
-                  role === "switch" ||
-                  role === "radio" ||
-                  tag === "a");
+              const rawHref = tag === "a" ? (el.getAttribute("href") || "").trim() : "";
+              // Only real links inside top-level <nav> or <header> (NEVER <footer>, forms, or dialogs)
+              const inHeaderOrNav =
+                tag === "a" &&
+                role !== "button" &&
+                Boolean(rawHref) &&
+                !rawHref.startsWith("#") &&
+                !/^javascript:/i.test(rawHref) &&
+                !form &&
+                !el.closest("[role='dialog'], dialog") &&
+                Boolean(el.closest("nav, header"));
+              const isActionTag =
+                tag === "button" ||
+                (tag === "input" &&
+                  (inputType === "submit" ||
+                    inputType === "button" ||
+                    inputType === "image" ||
+                    inputType === "radio")) ||
+                role === "button" ||
+                role === "link" ||
+                role === "menuitem" ||
+                role === "tab" ||
+                role === "option" ||
+                role === "switch" ||
+                role === "radio" ||
+                tag === "a";
               const isSubmitButton =
                 (tag === "button" && (!inputType || inputType === "submit")) ||
                 (tag === "input" && (inputType === "submit" || inputType === "image"));
@@ -724,78 +970,62 @@ export class ActSessionManager {
                 .filter(Boolean);
               const label = rawLabelParts.join(" ").trim();
 
-              const nonPayAuthRe = new RegExp(args.nonPayAuthSrc, "i");
-              const isPaymentInputMeta = (m: string) => payFieldRe.test(m) && !nonPayAuthRe.test(m);
-
-              let formHasPayment = false;
-              if (form) {
-                const inputs = form.querySelectorAll("input, select, textarea");
-                for (let i = 0; i < inputs.length; i++) {
-                  if (isPaymentInputMeta(readFieldMeta(inputs[i]))) {
-                    formHasPayment = true;
-                    break;
-                  }
-                }
-                if (!formHasPayment) {
-                  const iframes = form.querySelectorAll("iframe");
-                  for (let i = 0; i < iframes.length; i++) {
-                    const src = (iframes[i].getAttribute("src") || "") + " " + (iframes[i].getAttribute("name") || "");
-                    if (payIframeRe.test(src)) {
-                      formHasPayment = true;
-                      break;
-                    }
-                  }
-                }
-              }
-
-              let pageHasPaymentField = formHasPayment;
-              if (!pageHasPaymentField) {
-                const allInputs = document.querySelectorAll("input, select, textarea");
-                for (let i = 0; i < allInputs.length; i++) {
-                  if (isPaymentInputMeta(readFieldMeta(allInputs[i]))) {
-                    pageHasPaymentField = true;
-                    break;
-                  }
-                }
-              }
-
-              let pageHasPaymentIframe = false;
-              const allIframes = document.querySelectorAll("iframe");
-              for (let i = 0; i < allIframes.length; i++) {
-                const src = (allIframes[i].getAttribute("src") || "") + " " + (allIframes[i].getAttribute("name") || "");
-                if (payIframeRe.test(src)) {
-                  pageHasPaymentIframe = true;
-                  break;
-                }
-              }
+              const allInputMetas = Array.from(
+                document.querySelectorAll("input, select, textarea"),
+              ).map(readFieldMeta);
+              const formInputMetas = form
+                ? Array.from(form.querySelectorAll("input, select, textarea")).map(readFieldMeta)
+                : [];
+              const hasPayIframe = (root: ParentNode) =>
+                Array.from(root.querySelectorAll("iframe")).some((f) =>
+                  payIframeRe.test((f.getAttribute("src") || "") + " " + (f.getAttribute("name") || "")),
+                );
+              const pageTextSample =
+                (document.title || "") + " " + (document.body?.innerText || "").slice(0, 3000);
 
               return {
                 label,
                 labelParts: rawLabelParts,
-                isActionControl,
+                inHeaderOrNav,
+                isActionTag,
                 isSubmitButton,
                 inForm: Boolean(form),
-                formHasPayment,
-                pageHasPaymentField,
-                pageHasPaymentIframe,
+                formInputMetas,
+                allInputMetas,
+                formHasPaymentIframe: form ? hasPayIframe(form) : false,
+                pageHasPaymentIframe: hasPayIframe(document),
+                pageTextSample,
               };
-            }, {
-              payFieldSrc: PAYMENT_FIELD_RE.source,
-              payIframeSrc: PAYMENT_IFRAME_HOST_RE.source,
-              nonPayAuthSrc: NON_PAYMENT_AUTH_CODE_RE.source,
+            }, PAYMENT_IFRAME_HOST_RE.source);
+
+            const pagePayCtx = summarizePagePaymentContext({
+              pageUrl: page.url(),
+              pageTextSample: evalData.pageTextSample,
+              allInputMetas: evalData.allInputMetas,
+              formInputMetas: evalData.formInputMetas,
+              formHasPaymentIframe: evalData.formHasPaymentIframe,
+              pageHasPaymentIframe: evalData.pageHasPaymentIframe,
             });
-            const onCheckoutUrl = CHECKOUT_URL_RE.test(page.url());
+            const normLabel = normalizeForGuard(evalData.label);
+            const isRealNavLink =
+              evalData.inHeaderOrNav &&
+              !COMMIT_ACTION_NAV_RE.test(normLabel) &&
+              !evalData.labelParts.some((p) => COMMIT_ACTION_NAV_RE.test(normalizeForGuard(p)));
+            const isActionControl = !isRealNavLink && evalData.isActionTag;
+
             clickCtx = {
               label: evalData.label,
               labelParts: evalData.labelParts,
-              isActionControl: evalData.isActionControl,
-              isPaymentFormControl: evalData.formHasPayment && (evalData.isSubmitButton || evalData.isActionControl),
+              isActionControl,
+              isPaymentFormControl: pagePayCtx.formHasPayment && (evalData.isSubmitButton || isActionControl),
               isCheckoutSubmit:
-                (onCheckoutUrl || evalData.pageHasPaymentIframe || evalData.pageHasPaymentField) &&
-                (evalData.isSubmitButton || (evalData.inForm && evalData.isActionControl)),
-              hasPaymentIframeOnPage: evalData.pageHasPaymentIframe,
-              hasPaymentFieldOnPage: evalData.pageHasPaymentField,
-              onCheckoutUrl,
+                (pagePayCtx.onCheckoutUrl ||
+                  pagePayCtx.pageHasPaymentIframe ||
+                  pagePayCtx.pageHasPaymentField) &&
+                (evalData.isSubmitButton || (evalData.inForm && isActionControl)),
+              hasPaymentIframeOnPage: pagePayCtx.pageHasPaymentIframe,
+              hasPaymentFieldOnPage: pagePayCtx.pageHasPaymentField,
+              onCheckoutUrl: pagePayCtx.onCheckoutUrl,
             };
           } catch {
             // Fail closed: never click when button label or form context cannot be inspected for payment guard
@@ -819,6 +1049,7 @@ export class ActSessionManager {
             };
           }
           await loc.click({ timeout: 8000 });
+          domActionExecuted = true;
         } else if (opts.action === "select") {
           let selectMeta: string;
           try {
@@ -862,6 +1093,7 @@ export class ActSessionManager {
           }
           const val = opts.value ?? opts.text ?? "";
           await loc.selectOption(val, { timeout: 8000 });
+          domActionExecuted = true;
         }
       } else if (opts.action === "press") {
         const key = opts.key?.trim() || "Enter";
@@ -876,27 +1108,38 @@ export class ActSessionManager {
         if (key === "Enter" || key === "Space") {
           let pressCtx: PaymentClickContext;
           try {
-            const evalData = await page.evaluate((args) => {
-              const payFieldRe = new RegExp(args.payFieldSrc, "i");
-              const payIframeRe = new RegExp(args.payIframeSrc, "i");
+            const evalData = await page.evaluate((payIframeSrc) => {
+              const payIframeRe = new RegExp(payIframeSrc, "i");
+              const readFieldMeta = (node: Element) => {
+                const nid = node.getAttribute("id") || "";
+                let lblTxt = "";
+                if (nid) {
+                  const lbl = document.querySelector(`label[for="${CSS.escape(nid)}"]`);
+                  if (lbl) lblTxt = (lbl.textContent || "").replace(/\s+/g, " ").trim();
+                }
+                const wrapLabel = node.closest("label");
+                const wrapTxt = wrapLabel ? (wrapLabel.textContent || "").replace(/\s+/g, " ").trim() : "";
+                return [
+                  node.getAttribute("autocomplete") || "",
+                  node.getAttribute("name") || "",
+                  nid,
+                  lblTxt,
+                  wrapTxt,
+                  node.getAttribute("placeholder") || "",
+                  node.getAttribute("aria-label") || "",
+                ].join(" ");
+              };
               const el = document.activeElement as HTMLElement | null;
-              if (!el) {
-                return {
-                  label: "",
-                  labelParts: [] as string[],
-                  formHasPayment: false,
-                  pageHasPaymentField: false,
-                  inForm: false,
-                  pageHasPaymentIframe: false,
-                };
+              const form = el?.closest("form") ?? null;
+              const parts: string[] = [];
+              if (el) {
+                parts.push(
+                  el.getAttribute("aria-label") || "",
+                  el.getAttribute("title") || "",
+                  el.innerText || el.textContent || "",
+                  (el as HTMLInputElement).value || "",
+                );
               }
-              const parts = [
-                el.getAttribute("aria-label") || "",
-                el.getAttribute("title") || "",
-                el.innerText || el.textContent || "",
-                (el as HTMLInputElement).value || "",
-              ];
-              const form = el.closest("form");
               const sub = form?.querySelector(
                 'button[type="submit"], button:not([type]), input[type="submit"]',
               ) as HTMLElement | null;
@@ -908,76 +1151,52 @@ export class ActSessionManager {
                   (sub as HTMLInputElement).value || "",
                 );
               }
-              let formHasPayment = false;
-              if (form) {
-                const inputs = form.querySelectorAll("input, select, textarea");
-                for (let i = 0; i < inputs.length; i++) {
-                  const n = inputs[i];
-                  const m = [
-                    n.getAttribute("autocomplete") || "",
-                    n.getAttribute("name") || "",
-                    n.getAttribute("id") || "",
-                    n.getAttribute("placeholder") || "",
-                    n.getAttribute("aria-label") || "",
-                  ].join(" ");
-                  if (payFieldRe.test(m)) {
-                    formHasPayment = true;
-                    break;
-                  }
-                }
-              }
-              let pageHasPaymentIframe = false;
-              const allIframes = document.querySelectorAll("iframe");
-              for (let i = 0; i < allIframes.length; i++) {
-                const src = (allIframes[i].getAttribute("src") || "") + " " + (allIframes[i].getAttribute("name") || "");
-                if (payIframeRe.test(src)) {
-                  pageHasPaymentIframe = true;
-                  break;
-                }
-              }
-              let pageHasPaymentField = formHasPayment;
-              if (!pageHasPaymentField) {
-                const allInputs = document.querySelectorAll("input, select, textarea");
-                for (let i = 0; i < allInputs.length; i++) {
-                  const n = allInputs[i];
-                  const m = [
-                    n.getAttribute("autocomplete") || "",
-                    n.getAttribute("name") || "",
-                    n.getAttribute("id") || "",
-                    n.getAttribute("placeholder") || "",
-                    n.getAttribute("aria-label") || "",
-                  ].join(" ");
-                  if (payFieldRe.test(m)) {
-                    pageHasPaymentField = true;
-                    break;
-                  }
-                }
-              }
+              const allInputMetas = Array.from(
+                document.querySelectorAll("input, select, textarea"),
+              ).map(readFieldMeta);
+              const formInputMetas = form
+                ? Array.from(form.querySelectorAll("input, select, textarea")).map(readFieldMeta)
+                : [];
+              const hasPayIframe = (root: ParentNode) =>
+                Array.from(root.querySelectorAll("iframe")).some((f) =>
+                  payIframeRe.test((f.getAttribute("src") || "") + " " + (f.getAttribute("name") || "")),
+                );
+              const pageTextSample =
+                (document.title || "") + " " + (document.body?.innerText || "").slice(0, 3000);
               const cleanParts = parts.map((s) => s.replace(/\s+/g, " ").trim()).filter(Boolean);
               return {
                 label: cleanParts.join(" ").trim(),
                 labelParts: cleanParts,
-                formHasPayment,
-                pageHasPaymentField,
                 inForm: Boolean(form),
-                pageHasPaymentIframe,
+                formInputMetas,
+                allInputMetas,
+                formHasPaymentIframe: form ? hasPayIframe(form) : false,
+                pageHasPaymentIframe: hasPayIframe(document),
+                pageTextSample,
               };
-            }, {
-              payFieldSrc: PAYMENT_FIELD_RE.source,
-              payIframeSrc: PAYMENT_IFRAME_HOST_RE.source,
+            }, PAYMENT_IFRAME_HOST_RE.source);
+
+            const pagePayCtx = summarizePagePaymentContext({
+              pageUrl: page.url(),
+              pageTextSample: evalData.pageTextSample,
+              allInputMetas: evalData.allInputMetas,
+              formInputMetas: evalData.formInputMetas,
+              formHasPaymentIframe: evalData.formHasPaymentIframe,
+              pageHasPaymentIframe: evalData.pageHasPaymentIframe,
             });
-            const onCheckoutUrl = CHECKOUT_URL_RE.test(page.url());
             pressCtx = {
               label: evalData.label,
               labelParts: evalData.labelParts,
               isActionControl: true,
-              isPaymentFormControl: evalData.formHasPayment,
+              isPaymentFormControl: pagePayCtx.formHasPayment,
               isCheckoutSubmit:
-                (onCheckoutUrl || evalData.pageHasPaymentIframe || evalData.pageHasPaymentField) &&
+                (pagePayCtx.onCheckoutUrl ||
+                  pagePayCtx.pageHasPaymentIframe ||
+                  pagePayCtx.pageHasPaymentField) &&
                 evalData.inForm,
-              hasPaymentIframeOnPage: evalData.pageHasPaymentIframe,
-              hasPaymentFieldOnPage: evalData.pageHasPaymentField,
-              onCheckoutUrl,
+              hasPaymentIframeOnPage: pagePayCtx.pageHasPaymentIframe,
+              hasPaymentFieldOnPage: pagePayCtx.pageHasPaymentField,
+              onCheckoutUrl: pagePayCtx.onCheckoutUrl,
             };
           } catch {
             return {
@@ -1001,9 +1220,11 @@ export class ActSessionManager {
           }
         }
         await page.keyboard.press(key);
+        domActionExecuted = true;
       } else if (opts.action === "scroll") {
         const delta = opts.direction === "up" ? -640 : 640;
         await page.mouse.wheel(0, delta);
+        domActionExecuted = true;
       }
 
       if (opts.action !== "snapshot") {
@@ -1012,9 +1233,29 @@ export class ActSessionManager {
       }
       await recorder.flush();
 
-      const safety = await this.checkPageSafety(page, allowLocal);
+      const blockedNav = this.consumeLastNavBlock(session);
+      if (blockedNav) {
+        if (blockedNav.code === "SSRF_BLOCKED") {
+          await this.close(session.id);
+        }
+        return {
+          ok: false,
+          sessionId: session.id,
+          errorCode: blockedNav.code,
+          error: blockedNav.reason,
+          url: page.url(),
+          ...(domActionExecuted ? { stepExecuted: true } : {}),
+        };
+      }
+
+      const safety = await this.checkPageSafety(page, allowLocal, session.tierUsed);
       if (!safety.safe) {
-        if (safety.errorCode === "SSRF_BLOCKED") {
+        // Release session (and ~/.webrail/chrome-profile lock) on SSRF block or non-CDP challenge
+        // so `npx webrail resume <handoffId>` works immediately without hitting PROFILE_IN_USE.
+        if (
+          safety.errorCode === "SSRF_BLOCKED" ||
+          (safety.errorCode === "BLOCKED" && session.tierUsed !== "tier2_cdp")
+        ) {
           await this.close(session.id);
         }
         return {
@@ -1023,6 +1264,20 @@ export class ActSessionManager {
           errorCode: safety.errorCode,
           error: safety.error,
           url: safety.url,
+          ...(safety.humanActionRequired ? { humanActionRequired: true } : {}),
+          ...(safety.handoffId ? { handoffId: safety.handoffId } : {}),
+          ...(safety.resumeCommand ? { resumeCommand: safety.resumeCommand } : {}),
+          ...(domActionExecuted ? { stepExecuted: true } : {}),
+        };
+      }
+
+      if (opts.skipSnapshot) {
+        return {
+          ok: true,
+          sessionId: session.id,
+          url: page.url(),
+          exchangesCaptured: recorder.getExchanges().length,
+          message: `Executed ${opts.action}${opts.ref ? ` on [${opts.ref}]` : ""}.`,
         };
       }
 
@@ -1043,8 +1298,277 @@ export class ActSessionManager {
         errorCode: "STEP_FAILED",
         error: err instanceof Error ? err.message : String(err),
         url: page.url(),
+        ...(domActionExecuted ? { stepExecuted: true } : {}),
       };
     }
+  }
+
+  /**
+   * Executes a declarative sequence of up to 12 guarded steps in ONE MCP/SDK round-trip
+   * (zero arbitrary JS eval). Serialized per session via `opQueue` so concurrent calls
+   * cannot restamp `[data-wr-ref]` mid-batch. Every step runs through Zero-PCI, structural
+   * payment handoff, ref validation, SSRF, and CAPTCHA checks, failing closed on first block.
+   */
+  async batch(opts: {
+    sessionId: string;
+    steps: ActBatchStep[];
+    maxNodes?: number;
+    allowLocalhost?: boolean;
+  }): Promise<ActBatchResult> {
+    if (!Array.isArray(opts.steps) || opts.steps.length === 0 || opts.steps.length > MAX_BATCH_STEPS) {
+      return {
+        ok: false,
+        sessionId: opts.sessionId,
+        completedSteps: 0,
+        totalSteps: Array.isArray(opts.steps) ? opts.steps.length : 0,
+        errorCode: "INVALID_BATCH",
+        error: `action='batch' requires 1 to ${MAX_BATCH_STEPS} declarative steps.`,
+      };
+    }
+    // Validate all batch steps upfront BEFORE mutating any DOM state
+    for (let i = 0; i < opts.steps.length; i++) {
+      const s = opts.steps[i];
+      if (!s || typeof s !== "object") {
+        return {
+          ok: false,
+          sessionId: opts.sessionId,
+          completedSteps: 0,
+          totalSteps: opts.steps.length,
+          failedStepIndex: i,
+          errorCode: "INVALID_BATCH",
+          error: `Batch step ${i} is missing or invalid.`,
+        };
+      }
+      if (s.action === "type") {
+        if (!SAFE_REF_RE.test(s.ref?.trim() ?? "")) {
+          return {
+            ok: false,
+            sessionId: opts.sessionId,
+            completedSteps: 0,
+            totalSteps: opts.steps.length,
+            failedStepIndex: i,
+            errorCode: "INVALID_BATCH",
+            error: `Batch step ${i} ('type') requires a valid ref (e.g. 'e1').`,
+          };
+        }
+        if (typeof s.text !== "string") {
+          return {
+            ok: false,
+            sessionId: opts.sessionId,
+            completedSteps: 0,
+            totalSteps: opts.steps.length,
+            failedStepIndex: i,
+            errorCode: "INVALID_BATCH",
+            error: `Batch step ${i} ('type') requires a string 'text' parameter.`,
+          };
+        }
+      } else if (s.action === "press") {
+        if (typeof s.key !== "string" || !s.key.trim()) {
+          return {
+            ok: false,
+            sessionId: opts.sessionId,
+            completedSteps: 0,
+            totalSteps: opts.steps.length,
+            failedStepIndex: i,
+            errorCode: "INVALID_BATCH",
+            error: `Batch step ${i} ('press') requires an explicit non-empty 'key' parameter.`,
+          };
+        }
+      } else if (s.action === "click") {
+        if (!SAFE_REF_RE.test(s.ref?.trim() ?? "")) {
+          return {
+            ok: false,
+            sessionId: opts.sessionId,
+            completedSteps: 0,
+            totalSteps: opts.steps.length,
+            failedStepIndex: i,
+            errorCode: "INVALID_BATCH",
+            error: `Batch step ${i} ('click') requires a valid ref (e.g. 'e1').`,
+          };
+        }
+      } else if (s.action === "select") {
+        if (!SAFE_REF_RE.test(s.ref?.trim() ?? "")) {
+          return {
+            ok: false,
+            sessionId: opts.sessionId,
+            completedSteps: 0,
+            totalSteps: opts.steps.length,
+            failedStepIndex: i,
+            errorCode: "INVALID_BATCH",
+            error: `Batch step ${i} ('select') requires a valid ref (e.g. 'e1').`,
+          };
+        }
+        if (typeof s.value !== "string" && typeof s.text !== "string") {
+          return {
+            ok: false,
+            sessionId: opts.sessionId,
+            completedSteps: 0,
+            totalSteps: opts.steps.length,
+            failedStepIndex: i,
+            errorCode: "INVALID_BATCH",
+            error: `Batch step ${i} ('select') requires a string 'value' or 'text' parameter.`,
+          };
+        }
+      } else if (s.action !== "scroll" && s.action !== "wait") {
+        return {
+          ok: false,
+          sessionId: opts.sessionId,
+          completedSteps: 0,
+          totalSteps: opts.steps.length,
+          failedStepIndex: i,
+          errorCode: "INVALID_BATCH",
+          error: `Batch step ${i} has unsupported action "${String((s as { action?: unknown }).action)}".`,
+        };
+      }
+    }
+
+    const session = this.sessions.get(opts.sessionId);
+    if (!session || session.closed) {
+      return {
+        ok: false,
+        sessionId: opts.sessionId,
+        completedSteps: 0,
+        totalSteps: opts.steps.length,
+        errorCode: "SESSION_NOT_FOUND",
+        error: "Interactive session not found or already closed. Call open first.",
+      };
+    }
+
+    return this.withSessionLock(session, async () => {
+      if (session.closed) {
+        return {
+          ok: false,
+          sessionId: opts.sessionId,
+          completedSteps: 0,
+          totalSteps: opts.steps.length,
+          errorCode: "SESSION_NOT_FOUND",
+          error: "Interactive session not found or already closed. Call open first.",
+        };
+      }
+      const allowLocal = opts.allowLocalhost ?? allowLocalhostInEnv();
+      let completed = 0;
+
+      for (let idx = 0; idx < opts.steps.length; idx++) {
+        const s = opts.steps[idx]!;
+        if (s.action === "wait") {
+          session.lastNavBlock = null;
+          const ms = Math.max(50, Math.min(Number(s.ms ?? 300) || 300, 3000));
+          try {
+            await session.page.waitForTimeout(ms);
+            await session.recorder.flush();
+          } catch (err) {
+            return {
+              ok: false,
+              sessionId: session.id,
+              completedSteps: completed,
+              totalSteps: opts.steps.length,
+              failedStepIndex: idx,
+              errorCode: "STEP_FAILED",
+              error: err instanceof Error ? err.message : String(err),
+            };
+          }
+          const blockedNav = this.consumeLastNavBlock(session);
+          if (blockedNav) {
+            if (blockedNav.code === "SSRF_BLOCKED") {
+              await this.close(session.id);
+            }
+            return {
+              ok: false,
+              sessionId: session.id,
+              completedSteps: completed + 1,
+              totalSteps: opts.steps.length,
+              postActionBlocked: true,
+              blockedAfterStepIndex: idx,
+              errorCode: blockedNav.code,
+              error: blockedNav.reason,
+              url: session.page.url(),
+            };
+          }
+          const safety = await this.checkPageSafety(session.page, allowLocal, session.tierUsed);
+          if (!safety.safe) {
+            if (
+              safety.errorCode === "SSRF_BLOCKED" ||
+              (safety.errorCode === "BLOCKED" && session.tierUsed !== "tier2_cdp")
+            ) {
+              await this.close(session.id);
+            }
+            return {
+              ok: false,
+              sessionId: session.id,
+              completedSteps: completed + 1,
+              totalSteps: opts.steps.length,
+              postActionBlocked: true,
+              blockedAfterStepIndex: idx,
+              errorCode: safety.errorCode,
+              error: safety.error,
+              url: safety.url,
+              ...(safety.humanActionRequired ? { humanActionRequired: true } : {}),
+              ...(safety.handoffId ? { handoffId: safety.handoffId } : {}),
+              ...(safety.resumeCommand ? { resumeCommand: safety.resumeCommand } : {}),
+            };
+          }
+          completed++;
+          continue;
+        }
+
+        const res = await this.stepUnlocked(session, {
+          sessionId: opts.sessionId,
+          action: s.action,
+          ref: s.ref,
+          text: s.text,
+          value: s.value,
+          key: s.key,
+          submit: s.submit,
+          direction: s.direction,
+          maxNodes: opts.maxNodes,
+          allowLocalhost: opts.allowLocalhost,
+          skipSnapshot: true,
+        });
+        if (!res.ok) {
+          // Do NOT double-snapshot if stepUnlocked already returned a fresh axSnapshot (e.g. REF_STALE)
+          const snap =
+            !res.axSnapshot && !session.closed
+              ? await captureCompactAxTree(session.page, { maxNodes: opts.maxNodes ?? 80 }).catch(
+                  () => undefined,
+                )
+              : undefined;
+          if (res.stepExecuted) {
+            // The DOM action at step `idx` ALREADY ran before a post-action challenge/block fired.
+            // Count it in completedSteps and warn caller not to blindly repeat step `idx`.
+            return {
+              ...res,
+              error: `${res.error ?? "Post-action block"} (Step ${idx} already executed before this block; do not blindly repeat mutating steps.)`,
+              ...(snap ? { axSnapshot: snap } : {}),
+              completedSteps: completed + 1,
+              totalSteps: opts.steps.length,
+              postActionBlocked: true,
+              blockedAfterStepIndex: idx,
+            };
+          }
+          return {
+            ...res,
+            ...(snap ? { axSnapshot: snap } : {}),
+            completedSteps: completed,
+            totalSteps: opts.steps.length,
+            failedStepIndex: idx,
+          };
+        }
+        completed++;
+      }
+
+      const axSnapshot = await captureCompactAxTree(session.page, { maxNodes: opts.maxNodes ?? 80 });
+      return {
+        ok: true,
+        sessionId: session.id,
+        completedSteps: completed,
+        totalSteps: opts.steps.length,
+        url: axSnapshot.url,
+        title: axSnapshot.title,
+        exchangesCaptured: session.recorder.getExchanges().length,
+        axSnapshot,
+        message: `Executed batch of ${completed}/${opts.steps.length} guarded steps in 1 round-trip. ${session.recorder.getExchanges().length} JSON exchange(s) recorded.`,
+      };
+    });
   }
 
   async finish(opts: {
@@ -1066,43 +1590,53 @@ export class ActSessionManager {
       };
     }
 
-    const finalUrl = session.page.url();
-    const finalTitle = await session.page.title().catch(() => "");
-    const exchangesCaptured = session.recorder.getExchanges().length;
-    const tierUsed = session.tierUsed;
-
-    let compiled: CompiledRecordingResult | undefined;
-    try {
-      if (!opts.skipCompile) {
-        const cleanIntent = opts.intent.trim() || "custom_action";
-        const forcedVisibility =
-          tierUsed === "tier2_cdp" || tierUsed === "tier2_profile"
-            ? "private"
-            : opts.visibility ?? session.visibility;
-        compiled = await session.recorder.compileAndVerify({
-          intent: cleanIntent,
-          domain: opts.domain,
-          actionKind: opts.actionKind ?? session.actionKind,
-          visibility: forcedVisibility,
-          orgId: opts.orgId,
-        });
-        if (compiled) {
-          compiled.tierUsed = tierUsed;
-        }
+    return this.withSessionLock(session, async () => {
+      if (session.closed) {
+        return {
+          ok: false,
+          sessionId: opts.sessionId,
+          errorCode: "SESSION_NOT_FOUND",
+          error: "Interactive session not found or already closed.",
+        };
       }
-    } finally {
-      await this.close(session.id);
-    }
+      const finalUrl = session.page.url();
+      const finalTitle = await session.page.title().catch(() => "");
+      const exchangesCaptured = session.recorder.getExchanges().length;
+      const tierUsed = session.tierUsed;
 
-    return {
-      ok: true,
-      sessionId: opts.sessionId,
-      tierUsed,
-      finalUrl,
-      finalTitle,
-      exchangesCaptured,
-      compiled,
-    };
+      let compiled: CompiledRecordingResult | undefined;
+      try {
+        if (!opts.skipCompile) {
+          const cleanIntent = opts.intent.trim() || "custom_action";
+          const forcedVisibility =
+            tierUsed === "tier2_cdp" || tierUsed === "tier2_profile"
+              ? "private"
+              : opts.visibility ?? session.visibility;
+          compiled = await session.recorder.compileAndVerify({
+            intent: cleanIntent,
+            domain: opts.domain,
+            actionKind: opts.actionKind ?? session.actionKind,
+            visibility: forcedVisibility,
+            orgId: opts.orgId,
+          });
+          if (compiled) {
+            compiled.tierUsed = tierUsed;
+          }
+        }
+      } finally {
+        await this.close(session.id);
+      }
+
+      return {
+        ok: true,
+        sessionId: opts.sessionId,
+        tierUsed,
+        finalUrl,
+        finalTitle,
+        exchangesCaptured,
+        compiled,
+      };
+    });
   }
 
   async close(sessionId: string): Promise<boolean> {

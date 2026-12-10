@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -83,36 +84,60 @@ function isPidAlive(pid: number): boolean {
 
 function acquireProfileLock(profileDir: string): () => void {
   const lockPath = path.join(profileDir, PROFILE_LOCK_FILE);
-  const tryCreate = () => {
-    const fd = fs.openSync(lockPath, "wx", 0o600);
+  const nonce = crypto.randomBytes(8).toString("hex");
+  const payload = JSON.stringify({ pid: process.pid, nonce, at: Date.now() });
+
+  // Atomic publish: write full PID+nonce payload to a private temp file first, then link()
+  // into lockPath so no concurrent caller ever observes an empty/partial lock file.
+  const tryLink = () => {
+    const tmpPath = `${lockPath}.${process.pid}.${nonce}.tmp`;
+    fs.writeFileSync(tmpPath, payload, { encoding: "utf-8", mode: 0o600 });
     try {
-      fs.writeFileSync(fd, JSON.stringify({ pid: process.pid, at: Date.now() }), "utf-8");
+      fs.linkSync(tmpPath, lockPath);
     } finally {
-      fs.closeSync(fd);
+      try {
+        fs.rmSync(tmpPath, { force: true });
+      } catch {
+        // ignore temp cleanup error
+      }
     }
   };
+
   try {
-    tryCreate();
+    tryLink();
   } catch (err) {
     const code = (err as NodeJS.ErrnoException)?.code;
     if (code !== "EEXIST") throw err;
-    // Check if lock holder PID is still alive
+    // Inspect lock holder safely; never unlink a newly created unreadable lock
+    let rawText = "";
     let holderPid = 0;
+    let mtimeMs = Date.now();
     try {
-      const raw = JSON.parse(fs.readFileSync(lockPath, "utf-8")) as { pid?: number };
-      holderPid = Number(raw.pid ?? 0);
+      const st = fs.statSync(lockPath);
+      mtimeMs = st.mtimeMs;
+      rawText = fs.readFileSync(lockPath, "utf-8");
+      const parsed = JSON.parse(rawText) as { pid?: number };
+      holderPid = Number(parsed.pid ?? 0);
     } catch {
       holderPid = 0;
     }
-    if (holderPid > 0 && isPidAlive(holderPid)) {
+    const isFreshCorrupt = holderPid <= 0 && Date.now() - mtimeMs < 5000;
+    if ((holderPid > 0 && isPidAlive(holderPid)) || isFreshCorrupt) {
       throw new Error(
-        `PROFILE_IN_USE: The webrail browser profile (${profileDir}) is already open (pid ${holderPid}). Close the active session or 'webrail login' window and retry.`,
+        `PROFILE_IN_USE: The webrail browser profile (${profileDir}) is already open${holderPid > 0 ? ` (pid ${holderPid})` : ""}. Close the active session or 'webrail login' window and retry.`,
       );
     }
-    // Stale lock from a crashed process — remove and retry once
-    fs.rmSync(lockPath, { force: true });
+    // Stale lock from a dead process — re-verify unchanged before removing and retrying once
     try {
-      tryCreate();
+      const currentText = fs.readFileSync(lockPath, "utf-8");
+      if (currentText === rawText) {
+        fs.rmSync(lockPath, { force: true });
+      }
+    } catch {
+      // ignore if already removed
+    }
+    try {
+      tryLink();
     } catch {
       throw new Error(
         `PROFILE_IN_USE: The webrail browser profile (${profileDir}) is already open. Close the active session or 'webrail login' window and retry.`,
@@ -124,9 +149,15 @@ function acquireProfileLock(profileDir: string): () => void {
     if (unlocked) return;
     unlocked = true;
     try {
-      fs.rmSync(lockPath, { force: true });
+      const raw = JSON.parse(fs.readFileSync(lockPath, "utf-8")) as {
+        pid?: number;
+        nonce?: string;
+      };
+      if (raw.pid === process.pid && raw.nonce === nonce) {
+        fs.rmSync(lockPath, { force: true });
+      }
     } catch {
-      // ignore unlock errors
+      // ignore if already removed or owned by another process
     }
   };
 }
@@ -434,7 +465,7 @@ export async function captureCompactAxTree(
       ].join(",");
 
       const SENSITIVE_FIELD_RE =
-        /(?:cc-number|cc-csc|cc-exp|cc[_-]?num|card[-_ ]?num|credit[-_ ]?card|cvv|cvc|verification[_-]?value|security[-_ ]?code|\bpan\b|password|passwd|passcode|otp|totp|ssn|token|api[-_ ]?key|secret|cookie|session|auth|bearer|카드\s*번호|보안\s*코드|유효\s*기간|カード番号|セキュリティコード|卡号|安全码)/i;
+        /(?:cc-number|cc-csc|cc-exp|cc[_-]?num|card[-_ ]?num|credit[-_ ]?card|debit[-_ ]?card|cardholder|cvv|cvc|\bcsc\b|verification[_-]?value|security[-_ ]?code|\bpan\b|expir(?:ation|y)|password|passwd|passcode|otp|totp|ssn|token|api[-_ ]?key|secret|cookie|session|auth|bearer|카드\s*번호|보안\s*코드|유효\s*기간|카드\s*비밀번호|カード番号|セキュリティコード|卡号|安全码)/i;
 
       const results: Array<{
         ref: string;
@@ -618,16 +649,32 @@ export async function installPageSsrfGuards(
     onPopup?: (popup: Page) => void;
     /** True when the context is dedicated to webrail (not user's shared --cdp Chrome). */
     isolatedContext?: boolean;
+    /** True ONLY for human-interactive `webrail resume` so OAuth popups can open safely while still SSRF-guarded. */
+    allowSafePopups?: boolean;
   },
 ): Promise<{ dispose: () => void }> {
   const allowLocal = opts.allowLocalhost;
+  const allowSafePopups = opts.allowSafePopups === true;
   const context = page.context();
-  const preExistingOtherPages = new Set<Page>(
+  const exemptUserPages = new Set<Page>(
     context.pages().filter((p) => p !== page),
   );
   const cdpSessions: CDPSession[] = [];
   const attachedPages = new WeakSet<Page>();
   let disposed = false;
+
+  // In shared --cdp mode, tabs the user manually opens (Cmd+T -> chrome://newtab) cannot be
+  // opened by web content and should never be disrupted by webrail's single-tab popup blocker.
+  const contextPageHandler = (newPage: Page) => {
+    if (disposed || opts.isolatedContext || newPage === page) return;
+    const initUrl = newPage.url();
+    if (/^(?:chrome|edge|brave|vivaldi|arc):\/\//i.test(initUrl)) {
+      exemptUserPages.add(newPage);
+    }
+  };
+  if (!opts.isolatedContext) {
+    context.on("page", contextPageHandler);
+  }
 
   const attachCdpFetchGuard = async (targetPage: Page): Promise<boolean> => {
     if (disposed || attachedPages.has(targetPage)) return true;
@@ -673,7 +720,11 @@ export async function installPageSsrfGuards(
   const cdpAttached = await attachCdpFetchGuard(page);
 
   // Context-level route intercepts popup FIRST requests before they ever hit the network
-  // while continuing pre-existing user tabs in --cdp untouched and preserving native Chrome TLS.
+  // while continuing pre-existing/manual user tabs in --cdp untouched and preserving native Chrome TLS.
+  // Automated sessions (`allowSafePopups=false`) abort all popup requests fail-closed regardless of
+  // `allowLocalhost` so 1-hop/2-hop redirected popups can NEVER reach loopback OR cloud metadata.
+  // Interactive human `webrail resume` (`allowSafePopups=true`) attaches CDP Fetch guard before
+  // continuing validated public popup navigations (so OAuth popups work safely).
   const ctxRouteHandler = async (route: import("playwright").Route) => {
     const req = route.request();
     const reqUrl = req.url();
@@ -687,17 +738,50 @@ export async function installPageSsrfGuards(
     } catch {
       reqPage = null;
     }
-    if (reqPage && preExistingOtherPages.has(reqPage)) {
+    if (reqPage && exemptUserPages.has(reqPage)) {
       await route.continue().catch(() => {});
+      return;
+    }
+    if (!reqPage || reqPage !== page) {
+      if (!allowSafePopups) {
+        if (req.isNavigationRequest()) {
+          let isUnsafeUrl = false;
+          try {
+            await assertSafePublicUrl(reqUrl, { allowLocalhost: allowLocal });
+          } catch {
+            isUnsafeUrl = true;
+          }
+          opts.onNavigationBlock?.(
+            isUnsafeUrl
+              ? `SSRF_BLOCKED: Popup navigation to unsafe host blocked by SSRF guard`
+              : `POPUP_BLOCKED: Popup navigation aborted (webrail operates single-tab to prevent popup redirect SSRF): ${scrubUrlForAxSnapshot(reqUrl)}`,
+          );
+        }
+        await route.abort("blockedbyclient").catch(() => {});
+        return;
+      }
+      // Human-interactive resume: validate target URL AND attach CDP Fetch guard BEFORE releasing request
+      try {
+        await assertSafePublicUrl(reqUrl, { allowLocalhost: allowLocal });
+        if (reqPage) {
+          await attachCdpFetchGuard(reqPage);
+        } else {
+          // Unattached initial popup request: abort if we cannot attach redirect guard first
+          await route.abort("blockedbyclient").catch(() => {});
+          return;
+        }
+        await route.continue().catch(() => {});
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (req.isNavigationRequest()) {
+          opts.onNavigationBlock?.(msg);
+        }
+        await route.abort("blockedbyclient").catch(() => {});
+      }
       return;
     }
     try {
       await assertSafePublicUrl(reqUrl, { allowLocalhost: allowLocal });
-      // For newly spawned popups, arm CDP Fetch BEFORE continuing hop 1 so even a
-      // public -> 302 -> loopback redirect on a popup is intercepted before 1 byte leaves Chrome.
-      if (reqPage && reqPage !== page && !attachedPages.has(reqPage)) {
-        await attachCdpFetchGuard(reqPage).catch(() => {});
-      }
       await route.continue().catch(() => {});
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -736,6 +820,10 @@ export async function installPageSsrfGuards(
 
   const popupHandler = (popup: Page) => {
     opts.onPopup?.(popup);
+    if (!allowSafePopups) {
+      void popup.close().catch(() => {});
+      return;
+    }
     void (async () => {
       try {
         await attachCdpFetchGuard(popup);
@@ -757,6 +845,9 @@ export async function installPageSsrfGuards(
     dispose: () => {
       disposed = true;
       page.off("popup", popupHandler);
+      if (!opts.isolatedContext) {
+        context.off("page", contextPageHandler);
+      }
       void context.unroute("**/*", ctxRouteHandler).catch(() => {});
       for (const cdp of cdpSessions) {
         void cdp.send("Fetch.disable").catch(() => {});

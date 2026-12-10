@@ -29,6 +29,8 @@ export interface HttpRequestOptions {
   vaultHeaderNames?: string[];
   /** Optional list of query param names injected from LocalBlindVault (always stripped on cross-origin redirect). */
   vaultQueryParamNames?: string[];
+  /** Invoked right before the first packet is dispatched on the wire (after URL + SSRF checks pass). */
+  onBeforeTransport?: () => void;
 }
 
 /**
@@ -376,6 +378,9 @@ async function executeHttpOnce(
     // - Validates every redirect target against SSRF guard BEFORE connecting.
     // - Strips ALL non-allowlisted / Vault headers and Vault query params on cross-origin redirects.
     for (let hop = 0; hop <= maxHops; hop++) {
+      if (hop === 0) {
+        opts.onBeforeTransport?.();
+      }
       if (impersonate === "none") {
         res = await fetch(currentUrl, {
           method: currentMethod,

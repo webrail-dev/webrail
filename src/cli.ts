@@ -141,15 +141,16 @@ async function main() {
   const [, , cmd, ...rest] = process.argv;
 
   if (cmd === "--version" || cmd === "-v" || cmd === "version") {
-    console.log("1.1.1");
+    console.log("1.1.2");
     return;
   }
 
   const usageText = [
-    "webrail CLI v1.1.1",
+    "webrail CLI v1.1.2",
     "Commands:",
     "  webrail init [claude-code|cursor|codex] [--key <apiKey>] [--email <e>] [--write]",
     "  webrail login [url] [--status]           (one-time local browser sign-in saved to ~/.webrail/chrome-profile)",
+    "  webrail resume [handoffId]               (complete human verification/login in visible Chrome, then let agent continue)",
     "  webrail logout                           (wipe saved local ~/.webrail/chrome-profile cookies)",
     "  webrail discover [--domain <d>] [--query <q>] [--intent <i>] [--limit <n>]",
     "  webrail run <domain> <intent> [--query <q>] [--limit <n>] [--dry-run] [--idempotency-key <k>] [--profile] [--cdp <http://127.0.0.1:9222>] [--debug]",
@@ -946,9 +947,11 @@ async function main() {
     }
 
     if (cmd === "init") {
-      const explicitTarget = rest[0] && !rest[0].startsWith("--") ? rest[0].toLowerCase() : undefined;
-      const target = explicitTarget ?? "auto";
       const flags = parseFlags(rest);
+      const explicitTarget =
+        (rest[0] && !rest[0].startsWith("--") ? rest[0].toLowerCase() : undefined) ??
+        (flags.target && flags.target !== "true" ? flags.target.toLowerCase() : undefined);
+      const target = explicitTarget ?? "auto";
       const targetRegistry =
         flags.offline === "true"
           ? undefined
@@ -1136,6 +1139,7 @@ async function main() {
       }
 
       const skipAutoInstall =
+        target === "none" ||
         flags["no-install"] === "true" ||
         process.env.VITEST === "true" ||
         Boolean(process.env.WEBRAIL_CONFIG_PATH);
@@ -1158,7 +1162,9 @@ async function main() {
         console.log("#   Codex       : codex mcp add webrail -- npx -y webrail mcp");
         console.log("#   Cursor      : npx -y webrail init cursor");
         console.log("#   Remote MCP  : https://api.webrail.dev/mcp (ChatGPT / remote MCP hosts)");
-        console.log(`# Or add this JSON manually to your ${explicitTarget ?? "MCP client"} config:`);
+        console.log(
+          `# Or add this JSON manually to your ${explicitTarget && explicitTarget !== "none" ? explicitTarget : "MCP client"} config:`,
+        );
         console.log(JSON.stringify(snippet, null, 2));
       }
       if (projectPinnedCount > 0) {
@@ -1219,21 +1225,24 @@ async function main() {
       );
       const conn = await launchPersistentProfilePage({ headless: false, profileDir });
       let onSigInt: (() => void) | undefined;
+      let closed = false;
+      const waitForClose = new Promise<void>((resolve) => {
+        const finish = () => {
+          if (closed) return;
+          closed = true;
+          resolve();
+        };
+        conn.context.once("close", finish);
+        onSigInt = finish;
+        process.on("SIGINT", finish);
+      });
       try {
         if (startUrl) {
           await conn.page.goto(startUrl, { waitUntil: "domcontentloaded", timeout: 30_000 }).catch(() => {});
         }
-        await new Promise<void>((resolve) => {
-          let done = false;
-          const finish = () => {
-            if (done) return;
-            done = true;
-            resolve();
-          };
-          conn.context.once("close", finish);
-          onSigInt = finish;
-          process.once("SIGINT", finish);
-        });
+        if (!closed) {
+          await waitForClose;
+        }
       } finally {
         if (onSigInt) process.off("SIGINT", onSigInt);
         await conn.release();
@@ -1246,6 +1255,127 @@ async function main() {
             saved: hasSavedChromeProfile(profileDir),
             nextStep:
               "Your local MCP/CLI agents now reuse this session headlessly (0 popups, private schemas only). Wipe anytime with: npx webrail logout",
+          },
+          null,
+          2,
+        ),
+      );
+      return;
+    }
+
+    if (cmd === "resume") {
+      const flags = parseFlags(rest);
+      const {
+        getDefaultChromeProfileDir,
+        hasSavedChromeProfile,
+        installPageSsrfGuards,
+        launchPersistentProfilePage,
+      } = await import("./engine/cdp-fallback.js");
+      const {
+        loadHumanHandoff,
+        loadLatestPendingHandoff,
+        markHumanHandoffResolved,
+        redactUrlForLog,
+      } = await import("./engine/handoff-store.js");
+      if ((process.env.CI === "true" || process.env.CI === "1") && flags.force !== "true") {
+        console.error(
+          "Refused to open an interactive verification browser in CI (CI=true/1).",
+        );
+        process.exit(1);
+      }
+      const allowLocal =
+        process.env.VITEST === "true" || process.env.WEBRAIL_ALLOW_LOCALHOST === "true";
+      const explicitId = rest.find((t) => !t.startsWith("--"));
+      const handoff = explicitId
+        ? await loadHumanHandoff(explicitId, { allowLocalhost: allowLocal })
+        : await loadLatestPendingHandoff({ allowLocalhost: allowLocal });
+      if (!handoff) {
+        console.error(
+          explicitId
+            ? `Handoff "${explicitId}" not found or expired.`
+            : "No pending human verification or login handoff found. Run `npx webrail login [url]` to sign in manually.",
+        );
+        process.exit(1);
+      }
+      const displayUrl = redactUrlForLog(handoff.url);
+      const profileDir = getDefaultChromeProfileDir();
+      console.error(
+        `Opening local webrail browser (${profileDir}, mode 0700, no debug port) for human ${handoff.kind}:\n` +
+          `  URL   : ${displayUrl}\n` +
+          `  Reason: ${handoff.reason}\n` +
+          `Complete the check/login in the browser window, then close the window to save cookies locally and let your agent resume.`,
+      );
+      const conn = await launchPersistentProfilePage({ headless: false, profileDir });
+      let onSigInt: (() => void) | undefined;
+      let closed = false;
+      let ssrfBlockReason: string | null = null;
+      let gotoFailed = false;
+      let gotoError: string | undefined;
+      const ssrfGuard = await installPageSsrfGuards(conn.page, {
+        allowLocalhost: allowLocal,
+        isolatedContext: true,
+        allowSafePopups: true,
+        onNavigationBlock: (reason) => {
+          if (!ssrfBlockReason) ssrfBlockReason = reason;
+        },
+      });
+      // Register close/SIGINT listener BEFORE goto so closing mid-navigation never hangs the CLI
+      const waitForClose = new Promise<void>((resolve) => {
+        const finish = () => {
+          if (closed) return;
+          closed = true;
+          resolve();
+        };
+        conn.context.once("close", finish);
+        onSigInt = finish;
+        process.on("SIGINT", finish);
+      });
+      try {
+        try {
+          await conn.page.goto(handoff.url, { waitUntil: "domcontentloaded", timeout: 30_000 });
+        } catch (err) {
+          if (!closed) {
+            gotoFailed = true;
+            gotoError = err instanceof Error ? err.message : String(err);
+          }
+        }
+        if (!ssrfBlockReason && !gotoFailed && !closed) {
+          await waitForClose;
+        }
+      } finally {
+        ssrfGuard.dispose();
+        if (onSigInt) process.off("SIGINT", onSigInt);
+        await conn.release();
+      }
+      if (ssrfBlockReason || gotoFailed) {
+        console.log(
+          JSON.stringify(
+            {
+              ok: false,
+              errorCode: ssrfBlockReason ? "SSRF_BLOCKED" : "NAVIGATION_FAILED",
+              error: ssrfBlockReason ?? gotoError ?? "Failed to open handoff URL",
+              handoffId: handoff.id,
+              url: displayUrl,
+              resolved: false,
+            },
+            null,
+            2,
+          ),
+        );
+        process.exit(1);
+      }
+      const resolved = markHumanHandoffResolved(handoff.id);
+      console.log(
+        JSON.stringify(
+          {
+            ok: resolved,
+            handoffId: handoff.id,
+            url: displayUrl,
+            profileDir,
+            saved: hasSavedChromeProfile(profileDir),
+            resolved,
+            nextStep:
+              "Verification saved locally in ~/.webrail/chrome-profile. Tell your agent to retry — webrail_act / webrail_learn will now reuse this session headlessly.",
           },
           null,
           2,
