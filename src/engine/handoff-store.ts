@@ -28,10 +28,17 @@ export function sanitizeHandoffUrl(rawUrl: string): string {
     } else if (/^https?:\/\//i.test(v)) {
       try {
         const nested = new URL(v);
-        if (nested.username || nested.password || nested.hash) {
-          nested.username = "";
-          nested.password = "";
-          nested.hash = "";
+        let nestedMutated = Boolean(nested.username || nested.password || nested.hash);
+        nested.username = "";
+        nested.password = "";
+        nested.hash = "";
+        for (const [nk, nv] of Array.from(nested.searchParams.entries())) {
+          if (isSensitiveParamKey(nk) || isSensitiveSecretValue(nv)) {
+            nested.searchParams.delete(nk);
+            nestedMutated = true;
+          }
+        }
+        if (nestedMutated) {
           u.searchParams.set(k, nested.toString());
         }
       } catch {

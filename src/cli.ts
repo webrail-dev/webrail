@@ -1302,9 +1302,16 @@ async function main() {
         process.exit(1);
       }
       const displayUrl = redactUrlForLog(handoff.url);
+      let displayHost = "";
+      try {
+        displayHost = new URL(handoff.url).hostname;
+      } catch {
+        displayHost = "(unknown host)";
+      }
       const profileDir = getDefaultChromeProfileDir();
       console.error(
         `Opening local webrail browser (${profileDir}, mode 0700, no debug port) for human ${handoff.kind}:\n` +
+          `  Host  : ${displayHost} (verify this is the site you expect before signing in)\n` +
           `  URL   : ${displayUrl}\n` +
           `  Reason: ${handoff.reason}\n` +
           `Complete the check/login in the browser window, then close the window to save cookies locally and let your agent resume.`,

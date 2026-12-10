@@ -15,7 +15,7 @@ import {
 import { assertSafePublicUrl } from "./net-guard.js";
 import { detectBlock } from "./extractor.js";
 import { isLikelyPaymentCard } from "../vault/local-vault.js";
-import { createHumanHandoff } from "./handoff-store.js";
+import { createHumanHandoff, redactUrlForLog } from "./handoff-store.js";
 import {
   createSessionRecorder,
   type CompiledRecordingResult,
@@ -64,7 +64,7 @@ const COMMIT_ACTION_NAV_RE =
   /^(?:confirm|continue|complete|finish|proceed|submit|next|place|pay|order|buy|checkout|purchase|subscribe|donate|확인|계속|완료|진행|제출)\b/i;
 
 const CARD_TERM_RE =
-  /\b(?:card|cvc|cvv|csc|cc[-_](?:num|number|csc|cvv|cvc|exp|name|type)|credit|debit|pan|expir(?:ation|y))\b|카드|カード|卡号/i;
+  /(?:^|[^a-z])(?:cvc|cvv|csc|cc[-_](?:num|number|csc|cvv|cvc|exp|name|type)|card[-_ ]?(?:number|num|no|holder|name|code|pin|exp|expir|verification|security|csc|cvv|cvc)|credit[-_ ]?card|debit[-_ ]?card|payment[-_ ]?card|bank[-_ ]?card|stored[-_ ]?card|saved[-_ ]?card|pan|expir(?:ation|y)[-_ ]?(?:date|month|year|mm|yy))(?:$|[^a-z])|카드\s*(?:번호|비밀번호|유효|보안)|カード番号|卡号/i;
 
 // Strictly unambiguous payment card fields (always blocked regardless of page context)
 const STRICT_PAYMENT_FIELD_RE =
@@ -91,6 +91,15 @@ const FINAL_PAYMENT_SUBMIT_RE =
 const BENIGN_NON_PAYMENT_RE =
   /^(?:purchase\s+history|order\s+history|payment\s+methods?|manage\s+payment(?:\s+methods?)?|billing\s+history|checkout\s+as\s+(?:a\s+)?guest|continue\s+as\s+(?:a\s+)?guest|guest\s+checkout|apply\s+(?:coupon|promo|discount|code|voucher)|add\s+(?:coupon|promo|discount|code|gift\s+card)|redeem(?:\s+code)?|remove|delete|edit|change(?:\s+address|\s+shipping|\s+payment)?|back|go\s+back|cancel|close|return\s+to\s+cart|view\s+cart|continue\s+shopping|show\s+(?:order\s+)?summary|hide\s+(?:order\s+)?summary|결제\s*수단\s*관리|결제\s*내역|구매\s*내역|주문\s*내역|쿠폰\s*적용|할인\s*적용|뒤로|취소|수정|삭제)$/i;
 
+const NON_PAYMENT_CARD_PHRASE_RE =
+  /\b(?:gift|loyalty|reward|rewards|member(?:ship)?|library|student|id|business|trello|flash|greeting|post|playing|trading|graphics|video|sd|sim|microsd)[-_ ]?card\b/i;
+
+function isStrictOrPaymentCardMeta(norm: string): boolean {
+  if (STRICT_PAYMENT_FIELD_RE.test(norm)) return true;
+  if (NON_PAYMENT_CARD_PHRASE_RE.test(norm)) return false;
+  return CARD_TERM_RE.test(norm);
+}
+
 function classifyPaymentInput(
   rawMeta: string,
   ctx: {
@@ -102,7 +111,7 @@ function classifyPaymentInput(
   },
 ): boolean {
   const norm = normalizeForGuard(rawMeta);
-  if (STRICT_PAYMENT_FIELD_RE.test(norm) || CARD_TERM_RE.test(norm)) {
+  if (isStrictOrPaymentCardMeta(norm)) {
     return true;
   }
   if (AMBIGUOUS_SECURITY_CODE_RE.test(norm)) {
@@ -139,10 +148,9 @@ function summarizePagePaymentContext(opts: {
   const pageHasPaymentContextText = PAGE_PAYMENT_CONTEXT_RE.test(normPageText);
   const pageHasAffirmative2fa =
     AFFIRMATIVE_2FA_PAGE_RE.test(normPageText) || AFFIRMATIVE_2FA_PAGE_RE.test(urlPath);
-  const pageHasStrictCardField = opts.allInputMetas.some((m) => {
-    const n = normalizeForGuard(m);
-    return STRICT_PAYMENT_FIELD_RE.test(n) || CARD_TERM_RE.test(n);
-  });
+  const pageHasStrictCardField = opts.allInputMetas.some((m) =>
+    isStrictOrPaymentCardMeta(normalizeForGuard(m)),
+  );
   const baseCtx = {
     onCheckoutUrl,
     pageHasPaymentIframe: opts.pageHasPaymentIframe,
@@ -405,6 +413,8 @@ export class ActSessionManager {
       }
   > {
     const currentUrl = page.url();
+    const safeReturnedUrl =
+      currentUrl && currentUrl !== "about:blank" ? redactUrlForLog(currentUrl) : currentUrl;
     if (currentUrl && currentUrl !== "about:blank") {
       try {
         await assertSafePublicUrl(currentUrl, { allowLocalhost: allowLocal });
@@ -413,7 +423,7 @@ export class ActSessionManager {
           safe: false,
           errorCode: "SSRF_BLOCKED",
           error: err instanceof Error ? err.message : String(err),
-          url: currentUrl,
+          url: safeReturnedUrl,
         };
       }
     }
@@ -436,7 +446,7 @@ export class ActSessionManager {
           errorCode: "BLOCKED",
           humanActionRequired: true,
           error: `Target presented a human verification / anti-bot challenge (${blockReason}). webrail stops cleanly without bypassing challenges. Complete verification directly in your open --cdp Chrome browser window (this session uses external Chrome, not ~/.webrail/chrome-profile), then retry.`,
-          url: currentUrl,
+          url: safeReturnedUrl,
         };
       }
       const isCi = process.env.CI === "true" || process.env.CI === "1";
@@ -462,7 +472,7 @@ export class ActSessionManager {
         error: resumeCommand
           ? `Target presented a human verification / anti-bot challenge (${blockReason}). webrail stops cleanly without bypassing challenges. Complete verification in a visible browser via \`${resumeCommand}\`, then retry.`
           : `Target presented a human verification / anti-bot challenge (${blockReason}). webrail stops cleanly without bypassing challenges.`,
-        url: currentUrl,
+        url: safeReturnedUrl,
       };
     }
     return { safe: true };
@@ -1243,7 +1253,7 @@ export class ActSessionManager {
           sessionId: session.id,
           errorCode: blockedNav.code,
           error: blockedNav.reason,
-          url: page.url(),
+          url: redactUrlForLog(page.url()),
           ...(domActionExecuted ? { stepExecuted: true } : {}),
         };
       }
@@ -1297,7 +1307,7 @@ export class ActSessionManager {
         sessionId: session.id,
         errorCode: "STEP_FAILED",
         error: err instanceof Error ? err.message : String(err),
-        url: page.url(),
+        url: redactUrlForLog(page.url()),
         ...(domActionExecuted ? { stepExecuted: true } : {}),
       };
     }
@@ -1481,7 +1491,7 @@ export class ActSessionManager {
               blockedAfterStepIndex: idx,
               errorCode: blockedNav.code,
               error: blockedNav.reason,
-              url: session.page.url(),
+              url: redactUrlForLog(session.page.url()),
             };
           }
           const safety = await this.checkPageSafety(session.page, allowLocal, session.tierUsed);
