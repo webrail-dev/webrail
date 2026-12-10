@@ -100,7 +100,7 @@ const EXPLICIT_PAYMENT_CARD_RE =
 const NON_PAYMENT_EXPIRY_RE =
   /\b(?:passport|license|licence|driver'?s?\s*license|id|visa|domain|cert(?:ificate)?|token|coupon|promo|offer|warranty|trial)\s+expir(?:y|ation)(?:\s+date)?\b/i;
 
-const STANDALONE_CARD_LABEL_RE = /^\s*card\s*$/i;
+const STANDALONE_CARD_LABEL_RE = /\bcard\b/i;
 
 function isStrictOrPaymentCardMeta(norm: string): boolean {
   // Never exempt strings that explicitly reference payment/credit/debit cards (e.g. "Credit card or gift card number")
@@ -126,6 +126,7 @@ function classifyPaymentInput(
   }
   if (
     STANDALONE_CARD_LABEL_RE.test(norm) &&
+    !NON_PAYMENT_CARD_PHRASE_RE.test(norm) &&
     (ctx.onCheckoutUrl || ctx.pageHasPaymentIframe || ctx.pageHasStrictCardField || ctx.pageHasPaymentContextText)
   ) {
     return true;

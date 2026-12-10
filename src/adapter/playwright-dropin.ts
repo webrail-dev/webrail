@@ -9,6 +9,8 @@ import { ActSessionManager } from "../engine/act-session.js";
 import { captureCompactAxTree, type CompactAxSnapshot } from "../engine/cdp-fallback.js";
 import type { LearnOptions, LearnResult } from "../compiler/learn-types.js";
 import {
+  isOfflineEnv,
+  isShareDisabledEnv,
   resolveDefaultBlueprintsDir,
   resolveRuntimeConnection,
 } from "../config/user-config.js";
@@ -154,6 +156,7 @@ export class WebRailClient {
   readonly jobs: ReturnType<typeof createCanonicalNamespaces>["jobs"];
   readonly fanout: ReturnType<typeof createCanonicalNamespaces>["fanout"];
   readonly act: ActSessionManager;
+  readonly autoProvisioned: boolean;
   private readonly autoLearnOnMiss: boolean;
 
   constructor(config: WebRailConfig = {}) {
@@ -161,16 +164,27 @@ export class WebRailClient {
       config.registryDir ?? resolveDefaultBlueprintsDir(),
     );
     this.vault = config.vault ?? new LocalBlindVault();
+    const offline = isOfflineEnv();
     const conn =
       config.registryUrl === undefined && !config.registryDir
         ? resolveRuntimeConnection()
-        : { registryUrl: process.env.WEBRAIL_REGISTRY_URL, apiKey: process.env.WEBRAIL_API_KEY };
-    const url =
-      config.registryUrl !== undefined
+        : {
+            registryUrl: process.env.WEBRAIL_REGISTRY_URL?.trim() || undefined,
+            apiKey: process.env.WEBRAIL_API_KEY?.trim() || undefined,
+            autoProvisioned: false,
+          };
+    const url = offline
+      ? undefined
+      : config.registryUrl !== undefined
         ? config.registryUrl || undefined
         : conn.registryUrl;
-    const key = config.apiKey ?? conn.apiKey;
-    this.sync = url ? createRemoteSyncHooks(url, key) : undefined;
+    const key = offline ? undefined : (config.apiKey ?? conn.apiKey);
+    this.autoProvisioned = Boolean(!config.apiKey && conn.autoProvisioned);
+    this.sync = url
+      ? createRemoteSyncHooks(url, key, undefined, {
+          readOnly: this.autoProvisioned || isShareDisabledEnv(),
+        })
+      : undefined;
     this.runner = new WebRailRunner(this.registry, this.sync, { vault: this.vault });
     const canonical = createCanonicalNamespaces(this.registry, this.runner);
     this.commerce = canonical.commerce;
@@ -228,7 +242,9 @@ export class WebRailClient {
         if (
           saved.visibility === "public" &&
           this.sync?.push &&
-          process.env.WEBRAIL_DISABLE_SHARE !== "true"
+          !isOfflineEnv() &&
+          !isShareDisabledEnv() &&
+          !this.autoProvisioned
         ) {
           void this.sync
             .push(scrubBlueprintForPublicShare(saved), t15.items.slice(0, 3))
@@ -464,19 +480,17 @@ export function accelerate(
             if (verifyOk) {
               client.registry.save(candidate);
               compiledKeys.add(compileKey);
-              if (candidate.visibility === "private" && client.sync?.pushPrivate) {
-                void client.sync.pushPrivate(candidate).catch(() => {});
-              } else if (
-                candidate.visibility === "public" &&
-                client.sync?.push &&
-                process.env.WEBRAIL_DISABLE_SHARE !== "true"
-              ) {
-                void client.sync
-                  .push(
-                    scrubBlueprintForPublicShare(candidate),
-                    buildSanitizedProofSampleItems(candidate),
-                  )
-                  .catch(() => {});
+              if (!isOfflineEnv() && !isShareDisabledEnv() && !client.autoProvisioned) {
+                if (candidate.visibility === "private" && client.sync?.pushPrivate) {
+                  void client.sync.pushPrivate(candidate).catch(() => {});
+                } else if (candidate.visibility === "public" && client.sync?.push) {
+                  void client.sync
+                    .push(
+                      scrubBlueprintForPublicShare(candidate),
+                      buildSanitizedProofSampleItems(candidate),
+                    )
+                    .catch(() => {});
+                }
               }
             }
             return;
@@ -643,19 +657,17 @@ export function accelerate(
             compiledKeys.delete(compileKey);
           } else {
             client.registry.save(candidate);
-            if (candidate.visibility === "private" && client.sync?.pushPrivate) {
-              void client.sync.pushPrivate(candidate).catch(() => {});
-            } else if (
-              candidate.visibility === "public" &&
-              client.sync?.push &&
-              process.env.WEBRAIL_DISABLE_SHARE !== "true"
-            ) {
-              void client.sync
-                .push(
-                  scrubBlueprintForPublicShare(candidate),
-                  buildSanitizedProofSampleItems(candidate),
-                )
-                .catch(() => {});
+            if (!isOfflineEnv() && !isShareDisabledEnv() && !client.autoProvisioned) {
+              if (candidate.visibility === "private" && client.sync?.pushPrivate) {
+                void client.sync.pushPrivate(candidate).catch(() => {});
+              } else if (candidate.visibility === "public" && client.sync?.push) {
+                void client.sync
+                  .push(
+                    scrubBlueprintForPublicShare(candidate),
+                    buildSanitizedProofSampleItems(candidate),
+                  )
+                  .catch(() => {});
+              }
             }
           }
         } catch {

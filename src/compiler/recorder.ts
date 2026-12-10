@@ -30,6 +30,8 @@ import { WebRailRunner } from "../engine/runner.js";
 import {
   alignSemanticFields,
   inferDynamicParameters,
+  isSafeRecordedDefaultValue,
+  resolveSafeRecordedDefault,
   synthesizePreFlightCsrfStep,
 } from "./diff-infer.js";
 import {
@@ -732,19 +734,27 @@ export function createSessionRecorder(
         bodyTemplate = diff.bodyTemplate;
         twoQueryDiffUsed = true;
         for (const pName of diff.inferredParams) {
-          const sampleVal =
-            opts.sampleQuery ??
+          const origKey = diff.inferredOriginalKeys?.[pName] ?? pName;
+          const explicitSample = pName === "query" ? opts.sampleQuery : undefined;
+          const recordedVal =
             diff.inferredSampleValues?.[pName] ??
+            urlObj.searchParams.get(origKey) ??
             urlObj.searchParams.get(pName) ??
-            urlObj.searchParams.get("q") ??
-            urlObj.searchParams.get("query") ??
-            "sample";
-          const isSecret = isSensitiveParamKey(pName) || isSensitiveSecretValue(sampleVal);
-          if (isSecret) inlineScrubbedCount++;
+            (pName === "query" ? (urlObj.searchParams.get("q") ?? urlObj.searchParams.get("query")) : null) ??
+            "";
+          const sampleVal = explicitSample ?? (recordedVal || "sample");
+          const resolved = resolveSafeRecordedDefault({
+            paramName: pName,
+            origKey,
+            sampleVal,
+            recordedVal,
+            hasExplicitSampleQuery: Boolean(explicitSample),
+          });
+          if (resolved.isSecret) inlineScrubbedCount++;
           inputs[pName] = {
             type: "string",
             required: true,
-            ...(isSecret ? {} : { default: sampleVal }),
+            ...(resolved.isSecret ? {} : { default: resolved.defaultValue }),
           };
         }
       } else {
@@ -760,7 +770,11 @@ export function createSessionRecorder(
             };
           } else if (/^(q|query|search|keyword|term|s)$/i.test(k) && v.trim()) {
             queryParams[k] = "{{query}}";
-            inputs.query = { type: "string", required: true, default: v };
+            inputs.query = {
+              type: "string",
+              required: true,
+              default: isSafeRecordedDefaultValue(v) ? v : "sample",
+            };
           } else {
             queryParams[k] = v;
           }
@@ -805,13 +819,18 @@ export function createSessionRecorder(
           const parsedBody = JSON.parse(bodyTemplate) as Record<string, unknown>;
           for (const [k, v] of Object.entries(parsedBody)) {
             if (typeof v === "string" && !v.includes("{{") && v.length > 0 && v.length < 120) {
-              const isSecret = isSensitiveParamKey(k) || isSensitiveSecretValue(v);
-              if (isSecret) inlineScrubbedCount++;
+              const resolved = resolveSafeRecordedDefault({
+                paramName: k,
+                origKey: k,
+                sampleVal: v,
+                recordedVal: v,
+              });
+              if (resolved.isSecret) inlineScrubbedCount++;
               parsedBody[k] = `{{${k}}}`;
               inputs[k] = {
                 type: "string",
                 required: true,
-                ...(isSecret ? {} : { default: v }),
+                ...(resolved.isSecret ? {} : { default: resolved.defaultValue }),
               };
             }
           }

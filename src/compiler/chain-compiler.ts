@@ -1,5 +1,9 @@
 import type { InputParam, PreFlightExtract, PreFlightStep } from "../schema/blueprint.js";
-import { inferDynamicParameters } from "./diff-infer.js";
+import {
+  inferDynamicParameters,
+  isSafeRecordedDefaultValue,
+  resolveSafeRecordedDefault,
+} from "./diff-infer.js";
 
 export interface ChainableExchange {
   timestamp: number;
@@ -395,19 +399,35 @@ export function compileMultiStepChain(
         stepBody = diff.bodyTemplate;
         twoQueryDiffUsedOnChain = true;
         for (const pName of diff.inferredParams) {
-          const sampleVal =
+          const origKey = diff.inferredOriginalKeys?.[pName] ?? pName;
+          const recordedVal =
+            diff.inferredSampleValues?.[pName] ??
+            urlObj.searchParams.get(origKey) ??
             urlObj.searchParams.get(pName) ??
-            urlObj.searchParams.get("q") ??
-            urlObj.searchParams.get("query") ??
-            "sample";
-          extraInputs[pName] = { type: "string", required: true, default: sampleVal };
+            (pName === "query" ? (urlObj.searchParams.get("q") ?? urlObj.searchParams.get("query")) : null) ??
+            "";
+          const resolved = resolveSafeRecordedDefault({
+            paramName: pName,
+            origKey,
+            sampleVal: recordedVal || "sample",
+            recordedVal,
+          });
+          extraInputs[pName] = {
+            type: "string",
+            required: true,
+            ...(resolved.isSecret ? {} : { default: resolved.defaultValue }),
+          };
         }
       }
     } else {
       for (const [k, v] of urlObj.searchParams.entries()) {
         if (idx === orderedIndices[0] && /^(q|query|search|keyword|term|s)$/i.test(k) && v.trim()) {
           stepQueryParams[k] = "{{query}}";
-          extraInputs.query = { type: "string", required: true, default: v };
+          extraInputs.query = {
+            type: "string",
+            required: true,
+            default: isSafeRecordedDefaultValue(v) ? v : "sample",
+          };
         } else {
           stepQueryParams[k] = v;
         }

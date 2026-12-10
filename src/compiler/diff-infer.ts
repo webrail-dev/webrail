@@ -1,5 +1,10 @@
 import * as cheerio from "cheerio";
-import type { FieldExtractRule, PreFlightStep } from "../schema/blueprint.js";
+import {
+  isSensitiveParamKey,
+  isSensitiveSecretValue,
+  type FieldExtractRule,
+  type PreFlightStep,
+} from "../schema/blueprint.js";
 
 export interface ObservedRequestSample {
   method: "GET" | "POST";
@@ -13,6 +18,56 @@ export interface DiffInferenceResult {
   bodyTemplate?: string;
   inferredParams: string[];
   inferredSampleValues?: Record<string, string>;
+  inferredOriginalKeys?: Record<string, string>;
+}
+
+export const SAFE_RECORDED_DEFAULT_KEY_RE =
+  /^(?:q|query|search|keyword|term|s|category|sort|filter|resource_types|lang|locale)$/i;
+
+const UUID_DEFAULT_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+export function isSafeRecordedDefaultValue(rawVal: string): boolean {
+  const val = rawVal.trim();
+  if (val.length < 1 || val.length > 40) return false;
+  if (val.includes("@")) return false;
+  if (!/^[a-zA-Z0-9 _.-]+$/.test(val)) return false;
+  if (/^\d+$/.test(val)) return false;
+  if (UUID_DEFAULT_RE.test(val)) return false;
+  if (
+    val.length >= 10 &&
+    /[0-9]/.test(val) &&
+    /[a-z]/.test(val) &&
+    /[A-Z]/.test(val) &&
+    !/\s/.test(val)
+  ) {
+    return false;
+  }
+  return true;
+}
+
+export function resolveSafeRecordedDefault(opts: {
+  paramName: string;
+  origKey?: string;
+  sampleVal: string;
+  recordedVal?: string;
+  hasExplicitSampleQuery?: boolean;
+}): { isSecret: boolean; defaultValue?: string } {
+  const origKey = opts.origKey ?? opts.paramName;
+  const isSecret =
+    isSensitiveParamKey(opts.paramName) ||
+    isSensitiveParamKey(origKey) ||
+    isSensitiveSecretValue(opts.sampleVal) ||
+    (opts.recordedVal ? isSensitiveSecretValue(opts.recordedVal) : false);
+  if (isSecret) {
+    return { isSecret: true };
+  }
+  const keyAllowed =
+    SAFE_RECORDED_DEFAULT_KEY_RE.test(origKey) || Boolean(opts.hasExplicitSampleQuery);
+  if (keyAllowed && isSafeRecordedDefaultValue(opts.sampleVal)) {
+    return { isSecret: false, defaultValue: opts.sampleVal };
+  }
+  return { isSecret: false, defaultValue: "sample" };
 }
 
 /**
@@ -29,6 +84,7 @@ export function inferDynamicParameters(
   const urlB = new URL(sampleB.url);
   const inferredParams = new Set<string>();
   const inferredSampleValues: Record<string, string> = {};
+  const inferredOriginalKeys: Record<string, string> = {};
 
   // 1) Diff URL path segments
   const segsA = urlA.pathname.split("/");
@@ -40,6 +96,7 @@ export function inferDynamicParameters(
       pathParamIndex++;
       inferredParams.add(paramName);
       if (!(paramName in inferredSampleValues)) inferredSampleValues[paramName] = seg;
+      if (!(paramName in inferredOriginalKeys)) inferredOriginalKeys[paramName] = "path";
       return `{{${paramName}}}`;
     }
     return seg;
@@ -57,6 +114,7 @@ export function inferDynamicParameters(
       queryParamIndex++;
       inferredParams.add(paramName);
       if (!(paramName in inferredSampleValues)) inferredSampleValues[paramName] = vA;
+      if (!(paramName in inferredOriginalKeys)) inferredOriginalKeys[paramName] = k;
       queryParams[k] = `{{${paramName}}}`;
     } else {
       queryParams[k] = vA;
@@ -84,6 +142,7 @@ export function inferDynamicParameters(
           bodyDiffIdx++;
           inferredParams.add(pName);
           if (!(pName in inferredSampleValues)) inferredSampleValues[pName] = String(a);
+          if (!(pName in inferredOriginalKeys)) inferredOriginalKeys[pName] = keyHint || "body";
           return `{{${pName}}}`;
         }
         if (Array.isArray(a) && Array.isArray(b)) {
@@ -103,7 +162,7 @@ export function inferDynamicParameters(
         return a;
       };
 
-      const templated = diffNode(objA, objB, primaryParamName);
+      const templated = diffNode(objA, objB, "");
       bodyTemplate = JSON.stringify(templated);
     } catch {
       // Non-JSON body: keep sampleA verbatim
@@ -116,6 +175,7 @@ export function inferDynamicParameters(
     ...(bodyTemplate !== undefined ? { bodyTemplate } : {}),
     inferredParams: Array.from(inferredParams),
     inferredSampleValues,
+    inferredOriginalKeys,
   };
 }
 

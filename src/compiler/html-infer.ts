@@ -6,7 +6,12 @@ import {
   type FieldExtractRule,
 } from "../schema/blueprint.js";
 import { normalizeDomain } from "../registry/store.js";
-import { alignSemanticFields, inferDynamicParameters } from "./diff-infer.js";
+import {
+  alignSemanticFields,
+  inferDynamicParameters,
+  isSafeRecordedDefaultValue,
+  resolveSafeRecordedDefault,
+} from "./diff-infer.js";
 
 export interface RecordedHtmlPage {
   timestamp: number;
@@ -463,18 +468,34 @@ export function inferHtmlBlueprintFromPages(
       queryParams = diff.queryParams;
       twoUrlDiffUsed = diff.inferredParams.length > 0;
       for (const pName of diff.inferredParams) {
-        const sampleVal =
+        const origKey = diff.inferredOriginalKeys?.[pName] ?? pName;
+        const recordedVal =
+          diff.inferredSampleValues?.[pName] ??
+          urlObj.searchParams.get(origKey) ??
           urlObj.searchParams.get(pName) ??
-          urlObj.searchParams.get("q") ??
-          urlObj.searchParams.get("query") ??
-          "sample";
-        inputs[pName] = { type: "string", required: true, default: sampleVal };
+          (pName === "query" ? (urlObj.searchParams.get("q") ?? urlObj.searchParams.get("query")) : null) ??
+          "";
+        const resolved = resolveSafeRecordedDefault({
+          paramName: pName,
+          origKey,
+          sampleVal: recordedVal || "sample",
+          recordedVal,
+        });
+        inputs[pName] = {
+          type: "string",
+          required: true,
+          ...(resolved.isSecret ? {} : { default: resolved.defaultValue }),
+        };
       }
     } else {
       for (const [k, v] of urlObj.searchParams.entries()) {
         if (/^(q|query|search|keyword|term|s)$/i.test(k) && v.trim()) {
           queryParams[k] = "{{query}}";
-          inputs.query = { type: "string", required: true, default: v };
+          inputs.query = {
+            type: "string",
+            required: true,
+            default: isSafeRecordedDefaultValue(v) ? v : "sample",
+          };
         } else {
           queryParams[k] = v;
         }

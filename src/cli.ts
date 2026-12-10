@@ -178,7 +178,10 @@ async function main() {
   }
 
   const registry = new BlueprintRegistry(DEFAULT_BLUEPRINTS_DIR);
-  const cliOffline = rest.includes("--offline") || isOfflineEnv();
+  const cliOfflineFlag = rest.some(
+    (a) => a === "--offline" || /^--offline=(?:1|true|yes|on)$/i.test(a),
+  );
+  const cliOffline = cliOfflineFlag || isOfflineEnv();
   const autoProvisionCmds = new Set(["discover", "run", "codegen"]);
   const conn =
     !cliOffline && autoProvisionCmds.has(cmd)
@@ -658,7 +661,7 @@ async function main() {
     if (cmd === "check") {
       const flags = parseFlags(rest);
       const lockPath = path.resolve(flags.lock ?? "webrail.lock");
-      const isOfflineCheck = flags.offline === "true";
+      const isOfflineCheck = cliOfflineFlag;
       const res = await checkLockfile(lockPath, registry, {
         liveProbe: flags.live === "true",
         offlineReplay: isOfflineCheck,
@@ -967,7 +970,7 @@ async function main() {
         (flags.target && flags.target !== "true" ? flags.target.toLowerCase() : undefined);
       const target = explicitTarget ?? "auto";
       const targetRegistry =
-        flags.offline === "true"
+        cliOffline || flags.offline === "true"
           ? undefined
           : (flags.registry ?? remoteUrl ?? "https://api.webrail.dev").replace(/\/+$/, "");
       const targetOrigin = normalizeRegistryOrigin(targetRegistry);
@@ -991,6 +994,7 @@ async function main() {
       let activeLimit: number | undefined;
       let provisioned = false;
       let linkedExistingKey = false;
+      let upgradedAutoProvisioned = false;
       let onlineProvisionFailed = false;
 
       if (targetRegistry) {
@@ -1109,7 +1113,25 @@ async function main() {
             process.exit(1);
           }
         } else {
-          saveUserConfig({ registryUrl: targetRegistry });
+          const wasAutoProvisioned =
+            existingOriginKey?.autoProvisioned === true ||
+            (Boolean(targetOrigin) &&
+              Boolean(savedOrigin) &&
+              targetOrigin === savedOrigin &&
+              conn.config.autoProvisioned === true);
+          if (wasAutoProvisioned && activeKey) {
+            upgradedAutoProvisioned = true;
+            saveUserConfig({
+              registryUrl: targetRegistry,
+              apiKey: activeKey,
+              keyPrefix: activePrefix,
+              tier: activeTier,
+              autoProvisioned: false,
+              ...(flags.email ? { email: flags.email } : {}),
+            });
+          } else {
+            saveUserConfig({ registryUrl: targetRegistry });
+          }
         }
       }
 
@@ -1145,6 +1167,10 @@ async function main() {
       } else if (provisioned) {
         console.log(
           `Provisioned ${activeTier} API key (${activePrefix}...) and saved to ${getUserConfigPath()}`,
+        );
+      } else if (upgradedAutoProvisioned && targetRegistry) {
+        console.log(
+          `Enabled cloud sync for saved webrail config (${activePrefix ?? "key configured"}, registry=${targetRegistry})`,
         );
       } else if (activeKey && targetRegistry) {
         console.log(

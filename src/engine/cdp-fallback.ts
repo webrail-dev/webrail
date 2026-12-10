@@ -795,6 +795,13 @@ export async function installPageSsrfGuards(
           configurable: false,
           writable: false,
           value: function () {
+            const target = arguments[1];
+            if (typeof target === "string" && target.toLowerCase() === "_self") {
+              return origOpen.apply(
+                window,
+                arguments as unknown as Parameters<typeof origOpen>,
+              );
+            }
             try {
               const blank = origOpen.call(window, "about:blank", "_blank");
               if (blank) blank.close();

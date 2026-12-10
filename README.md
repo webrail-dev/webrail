@@ -62,11 +62,18 @@ const safe = await fast.runOrFallback("example.com", "custom_action", {}, async 
 });
 ```
 
-See runnable framework examples in `examples/`:
-- `examples/playwright-accelerate.ts`
-- `examples/vercel-ai-sdk.ts`
-- `examples/openai-agents-sdk.ts`
-- `examples/langgraph-agent.ts`
+## Logged-In Sites & Human Handoff
+
+```bash
+# Sign in once in a local browser (saved in ~/.webrail/chrome-profile, mode 0700)
+npx webrail login https://app.example.com
+
+# Or attach to an existing local Chrome over loopback CDP (closes only its own tab)
+npx webrail compile https://app.example.com list_items --private --cdp http://127.0.0.1:9222
+
+# When an agent hits a CAPTCHA or login wall, complete it once in visible Chrome and let the agent resume
+npx webrail resume
+```
 
 ## Security & Privacy
 

@@ -9,6 +9,17 @@ const __configDir = path.dirname(fileURLToPath(import.meta.url));
 const FULL_BLUEPRINTS_DIR = path.resolve(__configDir, "../../blueprints");
 const STARTER_BLUEPRINTS_DIR = path.resolve(__configDir, "../../starter-blueprints");
 
+function ensurePrivateDirMode(dir: string): void {
+  try {
+    const st = fs.lstatSync(dir);
+    if (!st.isSymbolicLink() && (st.mode & 0o777) !== 0o700) {
+      fs.chmodSync(dir, 0o700);
+    }
+  } catch {
+    // ignore on non-POSIX filesystems
+  }
+}
+
 export function resolveDefaultBlueprintsDir(): string {
   if (process.env.WEBRAIL_REGISTRY_DIR) return process.env.WEBRAIL_REGISTRY_DIR;
   if (fs.existsSync(FULL_BLUEPRINTS_DIR)) return FULL_BLUEPRINTS_DIR;
@@ -18,11 +29,7 @@ export function resolveDefaultBlueprintsDir(): string {
   try {
     const webrailRoot = path.dirname(userCacheDir);
     fs.mkdirSync(webrailRoot, { recursive: true, mode: 0o700 });
-    try {
-      fs.chmodSync(webrailRoot, 0o700);
-    } catch {
-      // ignore on non-POSIX filesystems
-    }
+    ensurePrivateDirMode(webrailRoot);
     fs.mkdirSync(userCacheDir, { recursive: true, mode: 0o700 });
     if (fs.existsSync(STARTER_BLUEPRINTS_DIR)) {
       for (const file of fs.readdirSync(STARTER_BLUEPRINTS_DIR)) {
@@ -144,6 +151,10 @@ export function saveUserConfig(
     nextTier = patch.tier !== undefined ? patch.tier : prev.tier;
     nextAutoProvisioned =
       patch.autoProvisioned !== undefined ? (patch.autoProvisioned ? true : undefined) : prev.autoProvisioned;
+    if (patch.autoProvisioned === false && targetOrigin && nextKeysByOrigin[targetOrigin]) {
+      const { autoProvisioned: _drop, ...restEntry } = nextKeysByOrigin[targetOrigin];
+      nextKeysByOrigin[targetOrigin] = restEntry;
+    }
   }
 
   const next: WebRailUserConfig = {
@@ -159,11 +170,7 @@ export function saveUserConfig(
   const cfgDir = path.dirname(configPath);
   fs.mkdirSync(cfgDir, { recursive: true, mode: 0o700 });
   if (path.basename(cfgDir) === ".webrail") {
-    try {
-      fs.chmodSync(cfgDir, 0o700);
-    } catch {
-      // Ignore on platforms where chmod is unsupported
-    }
+    ensurePrivateDirMode(cfgDir);
   }
   const tmp = `${configPath}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
   fs.writeFileSync(tmp, JSON.stringify(next, null, 2) + "\n", {
@@ -290,11 +297,7 @@ export async function ensureAutoProvisionedConnection(
   try {
     fs.mkdirSync(cfgDir, { recursive: true, mode: 0o700 });
     if (path.basename(cfgDir) === ".webrail") {
-      try {
-        fs.chmodSync(cfgDir, 0o700);
-      } catch {
-        // ignore on non-POSIX filesystems
-      }
+      ensurePrivateDirMode(cfgDir);
     }
     fs.accessSync(cfgDir, fs.constants.W_OK);
   } catch {

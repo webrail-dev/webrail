@@ -548,7 +548,7 @@ const SAFE_PUBLIC_HEADERS = new Set([
 ]);
 
 const SENSITIVE_KEY_TOKEN_RE =
-  /(?:^|[_.-])(?:access_token|refresh_token|id_token|auth_token|api_token|session_token|session_key|session_id|csrf_token|xsrf_token|authenticity_token|csrf|xsrf|api_key|apikey|token|secret|password|passwd|pwd|passcode|auth|authorization|bearer|jwt|sid|sess|session|phpsessid|jsessionid|aspsessionid|connect_sid|fb_dtsg|signature|sig|nonce|credential|cred|private_key|client_secret|oauth_token|oauth|cookie|ticket|code|code_verifier|hmac)(?:$|[_.-])/;
+  /(?:^|[_.-])(?:access_token|refresh_token|id_token|auth_token|api_token|session_token|session_key|session_id|csrf_token|xsrf_token|authenticity_token|csrf|xsrf|api_key|apikey|token|secret|password|passwd|pwd|passcode|otp|totp|auth|authorization|bearer|jwt|sid|sess|session|phpsessid|jsessionid|aspsessionid|connect_sid|fb_dtsg|signature|sig|nonce|credential|cred|private_key|client_secret|oauth_token|oauth|cookie|ticket|code|code_verifier|hmac)(?:$|[_.-])/;
 
 const SENSITIVE_KEY_SUFFIX_RE =
   /^(?:api|session|auth|access|secret|private|client|signing|token|app|master|admin|user)_key$|^key$|^at$/;
