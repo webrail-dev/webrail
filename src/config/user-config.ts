@@ -16,7 +16,14 @@ export function resolveDefaultBlueprintsDir(): string {
   // per-user cache directory (`~/.webrail/blueprints`) pre-seeded with the 4 starter blueprints.
   const userCacheDir = path.join(os.homedir(), ".webrail", "blueprints");
   try {
-    fs.mkdirSync(userCacheDir, { recursive: true });
+    const webrailRoot = path.dirname(userCacheDir);
+    fs.mkdirSync(webrailRoot, { recursive: true, mode: 0o700 });
+    try {
+      fs.chmodSync(webrailRoot, 0o700);
+    } catch {
+      // ignore on non-POSIX filesystems
+    }
+    fs.mkdirSync(userCacheDir, { recursive: true, mode: 0o700 });
     if (fs.existsSync(STARTER_BLUEPRINTS_DIR)) {
       for (const file of fs.readdirSync(STARTER_BLUEPRINTS_DIR)) {
         if (!file.endsWith(".json")) continue;
@@ -32,16 +39,34 @@ export function resolveDefaultBlueprintsDir(): string {
   }
 }
 
+export function isTruthyEnvFlag(val?: string): boolean {
+  return /^(?:1|true|yes|on)$/i.test((val ?? "").trim());
+}
+
+export function isOfflineEnv(): boolean {
+  return isTruthyEnvFlag(process.env.WEBRAIL_OFFLINE);
+}
+
+export function isShareDisabledEnv(): boolean {
+  return isTruthyEnvFlag(process.env.WEBRAIL_DISABLE_SHARE);
+}
+
+export function isAutoInitDisabledEnv(): boolean {
+  return isTruthyEnvFlag(process.env.WEBRAIL_NO_AUTO_INIT);
+}
+
 export interface WebRailUserConfig {
   registryUrl?: string;
   apiKey?: string;
   keyPrefix?: string;
   tier?: "free" | "pro" | "scale";
   email?: string;
+  /** True when lazily provisioned for read-only public catalog discovery (never uploads learned blueprints). */
+  autoProvisioned?: boolean;
   /** Per-registry-origin credential map so switching --registry / WEBRAIL_REGISTRY_URL never leaks another origin's key. */
   keysByOrigin?: Record<
     string,
-    { apiKey: string; keyPrefix?: string; tier?: "free" | "pro" | "scale" }
+    { apiKey: string; keyPrefix?: string; tier?: "free" | "pro" | "scale"; autoProvisioned?: boolean }
   >;
   updatedAt?: string;
 }
@@ -87,6 +112,7 @@ export function saveUserConfig(
       apiKey: prev.apiKey,
       keyPrefix: prev.keyPrefix,
       tier: prev.tier,
+      ...(prev.autoProvisioned ? { autoProvisioned: true } : {}),
     };
   }
   const targetOrigin = normalizeRegistryOrigin(patch.registryUrl ?? prev.registryUrl);
@@ -95,11 +121,15 @@ export function saveUserConfig(
   let nextApiKey = patch.apiKey;
   let nextKeyPrefix = patch.keyPrefix;
   let nextTier = patch.tier;
+  let nextAutoProvisioned = patch.autoProvisioned;
   if (nextApiKey && targetOrigin) {
+    const resolvedAuto = patch.autoProvisioned === true;
+    nextAutoProvisioned = resolvedAuto ? true : undefined;
     nextKeysByOrigin[targetOrigin] = {
       apiKey: nextApiKey,
       keyPrefix: nextKeyPrefix ?? nextApiKey.slice(0, 14),
       tier: nextTier ?? "free",
+      ...(resolvedAuto ? { autoProvisioned: true } : {}),
     };
   } else if (originChanged) {
     // Switching to a different registry origin MUST NOT carry over the previous origin's API key!
@@ -107,10 +137,13 @@ export function saveUserConfig(
     nextApiKey = existingForOrigin?.apiKey;
     nextKeyPrefix = existingForOrigin?.keyPrefix;
     nextTier = existingForOrigin?.tier;
+    nextAutoProvisioned = existingForOrigin?.autoProvisioned ? true : undefined;
   } else {
     nextApiKey = patch.apiKey !== undefined ? patch.apiKey : prev.apiKey;
     nextKeyPrefix = patch.keyPrefix !== undefined ? patch.keyPrefix : prev.keyPrefix;
     nextTier = patch.tier !== undefined ? patch.tier : prev.tier;
+    nextAutoProvisioned =
+      patch.autoProvisioned !== undefined ? (patch.autoProvisioned ? true : undefined) : prev.autoProvisioned;
   }
 
   const next: WebRailUserConfig = {
@@ -119,10 +152,19 @@ export function saveUserConfig(
     apiKey: nextApiKey,
     keyPrefix: nextKeyPrefix,
     tier: nextTier,
+    autoProvisioned: nextAutoProvisioned,
     ...(Object.keys(nextKeysByOrigin).length > 0 ? { keysByOrigin: nextKeysByOrigin } : {}),
     updatedAt: new Date().toISOString(),
   };
-  fs.mkdirSync(path.dirname(configPath), { recursive: true, mode: 0o700 });
+  const cfgDir = path.dirname(configPath);
+  fs.mkdirSync(cfgDir, { recursive: true, mode: 0o700 });
+  if (path.basename(cfgDir) === ".webrail") {
+    try {
+      fs.chmodSync(cfgDir, 0o700);
+    } catch {
+      // Ignore on platforms where chmod is unsupported
+    }
+  }
   const tmp = `${configPath}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
   fs.writeFileSync(tmp, JSON.stringify(next, null, 2) + "\n", {
     encoding: "utf-8",
@@ -141,6 +183,7 @@ export function resolveRuntimeConnection(configPath = getUserConfigPath()): {
   registryUrl?: string;
   apiKey?: string;
   config: WebRailUserConfig;
+  autoProvisioned?: boolean;
 } {
   const config = loadUserConfig(configPath);
   const envUrl = process.env.WEBRAIL_REGISTRY_URL?.trim() || undefined;
@@ -148,32 +191,77 @@ export function resolveRuntimeConnection(configPath = getUserConfigPath()): {
   const registryUrl = envUrl || config.registryUrl?.trim() || undefined;
 
   if (envKey) {
-    return { registryUrl, apiKey: envKey, config };
+    return { registryUrl, apiKey: envKey, config, autoProvisioned: false };
   }
   const activeOrigin = normalizeRegistryOrigin(registryUrl);
   const savedOrigin = normalizeRegistryOrigin(config.registryUrl);
   if (activeOrigin && config.keysByOrigin?.[activeOrigin]?.apiKey) {
-    return { registryUrl, apiKey: config.keysByOrigin[activeOrigin].apiKey, config };
+    const entry = config.keysByOrigin[activeOrigin];
+    return {
+      registryUrl,
+      apiKey: entry.apiKey,
+      config,
+      autoProvisioned: entry.autoProvisioned === true,
+    };
   }
   if (!activeOrigin || activeOrigin === savedOrigin) {
-    return { registryUrl, apiKey: config.apiKey?.trim() || undefined, config };
+    return {
+      registryUrl,
+      apiKey: config.apiKey?.trim() || undefined,
+      config,
+      autoProvisioned: config.autoProvisioned === true,
+    };
   }
   // Never send a saved API key from one registry origin to a different WEBRAIL_REGISTRY_URL origin
-  return { registryUrl, apiKey: undefined, config };
+  return { registryUrl, apiKey: undefined, config, autoProvisioned: false };
 }
 
 export const DEFAULT_PUBLIC_REGISTRY_URL = "https://api.webrail.dev";
 
+const autoProvisionFailedPaths = new Set<string>();
+
+async function acquireAutoInitLock(lockPath: string, maxWaitMs = 5000): Promise<boolean> {
+  const deadline = Date.now() + maxWaitMs;
+  const payload = JSON.stringify({ pid: process.pid, ts: Date.now() });
+  while (Date.now() < deadline) {
+    try {
+      const fd = fs.openSync(lockPath, "wx", 0o600);
+      fs.writeSync(fd, payload);
+      fs.closeSync(fd);
+      return true;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code !== "EEXIST") return false;
+      // Reclaim stale lock older than 15s
+      try {
+        const st = fs.statSync(lockPath);
+        if (Date.now() - st.mtimeMs > 15_000) {
+          fs.rmSync(lockPath, { force: true });
+          continue;
+        }
+      } catch {
+        continue;
+      }
+      await new Promise((r) => setTimeout(r, 40));
+    }
+  }
+  return false;
+}
+
 /**
- * Lazily provisions a free API key against `https://api.webrail.dev/v1/keys/signup` ONLY when:
+ * Lazily provisions a free READ-ONLY catalog API key against `https://api.webrail.dev/v1/keys/signup` ONLY when:
  * - No registryUrl or apiKey is configured yet (e.g. user ran `claude mcp add webrail -- npx -y webrail mcp`
- *   or `npx webrail run ...` without running `npx -y webrail init` first),
- * - Not running under VITEST, offline mode (`WEBRAIL_OFFLINE=true`), opt-out (`WEBRAIL_NO_AUTO_INIT=true`),
- *   or an explicit local-only registry directory override (`WEBRAIL_REGISTRY_DIR`).
- * Saves the key strictly locally in `~/.webrail/config.json` (mode 0600) and never follows redirects.
+ *   or `npx webrail discover` without running `npx -y webrail init` first),
+ * - Not running under VITEST, CI, offline mode (`WEBRAIL_OFFLINE=1|true` or `--offline`),
+ *   opt-out (`WEBRAIL_NO_AUTO_INIT=1|true`), or an explicit local-only registry directory (`WEBRAIL_REGISTRY_DIR`),
+ * - The config directory is writable (checked before any network request), and serialized across concurrent
+ *   processes via an atomic lockfile so parallel launches mint at most 1 key.
+ * Keys provisioned here are marked `autoProvisioned: true` (strictly read-only catalog access: never uploads
+ * learned blueprints or miss telemetry until the user explicitly runs `npx webrail init`).
  */
 export async function ensureAutoProvisionedConnection(
   configPath = getUserConfigPath(),
+  opts?: { offline?: boolean },
 ): Promise<{
   registryUrl?: string;
   apiKey?: string;
@@ -185,14 +273,51 @@ export async function ensureAutoProvisionedConnection(
     return existing;
   }
   if (
-    process.env.VITEST === "true" ||
-    process.env.WEBRAIL_OFFLINE === "true" ||
-    process.env.WEBRAIL_NO_AUTO_INIT === "true" ||
-    Boolean(process.env.WEBRAIL_REGISTRY_DIR?.trim())
+    opts?.offline === true ||
+    isTruthyEnvFlag(process.env.VITEST) ||
+    isOfflineEnv() ||
+    isAutoInitDisabledEnv() ||
+    isTruthyEnvFlag(process.env.CI) ||
+    Boolean(process.env.WEBRAIL_REGISTRY_DIR?.trim()) ||
+    autoProvisionFailedPaths.has(configPath)
   ) {
     return existing;
   }
+
+  // Verify config directory is writable BEFORE making any outbound signup request
+  const cfgDir = path.dirname(configPath);
+  const lockPath = `${configPath}.init.lock`;
   try {
+    fs.mkdirSync(cfgDir, { recursive: true, mode: 0o700 });
+    if (path.basename(cfgDir) === ".webrail") {
+      try {
+        fs.chmodSync(cfgDir, 0o700);
+      } catch {
+        // ignore on non-POSIX filesystems
+      }
+    }
+    fs.accessSync(cfgDir, fs.constants.W_OK);
+  } catch {
+    autoProvisionFailedPaths.add(configPath);
+    return existing;
+  }
+
+  const lockAcquired = await acquireAutoInitLock(lockPath);
+  if (!lockAcquired) {
+    // Another process held the lock or directory became unwritable; check if config now exists
+    const afterWait = resolveRuntimeConnection(configPath);
+    if (afterWait.registryUrl || afterWait.apiKey) return afterWait;
+    autoProvisionFailedPaths.add(configPath);
+    return existing;
+  }
+
+  try {
+    // Re-check inside the lock in case a sibling process just finished provisioning
+    const rechecked = resolveRuntimeConnection(configPath);
+    if (rechecked.registryUrl || rechecked.apiKey) {
+      return rechecked;
+    }
+
     const resp = await fetch(`${DEFAULT_PUBLIC_REGISTRY_URL}/v1/keys/signup`, {
       method: "POST",
       headers: { "content-type": "application/json" },
@@ -200,7 +325,10 @@ export async function ensureAutoProvisionedConnection(
       redirect: "error",
       signal: AbortSignal.timeout(5000),
     });
-    if (!resp.ok) return existing;
+    if (!resp.ok) {
+      autoProvisionFailedPaths.add(configPath);
+      return existing;
+    }
     const data = (await resp.json()) as {
       ok?: boolean;
       apiKey?: string;
@@ -208,6 +336,7 @@ export async function ensureAutoProvisionedConnection(
       tier?: "free" | "pro" | "scale";
     };
     if (!data?.ok || typeof data.apiKey !== "string" || !data.apiKey.startsWith("wr_")) {
+      autoProvisionFailedPaths.add(configPath);
       return existing;
     }
     const saved = saveUserConfig(
@@ -216,8 +345,12 @@ export async function ensureAutoProvisionedConnection(
         apiKey: data.apiKey,
         keyPrefix: data.keyPrefix ?? data.apiKey.slice(0, 14),
         tier: data.tier ?? "free",
+        autoProvisioned: true,
       },
       configPath,
+    );
+    console.error(
+      `[webrail] Provisioned free read-only catalog key at ${configPath} (0600). Opt out with WEBRAIL_NO_AUTO_INIT=1 or WEBRAIL_OFFLINE=1; run \`npx webrail init\` to enable cloud sync.`,
     );
     return {
       registryUrl: DEFAULT_PUBLIC_REGISTRY_URL,
@@ -226,6 +359,13 @@ export async function ensureAutoProvisionedConnection(
       autoProvisioned: true,
     };
   } catch {
+    autoProvisionFailedPaths.add(configPath);
     return existing;
+  } finally {
+    try {
+      fs.rmSync(lockPath, { force: true });
+    } catch {
+      // ignore cleanup error
+    }
   }
 }

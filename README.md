@@ -11,44 +11,28 @@ Website: https://webrail.dev · Hosted API & Remote MCP: https://api.webrail.dev
 ```bash
 # 1. Provision a free API key (5,000 monthly credits, stored 0600 in ~/.webrail/config.json)
 npx webrail init
-# Or connect an existing / upgraded key:
-# npx webrail init --key <your-api-key>
 
 # 2. Discover 1,070 live websites (3,363 compiled multi-layer read & write actions)
 npx webrail discover
 
-# 3. Run direct 0-browser HTTP actions & real writes (~230ms median)
-npx webrail run misen.com search_products --query "10 inch frying pan" --limit 3
-npx webrail run status.openai.com get_status
-npx webrail run github.com list_releases --owner anthropics --repo claude-code --limit 3
+# 3. Run direct 0-browser HTTP actions (~200-400ms)
+npx webrail run github.com trending_repositories --limit 5
+npx webrail run ridge.com search_products --query "wallet" --limit 3
+npx webrail run anthropic.com list_jobs --limit 5
 
-# 4. Open your account, savings, private schemas & guardrails dashboard (1 click, zero key paste)
-npx webrail dashboard
-
-# 5. Pin contracts & run 0-network offline CI tests (~0.7ms)
-npx webrail snapshot github.com trending_repositories
-npx webrail check --offline
-
-# 6. Compile any new website (Tier 1.5 HTTP-first auto-discovery in ~300ms with 0 browser;
-#    escalates headlessly to Tier 2 when needed)
+# 4. Compile any new website (JSON/GraphQL, pure SSR HTML, or multi-step HTTP chains)
 npx webrail compile https://modrinth.com/mods search_mods --actionKind read
-# One-time local sign-in or CAPTCHA/2FA handoff (saved locally in ~/.webrail/chrome-profile, 0700):
-npx webrail login https://app.example.com
-npx webrail resume                        # complete a pending human verification/login handoff
-npx webrail compile https://app.example.com/dashboard list_items --private --profile
-# Wipe saved local browser profile anytime:
-npx webrail logout
 ```
 
-## MCP Server (Claude Code, Codex, Cursor, Windsurf, ChatGPT / Remote MCP)
+## MCP Server (Claude Code, Codex, Cursor, Claude Desktop, Windsurf)
 
-Connect `webrail` with 5 lean tools (~2,300 schema tokens):
+Connect `webrail` with 5 slim tools (about 2,300 schema tokens):
 
-- `webrail_discover`: List or search compiled direct-HTTP actions across 1,070 sites (3,363 compiled multi-layer actions; compact directory when unfiltered, full input schemas per domain)
-- `webrail_run`: Run a compiled read or verified write (`filter`, `offset`, `sortBy`, `dryRun`, `idempotencyKey`); local MCP auto-discovers unseen public sites via Tier 1.5 direct HTTP on run 1 with 0 browser
-- `webrail_fanout`: Query multiple stores or company job boards in parallel in one ~400ms call with BM25-lite IDF relevance ranking and diversity
-- `webrail_learn`: Compile a URL locally via Tier 1.5 browserless HTTP auto-discovery first (~300ms), escalating headlessly to Tier 2 (`~/.webrail/chrome-profile`, loopback `--cdp`, or ephemeral Playwright) with a compact accessibility snapshot when needed
-- `webrail_act`: 1st-run headless interactive browser session (`open` -> `click`/`type`/`select`/`scroll` or declarative `batch` of up to 12 guarded steps in one call via compact `[e1]..[e80]` AX-Tree refs, zero eval, Zero-PCI payment handoff, `webrail resume` human verification handoff) that auto-compiles the recorded flow into a 0.2s blueprint on `finish` so run 2+ skips the browser
+- `webrail_discover`: List compiled direct-HTTP actions across 1,070 sites (3,363 live-verified multi-layer actions; compact directory when unfiltered, full input schemas per domain)
+- `webrail_run`: Run a compiled read or verified write (`filter`, `offset`, `sortBy`, `dryRun`, `idempotencyKey`)
+- `webrail_fanout`: Query multiple stores or company job boards in parallel in one ~400ms call with relevance ranking
+- `webrail_learn`: Compile a public URL locally into a reusable zero-eval declarative blueprint
+- `webrail_act`: Interactive compact AX-Tree browser session (`open` -> `click`/`type`/`batch` -> `finish`) that compiles JS/logged-in workflows into 0.2s HTTP blueprints for repeat runs
 
 ```bash
 # Local stdio MCP
@@ -58,7 +42,7 @@ npx -y webrail mcp
 # https://api.webrail.dev/mcp  (Authorization: Bearer <your-api-key>)
 ```
 
-See [docs/MCP_SETUP.md](https://github.com/webrail-dev/webrail/blob/main/docs/MCP_SETUP.md) for copy-paste configs for Claude Code, Claude Desktop, Cursor, Codex, Windsurf, and Remote Streamable HTTP MCP clients.
+See [docs/MCP_SETUP.md](./docs/MCP_SETUP.md) for copy-paste configs for Claude Code, Claude Desktop, Cursor, Codex, Windsurf, and remote MCP hosts.
 
 ## 1-Line Playwright Accelerator
 
@@ -78,11 +62,11 @@ const safe = await fast.runOrFallback("example.com", "custom_action", {}, async 
 });
 ```
 
-See runnable framework examples on GitHub ([`examples/`](https://github.com/webrail-dev/webrail/tree/main/examples)):
-- [`examples/playwright-accelerate.ts`](https://github.com/webrail-dev/webrail/blob/main/examples/playwright-accelerate.ts)
-- [`examples/vercel-ai-sdk.ts`](https://github.com/webrail-dev/webrail/blob/main/examples/vercel-ai-sdk.ts)
-- [`examples/openai-agents-sdk.ts`](https://github.com/webrail-dev/webrail/blob/main/examples/openai-agents-sdk.ts)
-- [`examples/langgraph-agent.ts`](https://github.com/webrail-dev/webrail/blob/main/examples/langgraph-agent.ts)
+See runnable framework examples in `examples/`:
+- `examples/playwright-accelerate.ts`
+- `examples/vercel-ai-sdk.ts`
+- `examples/openai-agents-sdk.ts`
+- `examples/langgraph-agent.ts`
 
 ## Security & Privacy
 
@@ -90,7 +74,7 @@ See runnable framework examples on GitHub ([`examples/`](https://github.com/webr
 - **Blind Local Vault**: Credentials stay AES-256-GCM encrypted on your machine (`~/.webrail/vault.enc.json`), support host-scoped bindings, and are stripped from every shared schema.
 - **Write Guardrails**: Supports `--dry-run`, `--idempotency-key` deduplication, spend/write limits, and post-action verification.
 - **Respects Bot Walls (No Bypass)**: Never uses CAPTCHA-solving farms or anti-bot bypasses. Verified non-bypassed boundaries include Amazon `/product-reviews` (login-gated), Best Buy `/product/*` (Akamai HTTP/2 block; search works cleanly), and Reddit search (human verification challenge).
-- **Data Policy**: Anonymous public schemas help improve webrail. Authenticated and private sites stay strictly isolated to your org.
+- **Data Policy & Offline Controls**: If you run `webrail discover`/`run` or local stdio MCP without running `npx webrail init` first, `webrail` lazily provisions a free **read-only** catalog key in `~/.webrail/config.json` (mode `0600`, notice printed to `stderr`) so the 1,070-site catalog works immediately. Auto-provisioned keys **never upload learned blueprints or miss telemetry**; run `npx webrail init` to opt into private cloud sync. Opt out anytime with `WEBRAIL_NO_AUTO_INIT=1`, stay 100% offline with `WEBRAIL_OFFLINE=1` or `--offline`, and disable schema sharing with `WEBRAIL_DISABLE_SHARE=1`. Authenticated, internal, and private sites stay strictly isolated to your org.
 
 ## License
 

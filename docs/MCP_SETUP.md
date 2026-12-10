@@ -13,6 +13,10 @@ For authenticated or internal apps, run `npx webrail login [url]` once in your l
 
 Prefer attaching to an already-running Chrome? Launch Chrome with `--remote-debugging-port=9222` and set `WEBRAIL_CDP_URL=http://127.0.0.1:9222` (or `--cdp http://127.0.0.1:9222`). `webrail` only allows loopback CDP hosts, closes only its own tab without shutting down your browser, strips all session cookies/tokens from compiled schemas, blocks final payment clicks (Zero-PCI handoff), and syncs private schemas strictly to your org workspace.
 
+### Offline & Auto-Provisioning Controls
+
+If you connect local stdio MCP (`npx -y webrail mcp`) before running `npx -y webrail init`, the first read-catalog call (`webrail_discover`, `webrail_run`, or `webrail_fanout`) lazily provisions a free **read-only** catalog key stored at `~/.webrail/config.json` (`0600`, notice logged to `stderr`) so all 1,070 sites work out of the box. Auto-provisioned keys never upload locally learned blueprints (`webrail_learn` / `webrail_act`) or telemetry. Set `WEBRAIL_NO_AUTO_INIT=1` to disable auto-provisioning, `WEBRAIL_OFFLINE=1` (or `--offline`) for zero outbound registry traffic, or `WEBRAIL_DISABLE_SHARE=1` to disable all schema uploads.
+
 ---
 
 ## 1. Claude Code (CLI)

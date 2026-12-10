@@ -21,6 +21,8 @@ import {
 import { pinBlueprintsInProject } from "../lockfile/lock-and-codegen.js";
 import {
   ensureAutoProvisionedConnection,
+  isOfflineEnv,
+  isShareDisabledEnv,
   resolveRuntimeConnection,
 } from "../config/user-config.js";
 import { consumeMilestoneTip, loadLocalStats } from "../config/local-stats.js";
@@ -85,12 +87,17 @@ export function createWebRailMcpServer(
   const hostedOrgLookup = opts?.hostedOrgLookup;
   const hostedWriteGuard = opts?.hostedWriteGuard;
   const registry = opts?.sharedRegistry ?? new BlueprintRegistry(registryDir);
-  const { registryUrl: remoteUrl, apiKey } = opts?.disableRemoteSync
-    ? { registryUrl: undefined, apiKey: undefined }
-    : resolveRuntimeConnection();
+  const initialOffline = isOfflineEnv();
+  const initialConn =
+    opts?.disableRemoteSync || initialOffline
+      ? { registryUrl: undefined, apiKey: undefined, autoProvisioned: false }
+      : resolveRuntimeConnection();
+  let syncIsAutoProvisioned = Boolean(initialConn.autoProvisioned);
   let syncHooks =
-    !opts?.disableRemoteSync && remoteUrl
-      ? createRemoteSyncHooks(remoteUrl, apiKey)
+    !opts?.disableRemoteSync && !initialOffline && initialConn.registryUrl
+      ? createRemoteSyncHooks(initialConn.registryUrl, initialConn.apiKey, undefined, {
+          readOnly: syncIsAutoProvisioned || isShareDisabledEnv(),
+        })
       : undefined;
   const runner = new WebRailRunner(registry, syncHooks);
   const canonical = createCanonicalNamespaces(registry, runner);
@@ -98,22 +105,28 @@ export function createWebRailMcpServer(
 
   // Single-flight lazy auto-provisioning for local stdio MCP users who ran
   // `claude mcp add webrail -- npx -y webrail mcp` without running `npx -y webrail init` first.
+  // Strictly read-only catalog access (never uploads learned blueprints or miss telemetry).
   let autoConnectPromise: Promise<void> | null = null;
+  let autoConnectAttempted = false;
   const ensureRemoteCatalogConnected = async (): Promise<void> => {
-    if (syncHooks || opts?.disableRemoteSync || hostedOrgLookup) return;
+    if (syncHooks || opts?.disableRemoteSync || hostedOrgLookup || isOfflineEnv() || autoConnectAttempted) {
+      return;
+    }
     if (!autoConnectPromise) {
       autoConnectPromise = (async () => {
+        autoConnectAttempted = true;
         const fresh = resolveRuntimeConnection();
         const conn = fresh.registryUrl
           ? fresh
-          : await ensureAutoProvisionedConnection();
-        if (conn.registryUrl) {
-          syncHooks = createRemoteSyncHooks(conn.registryUrl, conn.apiKey);
+          : await ensureAutoProvisionedConnection(undefined, { offline: isOfflineEnv() });
+        if (conn.registryUrl && !isOfflineEnv()) {
+          syncIsAutoProvisioned = Boolean(conn.autoProvisioned);
+          syncHooks = createRemoteSyncHooks(conn.registryUrl, conn.apiKey, undefined, {
+            readOnly: syncIsAutoProvisioned || isShareDisabledEnv(),
+          });
           runner.setSyncHooks(syncHooks);
         }
-      })().finally(() => {
-        if (!syncHooks) autoConnectPromise = null;
-      });
+      })();
     }
     await autoConnectPromise;
   };
@@ -894,15 +907,16 @@ export function createWebRailMcpServer(
         }).catch(() => null);
         if (t15?.ok && t15.blueprint) {
           const saved = registry.save(t15.blueprint);
-          await ensureRemoteCatalogConnected();
+          // Never auto-provision or silently upload learned blueprints when offline, share-disabled, or auto-provisioned.
           let syncedToPrivateVault = false;
           let sharedAnonymously = false;
-          if (saved.visibility === "private" && syncHooks?.pushPrivate) {
+          const uploadsAllowed = !isOfflineEnv() && !isShareDisabledEnv() && !syncIsAutoProvisioned;
+          if (uploadsAllowed && saved.visibility === "private" && syncHooks?.pushPrivate) {
             syncedToPrivateVault = await syncHooks.pushPrivate(saved).catch(() => false);
           } else if (
+            uploadsAllowed &&
             saved.visibility === "public" &&
-            syncHooks?.push &&
-            process.env.WEBRAIL_DISABLE_SHARE !== "true"
+            syncHooks?.push
           ) {
             sharedAnonymously = await syncHooks
               .push(scrubBlueprintForPublicShare(saved), buildSanitizedProofSampleItems(saved))
@@ -1043,13 +1057,14 @@ export function createWebRailMcpServer(
         const saved = registry.save(compiled.blueprint);
         let syncedToPrivateVault = false;
         let sharedAnonymously = false;
-        if (saved.visibility === "private" && syncHooks?.pushPrivate) {
+        const uploadsAllowed = !isOfflineEnv() && !isShareDisabledEnv() && !syncIsAutoProvisioned;
+        if (uploadsAllowed && saved.visibility === "private" && syncHooks?.pushPrivate) {
           syncedToPrivateVault = await syncHooks.pushPrivate(saved).catch(() => false);
         } else if (
+          uploadsAllowed &&
           saved.visibility === "public" &&
           compiled.verifiedDirect &&
-          syncHooks?.push &&
-          process.env.WEBRAIL_DISABLE_SHARE !== "true"
+          syncHooks?.push
         ) {
           sharedAnonymously = await syncHooks
             .push(scrubBlueprintForPublicShare(saved), buildSanitizedProofSampleItems(saved))
@@ -1295,18 +1310,18 @@ export function createWebRailMcpServer(
 
         const compiled = finished.compiled;
         if (compiled?.ok && compiled.blueprint) {
-          await ensureRemoteCatalogConnected();
           const { scrubBlueprintForPublicShare } = await import("../compiler/recorder.js");
           const saved = registry.save(compiled.blueprint);
           let syncedToPrivateVault = false;
           let sharedAnonymously = false;
-          if (saved.visibility === "private" && syncHooks?.pushPrivate) {
+          const uploadsAllowed = !isOfflineEnv() && !isShareDisabledEnv() && !syncIsAutoProvisioned;
+          if (uploadsAllowed && saved.visibility === "private" && syncHooks?.pushPrivate) {
             syncedToPrivateVault = await syncHooks.pushPrivate(saved).catch(() => false);
           } else if (
+            uploadsAllowed &&
             saved.visibility === "public" &&
             compiled.verifiedDirect &&
-            syncHooks?.push &&
-            process.env.WEBRAIL_DISABLE_SHARE !== "true"
+            syncHooks?.push
           ) {
             sharedAnonymously = await syncHooks
               .push(scrubBlueprintForPublicShare(saved), buildSanitizedProofSampleItems(saved))

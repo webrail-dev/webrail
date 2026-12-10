@@ -123,6 +123,13 @@ const CANONICAL_FIELD_ALIASES: Record<
   producttitle: { canonical: "title", transform: "trim" },
   itemtitle: { canonical: "title", transform: "trim" },
   headline: { canonical: "title", transform: "trim" },
+  content: { canonical: "title", transform: "trim" },
+  subject: { canonical: "title", transform: "trim" },
+  summary: { canonical: "title", transform: "trim" },
+  task: { canonical: "title", transform: "trim" },
+  label: { canonical: "title", transform: "trim" },
+  text: { canonical: "title", transform: "trim" },
+  message: { canonical: "title", transform: "trim" },
   price: { canonical: "price", transform: "price" },
   amount: { canonical: "price", transform: "price" },
   sale_price: { canonical: "price", transform: "price" },
@@ -138,12 +145,25 @@ const CANONICAL_FIELD_ALIASES: Record<
   brand: { canonical: "vendor", transform: "trim" },
   location: { canonical: "location", transform: "trim" },
   department: { canonical: "department", transform: "trim" },
+  description: { canonical: "summary", transform: "trim" },
+  body: { canonical: "summary", transform: "trim" },
+  status: { canonical: "status", transform: "trim" },
+  state: { canonical: "status", transform: "trim" },
 };
+
+const NON_TITLE_KEY_RE =
+  /^(?:id|uid|uuid|guid|key|slug|hash|etag|cursor|token|secret|password|type|kind|role|color|colour|icon|avatar|image|img|src|mime|format|version|lang|locale|timezone|tz|date|time|created|updated|modified|deleted|added|completed|due)(?:_?(?:id|at|date|time|url|uri|src|key|hash|code))?$/i;
+
+const MACHINE_VALUE_RE =
+  /^(?:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|[0-9a-f]{16,}|[A-Za-z0-9_-]{24,}|\d{4}-\d{2}-\d{2}(?:[T\s]\d{2}:\d{2}.*)?|\d+(?:\.\d+)?|true|false|null|none|active|inactive|pending|open|closed|ok|error|https?:\/\/\S+|\/\S+)$/i;
+
+const CURRENCY_VALUE_RE = /^(?:[$€£¥₩₹]\s?\d[\d,]*(?:\.\d{1,2})?|\d[\d,]*(?:\.\d{1,2})?\s?(?:USD|EUR|GBP|KRW|JPY))$/i;
 
 /**
  * Semantic Schema Auto-Aligner:
- * Maps arbitrary raw JSON keys from an unknown site into standardized canonical fields
- * (title, price, url, available, vendor, location, department) with deterministic transforms.
+ * Layer 1 maps known canonical keys across commerce, dev tools, and SaaS APIs.
+ * Layer 2 falls back to deterministic value-shape inference (0 LLM tokens) when an unseen site
+ * uses custom field names so compilation never depends on per-site hardcoded dictionaries.
  */
 export function alignSemanticFields(
   sampleObject: Record<string, unknown>,
@@ -155,15 +175,66 @@ export function alignSemanticFields(
     const mapped = CANONICAL_FIELD_ALIASES[normKey];
     if (!mapped) continue;
     if (mapped.canonical in fields) continue;
+    if (rawVal === undefined || rawVal === null) continue;
+    if (typeof rawVal === "string" && !rawVal.trim()) continue;
     fields[mapped.canonical] = {
       path: rawKey,
       transform: mapped.transform,
       regexGroup: 1,
       ...(mapped.transform === "url" && baseOrigin ? { urlPrefix: baseOrigin } : {}),
     };
-    // Preserve raw numeric/string sample sanity check
-    void rawVal;
   }
+
+  // Layer 2: Value-shape structural fallback for arbitrary unseen field names
+  if (!fields.title) {
+    let bestKey: string | null = null;
+    let bestScore = -1;
+    for (const [rawKey, rawVal] of Object.entries(sampleObject)) {
+      if (typeof rawVal !== "string") continue;
+      const val = rawVal.trim();
+      if (val.length < 3 || val.length > 240) continue;
+      if (NON_TITLE_KEY_RE.test(rawKey)) continue;
+      if (MACHINE_VALUE_RE.test(val)) continue;
+      if (!/[a-zA-Z\u00C0-\u024F\u3040-\u30FF\u4E00-\u9FFF\uAC00-\uD7AF]/.test(val)) continue;
+      const hasSpaces = /\s/.test(val);
+      const score = (hasSpaces ? 20 : 5) + Math.min(val.length, 80) * 0.1;
+      if (score > bestScore) {
+        bestScore = score;
+        bestKey = rawKey;
+      }
+    }
+    if (bestKey) {
+      fields.title = { path: bestKey, transform: "trim", regexGroup: 1 };
+    }
+  }
+
+  if (!fields.url) {
+    for (const [rawKey, rawVal] of Object.entries(sampleObject)) {
+      if (typeof rawVal !== "string") continue;
+      const val = rawVal.trim();
+      if (!/^https?:\/\/\S+$/i.test(val) && !/^\/[a-zA-Z0-9._~:/?#[\]@!$&'()*+,;=%-]+$/.test(val)) {
+        continue;
+      }
+      if (/\.(?:png|jpe?g|gif|svg|webp|ico|woff2?|css|js)(?:\?|$)/i.test(val)) continue;
+      fields.url = {
+        path: rawKey,
+        transform: "url",
+        regexGroup: 1,
+        ...(baseOrigin ? { urlPrefix: baseOrigin } : {}),
+      };
+      break;
+    }
+  }
+
+  if (!fields.price) {
+    for (const [rawKey, rawVal] of Object.entries(sampleObject)) {
+      if (typeof rawVal === "string" && CURRENCY_VALUE_RE.test(rawVal.trim())) {
+        fields.price = { path: rawKey, transform: "price", regexGroup: 1 };
+        break;
+      }
+    }
+  }
+
   return fields;
 }
 

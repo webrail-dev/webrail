@@ -4,28 +4,15 @@ import os from "node:os";
 import path from "node:path";
 import { chromium, type Browser, type BrowserContext, type CDPSession, type Page } from "playwright";
 import { assertSafePublicUrl } from "./net-guard.js";
+import { redactUrlForLog } from "./handoff-store.js";
 import {
-  isSensitiveParamKey,
   isSensitiveSecretValue,
-  scrubUrlPathTokens,
 } from "../schema/blueprint.js";
 
 function scrubUrlForAxSnapshot(rawUrl: string): string {
   if (!rawUrl || rawUrl === "about:blank") return rawUrl;
-  try {
-    const pathScrubbed = scrubUrlPathTokens(rawUrl).urlTemplate;
-    const u = new URL(pathScrubbed);
-    let mutated = pathScrubbed !== rawUrl;
-    for (const [k, v] of Array.from(u.searchParams.entries())) {
-      if (isSensitiveParamKey(k) || isSensitiveSecretValue(v)) {
-        u.searchParams.set(k, "[REDACTED]");
-        mutated = true;
-      }
-    }
-    return mutated ? u.toString() : rawUrl;
-  } catch {
-    return rawUrl;
-  }
+  const redacted = redactUrlForLog(rawUrl);
+  return redacted === "[INVALID_URL]" ? rawUrl : redacted;
 }
 
 export interface CompactAxNode {
@@ -632,15 +619,47 @@ export async function captureCompactAxTree(
 }
 
 const activeGuardedPages = new WeakSet<Page>();
+const pageToTargetId = new WeakMap<Page, string>();
+const activeGuardedTargets = new Map<
+  string,
+  {
+    allowSafePopups: boolean;
+    allowLocal: boolean;
+    onNavigationBlock?: (reason: string) => void;
+    browserCdp: CDPSession | null;
+  }
+>();
+const globalGuardedPopups = new Map<
+  string,
+  { openerId: string; url?: string; destroyedAt?: number }
+>();
+
+function pruneDestroyedGlobalPopups(): void {
+  const cutoff = Date.now() - 2500;
+  for (const [tid, info] of globalGuardedPopups.entries()) {
+    if (info.destroyedAt !== undefined && info.destroyedAt < cutoff) {
+      globalGuardedPopups.delete(tid);
+    }
+  }
+}
+
+function safeOriginOf(rawUrl?: string): string | null {
+  if (!rawUrl || !/^https?:\/\//i.test(rawUrl)) return null;
+  try {
+    return new URL(rawUrl).origin.toLowerCase();
+  } catch {
+    return null;
+  }
+}
 
 /**
  * Installs full-surface SSRF guards on a Playwright/CDP Page using Chromium's native
  * CDP Fetch domain (zero Node.js `route.fetch()` TLS downgrade, zero proxy bypass):
  * - Intercepts ALL http(s) requests AND every redirect hop (1-hop, 2-hop, N-hop) and subresource
- *   (document, fetch, XHR, ping/beacon, img, script, EventSource, sub_frame) inside Chrome before
- *   any packet leaves the browser.
- * - Scopes popup blocking strictly to popups whose CDP `openerId` matches THIS guarded `page`
- *   so in shared `--cdp` Chrome: user's existing tabs, user's Service Workers, user-opened new tabs,
+ *   (document, fetch, XHR, ping/beacon, img, script, EventSource, sub_frame, same-origin SW) inside Chrome
+ *   before any packet leaves the browser.
+ * - Scopes popup blocking strictly to popups whose CDP `openerId` matches an active guarded agent page
+ *   so in shared `--cdp` Chrome: user's existing tabs, user's pre-existing Service Workers, user-opened new tabs,
  *   and concurrent webrail sessions are NEVER blocked and user URLs NEVER leak into agent results.
  * - Blocks ws:// and wss:// WebSocket connections to non-public hosts on `page`, popups, and isolated contexts.
  */
@@ -661,12 +680,32 @@ export async function installPageSsrfGuards(
   const context = page.context();
   activeGuardedPages.add(page);
   const exemptUserPages = new Set<Page>(
-    context.pages().filter((p) => p !== page),
+    context.pages().filter((p) => p !== page && !activeGuardedPages.has(p)),
   );
+  const exemptUserOrigins = new Set<string>();
+  for (const up of exemptUserPages) {
+    const o = safeOriginOf(up.url());
+    if (o) exemptUserOrigins.add(o);
+  }
+  const exemptUserSWOrigins = new Set<string>();
+  if (typeof context.serviceWorkers === "function") {
+    for (const sw of context.serviceWorkers()) {
+      const o = safeOriginOf(sw.url());
+      if (o) exemptUserSWOrigins.add(o);
+    }
+  }
+  const sessionOrigins = new Set<string>();
+  const recordSessionOrigin = (rawUrl?: string) => {
+    const o = safeOriginOf(rawUrl);
+    if (o) sessionOrigins.add(o);
+  };
+  recordSessionOrigin(page.url());
+
   const ownedPopupPages = new WeakSet<Page>();
-  const ownedPopupTargetIds = new Set<string>();
+  const knownGuardedPopups = new Map<string, string>(); // popupTargetId -> openerTargetId
   const cdpSessions: CDPSession[] = [];
   const attachedPages = new WeakSet<Page>();
+  const resumePopupWaiters: Array<(p: Page) => void> = [];
   let browserCdp: CDPSession | null = null;
   let pageTargetId: string | null = null;
   let disposed = false;
@@ -683,6 +722,15 @@ export async function installPageSsrfGuards(
             targetInfo?: { targetId?: string };
           };
           pageTargetId = info?.targetInfo?.targetId ?? null;
+          if (pageTargetId) {
+            pageToTargetId.set(page, pageTargetId);
+            activeGuardedTargets.set(pageTargetId, {
+              allowSafePopups,
+              allowLocal,
+              onNavigationBlock: opts.onNavigationBlock,
+              browserCdp,
+            });
+          }
         } catch {
           // ignore if Target.getTargetInfo unavailable
         }
@@ -699,6 +747,9 @@ export async function installPageSsrfGuards(
         if (!reqUrl || !/^https?:\/\//i.test(reqUrl)) {
           await cdp.send("Fetch.continueRequest", { requestId: ev.requestId }).catch(() => {});
           return;
+        }
+        if (targetPage === page && ev.resourceType === "Document") {
+          recordSessionOrigin(reqUrl);
         }
         try {
           await assertSafePublicUrl(reqUrl, { allowLocalhost: allowLocal });
@@ -718,11 +769,50 @@ export async function installPageSsrfGuards(
       });
       return true;
     } catch {
+      attachedPages.delete(targetPage);
       return false;
     }
   };
 
+  const frameNavHandler = (frame: import("playwright").Frame) => {
+    if (frame === page.mainFrame()) {
+      recordSessionOrigin(frame.url());
+    }
+  };
+  page.on("framenavigated", frameNavHandler);
+
   const cdpAttached = await attachCdpFetchGuard(page);
+
+  // When single-tab popup blocking is active (!allowSafePopups), neutralize same-process
+  // `window.open(url)` races on the agent's own `page` (NEVER user tabs) by forcing the call
+  // to open `about:blank` (0 network packets) so `page.on("popup")` synchronously records POPUP_BLOCKED
+  // and closes the blank popup before any packet can ever leave Chrome.
+  if (!allowSafePopups) {
+    const neutralizeWindowOpen = () => {
+      try {
+        const origOpen = window.open;
+        Object.defineProperty(window, "open", {
+          configurable: false,
+          writable: false,
+          value: function () {
+            try {
+              const blank = origOpen.call(window, "about:blank", "_blank");
+              if (blank) blank.close();
+            } catch {
+              // ignore
+            }
+            return null;
+          },
+        });
+      } catch {
+        // ignore if window.open is already non-configurable
+      }
+    };
+    await page.addInitScript(neutralizeWindowOpen).catch(() => {});
+    if (page.url() && page.url() !== "about:blank") {
+      await page.evaluate(neutralizeWindowOpen).catch(() => {});
+    }
+  }
 
   // In shared --cdp mode, attach a lightweight non-pausing browser CDP session to inspect exact
   // `openerId` via browser-level `Target.getTargets` (NEVER calling `newCDPSession(otherPage)` inside
@@ -731,75 +821,184 @@ export async function installPageSsrfGuards(
   if (!opts.isolatedContext && browser && typeof browser.newBrowserCDPSession === "function") {
     try {
       browserCdp = await browser.newBrowserCDPSession();
+      if (pageTargetId && activeGuardedTargets.has(pageTargetId)) {
+        activeGuardedTargets.get(pageTargetId)!.browserCdp = browserCdp;
+      }
       await browserCdp.send("Target.setDiscoverTargets", { discover: true }).catch(() => {});
-      browserCdp.on("Target.targetCreated", (ev: { targetInfo?: { targetId?: string; type?: string; openerId?: string } }) => {
-        if (disposed || !pageTargetId) return;
-        const ti = ev?.targetInfo;
-        if (ti?.type === "page" && ti.targetId && ti.openerId === pageTargetId) {
-          ownedPopupTargetIds.add(ti.targetId);
-        }
-      });
+      browserCdp.on(
+        "Target.targetCreated",
+        (ev: { targetInfo?: { targetId?: string; type?: string; openerId?: string; url?: string } }) => {
+          if (disposed) return;
+          const ti = ev?.targetInfo;
+          if (ti?.type === "page" && ti.targetId && ti.openerId && activeGuardedTargets.has(ti.openerId)) {
+            knownGuardedPopups.set(ti.targetId, ti.openerId);
+            globalGuardedPopups.set(ti.targetId, { openerId: ti.openerId, url: ti.url });
+          }
+        },
+      );
+      browserCdp.on(
+        "Target.targetInfoChanged",
+        (ev: { targetInfo?: { targetId?: string; type?: string; openerId?: string; url?: string } }) => {
+          if (disposed) return;
+          const ti = ev?.targetInfo;
+          if (ti?.type === "page" && ti.targetId && ti.openerId && activeGuardedTargets.has(ti.openerId)) {
+            knownGuardedPopups.set(ti.targetId, ti.openerId);
+            globalGuardedPopups.set(ti.targetId, { openerId: ti.openerId, url: ti.url });
+          }
+        },
+      );
       browserCdp.on("Target.targetDestroyed", (ev: { targetId?: string }) => {
-        if (ev?.targetId) ownedPopupTargetIds.delete(ev.targetId);
+        if (ev?.targetId) {
+          knownGuardedPopups.delete(ev.targetId);
+          const existing = globalGuardedPopups.get(ev.targetId);
+          if (existing) existing.destroyedAt = Date.now();
+        }
       });
     } catch {
       browserCdp = null;
     }
   }
 
-  const findOwnedPopupTargetId = async (): Promise<string | null> => {
-    for (const tid of ownedPopupTargetIds) return tid;
-    if (!browserCdp || !pageTargetId) return null;
-    try {
-      const res = (await browserCdp.send("Target.getTargets")) as {
-        targetInfos?: Array<{ targetId?: string; type?: string; openerId?: string }>;
-      };
-      const match = (res?.targetInfos ?? []).find(
-        (t) => t.type === "page" && t.openerId === pageTargetId && t.targetId,
-      );
-      if (match?.targetId) {
-        ownedPopupTargetIds.add(match.targetId);
-        return match.targetId;
+  const findGuardedPopupTarget = async (
+    reqUrl?: string,
+  ): Promise<{ targetId: string; openerId: string } | null> => {
+    pruneDestroyedGlobalPopups();
+    if (browserCdp) {
+      try {
+        const res = (await browserCdp.send("Target.getTargets")) as {
+          targetInfos?: Array<{ targetId?: string; type?: string; openerId?: string; url?: string }>;
+        };
+        const infos = res?.targetInfos ?? [];
+        const guardedTargets = infos.filter(
+          (t) => t.type === "page" && t.targetId && t.openerId && activeGuardedTargets.has(t.openerId),
+        );
+        for (const t of guardedTargets) {
+          knownGuardedPopups.set(t.targetId!, t.openerId!);
+          globalGuardedPopups.set(t.targetId!, { openerId: t.openerId!, url: t.url });
+        }
+        // 1) Exact URL match identifies the exact owning session when multiple sessions pop simultaneously
+        if (reqUrl) {
+          const urlMatch = guardedTargets.find((t) => t.url === reqUrl);
+          if (urlMatch?.targetId && urlMatch.openerId) {
+            return { targetId: urlMatch.targetId, openerId: urlMatch.openerId };
+          }
+        }
+        const ownMatch = pageTargetId
+          ? guardedTargets.find((t) => t.openerId === pageTargetId)
+          : undefined;
+        if (ownMatch?.targetId && ownMatch.openerId) {
+          return { targetId: ownMatch.targetId, openerId: ownMatch.openerId };
+        }
+        const first = guardedTargets[0];
+        if (first?.targetId && first.openerId) {
+          return { targetId: first.targetId, openerId: first.openerId };
+        }
+      } catch {
+        // fall back to event cache
       }
-      return null;
-    } catch {
-      return null;
     }
+    if (reqUrl) {
+      for (const [tid, info] of globalGuardedPopups.entries()) {
+        if (info.url === reqUrl && activeGuardedTargets.has(info.openerId)) {
+          return { targetId: tid, openerId: info.openerId };
+        }
+      }
+    }
+    if (pageTargetId) {
+      for (const [tid, oid] of knownGuardedPopups.entries()) {
+        if (oid === pageTargetId) return { targetId: tid, openerId: oid };
+      }
+    }
+    for (const [tid, oid] of knownGuardedPopups.entries()) {
+      if (activeGuardedTargets.has(oid)) return { targetId: tid, openerId: oid };
+    }
+    return null;
   };
 
-  const isOwnedPopupPage = async (candidate: Page): Promise<{ owned: boolean; targetId?: string }> => {
-    if (ownedPopupPages.has(candidate)) return { owned: true };
-    if (opts.isolatedContext) return { owned: true };
-    if (activeGuardedPages.has(candidate) || exemptUserPages.has(candidate)) return { owned: false };
+  const isOwnedPopupPage = async (
+    candidate: Page,
+    reqUrl?: string,
+  ): Promise<{ owned: boolean; targetId?: string; ownerTargetId?: string }> => {
+    if (ownedPopupPages.has(candidate)) {
+      return { owned: true, ownerTargetId: pageTargetId ?? undefined };
+    }
+    if (opts.isolatedContext) {
+      return { owned: true, ownerTargetId: pageTargetId ?? undefined };
+    }
+    if (activeGuardedPages.has(candidate) || exemptUserPages.has(candidate)) {
+      return { owned: false };
+    }
     try {
       const opener = await candidate.opener();
       if (opener === page) {
         ownedPopupPages.add(candidate);
-        return { owned: true };
+        return { owned: true, ownerTargetId: pageTargetId ?? undefined };
       }
-      if (opener && opener !== page) {
-        exemptUserPages.add(candidate);
-        return { owned: false };
+      if (opener && activeGuardedPages.has(opener)) {
+        const siblingTargetId = pageToTargetId.get(opener);
+        return { owned: true, ownerTargetId: siblingTargetId };
       }
+      // Do NOT immediately exempt when `opener !== page`: in concurrent `connectOverCDP` connections,
+      // another guarded session's Page appears as a distinct JS Page object in this context!
+      // Always verify via Chrome's authoritative browser-level CDP `Target.getTargets` `openerId`.
     } catch {
       // fall through to browser-level openerId check (handles rel=noopener)
     }
-    const ownedTid = await findOwnedPopupTargetId();
-    if (ownedTid) {
-      ownedPopupPages.add(candidate);
-      return { owned: true, targetId: ownedTid };
+    const guarded = await findGuardedPopupTarget(reqUrl);
+    if (guarded) {
+      if (guarded.openerId === pageTargetId) ownedPopupPages.add(candidate);
+      return { owned: true, targetId: guarded.targetId, ownerTargetId: guarded.openerId };
     }
-    // No target in Chrome has openerId === pageTargetId -> belongs to user or another --cdp session!
+    // Chrome confirms no target has an active guarded openerId -> belongs to user!
     exemptUserPages.add(candidate);
     return { owned: false };
   };
 
-  const hasUnattachedOwnedPopupTarget = findOwnedPopupTargetId;
+  const notifyPopupBlocked = (
+    ownerTargetId: string | undefined,
+    isUnsafeUrl: boolean,
+  ) => {
+    const msg = isUnsafeUrl
+      ? "SSRF_BLOCKED: Popup navigation to unsafe host blocked by SSRF guard"
+      : "POPUP_BLOCKED: Popup navigation aborted (webrail operates single-tab to prevent popup redirect SSRF)";
+    const owner = ownerTargetId ? activeGuardedTargets.get(ownerTargetId) : undefined;
+    if (owner?.onNavigationBlock) {
+      owner.onNavigationBlock(msg);
+    } else {
+      opts.onNavigationBlock?.(msg);
+    }
+  };
+
+  const attachResumePopupGuardBeforeContinue = async (knownPage: Page | null): Promise<void> => {
+    let targetPopup: Page | null = knownPage;
+    if (!targetPopup) {
+      targetPopup =
+        context.pages().find((p) => p !== page && !exemptUserPages.has(p) && !attachedPages.has(p)) ??
+        null;
+    }
+    if (!targetPopup) {
+      targetPopup = await new Promise<Page | null>((resolve) => {
+        const timer = setTimeout(() => resolve(null), 150);
+        resumePopupWaiters.push((p) => {
+          clearTimeout(timer);
+          resolve(p);
+        });
+      });
+    }
+    if (targetPopup && !attachedPages.has(targetPopup)) {
+      // Race against a tight timeout so CDP session creation can never deadlock an initial navigation
+      await Promise.race([
+        attachCdpFetchGuard(targetPopup),
+        new Promise((r) => setTimeout(r, 200)),
+      ]);
+    }
+  };
 
   // Context-level route intercepts popup FIRST requests before any packet leaves Chrome.
-  // In shared --cdp mode (`isolatedContext=false`), ONLY `page` and popups strictly owned by `page`
-  // (`openerId === pageTargetId`) are filtered — user tabs, user Service Workers, user-opened links,
-  // and concurrent webrail sessions are continued untouched, and NO URL is ever included in POPUP_BLOCKED.
+  // In shared --cdp mode (`isolatedContext=false`), ONLY guarded agent pages, their same-origin SWs,
+  // and popups strictly owned by an active guarded page (`openerId` in `activeGuardedTargets`) are filtered —
+  // user tabs, pre-existing user Service Workers, user-opened links, and concurrent webrail sessions
+  // are never broken and NO URL is ever included in POPUP_BLOCKED.
   const ctxRouteHandler = async (route: import("playwright").Route) => {
     const req = route.request();
     const reqUrl = req.url();
@@ -816,6 +1015,9 @@ export async function installPageSsrfGuards(
 
     // 1) Guarded `page` itself
     if (reqPage === page) {
+      if (req.isNavigationRequest()) {
+        recordSessionOrigin(reqUrl);
+      }
       try {
         await assertSafePublicUrl(reqUrl, { allowLocalhost: allowLocal });
         await route.continue().catch(() => {});
@@ -831,40 +1033,68 @@ export async function installPageSsrfGuards(
 
     // 2) Other known page in context
     if (reqPage) {
-      if (exemptUserPages.has(reqPage) || activeGuardedPages.has(reqPage)) {
+      if (reqPage.isClosed()) {
+        await route.abort("blockedbyclient").catch(() => {});
+        return;
+      }
+      if (exemptUserPages.has(reqPage)) {
         await route.continue().catch(() => {});
         return;
       }
-      const ownedCheck = await isOwnedPopupPage(reqPage);
+      if (activeGuardedPages.has(reqPage)) {
+        // Let sibling guarded session's own page/CDP handler validate it
+        await route.continue().catch(() => {});
+        return;
+      }
+      const ownedCheck = await isOwnedPopupPage(reqPage, reqUrl);
       if (!ownedCheck.owned) {
         await route.continue().catch(() => {});
         return;
       }
-      // Owned popup spawned by `page`
-      if (!allowSafePopups) {
+      const ownerEntry = ownedCheck.ownerTargetId
+        ? activeGuardedTargets.get(ownedCheck.ownerTargetId)
+        : undefined;
+      const effectiveAllowSafePopups = ownerEntry ? ownerEntry.allowSafePopups : allowSafePopups;
+      const effectiveAllowLocal = ownerEntry ? ownerEntry.allowLocal : allowLocal;
+      // Owned popup spawned by an active guarded agent page
+      if (!effectiveAllowSafePopups) {
         if (req.isNavigationRequest()) {
           let isUnsafeUrl = false;
           try {
-            await assertSafePublicUrl(reqUrl, { allowLocalhost: allowLocal });
+            await assertSafePublicUrl(reqUrl, { allowLocalhost: effectiveAllowLocal });
           } catch {
             isUnsafeUrl = true;
           }
-          opts.onNavigationBlock?.(
-            isUnsafeUrl
-              ? "SSRF_BLOCKED: Popup navigation to unsafe host blocked by SSRF guard"
-              : "POPUP_BLOCKED: Popup navigation aborted (webrail operates single-tab to prevent popup redirect SSRF)",
-          );
+          notifyPopupBlocked(ownedCheck.ownerTargetId, isUnsafeUrl);
         }
         await route.abort("blockedbyclient").catch(() => {});
         if (ownedCheck.targetId) {
+          knownGuardedPopups.delete(ownedCheck.targetId);
+          if (ownedCheck.ownerTargetId) {
+            globalGuardedPopups.set(ownedCheck.targetId, {
+              openerId: ownedCheck.ownerTargetId,
+              url: reqUrl,
+              destroyedAt: Date.now(),
+            });
+          }
           void browserCdp?.send("Target.closeTarget", { targetId: ownedCheck.targetId }).catch(() => {});
+        } else {
+          if (ownedCheck.ownerTargetId) {
+            globalGuardedPopups.set(`aborted:${reqUrl}`, {
+              openerId: ownedCheck.ownerTargetId,
+              url: reqUrl,
+              destroyedAt: Date.now(),
+            });
+          }
+          void reqPage.close().catch(() => {});
         }
         return;
       }
-      // Human-interactive `webrail resume`: validate URL, attach CDP Fetch guard, then allow public OAuth popup
+      // Human-interactive `webrail resume`: validate URL, attach CDP Fetch guard BEFORE continue
+      // so OAuth loads cleanly AND 302 redirects to loopback/metadata are blocked inside Chrome.
       try {
-        await assertSafePublicUrl(reqUrl, { allowLocalhost: allowLocal });
-        await attachCdpFetchGuard(reqPage);
+        await assertSafePublicUrl(reqUrl, { allowLocalhost: effectiveAllowLocal });
+        await attachResumePopupGuardBeforeContinue(reqPage);
         await route.continue().catch(() => {});
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
@@ -877,34 +1107,86 @@ export async function installPageSsrfGuards(
     }
 
     // 3) Unattached request (`reqPage === null`): could be initial popup navigation OR a Service Worker fetch.
-    // Non-navigation requests (e.g. user tab Service Worker fetches in shared --cdp) are never interrupted.
     if (!opts.isolatedContext && !req.isNavigationRequest()) {
-      await route.continue().catch(() => {});
+      const headers = req.headers();
+      const callerOrigin =
+        safeOriginOf(headers["origin"]) ?? safeOriginOf(headers["referer"]);
+      const reqOrigin = safeOriginOf(reqUrl);
+      const isStrictlyExemptUserSw =
+        Boolean(callerOrigin) &&
+        (exemptUserOrigins.has(callerOrigin!) || exemptUserSWOrigins.has(callerOrigin!)) &&
+        !sessionOrigins.has(callerOrigin!);
+      if (isStrictlyExemptUserSw) {
+        await route.continue().catch(() => {});
+        return;
+      }
+
+      // First check direct destination SSRF safety
+      try {
+        await assertSafePublicUrl(reqUrl, { allowLocalhost: allowLocal });
+      } catch {
+        await route.abort("blockedbyclient").catch(() => {});
+        return;
+      }
+
+      // If this SW fetch originates from (or targets) an agent session origin, inspect 3xx redirects
+      // hop-by-hop with maxRedirects=0 so a public URL redirecting to loopback/metadata is blocked cleanly!
+      const isAgentOriginSw =
+        (callerOrigin !== null && sessionOrigins.has(callerOrigin)) ||
+        (reqOrigin !== null && sessionOrigins.has(reqOrigin) && !exemptUserOrigins.has(reqOrigin) && !exemptUserSWOrigins.has(reqOrigin));
+      if (!isAgentOriginSw) {
+        await route.continue().catch(() => {});
+        return;
+      }
+      try {
+        let currentUrl = reqUrl;
+        let currentResp = await route.fetch({ maxRedirects: 0 });
+        for (let hop = 0; hop < 5; hop++) {
+          const st = currentResp.status();
+          const loc = currentResp.headers()["location"];
+          if (st >= 300 && st < 400 && loc) {
+            const nextUrl = new URL(loc, currentUrl).toString();
+            await assertSafePublicUrl(nextUrl, { allowLocalhost: allowLocal });
+            currentUrl = nextUrl;
+            currentResp = await route.fetch({ url: nextUrl, maxRedirects: 0 });
+            continue;
+          }
+          break;
+        }
+        await route.fulfill({ response: currentResp }).catch(() => {});
+      } catch {
+        await route.abort("blockedbyclient").catch(() => {});
+      }
       return;
     }
 
     if (!opts.isolatedContext) {
-      // Shared --cdp initial navigation with unattached frame: ONLY block if Chrome confirms
-      // a popup target whose openerId === THIS agent page's targetId!
-      const ownedTargetId = await hasUnattachedOwnedPopupTarget();
-      if (!ownedTargetId) {
+      // Shared --cdp initial navigation with unattached frame: block if Chrome confirms
+      // a popup target whose openerId belongs to ANY active guarded agent session!
+      const guarded = await findGuardedPopupTarget(reqUrl);
+      if (!guarded) {
         await route.continue().catch(() => {});
         return;
       }
-      if (!allowSafePopups) {
+      const ownerEntry = activeGuardedTargets.get(guarded.openerId);
+      const effectiveAllowSafePopups = ownerEntry ? ownerEntry.allowSafePopups : allowSafePopups;
+      const effectiveAllowLocal = ownerEntry ? ownerEntry.allowLocal : allowLocal;
+      if (!effectiveAllowSafePopups) {
         let isUnsafeUrl = false;
         try {
-          await assertSafePublicUrl(reqUrl, { allowLocalhost: allowLocal });
+          await assertSafePublicUrl(reqUrl, { allowLocalhost: effectiveAllowLocal });
         } catch {
           isUnsafeUrl = true;
         }
-        opts.onNavigationBlock?.(
-          isUnsafeUrl
-            ? "SSRF_BLOCKED: Popup navigation to unsafe host blocked by SSRF guard"
-            : "POPUP_BLOCKED: Popup navigation aborted (webrail operates single-tab to prevent popup redirect SSRF)",
-        );
+        notifyPopupBlocked(guarded.openerId, isUnsafeUrl);
         await route.abort("blockedbyclient").catch(() => {});
-        void browserCdp?.send("Target.closeTarget", { targetId: ownedTargetId }).catch(() => {});
+        knownGuardedPopups.delete(guarded.targetId);
+        globalGuardedPopups.set(guarded.targetId, {
+          openerId: guarded.openerId,
+          url: reqUrl,
+          destroyedAt: Date.now(),
+        });
+        void browserCdp?.send("Target.closeTarget", { targetId: guarded.targetId }).catch(() => {});
         return;
       }
     }
@@ -928,10 +1210,11 @@ export async function installPageSsrfGuards(
       return;
     }
 
-    // Human-interactive `webrail resume` (`allowSafePopups=true`): validate first popup URL cleanly
-    // so public OAuth popups load on first try (popupHandler immediately attaches CDP Fetch guard).
+    // Human-interactive `webrail resume` (`allowSafePopups=true`): validate first popup URL AND
+    // attach CDP Fetch guard to the popup target BEFORE continuing so 302 redirects to loopback/metadata are blocked.
     try {
       await assertSafePublicUrl(reqUrl, { allowLocalhost: allowLocal });
+      await attachResumePopupGuardBeforeContinue(null);
       await route.continue().catch(() => {});
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -968,12 +1251,40 @@ export async function installPageSsrfGuards(
     await attachWsGuard(page);
   }
 
+  const contextPageHandler = (newPage: Page) => {
+    if (!allowSafePopups || newPage === page || exemptUserPages.has(newPage)) return;
+    while (resumePopupWaiters.length > 0) {
+      const fn = resumePopupWaiters.shift();
+      fn?.(newPage);
+    }
+  };
+  if (allowSafePopups) {
+    context.on("page", contextPageHandler);
+  }
+
   const popupHandler = (popup: Page) => {
     ownedPopupPages.add(popup);
     opts.onPopup?.(popup);
     if (!allowSafePopups) {
+      if (pageTargetId) {
+        const pUrl = popup.url();
+        if (pUrl && pUrl !== "about:blank") {
+          globalGuardedPopups.set(`closed:${pUrl}`, {
+            openerId: pageTargetId,
+            url: pUrl,
+            destroyedAt: Date.now(),
+          });
+        }
+      }
+      opts.onNavigationBlock?.(
+        "POPUP_BLOCKED: Popup navigation aborted (webrail operates single-tab to prevent popup redirect SSRF)",
+      );
       void popup.close().catch(() => {});
       return;
+    }
+    while (resumePopupWaiters.length > 0) {
+      const fn = resumePopupWaiters.shift();
+      fn?.(popup);
     }
     void (async () => {
       try {
@@ -996,7 +1307,14 @@ export async function installPageSsrfGuards(
     dispose: () => {
       disposed = true;
       activeGuardedPages.delete(page);
+      if (pageTargetId) {
+        activeGuardedTargets.delete(pageTargetId);
+      }
       page.off("popup", popupHandler);
+      page.off("framenavigated", frameNavHandler);
+      if (allowSafePopups) {
+        context.off("page", contextPageHandler);
+      }
       void context.unroute("**/*", ctxRouteHandler).catch(() => {});
       for (const cdp of cdpSessions) {
         void cdp.send("Fetch.disable").catch(() => {});

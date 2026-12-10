@@ -25,6 +25,8 @@ import { createCanonicalNamespaces } from "./canonical/interfaces.js";
 import {
   ensureAutoProvisionedConnection,
   getUserConfigPath,
+  isOfflineEnv,
+  isShareDisabledEnv,
   normalizeRegistryOrigin,
   resolveRuntimeConnection,
   saveUserConfig,
@@ -176,15 +178,20 @@ async function main() {
   }
 
   const registry = new BlueprintRegistry(DEFAULT_BLUEPRINTS_DIR);
-  const autoProvisionCmds = new Set(["discover", "run", "fanout", "codegen"]);
-  const conn = autoProvisionCmds.has(cmd)
-    ? await ensureAutoProvisionedConnection()
-    : resolveRuntimeConnection();
-  const remoteUrl = conn.registryUrl;
-  const apiKey = conn.apiKey;
+  const cliOffline = rest.includes("--offline") || isOfflineEnv();
+  const autoProvisionCmds = new Set(["discover", "run", "codegen"]);
+  const conn =
+    !cliOffline && autoProvisionCmds.has(cmd)
+      ? await ensureAutoProvisionedConnection(undefined, { offline: cliOffline })
+      : resolveRuntimeConnection();
+  const remoteUrl = cliOffline ? undefined : conn.registryUrl;
+  const apiKey = cliOffline ? undefined : conn.apiKey;
   const orgId = process.env.WEBRAIL_ORG_ID;
   const vault = new LocalBlindVault();
-  const syncHooks = remoteUrl ? createRemoteSyncHooks(remoteUrl, apiKey, orgId) : undefined;
+  const syncReadOnly = Boolean(conn.autoProvisioned) || isShareDisabledEnv();
+  const syncHooks = remoteUrl
+    ? createRemoteSyncHooks(remoteUrl, apiKey, orgId, { readOnly: syncReadOnly })
+    : undefined;
   const runner = new WebRailRunner(registry, syncHooks, { vault });
   const canonical = createCanonicalNamespaces(registry, runner);
 
@@ -718,7 +725,7 @@ async function main() {
         let syncedToPrivateVault = false;
         let privateSyncHint: string | undefined;
         if (saved.visibility === "private") {
-          if (syncHooks?.pushPrivate) {
+          if (syncHooks?.pushPrivate && !isShareDisabledEnv() && !conn.autoProvisioned) {
             syncedToPrivateVault = await syncHooks.pushPrivate(saved).catch(() => false);
             if (!syncedToPrivateVault) {
               privateSyncHint =
@@ -732,7 +739,8 @@ async function main() {
           saved.visibility === "public" &&
           recorded.verifiedDirect &&
           syncHooks?.push &&
-          process.env.WEBRAIL_DISABLE_SHARE !== "true" &&
+          !isShareDisabledEnv() &&
+          !conn.autoProvisioned &&
           flags["no-share"] !== "true"
         ) {
           sharedAnonymously = await syncHooks
@@ -865,7 +873,9 @@ async function main() {
     }
 
     if (cmd === "mcp") {
-      const server = createWebRailMcpServer(DEFAULT_BLUEPRINTS_DIR);
+      const server = createWebRailMcpServer(DEFAULT_BLUEPRINTS_DIR, {
+        disableRemoteSync: cliOffline,
+      });
       const transport = new StdioServerTransport();
       await server.connect(transport);
       return;

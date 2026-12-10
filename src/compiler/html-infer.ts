@@ -148,10 +148,15 @@ interface CandidateHtmlRule {
   matchedCount: number;
 }
 
+const MAX_INFER_HTML_CHARS = 512 * 1024;
+const MAX_CANDIDATE_SELECTORS = 60;
+
 function inferRepeatingCardSelector(
   html: string,
 ): CandidateHtmlRule | null {
-  const $ = cheerio.load(html);
+  const boundedHtml =
+    html.length > MAX_INFER_HTML_CHARS ? html.slice(0, MAX_INFER_HTML_CHARS) : html;
+  const $ = cheerio.load(boundedHtml);
   // Strip chrome & non-content blocks before scanning for repeating cards
   $("script, style, noscript, svg, template, header, footer, nav, aside").remove();
 
@@ -159,6 +164,7 @@ function inferRepeatingCardSelector(
 
   // 1) Collect data-testid / data-component-type / itemtype attributes
   $("[data-testid], [data-component-type], [itemtype]").each((_i, el) => {
+    if (candidateSelectors.size >= MAX_CANDIDATE_SELECTORS) return false;
     const $el = $(el);
     const tid = $el.attr("data-testid")?.trim();
     if (tid && /^[a-zA-Z0-9_-]{2,48}$/.test(tid)) {
@@ -172,7 +178,9 @@ function inferRepeatingCardSelector(
 
   // 2) Collect semantic tag.class pairs from content elements
   const classFreq = new Map<string, number>();
+  let scannedNodes = 0;
   $("article, li, tr, div, section").each((_i, el) => {
+    if (++scannedNodes > 4000) return false;
     const tag = (el as { tagName?: string }).tagName?.toLowerCase();
     if (!tag) return;
     const rawClass = $(el).attr("class") ?? "";
@@ -184,6 +192,7 @@ function inferRepeatingCardSelector(
     }
   });
   for (const [sel, count] of classFreq.entries()) {
+    if (candidateSelectors.size >= MAX_CANDIDATE_SELECTORS) break;
     if (count >= 3 && count <= 120) {
       candidateSelectors.add(sel);
     }
@@ -429,7 +438,11 @@ export function inferHtmlBlueprintFromPages(
   for (const primary of rankedPages.slice(0, 5)) {
     const urlObj = new URL(primary.url);
     const domain = normalizeDomain(opts.domain ?? urlObj.hostname);
-    const $ = cheerio.load(primary.html);
+    const boundedPrimaryHtml =
+      primary.html.length > MAX_INFER_HTML_CHARS
+        ? primary.html.slice(0, MAX_INFER_HTML_CHARS)
+        : primary.html;
+    const $ = cheerio.load(boundedPrimaryHtml);
 
     // Check 2-URL Diff against another visited HTML page on the same pathname
     const sibling = pages.find(

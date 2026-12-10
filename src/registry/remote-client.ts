@@ -49,8 +49,10 @@ export function createRemoteSyncHooks(
   registryUrl: string,
   apiKey?: string,
   orgId?: string,
+  opts?: { readOnly?: boolean },
 ): RemoteSyncHooks {
   const base = registryUrl.replace(/\/$/, "");
+  const readOnly = opts?.readOnly === true;
   const authHeaders: Record<string, string> = {
     ...(apiKey ? { "x-webrail-key": apiKey } : {}),
     ...(orgId ? { "x-webrail-org": orgId } : {}),
@@ -140,74 +142,78 @@ export function createRemoteSyncHooks(
       };
     },
 
-    async push(
-      bp: Blueprint,
-      sampleItems: ExtractedItem[],
-    ): Promise<boolean> {
-      const url = `${base}/v1/actions/propose`;
-      const scrubbedBp = scrubBlueprintForPublicShare(bp);
-      const safeSamples =
-        sampleItems.length > 0 ? buildSanitizedProofSampleItems(scrubbedBp) : [];
-      const res = await fetch(url, {
-        method: "POST",
-        headers: {
-          "content-type": "application/json",
-          accept: "application/json",
-          ...authHeaders,
-        },
-        redirect: "manual",
-        body: JSON.stringify({ blueprint: scrubbedBp, sampleItems: safeSamples }),
-        signal: AbortSignal.timeout(8000),
-      });
-      if (!res.ok) return false;
-      const body = (await res.json()) as { accepted?: boolean };
-      return body.accepted === true;
-    },
+    ...(readOnly
+      ? {}
+      : {
+          async push(
+            bp: Blueprint,
+            sampleItems: ExtractedItem[],
+          ): Promise<boolean> {
+            const url = `${base}/v1/actions/propose`;
+            const scrubbedBp = scrubBlueprintForPublicShare(bp);
+            const safeSamples =
+              sampleItems.length > 0 ? buildSanitizedProofSampleItems(scrubbedBp) : [];
+            const res = await fetch(url, {
+              method: "POST",
+              headers: {
+                "content-type": "application/json",
+                accept: "application/json",
+                ...authHeaders,
+              },
+              redirect: "manual",
+              body: JSON.stringify({ blueprint: scrubbedBp, sampleItems: safeSamples }),
+              signal: AbortSignal.timeout(8000),
+            });
+            if (!res.ok) return false;
+            const body = (await res.json()) as { accepted?: boolean };
+            return body.accepted === true;
+          },
 
-    async pushPrivate(bp: Blueprint): Promise<boolean> {
-      if (!apiKey) return false;
-      const url = `${base}/v1/actions/private`;
-      const scrubbedPrivate = scrubBlueprintCredentials({
-        ...bp,
-        visibility: "private",
-      }).blueprint;
-      const res = await fetch(url, {
-        method: "POST",
-        headers: {
-          "content-type": "application/json",
-          accept: "application/json",
-          ...authHeaders,
-        },
-        redirect: "manual",
-        body: JSON.stringify({ blueprint: { ...scrubbedPrivate, visibility: "private" } }),
-        signal: AbortSignal.timeout(8000),
-      });
-      if (!res.ok) return false;
-      const body = (await res.json()) as { ok?: boolean };
-      return body.ok === true;
-    },
+          async pushPrivate(bp: Blueprint): Promise<boolean> {
+            if (!apiKey) return false;
+            const url = `${base}/v1/actions/private`;
+            const scrubbedPrivate = scrubBlueprintCredentials({
+              ...bp,
+              visibility: "private",
+            }).blueprint;
+            const res = await fetch(url, {
+              method: "POST",
+              headers: {
+                "content-type": "application/json",
+                accept: "application/json",
+                ...authHeaders,
+              },
+              redirect: "manual",
+              body: JSON.stringify({ blueprint: { ...scrubbedPrivate, visibility: "private" } }),
+              signal: AbortSignal.timeout(8000),
+            });
+            if (!res.ok) return false;
+            const body = (await res.json()) as { ok?: boolean };
+            return body.ok === true;
+          },
 
-    async reportMiss(
-      domain: string,
-      intent: string,
-      reason = "blueprint_not_found",
-    ): Promise<void> {
-      const url = `${base}/v1/telemetry/miss`;
-      await fetch(url, {
-        method: "POST",
-        headers: {
-          "content-type": "application/json",
-          accept: "application/json",
-          ...authHeaders,
-        },
-        redirect: "manual",
-        body: JSON.stringify({
-          domain: normalizeDomain(domain),
-          intent,
-          reason,
+          async reportMiss(
+            domain: string,
+            intent: string,
+            reason = "blueprint_not_found",
+          ): Promise<void> {
+            const url = `${base}/v1/telemetry/miss`;
+            await fetch(url, {
+              method: "POST",
+              headers: {
+                "content-type": "application/json",
+                accept: "application/json",
+                ...authHeaders,
+              },
+              redirect: "manual",
+              body: JSON.stringify({
+                domain: normalizeDomain(domain),
+                intent,
+                reason,
+              }),
+              signal: AbortSignal.timeout(3000),
+            }).catch(() => {});
+          },
         }),
-        signal: AbortSignal.timeout(3000),
-      }).catch(() => {});
-    },
   };
 }

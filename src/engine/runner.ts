@@ -11,6 +11,8 @@ import {
 import { BlueprintRegistry, normalizeDomain } from "../registry/store.js";
 import { createRemoteSyncHooks } from "../registry/remote-client.js";
 import {
+  isOfflineEnv,
+  isShareDisabledEnv,
   resolveDefaultBlueprintsDir,
   resolveRuntimeConnection,
 } from "../config/user-config.js";
@@ -316,9 +318,13 @@ export class WebRailRunner {
       if (sync !== undefined) {
         this.sync = sync;
       } else {
-        const conn = resolveRuntimeConnection();
+        const conn = isOfflineEnv()
+          ? { registryUrl: undefined, apiKey: undefined, autoProvisioned: false }
+          : resolveRuntimeConnection();
         this.sync = conn.registryUrl
-          ? createRemoteSyncHooks(conn.registryUrl, conn.apiKey)
+          ? createRemoteSyncHooks(conn.registryUrl, conn.apiKey, undefined, {
+              readOnly: Boolean(conn.autoProvisioned) || isShareDisabledEnv(),
+            })
           : undefined;
       }
     }
@@ -516,7 +522,8 @@ export class WebRailRunner {
             if (
               saved.visibility !== "private" &&
               this.sync?.push &&
-              process.env.WEBRAIL_DISABLE_SHARE !== "true"
+              !isOfflineEnv() &&
+              !isShareDisabledEnv()
             ) {
               void this.sync
                 .push(scrubBlueprintForPublicShare(saved), buildSanitizedProofSampleItems(saved))

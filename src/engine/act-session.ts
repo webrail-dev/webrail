@@ -64,11 +64,11 @@ const COMMIT_ACTION_NAV_RE =
   /^(?:confirm|continue|complete|finish|proceed|submit|next|place|pay|order|buy|checkout|purchase|subscribe|donate|확인|계속|완료|진행|제출)\b/i;
 
 const CARD_TERM_RE =
-  /(?:^|[^a-z])(?:cvc|cvv|csc|cc[-_](?:num|number|csc|cvv|cvc|exp|name|type)|card[-_ ]?(?:number|num|no|holder|name|code|pin|exp|expir|verification|security|csc|cvv|cvc)|credit[-_ ]?card|debit[-_ ]?card|payment[-_ ]?card|bank[-_ ]?card|stored[-_ ]?card|saved[-_ ]?card|pan|expir(?:ation|y)[-_ ]?(?:date|month|year|mm|yy))(?:$|[^a-z])|카드\s*(?:번호|비밀번호|유효|보안)|カード番号|卡号/i;
+  /(?:^|[^a-z])(?:cvc|cvv|csc|cc[-_](?:num|number|csc|cvv|cvc|exp|name|type)|card[-_ ]?(?:number|num|no|holder|details?|info(?:rmation)?|code|pin|exp|expir|verification|security|csc|cvv|cvc)|name[-_ ]?on[-_ ]?card|credit[-_ ]?card|debit[-_ ]?card|payment[-_ ]?card|bank[-_ ]?card|stored[-_ ]?card|saved[-_ ]?card|pan|expir(?:ation|y)(?:[-_ ]?(?:date|month|year|mm|yy)|\s*\(?\s*mm\s*\/\s*yy\s*\)?))(?:$|[^a-z])|카드\s*(?:번호|비밀번호|유효|보안|정보)|カード番号|卡号/i;
 
 // Strictly unambiguous payment card fields (always blocked regardless of page context)
 const STRICT_PAYMENT_FIELD_RE =
-  /(?:cc-number|cc-csc|cc-exp|cc[_-]?num|card[-_ ]?num|credit[-_ ]?card|debit[-_ ]?card|cardholder|cvv|cvc|csc|verification[-_ ]?value|\bpan\b|expir(?:ation|y)[-_ ]?(?:date|month|year)|카드\s*번호|유효\s*기간|카드\s*비밀번호|カード番号|有効期限|卡号|有效期|kartennummer|prüfziffer|ablaufdatum|numéro\s*de\s*carte|número\s*de\s*tarjeta)/i;
+  /(?:cc-number|cc-csc|cc-exp|cc[_-]?num|card[-_ ]?num|credit[-_ ]?card|debit[-_ ]?card|cardholder|name[-_ ]?on[-_ ]?card|card[-_ ]?(?:details?|info(?:rmation)?)|cvv|cvc|csc|verification[-_ ]?value|\bpan\b|expir(?:ation|y)(?:[-_ ]?(?:date|month|year)|(?:\s*\(?\s*mm\s*\/\s*yy\s*\)?))|카드\s*(?:번호|비밀번호|정보)|유효\s*기간|カード番号|有効期限|卡号|有效期|kartennummer|prüfziffer|ablaufdatum|numéro\s*de\s*carte|número\s*de\s*tarjeta)/i;
 
 // Ambiguous "security code" fields: blocked as payment CVV whenever ANY payment/checkout signal
 // or card term is present, while permitted on pure 2FA/login pages with zero payment signals.
@@ -92,11 +92,21 @@ const BENIGN_NON_PAYMENT_RE =
   /^(?:purchase\s+history|order\s+history|payment\s+methods?|manage\s+payment(?:\s+methods?)?|billing\s+history|checkout\s+as\s+(?:a\s+)?guest|continue\s+as\s+(?:a\s+)?guest|guest\s+checkout|apply\s+(?:coupon|promo|discount|code|voucher)|add\s+(?:coupon|promo|discount|code|gift\s+card)|redeem(?:\s+code)?|remove|delete|edit|change(?:\s+address|\s+shipping|\s+payment)?|back|go\s+back|cancel|close|return\s+to\s+cart|view\s+cart|continue\s+shopping|show\s+(?:order\s+)?summary|hide\s+(?:order\s+)?summary|결제\s*수단\s*관리|결제\s*내역|구매\s*내역|주문\s*내역|쿠폰\s*적용|할인\s*적용|뒤로|취소|수정|삭제)$/i;
 
 const NON_PAYMENT_CARD_PHRASE_RE =
-  /\b(?:gift|loyalty|reward|rewards|member(?:ship)?|library|student|id|business|trello|flash|greeting|post|playing|trading|graphics|video|sd|sim|microsd)[-_ ]?card\b/i;
+  /\b(?:gift|loyalty|reward|rewards|member(?:ship)?|library|student|id|business|trello|flash|greeting|post|playing|trading|graphics|video|sd|sim|microsd)[-_ ]?card(?:[-_ ]?(?:number|num|no|code|pin|id|name))?\b/i;
+
+const EXPLICIT_PAYMENT_CARD_RE =
+  /\b(?:credit|debit|payment|bank|stored|saved)[-_ ]?card\b|\b(?:cvv|cvc|csc|cc-number|cc-csc|cc-exp|cardholder)\b/i;
+
+const NON_PAYMENT_EXPIRY_RE =
+  /\b(?:passport|license|licence|driver'?s?\s*license|id|visa|domain|cert(?:ificate)?|token|coupon|promo|offer|warranty|trial)\s+expir(?:y|ation)(?:\s+date)?\b/i;
+
+const STANDALONE_CARD_LABEL_RE = /^\s*card\s*$/i;
 
 function isStrictOrPaymentCardMeta(norm: string): boolean {
+  // Never exempt strings that explicitly reference payment/credit/debit cards (e.g. "Credit card or gift card number")
+  if (EXPLICIT_PAYMENT_CARD_RE.test(norm)) return true;
+  if (NON_PAYMENT_CARD_PHRASE_RE.test(norm) || NON_PAYMENT_EXPIRY_RE.test(norm)) return false;
   if (STRICT_PAYMENT_FIELD_RE.test(norm)) return true;
-  if (NON_PAYMENT_CARD_PHRASE_RE.test(norm)) return false;
   return CARD_TERM_RE.test(norm);
 }
 
@@ -112,6 +122,12 @@ function classifyPaymentInput(
 ): boolean {
   const norm = normalizeForGuard(rawMeta);
   if (isStrictOrPaymentCardMeta(norm)) {
+    return true;
+  }
+  if (
+    STANDALONE_CARD_LABEL_RE.test(norm) &&
+    (ctx.onCheckoutUrl || ctx.pageHasPaymentIframe || ctx.pageHasStrictCardField || ctx.pageHasPaymentContextText)
+  ) {
     return true;
   }
   if (AMBIGUOUS_SECURITY_CODE_RE.test(norm)) {
@@ -1285,7 +1301,7 @@ export class ActSessionManager {
         return {
           ok: true,
           sessionId: session.id,
-          url: page.url(),
+          url: redactUrlForLog(page.url()),
           exchangesCaptured: recorder.getExchanges().length,
           message: `Executed ${opts.action}${opts.ref ? ` on [${opts.ref}]` : ""}.`,
         };

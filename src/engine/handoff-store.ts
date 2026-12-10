@@ -15,9 +15,9 @@ const PRUNE_AGE_MS = 24 * 60 * 60 * 1000; // 24 hours
 
 /**
  * Strips embedded credentials (userinfo), OAuth/hash fragments, and sensitive query parameters
- * before persisting a handoff URL to disk so secrets are never written to `~/.webrail/handoffs`.
+ * recursively (including nested absolute and relative callback URLs) before persisting or logging.
  */
-export function sanitizeHandoffUrl(rawUrl: string): string {
+export function sanitizeHandoffUrl(rawUrl: string, depth = 0): string {
   const u = new URL(rawUrl);
   u.username = "";
   u.password = "";
@@ -25,21 +25,22 @@ export function sanitizeHandoffUrl(rawUrl: string): string {
   for (const [k, v] of Array.from(u.searchParams.entries())) {
     if (isSensitiveParamKey(k) || isSensitiveSecretValue(v)) {
       u.searchParams.delete(k);
-    } else if (/^https?:\/\//i.test(v)) {
+    } else if (depth < 3 && /^https?:\/\//i.test(v)) {
       try {
-        const nested = new URL(v);
-        let nestedMutated = Boolean(nested.username || nested.password || nested.hash);
-        nested.username = "";
-        nested.password = "";
-        nested.hash = "";
-        for (const [nk, nv] of Array.from(nested.searchParams.entries())) {
-          if (isSensitiveParamKey(nk) || isSensitiveSecretValue(nv)) {
-            nested.searchParams.delete(nk);
-            nestedMutated = true;
-          }
+        const cleanedNested = sanitizeHandoffUrl(v, depth + 1);
+        if (cleanedNested !== v) {
+          u.searchParams.set(k, cleanedNested);
         }
-        if (nestedMutated) {
-          u.searchParams.set(k, nested.toString());
+      } catch {
+        // leave non-URL values alone
+      }
+    } else if (depth < 3 && v.startsWith("/") && (v.includes("?") || v.includes("#"))) {
+      try {
+        const cleanedRel = sanitizeHandoffUrl(`https://rel.invalid${v}`, depth + 1);
+        const relUrl = new URL(cleanedRel);
+        const nextRel = `${relUrl.pathname}${relUrl.search}`;
+        if (nextRel !== v) {
+          u.searchParams.set(k, nextRel);
         }
       } catch {
         // leave non-URL values alone
