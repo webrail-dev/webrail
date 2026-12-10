@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import {
@@ -75,7 +76,7 @@ export class BlueprintRegistry {
     });
     this.cache.set(clean.id, clean);
     const fp = this.filePathFor(clean.id);
-    const tmp = `${fp}.tmp`;
+    const tmp = `${fp}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
     fs.writeFileSync(tmp, JSON.stringify(clean, null, 2) + "\n", "utf-8");
     fs.renameSync(tmp, fp);
     return clean;

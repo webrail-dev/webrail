@@ -977,6 +977,7 @@ async function main() {
             try {
               const resp = await fetch(`${targetRegistry}/v1/keys/me`, {
                 headers: { "x-webrail-key": providedKey },
+                redirect: "error",
                 signal: AbortSignal.timeout(10_000),
               });
               const data = (await resp.json()) as {
@@ -1186,6 +1187,7 @@ async function main() {
         {
           method: "POST",
           headers: { "x-webrail-key": apiKey },
+          redirect: "error",
           signal: AbortSignal.timeout(10_000),
         },
       );
@@ -1261,6 +1263,8 @@ async function main() {
       }
       const resp = await fetch(`${remoteUrl.replace(/\/+$/, "")}/v1/keys/me`, {
         headers: { "x-webrail-key": apiKey },
+        redirect: "error",
+        signal: AbortSignal.timeout(10_000),
       });
       const data = (await resp.json()) as Record<string, unknown>;
       const localStats = loadLocalStats();
@@ -1294,6 +1298,8 @@ async function main() {
             "content-type": "application/json",
             "x-webrail-key": apiKey,
           },
+          redirect: "error",
+          signal: AbortSignal.timeout(10_000),
           body: JSON.stringify({ tier }),
         },
       );

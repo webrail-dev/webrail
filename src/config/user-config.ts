@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -122,7 +123,7 @@ export function saveUserConfig(
     updatedAt: new Date().toISOString(),
   };
   fs.mkdirSync(path.dirname(configPath), { recursive: true, mode: 0o700 });
-  const tmp = `${configPath}.${process.pid}.tmp`;
+  const tmp = `${configPath}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
   fs.writeFileSync(tmp, JSON.stringify(next, null, 2) + "\n", {
     encoding: "utf-8",
     mode: 0o600,

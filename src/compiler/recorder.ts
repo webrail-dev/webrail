@@ -7,6 +7,7 @@ import { launchChromiumWithFallback } from "../engine/dom-runner.js";
 import {
   captureCompactAxTree,
   connectToLocalCdp,
+  installPageSsrfGuards,
   resolveConfiguredCdpUrl,
   type CompactAxSnapshot,
 } from "../engine/cdp-fallback.js";
@@ -324,6 +325,24 @@ export function createSessionRecorder(
   page.on("framenavigated", trackPageHost);
   trackPageHost();
 
+  const readResponseTextBounded = async (
+    response: PwResponse,
+    timeoutMs = 2500,
+  ): Promise<string> => {
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      return await Promise.race([
+        response.text().catch(() => ""),
+        new Promise<string>((resolve) => {
+          timer = setTimeout(() => resolve(""), timeoutMs);
+          if (typeof timer.unref === "function") timer.unref();
+        }),
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  };
+
   const onResponse = (response: PwResponse) => {
     trackPageHost();
     const task = (async () => {
@@ -361,7 +380,7 @@ export function createSessionRecorder(
 
         // Capture HTML pages for both CSRF pre-flight tokens AND pure-SSR HTML auto-compilation
         if (ct.includes("text/html") && method === "GET") {
-          const html = await response.text().catch(() => "");
+          const html = await readResponseTextBounded(response, 2500);
           if (html && html.length < 3_500_000) {
             if (!detectedCsrfStep && html.length < 500_000) {
               const step = synthesizePreFlightCsrfStep(html, response.url());
@@ -386,7 +405,7 @@ export function createSessionRecorder(
         if (!ct.includes("application/json")) return;
         if (method !== "GET" && method !== "POST") return;
 
-        const text = await response.text().catch(() => "");
+        const text = await readResponseTextBounded(response, 2500);
         if (!text || text.length > 600_000) return;
         const parsed = JSON.parse(text) as unknown;
 
@@ -435,8 +454,21 @@ export function createSessionRecorder(
   return {
     getExchanges: () => [...exchanges],
 
-    async flush(): Promise<void> {
-      await Promise.allSettled(Array.from(pendingReads));
+    async flush(timeoutMs = 3000): Promise<void> {
+      const tasks = Array.from(pendingReads);
+      if (tasks.length === 0) return;
+      let timer: NodeJS.Timeout | undefined;
+      try {
+        await Promise.race([
+          Promise.allSettled(tasks),
+          new Promise<void>((resolve) => {
+            timer = setTimeout(resolve, timeoutMs);
+            if (typeof timer.unref === "function") timer.unref();
+          }),
+        ]);
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
     },
 
     detach(): void {
@@ -854,12 +886,14 @@ export function createSessionRecorder(
         visibility: effectiveVisibility,
       });
 
-      // Never replay a recorded write/POST mutation live by default (prevents duplicate remote writes
-      // across both CLI `webrail compile --actionKind write` and MCP `webrail_act finish`).
+      // Never replay a recorded write or mutating POST/PUT/PATCH/DELETE live by default
+      // (prevents duplicate remote mutations even if actionKind='read' was passed on finish).
       const hasWritePreFlight = preFlightSteps.some((s) => s.method && s.method !== "GET");
+      const hasMutatingPrimary = primary.method !== "GET";
       const shouldSkipReplay =
         verifyOpts?.skipLiveVerify === true ||
-        ((actionKind === "write" || hasWritePreFlight) && verifyOpts?.skipLiveVerify !== false);
+        ((actionKind === "write" || hasWritePreFlight || hasMutatingPrimary) &&
+          verifyOpts?.skipLiveVerify !== false);
 
       if (shouldSkipReplay) {
         const capturedItems = extractFromJson(
@@ -1150,23 +1184,18 @@ export async function recordInteractiveSession(opts: {
     orgId: opts.orgId,
   });
 
-  // Guard ALL http(s) requests (navigation + subresources/fetch/XHR) on this dedicated tab against SSRF
+  // Guard ALL http(s)/ws(s)/redirect/popup traffic on this dedicated tab against SSRF
   let navigationSsrfError: string | null = null;
-  await page.route("**/*", async (route) => {
-    const req = route.request();
-    const reqUrl = req.url();
-    if (reqUrl && /^https?:\/\//i.test(reqUrl)) {
-      try {
-        await assertSafePublicUrl(reqUrl, { allowLocalhost: allowLocal });
-      } catch (err) {
-        if (req.isNavigationRequest()) {
-          navigationSsrfError = err instanceof Error ? err.message : String(err);
-        }
-        await route.abort("blockedbyclient");
-        return;
-      }
-    }
-    await route.continue();
+  const openedPopups = new Set<import("playwright").Page>();
+  const ssrfGuard = await installPageSsrfGuards(page, {
+    allowLocalhost: allowLocal,
+    onNavigationBlock: (reason) => {
+      if (!navigationSsrfError) navigationSsrfError = reason;
+    },
+    onPopup: (popup) => {
+      openedPopups.add(popup);
+      popup.once("close", () => openedPopups.delete(popup));
+    },
   });
 
   try {
@@ -1212,7 +1241,12 @@ export async function recordInteractiveSession(opts: {
       ...(axSnapshot ? { axSnapshot } : {}),
     };
   } finally {
+    ssrfGuard.dispose();
     recorder.detach();
+    for (const pop of openedPopups) {
+      await pop.close().catch(() => {});
+    }
+    openedPopups.clear();
     if (cdpConn) {
       await cdpConn.release();
     } else if (browser) {

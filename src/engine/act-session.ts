@@ -4,6 +4,7 @@ import { launchChromiumWithFallback } from "./dom-runner.js";
 import {
   captureCompactAxTree,
   connectToLocalCdp,
+  installPageSsrfGuards,
   resolveConfiguredCdpUrl,
   type CompactAxSnapshot,
   type LocalCdpConnection,
@@ -20,11 +21,66 @@ const MAX_CONCURRENT_ACT_SESSIONS = 3;
 const DEFAULT_IDLE_TIMEOUT_MS = 5 * 60 * 1000; // 5 minutes
 const SAFE_REF_RE = /^e\d{1,3}$/;
 
+const ZERO_WIDTH_OR_BIDI_RE = /[\u200B-\u200F\u202A-\u202E\u2060\uFEFF\u00AD]/g;
+
+// Common Cyrillic & Greek homoglyphs mapped to ASCII Latin before payment/Zero-PCI checks
+const CONFUSABLE_MAP: Record<string, string> = {
+  а: "a", е: "e", о: "o", р: "p", с: "c", х: "x", у: "y", і: "i", ѕ: "s", ј: "j",
+  к: "k", м: "m", н: "h", т: "t", в: "b",
+  Α: "a", Ε: "e", Ο: "o", Ρ: "p", Τ: "t", Χ: "x", Υ: "y", Ι: "i", Κ: "k", Μ: "m", Ν: "n",
+  α: "a", ε: "e", ο: "o", ρ: "p", ι: "i", κ: "k", ν: "v", τ: "t", χ: "x",
+};
+
+function normalizeForGuard(raw: string): string {
+  const folded = raw
+    .normalize("NFKC")
+    .replace(ZERO_WIDTH_OR_BIDI_RE, "")
+    .replace(/[аеорсхуіѕјкмнтвΑΕΟΡΤΧΥΙΚΜΝαεοριικντχ]/g, (ch) => CONFUSABLE_MAP[ch] ?? ch)
+    .toLowerCase()
+    .replace(/\s+/g, " ")
+    .trim();
+  return folded;
+}
+
 const PAYMENT_FIELD_RE =
-  /(?:cc-number|cc-csc|cc-exp|card[-_ ]?num|credit[-_ ]?card|cvv|cvc|security[-_ ]?code)/i;
+  /(?:cc-number|cc-csc|cc-exp|cc[_-]?num|card[-_ ]?num|credit[-_ ]?card|debit[-_ ]?card|cardholder|cvv|cvc|csc|verification[-_ ]?value|security[-_ ]?code|\bpan\b|expir(?:ation|y)[-_ ]?(?:date|month|year)|카드\s*번호|보안\s*코드|유효\s*기간|카드\s*비밀번호|カード番号|セキュリティコード|有効期限|卡号|安全码|有效期|kartennummer|prüfziffer|ablaufdatum|numéro\s*de\s*carte|número\s*de\s*tarjeta|código\s*de\s*seguridad)/i;
+
+const CHECKOUT_URL_RE =
+  /(?:\/checkout|\/check-out|\/payment|\/payments|\/pay(?:\/|$|\?)|\/billing|\/order[-_]?confirm|\/purchase|\/subscribe|\/donate|\/cart\/checkout)/i;
+
+const PAYMENT_IFRAME_HOST_RE =
+  /(?:stripe\.com|paypal\.com|braintreegateway\.com|adyen\.com|square(?:up)?\.com|square\.site|klarna\.com|shop\.app|pay\.google\.com|apple\.com\/apple-pay|toss\.im|tosspayments\.com|iamport\.kr|inicis\.com|kakaopay\.com|checkout\.com|worldpay\.com|cybersource\.com|authorize\.net)/i;
 
 const FINAL_PAYMENT_SUBMIT_RE =
-  /(?:\b(?:place\s+(?:your\s+)?order|pay\s+now|pay\s+\$?\d|complete\s+(?:your\s+)?(?:purchase|order|payment)|confirm\s+(?:and\s+)?pay|confirm\s+(?:your\s+)?order|submit\s+(?:your\s+)?(?:payment|order)|authorize\s+payment|buy\s+now|pagar\s+ahora|realizar\s+pedido|jetzt\s+kaufen|kostenpflichtig\s+bestellen)\b|결제\s*하기|결제\s*완료|바로\s*결제|주문\s*하기|주문\s*완료|구매\s*하기|注文を確定|支払う|購入する)/i;
+  /(?:^(?:pay|purchase|buy|order|checkout|check\s*out|subscribe|donate|payer|kaufen|bezahlen|comprar|pagar|acquista)$|\bpay\s*(?:[$€£¥₩₹]\s*)?\d|\b(?:place\s+(?:your\s+)?order|pay\s+now|pay\s+with|buy\s+now|buy\s+with|order\s+now|checkout|check\s*out|express\s+checkout|purchase(?:\s+now)?|confirm\s+(?:and\s+)?(?:pay|purchase|order|payment|booking|subscription)|complete\s+(?:your\s+)?(?:purchase|order|payment|checkout)|submit\s+(?:your\s+)?(?:payment|order)|authorize\s+payment|send\s+payment|donate(?:\s+now)?|subscribe(?:\s+now)?|charge\s+(?:card|my)|proceed\s+to\s+pay|payer|acheter|valider\s+la\s+commande|kaufen|jetzt\s+kaufen|bezahlen|kostenpflichtig\s+bestellen|comprar(?:\s+ahora)?|pagar(?:\s+ahora)?|realizar\s+pedido|finalizar\s+compra|paga\s+ora)\b|결제|구매|주문\s*(?:하기|완료|확정)|바로\s*주문|송금|후원\s*하기|注文.*確定|支払|購入|立即购买|提交订单|确认支付|立即支付|去结算|付款)/i;
+
+interface PaymentClickContext {
+  label: string;
+  isPaymentFormControl: boolean;
+  isCheckoutSubmit: boolean;
+  hasPaymentIframeOnPage: boolean;
+  reasonHint?: string;
+}
+
+function isBlockedPaymentAction(ctx: PaymentClickContext): { blocked: boolean; reason?: string } {
+  const normLabel = normalizeForGuard(ctx.label);
+  if (normLabel && FINAL_PAYMENT_SUBMIT_RE.test(normLabel)) {
+    return { blocked: true, reason: `final payment button "${ctx.label.slice(0, 60)}"` };
+  }
+  if (ctx.isPaymentFormControl) {
+    return {
+      blocked: true,
+      reason: ctx.reasonHint || `submit action inside payment form ("${ctx.label.slice(0, 60)}")`,
+    };
+  }
+  if (ctx.isCheckoutSubmit) {
+    return {
+      blocked: true,
+      reason: ctx.reasonHint || `submit button on checkout/payment page ("${ctx.label.slice(0, 60)}")`,
+    };
+  }
+  return { blocked: false };
+}
 
 const ALLOWED_PRESS_KEYS = new Set([
   "Enter",
@@ -46,6 +102,8 @@ interface ActiveActSession {
   context: BrowserContext | null;
   cdpConn: LocalCdpConnection | null;
   recorder: ReturnType<typeof createSessionRecorder>;
+  popups: Set<Page>;
+  disposeSsrfGuard: () => void;
   visibility?: "public" | "private";
   actionKind?: "read" | "write";
   createdAt: number;
@@ -245,23 +303,18 @@ export class ActSessionManager {
         actionKind: opts.actionKind,
       });
 
-      // Guard ALL http(s) requests (navigation + subresources/fetch/XHR) on this dedicated tab against SSRF
+      // Guard ALL http(s)/ws(s)/redirect/popup traffic on this dedicated tab against SSRF
       let navigationSsrfError: string | null = null;
-      await page.route("**/*", async (route) => {
-        const req = route.request();
-        const reqUrl = req.url();
-        if (reqUrl && /^https?:\/\//i.test(reqUrl)) {
-          try {
-            await assertSafePublicUrl(reqUrl, { allowLocalhost: allowLocal });
-          } catch (err) {
-            if (req.isNavigationRequest()) {
-              navigationSsrfError = err instanceof Error ? err.message : String(err);
-            }
-            await route.abort("blockedbyclient");
-            return;
-          }
-        }
-        await route.continue();
+      const popups = new Set<Page>();
+      const ssrfGuard = await installPageSsrfGuards(page, {
+        allowLocalhost: allowLocal,
+        onNavigationBlock: (reason) => {
+          if (!navigationSsrfError) navigationSsrfError = reason;
+        },
+        onPopup: (popup) => {
+          popups.add(popup);
+          popup.once("close", () => popups.delete(popup));
+        },
       });
 
       try {
@@ -271,7 +324,12 @@ export class ActSessionManager {
         }
         await page.waitForTimeout(450);
       } catch (err) {
+        ssrfGuard.dispose();
         recorder.detach();
+        for (const pop of popups) {
+          await pop.close().catch(() => {});
+        }
+        popups.clear();
         if (cdpConn) await cdpConn.release();
         else {
           await context?.close().catch(() => {});
@@ -286,7 +344,12 @@ export class ActSessionManager {
 
       const safety = await this.checkPageSafety(page, allowLocal);
       if (!safety.safe) {
+        ssrfGuard.dispose();
         recorder.detach();
+        for (const pop of popups) {
+          await pop.close().catch(() => {});
+        }
+        popups.clear();
         if (cdpConn) await cdpConn.release();
         else {
           await context?.close().catch(() => {});
@@ -311,6 +374,8 @@ export class ActSessionManager {
         context,
         cdpConn,
         recorder,
+        popups,
+        disposeSsrfGuard: ssrfGuard.dispose,
         visibility: opts.visibility,
         actionKind: opts.actionKind,
         createdAt: now,
@@ -399,15 +464,35 @@ export class ActSessionManager {
               checkoutHandoffUrl: page.url(),
             };
           }
-          let fieldInfo: { meta: string; formSubmitLabel: string };
+          let fieldInfo: {
+            meta: string;
+            formSubmitLabel: string;
+            formHasPaymentControls: boolean;
+            pageHasPaymentIframe: boolean;
+          };
           try {
-            fieldInfo = await loc.evaluate((el) => {
-              const id = el.getAttribute("id") || "";
-              let labelText = "";
-              if (id) {
-                const lbl = document.querySelector(`label[for="${CSS.escape(id)}"]`);
-                if (lbl) labelText = (lbl.textContent || "").replace(/\s+/g, " ").trim();
-              }
+            fieldInfo = await loc.evaluate((el, args) => {
+              const payFieldRe = new RegExp(args.payFieldSrc, "i");
+              const payIframeRe = new RegExp(args.payIframeSrc, "i");
+              const readFieldMeta = (node: Element) => {
+                const nid = node.getAttribute("id") || "";
+                let lblTxt = "";
+                if (nid) {
+                  const lbl = document.querySelector(`label[for="${CSS.escape(nid)}"]`);
+                  if (lbl) lblTxt = (lbl.textContent || "").replace(/\s+/g, " ").trim();
+                }
+                const wrapLabel = node.closest("label");
+                const wrapTxt = wrapLabel ? (wrapLabel.textContent || "").replace(/\s+/g, " ").trim() : "";
+                return [
+                  node.getAttribute("autocomplete") || "",
+                  node.getAttribute("name") || "",
+                  nid,
+                  lblTxt,
+                  wrapTxt,
+                  node.getAttribute("placeholder") || "",
+                  node.getAttribute("aria-label") || "",
+                ].join(" ");
+              };
               const form = el.closest("form");
               const submitEl = form?.querySelector(
                 'button[type="submit"], button:not([type]), input[type="submit"]',
@@ -423,17 +508,44 @@ export class ActSessionManager {
                     .replace(/\s+/g, " ")
                     .trim()
                 : "";
+              let formHasPaymentControls = false;
+              if (form) {
+                const inputs = form.querySelectorAll("input, select, textarea");
+                for (let i = 0; i < inputs.length; i++) {
+                  if (payFieldRe.test(readFieldMeta(inputs[i]))) {
+                    formHasPaymentControls = true;
+                    break;
+                  }
+                }
+                if (!formHasPaymentControls) {
+                  const iframes = form.querySelectorAll("iframe");
+                  for (let i = 0; i < iframes.length; i++) {
+                    const src = (iframes[i].getAttribute("src") || "") + " " + (iframes[i].getAttribute("name") || "");
+                    if (payIframeRe.test(src)) {
+                      formHasPaymentControls = true;
+                      break;
+                    }
+                  }
+                }
+              }
+              let pageHasPaymentIframe = false;
+              const allIframes = document.querySelectorAll("iframe");
+              for (let i = 0; i < allIframes.length; i++) {
+                const src = (allIframes[i].getAttribute("src") || "") + " " + (allIframes[i].getAttribute("name") || "");
+                if (payIframeRe.test(src)) {
+                  pageHasPaymentIframe = true;
+                  break;
+                }
+              }
               return {
-                meta: [
-                  el.getAttribute("autocomplete") || "",
-                  el.getAttribute("name") || "",
-                  id,
-                  labelText,
-                  el.getAttribute("placeholder") || "",
-                  el.getAttribute("aria-label") || "",
-                ].join(" "),
+                meta: readFieldMeta(el),
                 formSubmitLabel,
+                formHasPaymentControls,
+                pageHasPaymentIframe,
               };
+            }, {
+              payFieldSrc: PAYMENT_FIELD_RE.source,
+              payIframeSrc: PAYMENT_IFRAME_HOST_RE.source,
             });
           } catch {
             // Fail closed: never type when payment/sensitivity metadata cannot be verified
@@ -446,7 +558,7 @@ export class ActSessionManager {
               checkoutHandoffUrl: page.url(),
             };
           }
-          if (PAYMENT_FIELD_RE.test(fieldInfo.meta)) {
+          if (PAYMENT_FIELD_RE.test(normalizeForGuard(fieldInfo.meta))) {
             return {
               ok: false,
               sessionId: session.id,
@@ -456,24 +568,67 @@ export class ActSessionManager {
               checkoutHandoffUrl: page.url(),
             };
           }
-          if (opts.submit && FINAL_PAYMENT_SUBMIT_RE.test(fieldInfo.formSubmitLabel)) {
-            return {
-              ok: false,
-              sessionId: session.id,
-              errorCode: "PAYMENT_HANDOFF_REQUIRED",
-              error: `Refused to auto-submit final payment form ("${fieldInfo.formSubmitLabel.slice(0, 60)}"). Hand off the live checkout URL to the user to complete payment safely.`,
-              checkoutHandoffUrl: page.url(),
-            };
+          if (opts.submit) {
+            const onCheckoutUrl = CHECKOUT_URL_RE.test(page.url());
+            const payVerdict = isBlockedPaymentAction({
+              label: fieldInfo.formSubmitLabel,
+              isPaymentFormControl: fieldInfo.formHasPaymentControls,
+              isCheckoutSubmit: onCheckoutUrl || fieldInfo.pageHasPaymentIframe,
+              hasPaymentIframeOnPage: fieldInfo.pageHasPaymentIframe,
+            });
+            if (payVerdict.blocked) {
+              return {
+                ok: false,
+                sessionId: session.id,
+                errorCode: "PAYMENT_HANDOFF_REQUIRED",
+                error: `Refused to auto-submit ${payVerdict.reason}. Hand off the live checkout URL to the user to complete payment safely.`,
+                checkoutHandoffUrl: page.url(),
+              };
+            }
           }
           await loc.fill(text, { timeout: 8000 });
           if (opts.submit) {
             await loc.press("Enter", { timeout: 4000 });
           }
         } else if (opts.action === "click") {
-          let label: string;
+          let clickCtx: PaymentClickContext;
           try {
-            label = await loc.evaluate((el) =>
-              [
+            const evalData = await loc.evaluate((el, args) => {
+              const payFieldRe = new RegExp(args.payFieldSrc, "i");
+              const payIframeRe = new RegExp(args.payIframeSrc, "i");
+              const readFieldMeta = (node: Element) => {
+                const nid = node.getAttribute("id") || "";
+                let lblTxt = "";
+                if (nid) {
+                  const lbl = document.querySelector(`label[for="${CSS.escape(nid)}"]`);
+                  if (lbl) lblTxt = (lbl.textContent || "").replace(/\s+/g, " ").trim();
+                }
+                const wrapLabel = node.closest("label");
+                const wrapTxt = wrapLabel ? (wrapLabel.textContent || "").replace(/\s+/g, " ").trim() : "";
+                return [
+                  node.getAttribute("autocomplete") || "",
+                  node.getAttribute("name") || "",
+                  nid,
+                  lblTxt,
+                  wrapTxt,
+                  node.getAttribute("placeholder") || "",
+                  node.getAttribute("aria-label") || "",
+                ].join(" ");
+              };
+              const tag = el.tagName.toLowerCase();
+              const inputType = (el.getAttribute("type") || "").toLowerCase();
+              const role = (el.getAttribute("role") || "").toLowerCase();
+              const isActionControl =
+                tag === "button" ||
+                (tag === "input" && (inputType === "submit" || inputType === "button" || inputType === "image")) ||
+                role === "button" ||
+                tag === "a";
+              const form = el.closest("form");
+              const isSubmitButton =
+                (tag === "button" && (!inputType || inputType === "submit")) ||
+                (tag === "input" && (inputType === "submit" || inputType === "image"));
+
+              const label = [
                 el.getAttribute("aria-label") || "",
                 el.getAttribute("title") || "",
                 (el as HTMLElement).innerText || el.textContent || "",
@@ -481,10 +636,62 @@ export class ActSessionManager {
               ]
                 .join(" ")
                 .replace(/\s+/g, " ")
-                .trim(),
-            );
+                .trim();
+
+              let formHasPayment = false;
+              if (form) {
+                const inputs = form.querySelectorAll("input, select, textarea");
+                for (let i = 0; i < inputs.length; i++) {
+                  if (payFieldRe.test(readFieldMeta(inputs[i]))) {
+                    formHasPayment = true;
+                    break;
+                  }
+                }
+                if (!formHasPayment) {
+                  const iframes = form.querySelectorAll("iframe");
+                  for (let i = 0; i < iframes.length; i++) {
+                    const src = (iframes[i].getAttribute("src") || "") + " " + (iframes[i].getAttribute("name") || "");
+                    if (payIframeRe.test(src)) {
+                      formHasPayment = true;
+                      break;
+                    }
+                  }
+                }
+              }
+
+              let pageHasPaymentIframe = false;
+              const allIframes = document.querySelectorAll("iframe");
+              for (let i = 0; i < allIframes.length; i++) {
+                const src = (allIframes[i].getAttribute("src") || "") + " " + (allIframes[i].getAttribute("name") || "");
+                if (payIframeRe.test(src)) {
+                  pageHasPaymentIframe = true;
+                  break;
+                }
+              }
+
+              return {
+                label,
+                isActionControl,
+                isSubmitButton,
+                inForm: Boolean(form),
+                formHasPayment,
+                pageHasPaymentIframe,
+              };
+            }, {
+              payFieldSrc: PAYMENT_FIELD_RE.source,
+              payIframeSrc: PAYMENT_IFRAME_HOST_RE.source,
+            });
+            const onCheckoutUrl = CHECKOUT_URL_RE.test(page.url());
+            clickCtx = {
+              label: evalData.label,
+              isPaymentFormControl: evalData.formHasPayment && (evalData.isSubmitButton || evalData.isActionControl),
+              isCheckoutSubmit:
+                (onCheckoutUrl || evalData.pageHasPaymentIframe) &&
+                (evalData.isSubmitButton || (evalData.inForm && evalData.isActionControl)),
+              hasPaymentIframeOnPage: evalData.pageHasPaymentIframe,
+            };
           } catch {
-            // Fail closed: never click when button label cannot be inspected for payment guard
+            // Fail closed: never click when button label or form context cannot be inspected for payment guard
             return {
               ok: false,
               sessionId: session.id,
@@ -494,12 +701,13 @@ export class ActSessionManager {
               checkoutHandoffUrl: page.url(),
             };
           }
-          if (FINAL_PAYMENT_SUBMIT_RE.test(label)) {
+          const payVerdict = isBlockedPaymentAction(clickCtx);
+          if (payVerdict.blocked) {
             return {
               ok: false,
               sessionId: session.id,
               errorCode: "PAYMENT_HANDOFF_REQUIRED",
-              error: `Refused to auto-click final payment button "${label.slice(0, 60)}". Hand off the live checkout URL to the user to complete payment safely.`,
+              error: `Refused to auto-click ${payVerdict.reason}. Hand off the live checkout URL to the user to complete payment safely.`,
               checkoutHandoffUrl: page.url(),
             };
           }
@@ -514,11 +722,14 @@ export class ActSessionManager {
                 const lbl = document.querySelector(`label[for="${CSS.escape(id)}"]`);
                 if (lbl) labelText = (lbl.textContent || "").replace(/\s+/g, " ").trim();
               }
+              const wrapLabel = el.closest("label");
+              const wrapTxt = wrapLabel ? (wrapLabel.textContent || "").replace(/\s+/g, " ").trim() : "";
               return [
                 el.getAttribute("autocomplete") || "",
                 el.getAttribute("name") || "",
                 id,
                 labelText,
+                wrapTxt,
                 el.getAttribute("aria-label") || "",
               ].join(" ");
             });
@@ -532,7 +743,7 @@ export class ActSessionManager {
               checkoutHandoffUrl: page.url(),
             };
           }
-          if (PAYMENT_FIELD_RE.test(selectMeta)) {
+          if (PAYMENT_FIELD_RE.test(normalizeForGuard(selectMeta))) {
             return {
               ok: false,
               sessionId: session.id,
@@ -556,11 +767,15 @@ export class ActSessionManager {
           };
         }
         if (key === "Enter" || key === "Space") {
-          let activeLabel: string;
+          let pressCtx: PaymentClickContext;
           try {
-            activeLabel = await page.evaluate(() => {
+            const evalData = await page.evaluate((args) => {
+              const payFieldRe = new RegExp(args.payFieldSrc, "i");
+              const payIframeRe = new RegExp(args.payIframeSrc, "i");
               const el = document.activeElement as HTMLElement | null;
-              if (!el) return "";
+              if (!el) {
+                return { label: "", formHasPayment: false, inForm: false, pageHasPaymentIframe: false };
+              }
               const parts = [
                 el.getAttribute("aria-label") || "",
                 el.getAttribute("title") || "",
@@ -579,8 +794,50 @@ export class ActSessionManager {
                   (sub as HTMLInputElement).value || "",
                 );
               }
-              return parts.join(" ").replace(/\s+/g, " ").trim();
+              let formHasPayment = false;
+              if (form) {
+                const inputs = form.querySelectorAll("input, select, textarea");
+                for (let i = 0; i < inputs.length; i++) {
+                  const n = inputs[i];
+                  const m = [
+                    n.getAttribute("autocomplete") || "",
+                    n.getAttribute("name") || "",
+                    n.getAttribute("id") || "",
+                    n.getAttribute("placeholder") || "",
+                    n.getAttribute("aria-label") || "",
+                  ].join(" ");
+                  if (payFieldRe.test(m)) {
+                    formHasPayment = true;
+                    break;
+                  }
+                }
+              }
+              let pageHasPaymentIframe = false;
+              const allIframes = document.querySelectorAll("iframe");
+              for (let i = 0; i < allIframes.length; i++) {
+                const src = (allIframes[i].getAttribute("src") || "") + " " + (allIframes[i].getAttribute("name") || "");
+                if (payIframeRe.test(src)) {
+                  pageHasPaymentIframe = true;
+                  break;
+                }
+              }
+              return {
+                label: parts.join(" ").replace(/\s+/g, " ").trim(),
+                formHasPayment,
+                inForm: Boolean(form),
+                pageHasPaymentIframe,
+              };
+            }, {
+              payFieldSrc: PAYMENT_FIELD_RE.source,
+              payIframeSrc: PAYMENT_IFRAME_HOST_RE.source,
             });
+            const onCheckoutUrl = CHECKOUT_URL_RE.test(page.url());
+            pressCtx = {
+              label: evalData.label,
+              isPaymentFormControl: evalData.formHasPayment,
+              isCheckoutSubmit: (onCheckoutUrl || evalData.pageHasPaymentIframe) && evalData.inForm,
+              hasPaymentIframeOnPage: evalData.pageHasPaymentIframe,
+            };
           } catch {
             return {
               ok: false,
@@ -591,12 +848,13 @@ export class ActSessionManager {
               checkoutHandoffUrl: page.url(),
             };
           }
-          if (FINAL_PAYMENT_SUBMIT_RE.test(activeLabel)) {
+          const payVerdict = isBlockedPaymentAction(pressCtx);
+          if (payVerdict.blocked) {
             return {
               ok: false,
               sessionId: session.id,
               errorCode: "PAYMENT_HANDOFF_REQUIRED",
-              error: `Refused to submit final payment via keyboard (${key}). Hand off the live checkout URL to the user to complete payment safely.`,
+              error: `Refused to submit ${payVerdict.reason} via keyboard (${key}). Hand off the live checkout URL to the user to complete payment safely.`,
               checkoutHandoffUrl: page.url(),
             };
           }
@@ -709,7 +967,12 @@ export class ActSessionManager {
     if (session.closed) return true;
     session.closed = true;
     clearTimeout(session.idleTimer);
+    session.disposeSsrfGuard();
     session.recorder.detach();
+    for (const pop of session.popups) {
+      await pop.close().catch(() => {});
+    }
+    session.popups.clear();
     if (session.cdpConn) {
       await session.cdpConn.release();
     } else {

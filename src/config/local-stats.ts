@@ -161,7 +161,7 @@ export function recordLocalExecutionStat(
     }
 
     fs.mkdirSync(path.dirname(filePath), { recursive: true, mode: 0o700 });
-    const tmp = `${filePath}.tmp.${process.pid}`;
+    const tmp = `${filePath}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
     fs.writeFileSync(tmp, JSON.stringify(stats, null, 2) + "\n", {
       encoding: "utf-8",
       mode: 0o600,
@@ -199,7 +199,7 @@ export function consumeMilestoneTip(
     }
     if (!tip) return undefined;
     fs.mkdirSync(path.dirname(filePath), { recursive: true, mode: 0o700 });
-    const tmp = `${filePath}.tmp.${process.pid}`;
+    const tmp = `${filePath}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
     fs.writeFileSync(tmp, JSON.stringify(stats, null, 2) + "\n", {
       encoding: "utf-8",
       mode: 0o600,

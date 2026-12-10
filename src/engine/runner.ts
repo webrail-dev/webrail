@@ -1339,10 +1339,11 @@ export class WebRailRunner {
           ...(debug ? { diagnostics } : {}),
         };
       }
-      if (effectiveCdpUrl && hasMutatingDomStep && !isEffectiveWrite) {
+      const cdpMutationAuthorized = Boolean(isEffectiveWrite && opts.writePolicy);
+      if (effectiveCdpUrl && hasMutatingDomStep && !cdpMutationAuthorized) {
         const latencyMs = Math.round(performance.now() - start);
         const msg =
-          "CDP_MUTATION_BLOCKED: Refused to run mutating DOM steps (click/fill/press) on a read blueprint inside a logged-in --cdp Chrome session. Mark actionKind='write' with write-policy confirmation or run without --cdp.";
+          "CDP_MUTATION_BLOCKED: Refused to run mutating DOM steps (click/fill/press) inside a logged-in --cdp Chrome session without actionKind='write' and explicit writePolicy confirmation.";
         diagnostics.push(msg);
         return {
           ok: false,
@@ -1358,7 +1359,7 @@ export class WebRailRunner {
           errorCode: "CDP_MUTATION_BLOCKED",
           error: msg,
           recoveryHint:
-            "Set actionKind='write' with writePolicy approval, or execute without WEBRAIL_CDP_URL / --cdp.",
+            "Set actionKind='write' with explicit writePolicy approval, or execute without WEBRAIL_CDP_URL / --cdp.",
           ...(debug ? { diagnostics } : {}),
         };
       }
@@ -1368,7 +1369,7 @@ export class WebRailRunner {
           params,
           baseOrigin,
           limit,
-          { cdpUrl: effectiveCdpUrl, allowMutatingStepsInCdp: isEffectiveWrite },
+          { cdpUrl: effectiveCdpUrl, allowMutatingStepsInCdp: cdpMutationAuthorized },
         );
         const check = verifyOutput(domRes.items, bp.outputContract, limit);
         if (check.valid) {
@@ -1702,6 +1703,13 @@ export class WebRailRunner {
   > {
     const t1 = bp.tier1_http!;
     const redactionValues: string[] = [];
+    const isWriteRequest =
+      bp.actionKind === "write" ||
+      t1.method === "PUT" ||
+      t1.method === "PATCH" ||
+      t1.method === "DELETE" ||
+      Boolean(t1.preFlight?.some((s) => s.method && s.method !== "GET"));
+    let writeTransmitted = false;
     try {
       // Blind Local Vault symbolic resolution (strictly in-memory)
       let vaultHeaders: Record<string, string> = {};
@@ -1792,6 +1800,9 @@ export class WebRailRunner {
       let effectiveParams = { ...baseParams };
       const cookieJar: TransientCookie[] = [];
       if (t1.preFlight && t1.preFlight.length > 0) {
+        if (t1.preFlight.some((s) => s.method && s.method !== "GET")) {
+          writeTransmitted = true;
+        }
         const pf = await this.runPreFlightSteps(
           t1.preFlight,
           effectiveParams,
@@ -1805,13 +1816,6 @@ export class WebRailRunner {
         effectiveParams = pf.params;
         cookieJar.push(...pf.cookieJar);
       }
-
-      const isWriteRequest =
-        bp.actionKind === "write" ||
-        t1.method === "PUT" ||
-        t1.method === "PATCH" ||
-        t1.method === "DELETE" ||
-        Boolean(t1.preFlight?.some((s) => s.method && s.method !== "GET"));
 
       const fetchPage = async (
         pageParams: Record<string, string | number | boolean>,
@@ -1831,6 +1835,9 @@ export class WebRailRunner {
           interpolatedHeaders[k] = interpolateTemplate(v, pageParams, false);
         }
         const scopedCookieHeader = selectTransientCookieHeader(cookieJar, url);
+        if (isWriteRequest) {
+          writeTransmitted = true;
+        }
         const resp = await executeHttp({
           method: t1.method,
           url,
@@ -1920,9 +1927,11 @@ export class WebRailRunner {
 
       const firstPage = await fetchPage(effectiveParams, limit);
       if (!firstPage.ok) {
+        const isUncertainWrite = writeTransmitted && firstPage.code !== "AUTH_REQUIRED";
         return {
           ok: false,
-          code: firstPage.code,
+          code: isUncertainWrite ? "WRITE_OUTCOME_UNCERTAIN" : firstPage.code,
+          ...(isUncertainWrite ? { remoteWriteSent: true } : {}),
           reason: redactSecrets(firstPage.reason, redactionValues),
         };
       }
@@ -2067,7 +2076,11 @@ export class WebRailRunner {
       const isHostBlocked = msg.startsWith("VAULT_HOST_BLOCKED:");
       return {
         ok: false,
-        ...(isHostBlocked ? { code: "VAULT_HOST_BLOCKED" } : {}),
+        ...(isHostBlocked
+          ? { code: "VAULT_HOST_BLOCKED" }
+          : writeTransmitted
+            ? { code: "WRITE_OUTCOME_UNCERTAIN", remoteWriteSent: true }
+            : {}),
         reason: redactSecrets(msg, redactionValues),
       };
     }

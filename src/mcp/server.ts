@@ -35,7 +35,7 @@ export interface HostedWriteGuardHooks {
     params: Record<string, string | number | boolean>,
     idempotencyKey?: string,
   ): Promise<
-    | { allowed: true }
+    | { allowed: true; releaseSlot?: () => void }
     | {
         allowed: false;
         idempotentReplay?: boolean;
@@ -64,6 +64,7 @@ export function createWebRailMcpServer(
     allowLearn?: boolean;
     allowAutoHeal?: boolean;
     allowBrowserFallback?: boolean;
+    allowPrivateExecution?: boolean;
     disableRemoteSync?: boolean;
     sharedRegistry?: BlueprintRegistry;
     tenantScope?: string;
@@ -74,6 +75,7 @@ export function createWebRailMcpServer(
   const allowLearn = opts?.allowLearn ?? true;
   const allowAutoHeal = opts?.allowAutoHeal ?? true;
   const allowBrowserFallback = opts?.allowBrowserFallback ?? true;
+  const allowPrivateExecution = opts?.allowPrivateExecution ?? true;
   const tenantScope = opts?.tenantScope;
   const hostedOrgLookup = opts?.hostedOrgLookup;
   const hostedWriteGuard = opts?.hostedWriteGuard;
@@ -501,6 +503,23 @@ export function createWebRailMcpServer(
       if (hostedOrgLookup) {
         const privBp = await hostedOrgLookup.getPrivate(domain, intent).catch(() => undefined);
         if (privBp) {
+          if (!allowPrivateExecution) {
+            return {
+              content: [
+                {
+                  type: "text",
+                  text: JSON.stringify({
+                    ok: false,
+                    blueprintId: privBp.id,
+                    visibility: "private",
+                    errorCode: "HOSTED_PRIVATE_EXECUTION_DISABLED",
+                    error:
+                      "Private blueprints execute locally via stdio MCP (`npx -y webrail mcp`) or CLI/SDK so target traffic and credentials stay on your machine rather than routing through shared hosted servers.",
+                  }),
+                },
+              ],
+            };
+          }
           targetBp = privBp;
           const overlayRegistry = Object.create(registry) as BlueprintRegistry;
           overlayRegistry.get = (d: string, i: string) =>
@@ -528,6 +547,7 @@ export function createWebRailMcpServer(
             Boolean(targetBp.tier1_http?.preFlight?.some((pf) => pf.method && pf.method !== "GET"))),
       );
 
+      let releaseHostedWriteSlot: (() => void) | undefined;
       if (isHostedWrite && hostedWriteGuard && targetBp) {
         const gate = await hostedWriteGuard.beforeWrite(targetBp, params, idempotencyKey);
         if (!gate.allowed) {
@@ -559,70 +579,77 @@ export function createWebRailMcpServer(
             ],
           };
         }
+        releaseHostedWriteSlot = gate.releaseSlot;
       }
 
-      const res = await activeRunner.run(domain, intent, params, {
-        limit: needsFullScan ? INTERNAL_SCAN_LIMIT : limit,
-        dryRun,
-        idempotencyKey,
-        tenantScope,
-        allowBrowserFallback,
-        autoHeal: allowAutoHeal ? autoHeal : false,
-        autoTier15OnMiss: allowLearn,
-        debug,
-        compactForLlm: true,
-      });
-
-      let payload: Record<string, unknown> = res as unknown as Record<string, unknown>;
-      if (needsFullScan && Array.isArray(res.items)) {
-        const ranked = rankAndSelectItems(res.items, {
-          query: f,
-          limit,
-          offset,
-          sortBy: sortBy ?? (f ? "relevance" : "source_order"),
-          diversify: Boolean(f && intent.includes("job")),
-          getFields: (item) => {
-            const title = typeof item.title === "string" ? item.title : undefined;
-            const url = typeof item.url === "string" ? item.url : undefined;
-            const price =
-              item.price !== undefined
-                ? normalizePriceAndCurrency(item.price).price
-                : null;
-            const timestamp =
-              (typeof item.updatedAt === "string" || typeof item.updatedAt === "number"
-                ? item.updatedAt
-                : undefined) ??
-              (typeof item.publishedAt === "string" || typeof item.publishedAt === "number"
-                ? item.publishedAt
-                : undefined);
-            const secondary = Object.entries(item)
-              .filter(([k]) => k !== "title" && k !== "url")
-              .map(([, v]) => (v === null || v === undefined ? "" : String(v)));
-            return { title, secondary, url, price, timestamp };
-          },
+      let res: Awaited<ReturnType<WebRailRunner["run"]>>;
+      let payload: Record<string, unknown>;
+      try {
+        res = await activeRunner.run(domain, intent, params, {
+          limit: needsFullScan ? INTERNAL_SCAN_LIMIT : limit,
+          dryRun,
+          idempotencyKey,
+          tenantScope,
+          allowBrowserFallback,
+          autoHeal: allowAutoHeal ? autoHeal : false,
+          autoTier15OnMiss: allowLearn,
+          debug,
+          compactForLlm: true,
         });
-        payload = {
-          ...res,
-          items: ranked.items,
-          selection: ranked.meta,
-        };
-      }
 
-      if (hostedWriteGuard && targetBp) {
-        await hostedWriteGuard
-          .afterRun(
-            targetBp,
-            {
-              ok: res.ok,
-              mode: res.mode,
-              latencyMs: res.latencyMs,
-              errorCode: res.errorCode,
-              error: res.error,
-              payload,
+        payload = res as unknown as Record<string, unknown>;
+        if (needsFullScan && Array.isArray(res.items)) {
+          const ranked = rankAndSelectItems(res.items, {
+            query: f,
+            limit,
+            offset,
+            sortBy: sortBy ?? (f ? "relevance" : "source_order"),
+            diversify: Boolean(f && intent.includes("job")),
+            getFields: (item) => {
+              const title = typeof item.title === "string" ? item.title : undefined;
+              const url = typeof item.url === "string" ? item.url : undefined;
+              const price =
+                item.price !== undefined
+                  ? normalizePriceAndCurrency(item.price).price
+                  : null;
+              const timestamp =
+                (typeof item.updatedAt === "string" || typeof item.updatedAt === "number"
+                  ? item.updatedAt
+                  : undefined) ??
+                (typeof item.publishedAt === "string" || typeof item.publishedAt === "number"
+                  ? item.publishedAt
+                  : undefined);
+              const secondary = Object.entries(item)
+                .filter(([k]) => k !== "title" && k !== "url")
+                .map(([, v]) => (v === null || v === undefined ? "" : String(v)));
+              return { title, secondary, url, price, timestamp };
             },
-            isHostedWrite ? idempotencyKey : undefined,
-          )
-          .catch(() => {});
+          });
+          payload = {
+            ...res,
+            items: ranked.items,
+            selection: ranked.meta,
+          };
+        }
+
+        if (hostedWriteGuard && targetBp) {
+          await hostedWriteGuard
+            .afterRun(
+              targetBp,
+              {
+                ok: res.ok,
+                mode: res.dryRun ? "dry_run" : res.mode,
+                latencyMs: res.latencyMs,
+                errorCode: res.errorCode,
+                error: res.error,
+                payload,
+              },
+              isHostedWrite ? idempotencyKey : undefined,
+            )
+            .catch(() => {});
+        }
+      } finally {
+        releaseHostedWriteSlot?.();
       }
       if (res.ok && res.mode === "direct") {
         const stats = loadLocalStats();

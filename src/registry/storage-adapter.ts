@@ -302,7 +302,7 @@ export class FileBlueprintStore implements BlueprintStorageAdapter {
       });
       const fp = this.privateFilePath(bp.orgId, norm, bp.intent);
       fs.mkdirSync(path.dirname(fp), { recursive: true, mode: 0o700 });
-      const tmp = `${fp}.tmp`;
+      const tmp = `${fp}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
       fs.writeFileSync(tmp, JSON.stringify(clean, null, 2) + "\n", {
         encoding: "utf-8",
         mode: 0o600,
@@ -385,7 +385,7 @@ export class FileBlueprintStore implements BlueprintStorageAdapter {
   private writeJsonFile(name: string, data: unknown): void {
     fs.mkdirSync(this.telemetryRoot, { recursive: true, mode: 0o700 });
     const fp = path.join(this.telemetryRoot, name);
-    const tmp = `${fp}.tmp`;
+    const tmp = `${fp}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
     fs.writeFileSync(tmp, JSON.stringify(data, null, 2) + "\n", "utf-8");
     fs.renameSync(tmp, fp);
   }
@@ -444,7 +444,12 @@ export class FileBlueprintStore implements BlueprintStorageAdapter {
     const dayStart = new Date();
     dayStart.setUTCHours(0, 0, 0, 0);
     const logs = await this.listAuditLogs(orgId, 1000, dayStart.toISOString());
-    return logs.filter((l) => l.actionKind === "write" && l.mode !== "approval_rejected").length;
+    return logs.filter(
+      (l) =>
+        l.actionKind === "write" &&
+        l.ok &&
+        (l.mode === "direct" || l.mode === "browser" || l.mode === "healed"),
+    ).length;
   }
 
   async recordReputation(entry: ReputationEventInput): Promise<number> {

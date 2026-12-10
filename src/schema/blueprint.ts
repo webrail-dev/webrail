@@ -431,14 +431,15 @@ const PLAINTEXT_SECRET_PATTERNS: Array<{ name: string; regex: RegExp }> = [
 ];
 
 export function detectPlaintextSecretOrCard(raw: unknown): string | null {
-  const text = typeof raw === "string" ? raw : JSON.stringify(raw ?? {});
+  const rawText = typeof raw === "string" ? raw : JSON.stringify(raw ?? {});
+  const text = rawText.normalize("NFKC").replace(/[\u200B-\u200F\u202A-\u202E\u2060\uFEFF\u00AD]/g, "");
   for (const pat of PLAINTEXT_SECRET_PATTERNS) {
     if (pat.regex.test(text)) {
       return `Detected prohibited plaintext secret (${pat.name}). Use symbolic vaultBindings instead.`;
     }
   }
   // Luhn payment card detection with exact card-network lengths (Zero-PCI, zero false positives on 14-digit Shopify IDs)
-  const cardCandidates = text.match(/(?:\d[\s-]?){13,19}/g);
+  const cardCandidates = text.match(/(?:\d[\s.\-/_]?){13,19}/g);
   if (cardCandidates) {
     for (const rawNum of cardCandidates) {
       const digits = rawNum.replace(/\D/g, "");
@@ -547,13 +548,13 @@ const SAFE_PUBLIC_HEADERS = new Set([
 ]);
 
 const SENSITIVE_KEY_TOKEN_RE =
-  /(?:^|[_.-])(?:access_token|refresh_token|id_token|auth_token|session_token|session_key|session_id|csrf_token|xsrf_token|csrf|xsrf|api_key|apikey|token|secret|password|passwd|pwd|passcode|auth|authorization|bearer|jwt|sid|sess|session|signature|sig|nonce|credential|cred|private_key|client_secret|oauth_token|oauth|cookie|ticket|code_verifier|hmac)(?:$|[_.-])/;
+  /(?:^|[_.-])(?:access_token|refresh_token|id_token|auth_token|api_token|session_token|session_key|session_id|csrf_token|xsrf_token|authenticity_token|csrf|xsrf|api_key|apikey|token|secret|password|passwd|pwd|passcode|auth|authorization|bearer|jwt|sid|sess|session|phpsessid|jsessionid|aspsessionid|connect_sid|fb_dtsg|signature|sig|nonce|credential|cred|private_key|client_secret|oauth_token|oauth|cookie|ticket|code|code_verifier|hmac)(?:$|[_.-])/;
 
 const SENSITIVE_KEY_SUFFIX_RE =
-  /^(?:api|session|auth|access|secret|private|client|signing|token|app|master|admin|user)_key$|^key$/;
+  /^(?:api|session|auth|access|secret|private|client|signing|token|app|master|admin|user)_key$|^key$|^at$/;
 
 const SENSITIVE_PATH_PREFIX_RE =
-  /^(?:token|tokens|session|sessions|auth|oauth|secret|secrets|ticket|tickets|key|keys|jwt|verify|reset|invite)$/i;
+  /^(?:token|tokens|session|sessions|auth|oauth|secret|secrets|ticket|tickets|key|keys|jwt|verify|reset|invite|code|callback)$/i;
 
 const KNOWN_SECRET_VALUE_RE =
   /(?:\bsk_(?:live|test)_[a-zA-Z0-9]{10,}|\bsk-(?:ant|proj)-[a-zA-Z0-9_-]{12,}|\bgh[pousr]_[a-zA-Z0-9]{16,}|\bAKIA[0-9A-Z]{16}\b|\bwr_(?:live|test)_[a-zA-Z0-9_-]{12,}|\bwrs_[a-zA-Z0-9_-]{16,}|\bxox[baprs]-[a-zA-Z0-9-]{10,}|\bBearer\s+[a-zA-Z0-9._-]{16,}|\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,})/i;
@@ -575,16 +576,28 @@ export function isSensitiveSecretValue(rawVal: string): boolean {
   if (detectPlaintextSecretOrCard(val) !== null) return true;
   if (/\s/.test(val)) return false;
   if (/^https?:\/\//i.test(val) || val.startsWith("/")) return false;
-  // 32+ char pure hex tokens (MD5/SHA/API hex keys)
-  if (/^[a-f0-9]{32,}$/i.test(val)) return true;
-  // 16+ char high-entropy mixed-case + digits OR uppercase+digits+underscore token (e.g. opaque session tokens)
+  // 24+ char pure hex tokens (MD5/SHA/API hex keys)
+  if (/^[a-f0-9]{24,}$/i.test(val)) return true;
+  // 10+ char mixed-case+digit or opaque separator tokens (e.g. short session/CSRF tokens)
   if (
-    val.length >= 16 &&
+    val.length >= 10 &&
     /^[A-Za-z0-9._~+/=-]+$/.test(val) &&
     ((/[a-z]/.test(val) && /[A-Z]/.test(val) && /\d/.test(val)) ||
       (/[A-Z]{3,}/.test(val) && /\d/.test(val) && /[_.-]/.test(val)))
   ) {
     return true;
+  }
+  // 16+ char lowercase+digit high-entropy opaque tokens without multi-word slug hyphens
+  if (
+    val.length >= 16 &&
+    /^[a-z0-9_]+$/.test(val) &&
+    /[a-z]/.test(val) &&
+    /\d/.test(val)
+  ) {
+    const transitions = (val.match(/[a-z]\d|\d[a-z]/g) ?? []).length;
+    if (transitions >= 3 || (val.includes("_") && transitions >= 2)) {
+      return true;
+    }
   }
   return false;
 }

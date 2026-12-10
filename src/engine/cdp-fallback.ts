@@ -1,4 +1,5 @@
 import { chromium, type Browser, type BrowserContext, type Page } from "playwright";
+import { assertSafePublicUrl } from "./net-guard.js";
 import {
   isSensitiveParamKey,
   isSensitiveSecretValue,
@@ -204,7 +205,7 @@ export async function captureCompactAxTree(
       ].join(",");
 
       const SENSITIVE_FIELD_RE =
-        /(?:cc-number|cc-csc|cc-exp|card[-_ ]?num|credit[-_ ]?card|cvv|cvc|security[-_ ]?code|password|passwd|passcode|otp|totp|ssn)/i;
+        /(?:cc-number|cc-csc|cc-exp|cc[_-]?num|card[-_ ]?num|credit[-_ ]?card|cvv|cvc|verification[_-]?value|security[-_ ]?code|\bpan\b|password|passwd|passcode|otp|totp|ssn|token|api[-_ ]?key|secret|cookie|session|auth|bearer|카드\s*번호|보안\s*코드|유효\s*기간|カード番号|セキュリティコード|卡号|安全码)/i;
 
       const results: Array<{
         ref: string;
@@ -330,10 +331,15 @@ export async function captureCompactAxTree(
     }, maxNodes)
     .catch(() => ({ nodes: [] as CompactAxNode[], visibleTextSnippet: "" }));
 
-  const nodes: CompactAxNode[] = rawData.nodes.map((n) => ({
-    ...n,
-    ...(n.href ? { href: scrubUrlForAxSnapshot(n.href) } : {}),
-  }));
+  const nodes: CompactAxNode[] = rawData.nodes.map((n) => {
+    const redactedValue =
+      n.valuePreview && isSensitiveSecretValue(n.valuePreview) ? undefined : n.valuePreview;
+    return {
+      ...n,
+      ...(n.href ? { href: scrubUrlForAxSnapshot(n.href) } : {}),
+      valuePreview: redactedValue,
+    };
+  });
   const visibleTextSnippet = rawData.visibleTextSnippet || undefined;
 
   const lines = [
@@ -362,5 +368,126 @@ export async function captureCompactAxTree(
     nodes,
     ...(visibleTextSnippet ? { visibleTextSnippet } : {}),
     compactText,
+  };
+}
+
+/**
+ * Installs full-surface SSRF guards on a Playwright/CDP Page:
+ * - Blocks http(s) requests (including ping/beacon/fetch/XHR/subresources) to non-public hosts
+ * - Intercepts 3xx redirects hop-by-hop when allowLocalhost=false so public -> loopback redirects fail closed
+ * - Blocks ws:// and wss:// WebSocket connections to non-public hosts
+ * - Guards and tracks any popup tabs spawned by this page so unsafe popups are closed immediately
+ *   and all popups are torn down when the parent session closes.
+ */
+export async function installPageSsrfGuards(
+  page: Page,
+  opts: {
+    allowLocalhost: boolean;
+    onNavigationBlock?: (reason: string) => void;
+    onPopup?: (popup: Page) => void;
+  },
+): Promise<{ dispose: () => void }> {
+  const allowLocal = opts.allowLocalhost;
+
+  await page.route("**/*", async (route) => {
+    const req = route.request();
+    const reqUrl = req.url();
+    if (!reqUrl || !/^https?:\/\//i.test(reqUrl)) {
+      await route.continue().catch(() => {});
+      return;
+    }
+    try {
+      await assertSafePublicUrl(reqUrl, { allowLocalhost: allowLocal });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (req.isNavigationRequest()) {
+        opts.onNavigationBlock?.(msg);
+      }
+      await route.abort("blockedbyclient").catch(() => {});
+      return;
+    }
+
+    if (allowLocal) {
+      await route.continue().catch(() => {});
+      return;
+    }
+
+    // Check 3xx redirect hops manually when allowLocalhost=false so Chromium never follows a public->private 302
+    const rType = req.resourceType();
+    if (
+      rType === "document" ||
+      rType === "fetch" ||
+      rType === "xhr" ||
+      rType === "ping" ||
+      rType === "other" ||
+      rType === "sub_frame"
+    ) {
+      try {
+        const res = await route.fetch({ maxRedirects: 0, timeout: 15_000 });
+        const st = res.status();
+        if (st >= 300 && st < 400) {
+          const loc = res.headers()["location"];
+          if (loc) {
+            const nextUrl = new URL(loc, reqUrl).toString();
+            try {
+              await assertSafePublicUrl(nextUrl, { allowLocalhost: false });
+            } catch (err) {
+              const msg = err instanceof Error ? err.message : String(err);
+              if (req.isNavigationRequest()) {
+                opts.onNavigationBlock?.(msg);
+              }
+              await route.abort("blockedbyclient").catch(() => {});
+              return;
+            }
+          }
+        }
+        await route.fulfill({ response: res }).catch(() => {});
+        return;
+      } catch {
+        await route.abort("failed").catch(() => {});
+        return;
+      }
+    }
+
+    await route.continue().catch(() => {});
+  });
+
+  if (typeof page.routeWebSocket === "function") {
+    await page.routeWebSocket("**/*", async (ws) => {
+      const wsUrl = ws.url();
+      const httpEquiv = wsUrl.replace(/^ws:/i, "http:").replace(/^wss:/i, "https:");
+      try {
+        await assertSafePublicUrl(httpEquiv, { allowLocalhost: allowLocal });
+        ws.connectToServer();
+      } catch {
+        ws.close({ code: 1008, reason: "SSRF_BLOCKED" }).catch(() => {});
+      }
+    });
+  }
+
+  const popupHandler = (popup: Page) => {
+    opts.onPopup?.(popup);
+    void (async () => {
+      try {
+        await installPageSsrfGuards(popup, {
+          allowLocalhost: allowLocal,
+          onNavigationBlock: opts.onNavigationBlock,
+          onPopup: opts.onPopup,
+        });
+        const popUrl = popup.url();
+        if (popUrl && popUrl !== "about:blank") {
+          await assertSafePublicUrl(popUrl, { allowLocalhost: allowLocal });
+        }
+      } catch {
+        await popup.close().catch(() => {});
+      }
+    })();
+  };
+  page.on("popup", popupHandler);
+
+  return {
+    dispose: () => {
+      page.off("popup", popupHandler);
+    },
   };
 }

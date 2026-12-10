@@ -27,32 +27,50 @@ interface EncryptedVaultFile {
   >;
 }
 
+const ZERO_WIDTH_RE = /[\u200B-\u200F\u202A-\u202E\u2060\uFEFF\u00AD]/g;
+
+function hasValidLuhnCard(digits: string): boolean {
+  const validNetworkLength =
+    (/^4/.test(digits) && (digits.length === 13 || digits.length === 16 || digits.length === 19)) ||
+    (/^(?:5[1-5]|222[1-9]|22[3-9]|2[3-6]|27[01]|2720)/.test(digits) && digits.length === 16) ||
+    (/^3[47]/.test(digits) && digits.length === 15) ||
+    (/^(?:6011|65)/.test(digits) && digits.length === 16);
+  if (!validNetworkLength) return false;
+  let sum = 0;
+  let shouldDouble = false;
+  for (let i = digits.length - 1; i >= 0; i--) {
+    let d = Number(digits[i]);
+    if (shouldDouble) {
+      d *= 2;
+      if (d > 9) d -= 9;
+    }
+    sum += d;
+    shouldDouble = !shouldDouble;
+  }
+  return sum % 10 === 0;
+}
+
 /**
  * Luhn checksum detector used to hard-block plaintext payment card numbers (Zero-PCI).
+ * Normalizes NFKC fullwidth digits, strips zero-width characters, and detects separators
+ * such as spaces, hyphens, dots, slashes, underscores, or single-letter obfuscation.
  */
 export function isLikelyPaymentCard(value: string): boolean {
-  const candidates = value.match(/(?:\d[\s-]?){13,19}/g);
-  if (!candidates) return false;
-  for (const raw of candidates) {
-    const digits = raw.replace(/\D/g, "");
-    const validNetworkLength =
-      (/^4/.test(digits) && (digits.length === 13 || digits.length === 16 || digits.length === 19)) ||
-      (/^(?:5[1-5]|222[1-9]|22[3-9]|2[3-6]|27[01]|2720)/.test(digits) && digits.length === 16) ||
-      (/^3[47]/.test(digits) && digits.length === 15) ||
-      (/^(?:6011|65)/.test(digits) && digits.length === 16);
-    if (!validNetworkLength) continue;
-    let sum = 0;
-    let shouldDouble = false;
-    for (let i = digits.length - 1; i >= 0; i--) {
-      let d = Number(digits[i]);
-      if (shouldDouble) {
-        d *= 2;
-        if (d > 9) d -= 9;
-      }
-      sum += d;
-      shouldDouble = !shouldDouble;
+  const normalized = value.normalize("NFKC").replace(ZERO_WIDTH_RE, "");
+  // Match digit runs separated by whitespace, hyphens, dots, slashes, underscores, or single obfuscating letters
+  const candidates = normalized.match(/(?:\d(?:[\s.\-/_]|(?<=\d)[a-zA-Z](?=\d))?){13,19}/g);
+  if (candidates) {
+    for (const raw of candidates) {
+      const digits = raw.replace(/\D/g, "");
+      if (hasValidLuhnCard(digits)) return true;
     }
-    if (sum % 10 === 0) return true;
+  }
+  // Fallback for short standalone input strings whose digits form a valid Luhn PAN
+  if (normalized.length <= 40) {
+    const allDigits = normalized.replace(/\D/g, "");
+    if (allDigits.length >= 13 && allDigits.length <= 19 && hasValidLuhnCard(allDigits)) {
+      return true;
+    }
   }
   return false;
 }
@@ -113,7 +131,7 @@ export class LocalBlindVault {
 
   private writeFile(data: EncryptedVaultFile): void {
     fs.mkdirSync(path.dirname(this.vaultPath), { recursive: true, mode: 0o700 });
-    const tmp = `${this.vaultPath}.tmp`;
+    const tmp = `${this.vaultPath}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
     fs.writeFileSync(tmp, JSON.stringify(data, null, 2) + "\n", {
       encoding: "utf-8",
       mode: 0o600,

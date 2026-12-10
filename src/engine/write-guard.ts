@@ -122,7 +122,7 @@ export class ExecutionLedger {
         idempotency: Object.fromEntries(this.idempotencyStore.entries()),
         dailyWrites: Object.fromEntries(this.dailyWrites.entries()),
       };
-      const tmp = `${this.persistPath}.${process.pid}.tmp`;
+      const tmp = `${this.persistPath}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
       fs.writeFileSync(tmp, JSON.stringify(payload, null, 2) + "\n", {
         encoding: "utf-8",
         mode: 0o600,
