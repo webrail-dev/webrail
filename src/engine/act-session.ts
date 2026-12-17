@@ -1,5 +1,11 @@
 import crypto from "node:crypto";
-import type { Browser, BrowserContext, Page } from "playwright";
+import type {
+  Browser,
+  BrowserContext,
+  Page,
+  Request as PwRequest,
+  Response as PwResponse,
+} from "playwright";
 import { launchChromiumWithFallback } from "./dom-runner.js";
 import {
   captureCompactAxTree,
@@ -12,14 +18,36 @@ import {
   type LocalCdpConnection,
   type PersistentProfileConnection,
 } from "./cdp-fallback.js";
-import { assertSafePublicUrl } from "./net-guard.js";
+import { assertSafePublicUrl, hasRawUrlUserinfo } from "./net-guard.js";
+import {
+  isEffectiveWriteBlueprint,
+  isOfflineMode,
+  isStrictReadOnlyLookupPost,
+  isWriteIntentName,
+} from "./safety-policy.js";
 import { detectBlock } from "./extractor.js";
 import { isLikelyPaymentCard } from "../vault/local-vault.js";
 import { createHumanHandoff, redactUrlForLog } from "./handoff-store.js";
 import {
   createSessionRecorder,
+  hasSessionAuthCookie,
+  hasSessionSetCookie,
   type CompiledRecordingResult,
+  type RecordedExchange,
 } from "../compiler/recorder.js";
+import {
+  detectPlaintextSecretOrCard,
+  isPaymentCardText,
+  isPaymentPciParamKey,
+  isSafeCssSelector,
+  isSensitiveParamKey,
+  isSensitiveSecretValue,
+  sanitizeBlueprint,
+  scrubBlueprintCredentials,
+  type Blueprint,
+} from "../schema/blueprint.js";
+import type { BlueprintRegistry } from "../registry/store.js";
+import type { LlmTransportFn } from "../compiler/llm-synthesizer.js";
 
 const MAX_CONCURRENT_ACT_SESSIONS = 3;
 const MAX_BATCH_STEPS = 12;
@@ -80,6 +108,9 @@ const PAYMENT_FIELD_RE =
 
 const CHECKOUT_URL_RE =
   /(?:\/checkout|\/check-out|\/payment|\/payments|\/pay(?:\/|$|\?)|\/billing|\/order[-_]?confirm|\/purchase|\/subscribe|\/donate|\/cart\/checkout)/i;
+
+const PAYMENT_FORM_ACTION_HOST_RE =
+  /^https?:\/\/(?:[^/]*\.)?(?:donate|checkout|pay|payments|billing)\./i;
 
 const PAYMENT_IFRAME_HOST_RE =
   /(?:stripe\.com|paypal\.com|braintreegateway\.com|adyen\.com|square(?:up)?\.com|square\.site|klarna\.com|shop\.app|pay\.google\.com|apple\.com\/apple-pay|toss\.im|tosspayments\.com|iamport\.kr|inicis\.com|kakaopay\.com|checkout\.com|worldpay\.com|cybersource\.com|authorize\.net)/i;
@@ -155,6 +186,7 @@ function summarizePagePaymentContext(opts: {
   pageTextSample: string;
   allInputMetas: string[];
   formInputMetas: string[];
+  formAction?: string;
   formHasPaymentIframe: boolean;
   pageHasPaymentIframe: boolean;
 }) {
@@ -179,8 +211,15 @@ function summarizePagePaymentContext(opts: {
     pageHasPaymentContextText,
     pageHasAffirmative2fa,
   };
+  const trimmedFormAction = (opts.formAction || "").trim();
+  const formActionIsPayment =
+    Boolean(trimmedFormAction) &&
+    (CHECKOUT_URL_RE.test(trimmedFormAction) ||
+      PAYMENT_FORM_ACTION_HOST_RE.test(trimmedFormAction) ||
+      PAYMENT_IFRAME_HOST_RE.test(trimmedFormAction));
   const formHasPayment =
     opts.formHasPaymentIframe ||
+    formActionIsPayment ||
     opts.formInputMetas.some((m) => classifyPaymentInput(m, baseCtx));
   const pageHasPaymentField =
     formHasPayment ||
@@ -265,6 +304,422 @@ const ALLOWED_PRESS_KEYS = new Set([
   "Backspace",
 ]);
 
+const AUTO_COMPILE_AUTH_HEADER_RE =
+  /^(?:authorization|proxy-authorization|x-api-key|api-key|apikey|x-auth-token|x-access-token|x-session-token|x-session-id|x-user-token|x-secret-key|x-csrf-token|x-xsrf-token)$/i;
+
+const SENSITIVE_AUTO_COMPILE_PATH_RE =
+  /(?:^|\/)(?:login|log[-_]?in|signin|sign[-_]?in|signup|sign[-_]?up|register|auth|oauth|sso|logout|session|sessions|password|reset[-_]?password|account|accounts|billing|invoice|invoices|checkout|check[-_]?out|payment|payments|pay|order[-_]?confirm|purchase|subscribe|subscription|donate|admin|internal|private|secret|vault)(?:\/|$)/i;
+
+const PRIVATE_HOSTNAME_SUFFIXES = [
+  ".internal",
+  ".local",
+  ".corp",
+  ".lan",
+  ".intranet",
+  ".home",
+  ".arpa",
+];
+
+const SKIP_AUDIT_RESOURCE_TYPES = new Set([
+  "image",
+  "font",
+  "media",
+  "stylesheet",
+  "texttrack",
+  "manifest",
+]);
+
+export interface CompiledInputSchemaEntry {
+  type: "string" | "number" | "boolean";
+  required: boolean;
+  description?: string;
+}
+
+export function formatCompiledInputsSchema(
+  inputs: Blueprint["inputs"] | undefined,
+): Record<string, CompiledInputSchemaEntry> {
+  if (!inputs) return {};
+  return Object.fromEntries(
+    Object.entries(inputs).map(([k, def]) => [
+      k,
+      {
+        type: def.type,
+        required: Boolean(def.required),
+        ...(def.description ? { description: def.description } : {}),
+      },
+    ]),
+  );
+}
+
+export interface ActAutoCompiledSummary {
+  blueprintId: string;
+  domain: string;
+  intent: string;
+  inputs: Record<string, CompiledInputSchemaEntry>;
+}
+
+export interface ActCloseResult {
+  closed: boolean;
+  autoCompiled: ActAutoCompiledSummary | null;
+}
+
+export interface ActCloseOptions {
+  skipAutoCompile?: boolean;
+  reason?: "explicit_close" | "idle_timeout" | "abort" | "finish" | "shutdown";
+}
+
+export interface ActSessionManagerOptions {
+  idleTimeoutMs?: number;
+  /** Optional local registry used for safe local-only auto-compilation on close or idle timeout. */
+  registry?: Pick<BlueprintRegistry, "get" | "save"> & {
+    saveIfAbsent?: BlueprintRegistry["saveIfAbsent"];
+  };
+  /** Enable safe local-only auto-compilation on unauthenticated public sessions (defaults to true when `registry` or `onAutoCompile` is provided). */
+  autoCompileOnClose?: boolean;
+  /** Strictly test-only opt-in to allow loopback/localhost targets during implicit close/timeout auto-compilation (defaults to false). */
+  allowLocalhostAutoCompile?: boolean;
+  /** Optional hook invoked when safe local auto-compilation produces a blueprint on close or idle timeout. */
+  onAutoCompile?: (summary: ActAutoCompiledSummary, blueprint: Blueprint) => unknown;
+  /** Optional hook invoked whenever a session finishes closing (including idle timeout). */
+  onSessionClosed?: (sessionId: string, result: ActCloseResult) => unknown;
+}
+
+const MAX_AUDITED_VISITED_URLS = 128;
+
+function notifySafely<TArgs extends unknown[]>(
+  callback: ((...args: TArgs) => unknown) | undefined,
+  ...args: TArgs
+): void {
+  if (!callback) return;
+  try {
+    void Promise.resolve(callback(...args)).catch(() => {});
+  } catch {
+    // Observer failures must never interrupt session lifecycle or crash Node.
+  }
+}
+
+async function withTimeout<T>(
+  promise: Promise<T>,
+  timeoutMs: number,
+): Promise<{ timedOut: false; value: T } | { timedOut: true }> {
+  const ms = Math.max(10, Math.round(timeoutMs));
+  let timer: NodeJS.Timeout | undefined;
+  let settled = false;
+  // Prevent late rejections after timeout from becoming unhandled rejections.
+  const guarded = promise.then(
+    (value) => ({ ok: true as const, value }),
+    (err: unknown) => ({ ok: false as const, err }),
+  );
+  try {
+    const outcome = await Promise.race([
+      guarded,
+      new Promise<{ timedOut: true }>((resolve) => {
+        timer = setTimeout(() => {
+          if (!settled) resolve({ timedOut: true });
+        }, ms);
+        if (typeof timer.unref === "function") timer.unref();
+      }),
+    ]);
+    settled = true;
+    if ("timedOut" in outcome) {
+      return { timedOut: true };
+    }
+    if (!outcome.ok) {
+      throw outcome.err;
+    }
+    return { timedOut: false, value: outcome.value };
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+function isPrivateOrInternalHostname(hostname: string): boolean {
+  const h = hostname.trim().toLowerCase().replace(/^\[|\]$/g, "").replace(/\.+$/, "");
+  if (!h) return true;
+  return PRIVATE_HOSTNAME_SUFFIXES.some((suffix) => h.endsWith(suffix));
+}
+
+function hasCookieAuthOrSecret(cookieHeader?: string): boolean {
+  if (!cookieHeader || !cookieHeader.trim()) return false;
+  if (hasSessionAuthCookie(cookieHeader)) return true;
+  for (const part of cookieHeader.split(";")) {
+    const trimmed = part.trim();
+    if (!trimmed) continue;
+    const eqIdx = trimmed.indexOf("=");
+    const name = (eqIdx === -1 ? trimmed : trimmed.slice(0, eqIdx)).trim();
+    const val = eqIdx === -1 ? "" : trimmed.slice(eqIdx + 1).trim();
+    if (isSensitiveParamKey(name) || isSensitiveSecretValue(val) || isPaymentCardText(val)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function hasSetCookieAuthOrSecret(setCookieHeader?: string): boolean {
+  if (!setCookieHeader || !setCookieHeader.trim()) return false;
+  if (hasSessionSetCookie(setCookieHeader)) return true;
+  for (const line of setCookieHeader.split(/\r?\n/)) {
+    const firstPair = line.split(";")[0]?.trim();
+    if (firstPair && hasCookieAuthOrSecret(firstPair)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function hasAuthOrSessionRequestHeaders(headers?: Record<string, string>): boolean {
+  if (!headers) return false;
+  for (const [rawKey, rawVal] of Object.entries(headers)) {
+    const k = rawKey.trim().toLowerCase();
+    const v = typeof rawVal === "string" ? rawVal.trim() : "";
+    if (!v) continue;
+    if (AUTO_COMPILE_AUTH_HEADER_RE.test(k)) return true;
+    if (k === "cookie" && hasCookieAuthOrSecret(v)) return true;
+    if (isPaymentCardText(v) || isSensitiveSecretValue(v)) return true;
+  }
+  return false;
+}
+
+function isSensitiveAutoCompileUrl(rawUrl: string): boolean {
+  const trimmed = rawUrl.trim();
+  if (!trimmed || trimmed === "about:blank") return false;
+  if (hasRawUrlUserinfo(trimmed)) return true;
+  if (
+    CHECKOUT_URL_RE.test(trimmed) ||
+    PAYMENT_FORM_ACTION_HOST_RE.test(trimmed) ||
+    PAYMENT_IFRAME_HOST_RE.test(trimmed)
+  ) {
+    return true;
+  }
+  try {
+    const u = new URL(trimmed.replace(/\{\{[^}]+\}\}/g, "placeholder"));
+    if (u.protocol !== "http:" && u.protocol !== "https:") return true;
+    if (u.username || u.password) return true;
+    if (SENSITIVE_AUTO_COMPILE_PATH_RE.test(u.pathname)) return true;
+    for (const [k, v] of u.searchParams.entries()) {
+      if (
+        isSensitiveParamKey(k) ||
+        isPaymentPciParamKey(k) ||
+        isSensitiveSecretValue(v) ||
+        isPaymentCardText(v)
+      ) {
+        return true;
+      }
+    }
+    return false;
+  } catch {
+    return true;
+  }
+}
+
+function hasSensitiveRequestPayload(postData?: string): boolean {
+  if (!postData || !postData.trim()) return false;
+  if (isPaymentCardText(postData) || isSensitiveSecretValue(postData)) return true;
+  if (detectPlaintextSecretOrCard(postData) !== null) return true;
+  try {
+    const parsed = JSON.parse(postData) as unknown;
+    const scan = (node: unknown, depth = 0): boolean => {
+      if (depth > 6 || !node) return false;
+      if (Array.isArray(node)) return node.some((x) => scan(x, depth + 1));
+      if (typeof node === "object") {
+        for (const [k, v] of Object.entries(node as Record<string, unknown>)) {
+          if (isSensitiveParamKey(k) || isPaymentPciParamKey(k)) return true;
+          if (typeof v === "string" && (isSensitiveSecretValue(v) || isPaymentCardText(v))) {
+            return true;
+          }
+          if (v && typeof v === "object" && scan(v, depth + 1)) return true;
+        }
+      }
+      return false;
+    };
+    if (scan(parsed)) return true;
+  } catch {
+    // non-JSON body already scanned above
+  }
+  return false;
+}
+
+function sanitizeAutoCompileIntentSegment(raw: string): string {
+  return raw
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "_")
+    .replace(/^_+|_+$/g, "")
+    .slice(0, 48);
+}
+
+function resolveValidReadIntentHint(intentHint?: string): string | null {
+  if (!intentHint) return null;
+  const cleaned = sanitizeAutoCompileIntentSegment(intentHint);
+  if (cleaned.length >= 2 && !isWriteIntentName(cleaned)) {
+    return cleaned;
+  }
+  return null;
+}
+
+function deriveSafeAutoCompileIntentFromUrl(
+  candidateUrl: string,
+  finalUrl: string,
+  extraQueryKeys: readonly string[] = [],
+  intentHint?: string,
+): string {
+  const validHint = resolveValidReadIntentHint(intentHint);
+  if (validHint) return validHint;
+
+  const targetUrl = (candidateUrl || finalUrl || "").replace(/\{\{[^}]+\}\}/g, "placeholder");
+  try {
+    const u = new URL(targetUrl);
+    const pLower = u.pathname.toLowerCase();
+    const allQueryKeys = [...Array.from(u.searchParams.keys()), ...extraQueryKeys];
+    const hasSearchParam = allQueryKeys.some((k) =>
+      /^(?:q|query|search|keyword|term|s)$/i.test(k),
+    );
+    if (hasSearchParam || /\/search(?:\/|$)/.test(pLower)) {
+      if (/product|shop|catalog|store/.test(pLower)) return "search_products";
+      if (/job|career|role|opening/.test(pLower)) return "search_jobs";
+      return "search_items";
+    }
+    if (/\/jobs?(?:\/|$)/.test(pLower)) return "list_jobs";
+    if (/\/products?(?:\/|$)/.test(pLower)) return "list_products";
+    if (/\/(?:articles?|posts?|stories|news)(?:\/|$)/.test(pLower)) return "list_articles";
+    const segments = u.pathname
+      .split("/")
+      .map((s) => s.trim())
+      .filter((s) => s && !/^(?:api|v\d+|\d+|placeholder)$/i.test(s));
+    const tail = segments[segments.length - 1];
+    if (tail) {
+      const cleanTail = sanitizeAutoCompileIntentSegment(tail);
+      if (cleanTail.length >= 2) {
+        const candidate = `fetch_${cleanTail}`.slice(0, 48);
+        if (!isWriteIntentName(candidate)) return candidate;
+      }
+    }
+  } catch {
+    // fallback below
+  }
+  return "read_items";
+}
+
+async function extractStableElementSelector(
+  loc: import("playwright").Locator,
+): Promise<{ selector: string | null; label?: string; isSensitive: boolean }> {
+  try {
+    const raw = await loc.evaluate((el) => {
+      const tag = el.tagName.toLowerCase();
+      const type = (el.getAttribute("type") || "").toLowerCase();
+      const name = (el.getAttribute("name") || "").trim();
+      const id = (el.getAttribute("id") || "").trim();
+      const testId = (el.getAttribute("data-testid") || "").trim();
+      const aria = (el.getAttribute("aria-label") || "").trim();
+      const placeholder = (el.getAttribute("placeholder") || "").trim();
+      const value = ((el as HTMLInputElement).value || el.getAttribute("value") || "").trim();
+      const text = ((el as HTMLElement).innerText || el.textContent || "")
+        .replace(/\s+/g, " ")
+        .trim()
+        .slice(0, 60);
+      const autocomplete = (el.getAttribute("autocomplete") || "").toLowerCase();
+      const isPasswordLike =
+        type === "password" ||
+        autocomplete.includes("password") ||
+        autocomplete.includes("cc-") ||
+        autocomplete.includes("one-time-code");
+
+      const safeAttrVal = (v: string) =>
+        v.length > 0 && v.length <= 64 && /^[a-zA-Z0-9 _.:/+-]+$/.test(v);
+      const isUnique = (sel: string): boolean => {
+        try {
+          const matches = document.querySelectorAll(sel);
+          return matches.length === 1 && matches[0] === el;
+        } catch {
+          return false;
+        }
+      };
+
+      let selector: string | null = null;
+      if (
+        id &&
+        /^[a-zA-Z][a-zA-Z0-9_-]{0,60}$/.test(id) &&
+        !/^(?:ember|react|mui|radix|headlessui)[-_]?\d+$/i.test(id) &&
+        isUnique(`#${CSS.escape(id)}`)
+      ) {
+        selector = `#${id}`;
+      } else if (testId && safeAttrVal(testId) && isUnique(`[data-testid="${testId}"]`)) {
+        selector = `[data-testid="${testId}"]`;
+      } else if (
+        tag === "input" &&
+        (type === "submit" || type === "radio" || type === "checkbox") &&
+        name &&
+        safeAttrVal(name) &&
+        safeAttrVal(value) &&
+        isUnique(`input[name="${name}"][value="${value}"]`)
+      ) {
+        selector = `input[name="${name}"][value="${value}"]`;
+      } else if (name && safeAttrVal(name) && isUnique(`${tag}[name="${name}"]`)) {
+        selector = `${tag}[name="${name}"]`;
+      } else if (
+        tag === "input" &&
+        type === "submit" &&
+        safeAttrVal(value) &&
+        isUnique(`input[type="submit"][value="${value}"]`)
+      ) {
+        selector = `input[type="submit"][value="${value}"]`;
+      } else if (
+        tag === "input" &&
+        type === "submit" &&
+        isUnique('input[type="submit"]')
+      ) {
+        selector = 'input[type="submit"]';
+      } else if (
+        tag === "button" &&
+        (!type || type === "submit") &&
+        isUnique('button[type="submit"]')
+      ) {
+        selector = 'button[type="submit"]';
+      } else if (
+        tag === "button" &&
+        isUnique("button")
+      ) {
+        selector = "button";
+      } else if (aria && safeAttrVal(aria) && isUnique(`${tag}[aria-label="${aria}"]`)) {
+        selector = `${tag}[aria-label="${aria}"]`;
+      } else if (
+        placeholder &&
+        safeAttrVal(placeholder) &&
+        isUnique(`${tag}[placeholder="${placeholder}"]`)
+      ) {
+        selector = `${tag}[placeholder="${placeholder}"]`;
+      } else {
+        const clsList = (el.getAttribute("class") || "")
+          .split(/\s+/)
+          .filter((c) => /^[a-zA-Z][a-zA-Z0-9_-]{2,40}$/.test(c));
+        for (const cls of clsList) {
+          if (isUnique(`${tag}.${cls}`)) {
+            selector = `${tag}.${cls}`;
+            break;
+          }
+        }
+      }
+
+      const label = (aria || text || value || placeholder || name || id || "").slice(0, 60);
+      return { selector, label, name, id, isPasswordLike };
+    });
+
+    const isSensitive =
+      raw.isPasswordLike ||
+      isSensitiveParamKey(raw.name) ||
+      isSensitiveParamKey(raw.id) ||
+      isSensitiveParamKey(raw.label);
+    const cleanSelector =
+      !isSensitive && raw.selector && isSafeCssSelector(raw.selector) ? raw.selector : null;
+    return {
+      selector: cleanSelector,
+      label: raw.label || undefined,
+      isSensitive,
+    };
+  } catch {
+    return { selector: null, isSensitive: false };
+  }
+}
+
 interface ActiveActSession {
   id: string;
   tierUsed: "tier2_cdp" | "tier2_profile" | "tier2_playwright";
@@ -276,13 +731,26 @@ interface ActiveActSession {
   recorder: ReturnType<typeof createSessionRecorder>;
   popups: Set<Page>;
   disposeSsrfGuard: () => void;
-  lastNavBlock: { code: "SSRF_BLOCKED" | "POPUP_BLOCKED"; reason: string } | null;
+  disposeAuthAudit: () => void;
+  lastNavBlock: { code: string; reason: string } | null;
   opQueue: Promise<void>;
+  initialUrl: string;
+  intentHint?: string;
+  offline?: boolean;
+  policyCheck?: (url: string, actionKind: "read" | "write") => void;
+  visitedUrls: Set<string>;
+  hadAuthSignal: boolean;
+  hadSensitivePathOrSecret: boolean;
+  hadSecurityOrPaymentBlock: boolean;
+  hadAuditError: boolean;
+  authAuditPending: Set<Promise<void>>;
   visibility?: "public" | "private";
   actionKind?: "read" | "write";
   createdAt: number;
   lastUsedAt: number;
-  idleTimer: NodeJS.Timeout;
+  idleTimer: NodeJS.Timeout | null;
+  closeRequested: boolean;
+  closingPromise: Promise<ActCloseResult> | null;
   closed: boolean;
 }
 
@@ -358,7 +826,7 @@ function allowLocalhostInEnv(): boolean {
 /**
  * Stateful, guarded interactive browser session manager powering `webrail_act`.
  * Enables 1st-run clicking/typing on SPAs & logged-in apps via loopback `--cdp` Chrome
- * (or Playwright) using ultra-compact `[e1]..[e80]` AX-Tree refs, while passively recording
+ * (or Playwright) using compact interactive element refs (`[e1]..[e80]`), while passively recording
  * network traffic so `finish` auto-compiles a 0.2s zero-eval blueprint for Run #2+.
  *
  * Security invariants:
@@ -371,30 +839,56 @@ function allowLocalhostInEnv(): boolean {
  */
 export class ActSessionManager {
   private readonly sessions = new Map<string, ActiveActSession>();
+  private readonly closingById = new Map<string, Promise<ActCloseResult>>();
+  private readonly closingPromises = new Set<Promise<unknown>>();
+  private readonly pendingOpenPromises = new Set<Promise<void>>();
   private pendingOpens = 0;
+  private closingResourceCount = 0;
+  private shuttingDown = false;
   private readonly idleTimeoutMs: number;
+  private readonly registry?: ActSessionManagerOptions["registry"];
+  private readonly autoCompileOnClose: boolean;
+  private readonly allowLocalhostAutoCompile: boolean;
+  private readonly onAutoCompile?: (summary: ActAutoCompiledSummary, blueprint: Blueprint) => unknown;
+  private readonly onSessionClosed?: (sessionId: string, result: ActCloseResult) => unknown;
 
-  constructor(opts: { idleTimeoutMs?: number } = {}) {
+  constructor(opts: ActSessionManagerOptions = {}) {
     this.idleTimeoutMs = opts.idleTimeoutMs ?? DEFAULT_IDLE_TIMEOUT_MS;
+    this.registry = opts.registry;
+    this.autoCompileOnClose =
+      opts.autoCompileOnClose ?? Boolean(opts.registry || opts.onAutoCompile);
+    this.allowLocalhostAutoCompile = opts.allowLocalhostAutoCompile ?? false;
+    this.onAutoCompile = opts.onAutoCompile;
+    this.onSessionClosed = opts.onSessionClosed;
   }
 
   get activeCount(): number {
     return this.sessions.size;
   }
 
-  private scheduleIdleClose(session: ActiveActSession): void {
-    clearTimeout(session.idleTimer);
-    session.idleTimer = setTimeout(() => {
-      void this.close(session.id).catch(() => {});
-    }, this.idleTimeoutMs);
-    if (typeof session.idleTimer.unref === "function") {
-      session.idleTimer.unref();
+  private clearIdleTimer(session: ActiveActSession): void {
+    if (session.idleTimer) {
+      clearTimeout(session.idleTimer);
+      session.idleTimer = null;
     }
+  }
+
+  private scheduleIdleClose(session: ActiveActSession): void {
+    this.clearIdleTimer(session);
+    if (session.closed || session.closeRequested) return;
+    const timer = setTimeout(() => {
+      session.idleTimer = null;
+      void this.closeDetailed(session.id, { reason: "idle_timeout" }).catch(() => {});
+    }, this.idleTimeoutMs);
+    if (typeof timer.unref === "function") {
+      timer.unref();
+    }
+    session.idleTimer = timer;
   }
 
   private consumeLastNavBlock(
     session: ActiveActSession,
-  ): { code: "SSRF_BLOCKED" | "POPUP_BLOCKED"; reason: string } | null {
+  ): { code: string; reason: string } | null {
     const cur = session.lastNavBlock;
     session.lastNavBlock = null;
     return cur;
@@ -410,10 +904,14 @@ export class ActSessionManager {
       release = resolve;
     });
     await prev;
+    this.clearIdleTimer(session);
     try {
       return await fn();
     } finally {
       release();
+      if (!session.closed && !session.closeRequested) {
+        this.scheduleIdleClose(session);
+      }
     }
   }
 
@@ -501,7 +999,9 @@ export class ActSessionManager {
 
   async open(opts: {
     url: string;
+    intent?: string;
     cdpUrl?: string;
+    reuseExistingPage?: boolean;
     useProfile?: boolean;
     ephemeral?: boolean;
     headless?: boolean;
@@ -509,7 +1009,23 @@ export class ActSessionManager {
     actionKind?: "read" | "write";
     maxNodes?: number;
     allowLocalhost?: boolean;
+    offline?: boolean;
+    /** Optional policy hook enforced BEFORE navigation and on all guarded browser requests. */
+    policyCheck?: (url: string, actionKind: "read" | "write") => void;
+    /** Optional project directory for `webrail.policy.json` loading inside browser guards. */
+    cwd?: string;
+    /** Optional explicit policy file path override. */
+    policyPath?: string;
+    /** Skip automatic policy file loading inside browser guards (hosted mode). */
+    skipPolicy?: boolean;
   }): Promise<ActOpenResult> {
+    if (isOfflineMode(opts.offline)) {
+      return {
+        ok: false,
+        errorCode: "OFFLINE_BLOCKED",
+        error: `Offline mode (--offline / WEBRAIL_OFFLINE=1): refused to open interactive browser session for ${opts.url}.`,
+      };
+    }
     const allowLocal = opts.allowLocalhost ?? allowLocalhostInEnv();
     try {
       await assertSafePublicUrl(opts.url, { allowLocalhost: allowLocal });
@@ -520,8 +1036,31 @@ export class ActSessionManager {
         error: err instanceof Error ? err.message : String(err),
       };
     }
+    if (opts.policyCheck) {
+      try {
+        opts.policyCheck(opts.url, opts.actionKind ?? "read");
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        const codeMatch = msg.match(/^(POLICY_[A-Z_]+):/);
+        return {
+          ok: false,
+          errorCode: codeMatch?.[1] ?? "POLICY_DENIED",
+          error: msg,
+        };
+      }
+    }
 
-    if (this.sessions.size + this.pendingOpens >= MAX_CONCURRENT_ACT_SESSIONS) {
+    if (this.shuttingDown) {
+      return {
+        ok: false,
+        errorCode: "SESSION_SHUTTING_DOWN",
+        error: "Interactive session manager is shutting down.",
+      };
+    }
+    if (
+      this.sessions.size + this.pendingOpens + this.closingResourceCount >=
+      MAX_CONCURRENT_ACT_SESSIONS
+    ) {
       return {
         ok: false,
         errorCode: "TOO_MANY_SESSIONS",
@@ -545,12 +1084,22 @@ export class ActSessionManager {
       opts.ephemeral !== true &&
       (opts.useProfile === true || (opts.useProfile !== false && hasSavedChromeProfile()));
 
+    let resolvePendingOpen!: () => void;
+    const pendingOpenToken = new Promise<void>((resolve) => {
+      resolvePendingOpen = resolve;
+    });
+    this.pendingOpenPromises.add(pendingOpenToken);
     this.pendingOpens++;
     let cdpConn: LocalCdpConnection | null = null;
     let profileConn: PersistentProfileConnection | null = null;
     let browser: Browser | null = null;
     let context: BrowserContext | null = null;
     let page: Page;
+    let recorder: ReturnType<typeof createSessionRecorder> | null = null;
+    let disposeAuthAuditFn: (() => void) | null = null;
+    let disposeSsrfGuardFn: (() => void) | null = null;
+    const popups = new Set<Page>();
+    let registered = false;
     const tierUsed: "tier2_cdp" | "tier2_profile" | "tier2_playwright" = resolvedCdp
       ? "tier2_cdp"
       : shouldUseProfile
@@ -565,7 +1114,9 @@ export class ActSessionManager {
     try {
       try {
         if (resolvedCdp) {
-          cdpConn = await connectToLocalCdp(resolvedCdp);
+          cdpConn = await connectToLocalCdp(resolvedCdp, {
+            reuseExistingPage: opts.reuseExistingPage,
+          });
           page = cdpConn.page;
         } else if (shouldUseProfile) {
           profileConn = await launchPersistentProfilePage({
@@ -594,24 +1145,163 @@ export class ActSessionManager {
         };
       }
 
-      const recorder = createSessionRecorder(page, {
+      if (this.shuttingDown) {
+        return {
+          ok: false,
+          errorCode: "SESSION_SHUTTING_DOWN",
+          error: "Interactive session manager is shutting down.",
+        };
+      }
+
+      recorder = createSessionRecorder(page, {
         intent: "__pending_act__",
         visibility: effectiveVisibility,
         actionKind: opts.actionKind,
       });
 
+      // Lightweight passive auth/cookie/sensitive-path observer for fail-closed auto-compile on close/timeout
+      const visitedUrls = new Set<string>([opts.url]);
+      const recordVisitedUrl = (rawUrl: string) => {
+        if (!rawUrl || rawUrl === "about:blank") return;
+        if (isSensitiveAutoCompileUrl(rawUrl)) {
+          auditState.hadSensitivePathOrSecret = true;
+        }
+        if (visitedUrls.size < MAX_AUDITED_VISITED_URLS) {
+          visitedUrls.add(rawUrl);
+        }
+      };
+      const auditState = {
+        hadAuthSignal: false,
+        hadSensitivePathOrSecret: isSensitiveAutoCompileUrl(opts.url),
+        hadAuditError: false,
+      };
+      const authAuditPending = new Set<Promise<void>>();
+      const shouldAuditRequest = (req: PwRequest): boolean => {
+        if (typeof req.resourceType === "function") {
+          try {
+            if (SKIP_AUDIT_RESOURCE_TYPES.has(req.resourceType())) return false;
+          } catch {
+            // continue auditing fail-closed
+          }
+        }
+        return true;
+      };
+      const onAuditFrameNav = (frame: { url: () => string }) => {
+        try {
+          recordVisitedUrl(frame.url());
+        } catch {
+          // ignore
+        }
+      };
+      const onAuditRequest = (req: PwRequest) => {
+        if (!shouldAuditRequest(req)) return;
+        const task = (async () => {
+          try {
+            recordVisitedUrl(req.url());
+            const syncHeaders = req.headers();
+            if (hasAuthOrSessionRequestHeaders(syncHeaders)) {
+              auditState.hadAuthSignal = true;
+            }
+            const allHeaders = await req.allHeaders().catch(() => syncHeaders);
+            if (hasAuthOrSessionRequestHeaders(allHeaders)) {
+              auditState.hadAuthSignal = true;
+            }
+            const postData = req.postData() ?? undefined;
+            if (hasSensitiveRequestPayload(postData)) {
+              auditState.hadSensitivePathOrSecret = true;
+            }
+          } catch {
+            auditState.hadAuditError = true;
+          }
+        })();
+        authAuditPending.add(task);
+        const done = () => {
+          authAuditPending.delete(task);
+        };
+        void task.then(done, done);
+      };
+      const onAuditResponse = (response: PwResponse) => {
+        const req = response.request();
+        if (!shouldAuditRequest(req)) return;
+        const task = (async () => {
+          try {
+            const resUrl = response.url();
+            recordVisitedUrl(resUrl);
+            const status = response.status();
+            if (status === 401 || status === 403) {
+              auditState.hadAuthSignal = true;
+            }
+            const [reqHdrs, resHdrs] = await Promise.all([
+              req.allHeaders().catch(() => req.headers()),
+              response.allHeaders().catch(() => response.headers()),
+            ]);
+            if (hasAuthOrSessionRequestHeaders(reqHdrs)) {
+              auditState.hadAuthSignal = true;
+            }
+            if (resHdrs["www-authenticate"]) {
+              auditState.hadAuthSignal = true;
+            }
+            if (hasSetCookieAuthOrSecret(resHdrs["set-cookie"])) {
+              auditState.hadAuthSignal = true;
+            }
+            const loc = resHdrs["location"];
+            if (loc) {
+              try {
+                const resolvedLoc = new URL(loc, resUrl || opts.url).toString();
+                recordVisitedUrl(resolvedLoc);
+              } catch {
+                auditState.hadSensitivePathOrSecret = true;
+              }
+            }
+          } catch {
+            auditState.hadAuditError = true;
+          }
+        })();
+        authAuditPending.add(task);
+        const done = () => {
+          authAuditPending.delete(task);
+        };
+        void task.then(done, done);
+      };
+      page.on("framenavigated", onAuditFrameNav);
+      page.on("request", onAuditRequest);
+      page.on("response", onAuditResponse);
+      let authAuditDisposed = false;
+      const disposeAuthAudit = () => {
+        if (authAuditDisposed) return;
+        authAuditDisposed = true;
+        try {
+          page.off("framenavigated", onAuditFrameNav);
+          page.off("request", onAuditRequest);
+          page.off("response", onAuditResponse);
+        } catch {
+          // ignore
+        }
+      };
+      disposeAuthAuditFn = disposeAuthAudit;
+
       // Guard ALL http(s)/ws(s)/redirect/popup traffic on this dedicated tab against SSRF
-      let navigationSsrfError: string | null = null;
+      const navBlockState: { error: string | null } = { error: null };
       const sessionHolder: { current: ActiveActSession | null } = { current: null };
-      const popups = new Set<Page>();
       const ssrfGuard = await installPageSsrfGuards(page, {
         allowLocalhost: allowLocal,
         isolatedContext: !resolvedCdp,
+        preservePageGlobals: Boolean(cdpConn && !cdpConn.createdPage),
+        policyCheck: opts.policyCheck,
+        cwd: opts.cwd,
+        policyPath: opts.policyPath,
+        skipPolicy: opts.skipPolicy,
+        actionKind: opts.actionKind,
         onNavigationBlock: (reason) => {
-          if (!navigationSsrfError) navigationSsrfError = reason;
+          if (!navBlockState.error) navBlockState.error = reason;
           if (sessionHolder.current && !sessionHolder.current.lastNavBlock) {
+            const policyCode = reason.match(/^(POLICY_[A-Z_]+):/)?.[1];
             sessionHolder.current.lastNavBlock = {
-              code: reason.startsWith("POPUP_BLOCKED:") ? "POPUP_BLOCKED" : "SSRF_BLOCKED",
+              code: policyCode
+                ? policyCode
+                : reason.startsWith("POPUP_BLOCKED:")
+                  ? "POPUP_BLOCKED"
+                  : "SSRF_BLOCKED",
               reason,
             };
           }
@@ -621,47 +1311,31 @@ export class ActSessionManager {
           popup.once("close", () => popups.delete(popup));
         },
       });
+      disposeSsrfGuardFn = ssrfGuard.dispose;
 
       try {
         await page.goto(opts.url, { waitUntil: "domcontentloaded", timeout: 20_000 });
-        if (navigationSsrfError) {
-          throw new Error(navigationSsrfError);
+        recorder.noteActionStep({ action: "goto", url: opts.url });
+        if (navBlockState.error) {
+          throw new Error(navBlockState.error);
         }
         await page.waitForTimeout(450);
       } catch (err) {
-        ssrfGuard.dispose();
-        recorder.detach();
-        for (const pop of popups) {
-          await pop.close().catch(() => {});
-        }
-        popups.clear();
-        if (cdpConn) await cdpConn.release();
-        else if (profileConn) await profileConn.release();
-        else {
-          await context?.close().catch(() => {});
-          await browser?.close().catch(() => {});
-        }
+        const navErr = navBlockState.error;
+        const navErrPolicyCode = navErr ? navErr.match(/^(POLICY_[A-Z_]+):/)?.[1] : undefined;
         return {
           ok: false,
-          errorCode: navigationSsrfError ? "SSRF_BLOCKED" : "NAVIGATION_FAILED",
-          error: navigationSsrfError ?? (err instanceof Error ? err.message : String(err)),
+          errorCode: navErrPolicyCode
+            ? navErrPolicyCode
+            : navErr
+              ? "SSRF_BLOCKED"
+              : "NAVIGATION_FAILED",
+          error: navErr ?? (err instanceof Error ? err.message : String(err)),
         };
       }
 
       const safety = await this.checkPageSafety(page, allowLocal, tierUsed);
       if (!safety.safe) {
-        ssrfGuard.dispose();
-        recorder.detach();
-        for (const pop of popups) {
-          await pop.close().catch(() => {});
-        }
-        popups.clear();
-        if (cdpConn) await cdpConn.release();
-        else if (profileConn) await profileConn.release();
-        else {
-          await context?.close().catch(() => {});
-          await browser?.close().catch(() => {});
-        }
         return {
           ok: false,
           errorCode: safety.errorCode,
@@ -673,8 +1347,23 @@ export class ActSessionManager {
         };
       }
 
+      if (this.shuttingDown) {
+        return {
+          ok: false,
+          errorCode: "SESSION_SHUTTING_DOWN",
+          error: "Interactive session manager is shutting down.",
+        };
+      }
+
       const sessionId = `act_${crypto.randomBytes(8).toString("hex")}`;
       const axSnapshot = await captureCompactAxTree(page, { maxNodes: opts.maxNodes ?? 80 });
+      if (this.shuttingDown) {
+        return {
+          ok: false,
+          errorCode: "SESSION_SHUTTING_DOWN",
+          error: "Interactive session manager is shutting down.",
+        };
+      }
       const now = Date.now();
       const session: ActiveActSession = {
         id: sessionId,
@@ -687,17 +1376,46 @@ export class ActSessionManager {
         recorder,
         popups,
         disposeSsrfGuard: ssrfGuard.dispose,
+        disposeAuthAudit,
         lastNavBlock: null,
         opQueue: Promise.resolve(),
+        initialUrl: opts.url,
+        intentHint: opts.intent?.trim() || undefined,
+        offline: opts.offline,
+        policyCheck: opts.policyCheck,
+        visitedUrls,
+        get hadAuthSignal() {
+          return auditState.hadAuthSignal;
+        },
+        set hadAuthSignal(v: boolean) {
+          auditState.hadAuthSignal = v;
+        },
+        get hadSensitivePathOrSecret() {
+          return auditState.hadSensitivePathOrSecret;
+        },
+        set hadSensitivePathOrSecret(v: boolean) {
+          auditState.hadSensitivePathOrSecret = v;
+        },
+        hadSecurityOrPaymentBlock: false,
+        get hadAuditError() {
+          return auditState.hadAuditError;
+        },
+        set hadAuditError(v: boolean) {
+          auditState.hadAuditError = v;
+        },
+        authAuditPending,
         visibility: effectiveVisibility,
         actionKind: opts.actionKind,
         createdAt: now,
         lastUsedAt: now,
-        idleTimer: setTimeout(() => {}, this.idleTimeoutMs),
+        idleTimer: null,
+        closeRequested: false,
+        closingPromise: null,
         closed: false,
       };
       sessionHolder.current = session;
       this.sessions.set(sessionId, session);
+      registered = true;
       this.scheduleIdleClose(session);
 
       return {
@@ -710,7 +1428,38 @@ export class ActSessionManager {
         axSnapshot,
       };
     } finally {
+      if (!registered) {
+        try {
+          disposeAuthAuditFn?.();
+        } catch {
+          // ignore
+        }
+        try {
+          disposeSsrfGuardFn?.();
+        } catch {
+          // ignore
+        }
+        try {
+          recorder?.detach();
+        } catch {
+          // ignore
+        }
+        for (const pop of popups) {
+          await pop.close().catch(() => {});
+        }
+        popups.clear();
+        if (cdpConn) {
+          await cdpConn.release().catch(() => {});
+        } else if (profileConn) {
+          await profileConn.release().catch(() => {});
+        } else {
+          await context?.close().catch(() => {});
+          await browser?.close().catch(() => {});
+        }
+      }
       this.pendingOpens = Math.max(0, this.pendingOpens - 1);
+      this.pendingOpenPromises.delete(pendingOpenToken);
+      resolvePendingOpen();
     }
   }
 
@@ -729,7 +1478,7 @@ export class ActSessionManager {
     skipSnapshot?: boolean;
   }): Promise<ActStepResult> {
     const session = this.sessions.get(opts.sessionId);
-    if (!session || session.closed) {
+    if (!session || session.closed || session.closeRequested) {
       return {
         ok: false,
         sessionId: opts.sessionId,
@@ -737,7 +1486,31 @@ export class ActSessionManager {
         error: "Interactive session not found or already closed. Call open first.",
       };
     }
-    return this.withSessionLock(session, () => this.stepUnlocked(session, opts));
+    return this.withSessionLock(session, async () => {
+      if (session.closed || session.closeRequested) {
+        return {
+          ok: false,
+          sessionId: opts.sessionId,
+          errorCode: "SESSION_NOT_FOUND",
+          error: "Interactive session not found or already closed. Call open first.",
+        };
+      }
+      const res = await this.stepUnlocked(session, opts);
+      if (
+        !res.ok &&
+        res.errorCode &&
+        (res.errorCode === "ZERO_PCI_BLOCKED" ||
+          res.errorCode === "PAYMENT_HANDOFF_REQUIRED" ||
+          res.errorCode === "PAYMENT_GUARD_UNCERTAIN" ||
+          res.errorCode === "SSRF_BLOCKED" ||
+          res.errorCode === "BLOCKED" ||
+          res.errorCode === "POPUP_BLOCKED" ||
+          res.errorCode.startsWith("POLICY_"))
+      ) {
+        session.hadSecurityOrPaymentBlock = true;
+      }
+      return res;
+    });
   }
 
   private async stepUnlocked(
@@ -765,7 +1538,6 @@ export class ActSessionManager {
       };
     }
     session.lastUsedAt = Date.now();
-    this.scheduleIdleClose(session);
     const allowLocal = opts.allowLocalhost ?? allowLocalhostInEnv();
     const { page, recorder } = session;
     session.lastNavBlock = null;
@@ -812,6 +1584,8 @@ export class ActSessionManager {
           let fieldInfo: {
             meta: string;
             formSubmitLabel: string;
+            formSubmitLabelParts: string[];
+            formAction: string;
             formInputMetas: string[];
             allInputMetas: string[];
             formHasPaymentIframe: boolean;
@@ -821,6 +1595,13 @@ export class ActSessionManager {
           try {
             fieldInfo = await loc.evaluate((el, payIframeSrc) => {
               const payIframeRe = new RegExp(payIframeSrc, "i");
+              const isDataEntryControl = (node: Element) => {
+                const t = node.tagName.toLowerCase();
+                if (t === "select" || t === "textarea") return true;
+                if (t !== "input") return false;
+                const it = (node.getAttribute("type") || "text").toLowerCase();
+                return !/^(?:radio|checkbox|hidden|submit|button|reset|image|file|range|color)$/.test(it);
+              };
               const readFieldMeta = (node: Element) => {
                 const nid = node.getAttribute("id") || "";
                 let lblTxt = "";
@@ -848,22 +1629,25 @@ export class ActSessionManager {
               };
               const form = el.closest("form");
               const submitEl = form?.querySelector(
-                'button[type="submit"], button:not([type]), input[type="submit"]',
+                'button[type="submit"], button:not([type]), input[type="submit"], input[type="image"]',
               ) as HTMLElement | null;
-              const formSubmitLabel = submitEl
+              const formSubmitLabelParts = submitEl
                 ? [
                     submitEl.getAttribute("aria-label") || "",
                     submitEl.getAttribute("title") || "",
+                    submitEl.getAttribute("alt") || "",
                     submitEl.innerText || submitEl.textContent || "",
                     (submitEl as HTMLInputElement).value || "",
                   ]
-                    .join(" ")
-                    .replace(/\s+/g, " ")
-                    .trim()
-                : "";
+                    .map((s) => s.replace(/\s+/g, " ").trim())
+                    .filter(Boolean)
+                : [];
+              const formSubmitLabel = formSubmitLabelParts.join(" ").trim();
               const allInputMetas = Array.from(
                 document.querySelectorAll("input, select, textarea"),
-              ).map(readFieldMeta);
+              )
+                .filter(isDataEntryControl)
+                .map(readFieldMeta);
               const formInputMetas = form
                 ? Array.from(form.querySelectorAll("input, select, textarea")).map(readFieldMeta)
                 : [];
@@ -876,6 +1660,8 @@ export class ActSessionManager {
               return {
                 meta: readFieldMeta(el),
                 formSubmitLabel,
+                formSubmitLabelParts,
+                formAction: form?.getAttribute("action") || "",
                 formInputMetas,
                 allInputMetas,
                 formHasPaymentIframe: form ? hasPayIframe(form) : false,
@@ -899,6 +1685,7 @@ export class ActSessionManager {
             pageTextSample: fieldInfo.pageTextSample,
             allInputMetas: fieldInfo.allInputMetas,
             formInputMetas: fieldInfo.formInputMetas,
+            formAction: fieldInfo.formAction,
             formHasPaymentIframe: fieldInfo.formHasPaymentIframe,
             pageHasPaymentIframe: fieldInfo.pageHasPaymentIframe,
           });
@@ -915,6 +1702,7 @@ export class ActSessionManager {
           if (opts.submit) {
             const payVerdict = isBlockedPaymentAction({
               label: fieldInfo.formSubmitLabel,
+              labelParts: fieldInfo.formSubmitLabelParts,
               isPaymentFormControl: pagePayCtx.formHasPayment,
               isCheckoutSubmit:
                 pagePayCtx.onCheckoutUrl ||
@@ -934,10 +1722,30 @@ export class ActSessionManager {
               };
             }
           }
+          const selInfo = await extractStableElementSelector(loc);
           await loc.fill(text, { timeout: 8000 });
+          if (!isLikelyPaymentCard(text) && !selInfo.isSensitive) {
+            session.recorder.noteTypedInput(text);
+            if (selInfo.selector) {
+              session.recorder.noteActionStep({
+                action: "fill",
+                selector: selInfo.selector,
+                value: text,
+                label: selInfo.label,
+              });
+            }
+          }
           domActionExecuted = true;
           if (opts.submit) {
             await loc.press("Enter", { timeout: 4000 });
+            if (selInfo.selector && !selInfo.isSensitive) {
+              session.recorder.noteActionStep({
+                action: "press",
+                selector: selInfo.selector,
+                key: "Enter",
+                label: selInfo.label,
+              });
+            }
           }
         } else if (opts.action === "click") {
           let clickCtx: PaymentClickContext;
@@ -1003,19 +1811,37 @@ export class ActSessionManager {
                 (tag === "button" && (!inputType || inputType === "submit")) ||
                 (tag === "input" && (inputType === "submit" || inputType === "image"));
 
+              const isInputButton =
+                tag === "input" &&
+                (inputType === "submit" ||
+                  inputType === "button" ||
+                  inputType === "image" ||
+                  inputType === "reset");
               const rawLabelParts = [
                 el.getAttribute("aria-label") || "",
                 el.getAttribute("title") || "",
-                (el as HTMLElement).innerText || el.textContent || "",
-                (el as HTMLInputElement).value || "",
+                isInputButton ? el.getAttribute("alt") || "" : "",
+                tag === "input" || tag === "textarea" || tag === "select"
+                  ? ""
+                  : (el as HTMLElement).innerText || el.textContent || "",
+                isInputButton ? (el as HTMLInputElement).value || "" : "",
               ]
                 .map((s) => s.replace(/\s+/g, " ").trim())
                 .filter(Boolean);
               const label = rawLabelParts.join(" ").trim();
 
+              const isDataEntryControl = (node: Element) => {
+                const t = node.tagName.toLowerCase();
+                if (t === "select" || t === "textarea") return true;
+                if (t !== "input") return false;
+                const it = (node.getAttribute("type") || "text").toLowerCase();
+                return !/^(?:radio|checkbox|hidden|submit|button|reset|image|file|range|color)$/.test(it);
+              };
               const allInputMetas = Array.from(
                 document.querySelectorAll("input, select, textarea"),
-              ).map(readFieldMeta);
+              )
+                .filter(isDataEntryControl)
+                .map(readFieldMeta);
               const formInputMetas = form
                 ? Array.from(form.querySelectorAll("input, select, textarea")).map(readFieldMeta)
                 : [];
@@ -1033,6 +1859,7 @@ export class ActSessionManager {
                 isActionTag,
                 isSubmitButton,
                 inForm: Boolean(form),
+                formAction: form?.getAttribute("action") || "",
                 formInputMetas,
                 allInputMetas,
                 formHasPaymentIframe: form ? hasPayIframe(form) : false,
@@ -1046,6 +1873,7 @@ export class ActSessionManager {
               pageTextSample: evalData.pageTextSample,
               allInputMetas: evalData.allInputMetas,
               formInputMetas: evalData.formInputMetas,
+              formAction: evalData.formAction,
               formHasPaymentIframe: evalData.formHasPaymentIframe,
               pageHasPaymentIframe: evalData.pageHasPaymentIframe,
             });
@@ -1091,7 +1919,15 @@ export class ActSessionManager {
               checkoutHandoffUrl: page.url(),
             };
           }
+          const clickSelInfo = await extractStableElementSelector(loc);
           await loc.click({ timeout: 8000 });
+          if (clickSelInfo.selector && !clickSelInfo.isSensitive) {
+            session.recorder.noteActionStep({
+              action: "click",
+              selector: clickSelInfo.selector,
+              label: clickSelInfo.label,
+            });
+          }
           domActionExecuted = true;
         } else if (opts.action === "select") {
           let selectMeta: string;
@@ -1134,8 +1970,17 @@ export class ActSessionManager {
               checkoutHandoffUrl: page.url(),
             };
           }
+          const selectSelInfo = await extractStableElementSelector(loc);
           const val = opts.value ?? opts.text ?? "";
           await loc.selectOption(val, { timeout: 8000 });
+          if (selectSelInfo.selector && !selectSelInfo.isSensitive) {
+            session.recorder.noteActionStep({
+              action: "select",
+              selector: selectSelInfo.selector,
+              value: val,
+              label: selectSelInfo.label,
+            });
+          }
           domActionExecuted = true;
         }
       } else if (opts.action === "press") {
@@ -1178,31 +2023,70 @@ export class ActSessionManager {
                   node.getAttribute("aria-label") || "",
                 ].join(" ");
               };
+              const isDataEntryControl = (node: Element) => {
+                const t = node.tagName.toLowerCase();
+                if (t === "select" || t === "textarea") return true;
+                if (t !== "input") return false;
+                const it = (node.getAttribute("type") || "text").toLowerCase();
+                return !/^(?:radio|checkbox|hidden|submit|button|reset|image|file|range|color)$/.test(it);
+              };
               const el = document.activeElement as HTMLElement | null;
               const form = el?.closest("form") ?? null;
               const parts: string[] = [];
-              if (el) {
-                parts.push(
-                  el.getAttribute("aria-label") || "",
-                  el.getAttribute("title") || "",
-                  el.innerText || el.textContent || "",
-                  (el as HTMLInputElement).value || "",
-                );
+              if (el && el !== document.body && el !== document.documentElement) {
+                const tag = el.tagName.toLowerCase();
+                const inputType = (el.getAttribute("type") || "text").toLowerCase();
+                const role = (el.getAttribute("role") || "").toLowerCase();
+                parts.push(el.getAttribute("aria-label") || "", el.getAttribute("title") || "");
+                if (tag === "input") {
+                  if (
+                    inputType === "submit" ||
+                    inputType === "button" ||
+                    inputType === "image" ||
+                    inputType === "reset"
+                  ) {
+                    parts.push(
+                      el.getAttribute("alt") || "",
+                      (el as HTMLInputElement).value || "",
+                    );
+                  }
+                } else if (tag === "textarea" || tag === "select") {
+                  // Never treat user-typed text or dropdown options as a payment submit button label.
+                } else if (
+                  tag === "a" ||
+                  tag === "button" ||
+                  tag === "summary" ||
+                  /^(?:button|link|menuitem|tab|option|switch)$/.test(role)
+                ) {
+                  parts.push(el.innerText || el.textContent || "");
+                } else if (
+                  !/^(?:main|header|nav|footer|aside|article|section|form|dialog)$/.test(tag) &&
+                  !el.querySelector(
+                    'form, nav, header, footer, main, a, button, input:not([type="hidden"]), select, textarea',
+                  )
+                ) {
+                  // Leaf/custom clickable control (e.g. <div tabindex="0" onclick="pay()">Pay now</div>)
+                  // without slurping unrelated page/banner text (such as a top-nav Donate link).
+                  parts.push(el.innerText || el.textContent || "");
+                }
               }
               const sub = form?.querySelector(
-                'button[type="submit"], button:not([type]), input[type="submit"]',
+                'button[type="submit"], button:not([type]), input[type="submit"], input[type="image"]',
               ) as HTMLElement | null;
               if (sub) {
                 parts.push(
                   sub.getAttribute("aria-label") || "",
                   sub.getAttribute("title") || "",
+                  sub.getAttribute("alt") || "",
                   sub.innerText || sub.textContent || "",
                   (sub as HTMLInputElement).value || "",
                 );
               }
               const allInputMetas = Array.from(
                 document.querySelectorAll("input, select, textarea"),
-              ).map(readFieldMeta);
+              )
+                .filter(isDataEntryControl)
+                .map(readFieldMeta);
               const formInputMetas = form
                 ? Array.from(form.querySelectorAll("input, select, textarea")).map(readFieldMeta)
                 : [];
@@ -1217,6 +2101,7 @@ export class ActSessionManager {
                 label: cleanParts.join(" ").trim(),
                 labelParts: cleanParts,
                 inForm: Boolean(form),
+                formAction: form?.getAttribute("action") || "",
                 formInputMetas,
                 allInputMetas,
                 formHasPaymentIframe: form ? hasPayIframe(form) : false,
@@ -1230,6 +2115,7 @@ export class ActSessionManager {
               pageTextSample: evalData.pageTextSample,
               allInputMetas: evalData.allInputMetas,
               formInputMetas: evalData.formInputMetas,
+              formAction: evalData.formAction,
               formHasPaymentIframe: evalData.formHasPaymentIframe,
               pageHasPaymentIframe: evalData.pageHasPaymentIframe,
             });
@@ -1268,7 +2154,26 @@ export class ActSessionManager {
             };
           }
         }
+        const activeSel = await page
+          .evaluate(() => {
+            const el = document.activeElement;
+            if (!el || el === document.body) return "body";
+            const tag = el.tagName.toLowerCase();
+            const id = (el.getAttribute("id") || "").trim();
+            const name = (el.getAttribute("name") || "").trim();
+            if (id && /^[a-zA-Z][a-zA-Z0-9_-]{0,60}$/.test(id)) return `#${id}`;
+            if (name && /^[a-zA-Z0-9 _.:/+-]{1,64}$/.test(name)) return `${tag}[name="${name}"]`;
+            return "body";
+          })
+          .catch(() => "body");
         await page.keyboard.press(key);
+        if (isSafeCssSelector(activeSel)) {
+          session.recorder.noteActionStep({
+            action: "press",
+            selector: activeSel,
+            key,
+          });
+        }
         domActionExecuted = true;
       } else if (opts.action === "scroll") {
         const delta = opts.direction === "up" ? -640 : 640;
@@ -1284,8 +2189,9 @@ export class ActSessionManager {
 
       const blockedNav = this.consumeLastNavBlock(session);
       if (blockedNav) {
+        session.hadSecurityOrPaymentBlock = true;
         if (blockedNav.code === "SSRF_BLOCKED") {
-          await this.close(session.id);
+          await this.closeUnlocked(session, { skipAutoCompile: true, reason: "abort" });
         }
         return {
           ok: false,
@@ -1299,13 +2205,14 @@ export class ActSessionManager {
 
       const safety = await this.checkPageSafety(page, allowLocal, session.tierUsed);
       if (!safety.safe) {
+        session.hadSecurityOrPaymentBlock = true;
         // Release session (and ~/.webrail/chrome-profile lock) on SSRF block or non-CDP challenge
         // so `npx webrail resume <handoffId>` works immediately without hitting PROFILE_IN_USE.
         if (
           safety.errorCode === "SSRF_BLOCKED" ||
           (safety.errorCode === "BLOCKED" && session.tierUsed !== "tier2_cdp")
         ) {
-          await this.close(session.id);
+          await this.closeUnlocked(session, { skipAutoCompile: true, reason: "abort" });
         }
         return {
           ok: false,
@@ -1472,7 +2379,7 @@ export class ActSessionManager {
     }
 
     const session = this.sessions.get(opts.sessionId);
-    if (!session || session.closed) {
+    if (!session || session.closed || session.closeRequested) {
       return {
         ok: false,
         sessionId: opts.sessionId,
@@ -1484,7 +2391,7 @@ export class ActSessionManager {
     }
 
     return this.withSessionLock(session, async () => {
-      if (session.closed) {
+      if (session.closed || session.closeRequested) {
         return {
           ok: false,
           sessionId: opts.sessionId,
@@ -1518,8 +2425,9 @@ export class ActSessionManager {
           }
           const blockedNav = this.consumeLastNavBlock(session);
           if (blockedNav) {
+            session.hadSecurityOrPaymentBlock = true;
             if (blockedNav.code === "SSRF_BLOCKED") {
-              await this.close(session.id);
+              await this.closeUnlocked(session, { skipAutoCompile: true, reason: "abort" });
             }
             return {
               ok: false,
@@ -1535,11 +2443,12 @@ export class ActSessionManager {
           }
           const safety = await this.checkPageSafety(session.page, allowLocal, session.tierUsed);
           if (!safety.safe) {
+            session.hadSecurityOrPaymentBlock = true;
             if (
               safety.errorCode === "SSRF_BLOCKED" ||
               (safety.errorCode === "BLOCKED" && session.tierUsed !== "tier2_cdp")
             ) {
-              await this.close(session.id);
+              await this.closeUnlocked(session, { skipAutoCompile: true, reason: "abort" });
             }
             return {
               ok: false,
@@ -1574,6 +2483,18 @@ export class ActSessionManager {
           skipSnapshot: true,
         });
         if (!res.ok) {
+          if (
+            res.errorCode &&
+            (res.errorCode === "ZERO_PCI_BLOCKED" ||
+              res.errorCode === "PAYMENT_HANDOFF_REQUIRED" ||
+              res.errorCode === "PAYMENT_GUARD_UNCERTAIN" ||
+              res.errorCode === "SSRF_BLOCKED" ||
+              res.errorCode === "BLOCKED" ||
+              res.errorCode === "POPUP_BLOCKED" ||
+              res.errorCode.startsWith("POLICY_"))
+          ) {
+            session.hadSecurityOrPaymentBlock = true;
+          }
           // Do NOT double-snapshot if stepUnlocked already returned a fresh axSnapshot (e.g. REF_STALE)
           const snap =
             !res.axSnapshot && !session.closed
@@ -1628,9 +2549,11 @@ export class ActSessionManager {
     visibility?: "public" | "private";
     orgId?: string;
     skipCompile?: boolean;
+    allowLlmAssist?: boolean;
+    llmCall?: LlmTransportFn;
   }): Promise<ActFinishResult> {
     const session = this.sessions.get(opts.sessionId);
-    if (!session || session.closed) {
+    if (!session || session.closed || session.closeRequested) {
       return {
         ok: false,
         sessionId: opts.sessionId,
@@ -1649,7 +2572,11 @@ export class ActSessionManager {
         };
       }
       const finalUrl = session.page.url();
-      const finalTitle = await session.page.title().catch(() => "");
+      const titleOutcome = await withTimeout(
+        session.page.title().catch(() => ""),
+        1_500,
+      ).catch(() => ({ timedOut: true as const }));
+      const finalTitle = titleOutcome.timedOut ? "" : titleOutcome.value;
       const exchangesCaptured = session.recorder.getExchanges().length;
       const tierUsed = session.tierUsed;
 
@@ -1661,19 +2588,42 @@ export class ActSessionManager {
             tierUsed === "tier2_cdp" || tierUsed === "tier2_profile"
               ? "private"
               : opts.visibility ?? session.visibility;
-          compiled = await session.recorder.compileAndVerify({
-            intent: cleanIntent,
-            domain: opts.domain,
-            actionKind: opts.actionKind ?? session.actionKind,
-            visibility: forcedVisibility,
-            orgId: opts.orgId,
-          });
-          if (compiled) {
-            compiled.tierUsed = tierUsed;
+          const compileOutcome = await withTimeout(
+            session.recorder.compileAndVerify({
+              intent: cleanIntent,
+              domain: opts.domain,
+              actionKind: opts.actionKind ?? session.actionKind,
+              visibility: forcedVisibility,
+              orgId: opts.orgId,
+              allowLlmAssist: opts.allowLlmAssist,
+              llmCall: opts.llmCall,
+            }),
+            20_000,
+          );
+          if (compileOutcome.timedOut) {
+            compiled = {
+              ok: false,
+              capturedExchanges: exchangesCaptured,
+              capturedHtmlPages: session.recorder.getHtmlPages().length,
+              chainStepCount: 0,
+              responseTypeUsed: "none",
+              autoClassifiedVisibility: forcedVisibility ?? "public",
+              preFlightDetected: false,
+              twoQueryDiffUsed: false,
+              verifiedDirect: false,
+              tierUsed,
+              sampleItems: [],
+              summary: "Compilation timed out before completion; session closed safely.",
+            };
+          } else {
+            compiled = compileOutcome.value;
+            if (compiled) {
+              compiled.tierUsed = tierUsed;
+            }
           }
         }
       } finally {
-        await this.close(session.id);
+        await this.closeUnlocked(session, { skipAutoCompile: true, reason: "finish" });
       }
 
       return {
@@ -1688,32 +2638,512 @@ export class ActSessionManager {
     });
   }
 
-  async close(sessionId: string): Promise<boolean> {
-    const session = this.sessions.get(sessionId);
-    if (!session) return false;
-    this.sessions.delete(sessionId);
-    if (session.closed) return true;
-    session.closed = true;
-    clearTimeout(session.idleTimer);
-    session.disposeSsrfGuard();
+  private async flushAuthAudit(session: ActiveActSession, timeoutMs = 2000): Promise<boolean> {
+    const deadline = Date.now() + timeoutMs;
+    for (let pass = 0; pass < 50 && session.authAuditPending.size > 0; pass++) {
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) return false;
+      const tasks = Array.from(session.authAuditPending);
+      let timer: NodeJS.Timeout | undefined;
+      let timedOut = false;
+      try {
+        await Promise.race([
+          Promise.allSettled(tasks),
+          new Promise<void>((resolve) => {
+            timer = setTimeout(() => {
+              timedOut = true;
+              resolve();
+            }, remaining);
+            if (typeof timer.unref === "function") timer.unref();
+          }),
+        ]);
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+      if (timedOut) return false;
+    }
+    return session.authAuditPending.size === 0;
+  }
+
+  private async evaluateAndRunSafeAutoCompile(
+    session: ActiveActSession,
+  ): Promise<ActAutoCompiledSummary | null> {
+    // Hard fail-closed gate 1: must have local persistence or observer configured and not be offline
+    if (!this.autoCompileOnClose || (!this.registry && !this.onAutoCompile)) {
+      return null;
+    }
+    if (isOfflineMode(session.offline)) {
+      return null;
+    }
+    // Hard fail-closed gate 2: strictly public, unauthenticated ephemeral browser session only
+    if (
+      session.visibility === "private" ||
+      session.tierUsed !== "tier2_playwright" ||
+      session.cdpConn !== null ||
+      session.profileConn !== null ||
+      session.actionKind === "write"
+    ) {
+      return null;
+    }
+    if (
+      session.hadAuthSignal ||
+      session.hadSensitivePathOrSecret ||
+      session.hadSecurityOrPaymentBlock ||
+      session.hadAuditError
+    ) {
+      return null;
+    }
+
+    // Flush recorded exchanges and auth audit tasks before inspecting captured traffic
+    await session.recorder.flush(2000);
+    const auditSettled = await this.flushAuthAudit(session, 2000);
+    if (
+      !auditSettled ||
+      session.hadAuthSignal ||
+      session.hadSensitivePathOrSecret ||
+      session.hadSecurityOrPaymentBlock ||
+      session.hadAuditError
+    ) {
+      return null;
+    }
+
+    // Inspect browser context cookies before closing (fail closed on timeout/error or any auth/HttpOnly/secret cookie)
+    if (session.context) {
+      try {
+        const cookieRes = await withTimeout(session.context.cookies(), 1_500);
+        if (cookieRes.timedOut) return null;
+        for (const c of cookieRes.value) {
+          if (
+            c.httpOnly ||
+            hasCookieAuthOrSecret(`${c.name}=${c.value}`) ||
+            isSensitiveParamKey(c.name) ||
+            isSensitiveSecretValue(c.value) ||
+            isPaymentCardText(c.value)
+          ) {
+            return null;
+          }
+        }
+      } catch {
+        return null;
+      }
+    }
+
+    // Inspect live page URL and DOM for password, payment card, or payment iframe signals (fail closed)
+    if (typeof session.page.isClosed === "function" && session.page.isClosed()) {
+      return null;
+    }
+    let finalUrl = "";
+    try {
+      finalUrl = session.page.url();
+      if (!finalUrl || finalUrl === "about:blank" || isSensitiveAutoCompileUrl(finalUrl)) {
+        return null;
+      }
+      const domRes = await withTimeout(
+        session.page.evaluate((payIframeSrc) => {
+          const payIframeRe = new RegExp(payIframeSrc, "i");
+          const hasPasswordInput = Boolean(
+            document.querySelector('input[type="password"], input[autocomplete*="password"]'),
+          );
+          const hasCcInput = Boolean(
+            document.querySelector('input[autocomplete^="cc-"], select[autocomplete^="cc-"]'),
+          );
+          const hasPayIframe = Array.from(document.querySelectorAll("iframe")).some((f) =>
+            payIframeRe.test((f.getAttribute("src") || "") + " " + (f.getAttribute("name") || "")),
+          );
+          const inputMetas = Array.from(document.querySelectorAll("input, select, textarea")).map(
+            (n) =>
+              [
+                n.getAttribute("autocomplete") || "",
+                n.getAttribute("name") || "",
+                n.getAttribute("id") || "",
+                n.getAttribute("placeholder") || "",
+                n.getAttribute("aria-label") || "",
+              ].join(" "),
+          );
+          return { hasPasswordInput, hasCcInput, hasPayIframe, inputMetas };
+        }, PAYMENT_IFRAME_HOST_RE.source),
+        1_500,
+      );
+      if (domRes.timedOut) return null;
+      const domSignals = domRes.value;
+      if (
+        domSignals.hasPasswordInput ||
+        domSignals.hasCcInput ||
+        domSignals.hasPayIframe ||
+        domSignals.inputMetas.some((m) => isStrictOrPaymentCardMeta(normalizeForGuard(m)))
+      ) {
+        return null;
+      }
+    } catch {
+      return null;
+    }
+
+    // Detach live listeners now that all pre-close inspection has completed
+    session.disposeAuthAudit();
     session.recorder.detach();
-    for (const pop of session.popups) {
-      await pop.close().catch(() => {});
+
+    // Require healthy main document and at least one valid captured non-error HTTP exchange
+    if (
+      session.recorder.getLastMainDocumentStatus() >= 400 ||
+      session.recorder.getLastMainDocumentFailure() !== null
+    ) {
+      return null;
     }
-    session.popups.clear();
-    if (session.cdpConn) {
-      await session.cdpConn.release();
-    } else if (session.profileConn) {
-      await session.profileConn.release();
+
+    const exchanges = session.recorder.getExchanges();
+    const htmlPages = session.recorder.getHtmlPages();
+    const validJsonExchanges = exchanges.filter((ex) => ex.status >= 200 && ex.status < 300);
+    const validHtmlPages = htmlPages.filter((hp) => hp.status >= 200 && hp.status < 300);
+    if (validJsonExchanges.length === 0 && validHtmlPages.length === 0) {
+      return null;
+    }
+
+    // Inspect every captured exchange and HTML page for auth, PCI, secrets, or mutating writes
+    for (const ex of exchanges) {
+      if (
+        ex.hadAuthHeader ||
+        Boolean(ex.authKind) ||
+        ex.hadPci ||
+        hasAuthOrSessionRequestHeaders(ex.requestHeaders) ||
+        isSensitiveAutoCompileUrl(ex.url) ||
+        hasSensitiveRequestPayload(ex.postData)
+      ) {
+        return null;
+      }
+      if (
+        ex.method !== "GET" &&
+        !isStrictReadOnlyLookupPost({
+          method: ex.method,
+          status: ex.status,
+          url: ex.url,
+          bodyTemplate: ex.postData,
+        })
+      ) {
+        return null;
+      }
+    }
+    for (const hp of htmlPages) {
+      if (
+        hp.hadPci ||
+        (hp.method && hp.method !== "GET") ||
+        isSensitiveAutoCompileUrl(hp.url)
+      ) {
+        return null;
+      }
+    }
+
+    // Verify every observed URL is strictly public (deduplicating DNS lookups per origin)
+    const urlsToVerify = new Set<string>([session.initialUrl, finalUrl, ...session.visitedUrls]);
+    for (const ex of exchanges) urlsToVerify.add(ex.url);
+    for (const hp of htmlPages) urlsToVerify.add(hp.url);
+
+    const checkedOrigins = new Set<string>();
+    const verifyDeadline = Date.now() + 3_000;
+    for (const rawUrl of urlsToVerify) {
+      if (!rawUrl || rawUrl === "about:blank") continue;
+      if (isSensitiveAutoCompileUrl(rawUrl)) return null;
+      try {
+        const parsed = new URL(rawUrl);
+        if (isPrivateOrInternalHostname(parsed.hostname)) return null;
+        session.policyCheck?.(rawUrl, "read");
+        const originKey = parsed.origin.toLowerCase();
+        if (!checkedOrigins.has(originKey)) {
+          const remaining = verifyDeadline - Date.now();
+          if (remaining <= 0) return null;
+          const dnsRes = await withTimeout(
+            assertSafePublicUrl(rawUrl, { allowLocalhost: this.allowLocalhostAutoCompile }),
+            remaining,
+          );
+          if (dnsRes.timedOut) return null;
+          checkedOrigins.add(originKey);
+        }
+      } catch {
+        return null;
+      }
+    }
+
+    // Pass a neutral placeholder intent unless the caller provided an explicit valid read hint
+    // so intent naming NEVER biases candidate selection or mismatches the winning endpoint.
+    const explicitIntentHint = resolveValidReadIntentHint(session.intentHint);
+    const initialIntent = explicitIntentHint ?? "read_items";
+
+    const compileOutcome = await withTimeout(
+      session.recorder.compileAndVerify({
+        intent: initialIntent,
+        actionKind: "read",
+        allowLlmAssist: false,
+      }),
+      8_000,
+    ).catch(() => ({ timedOut: true as const }));
+    if (compileOutcome.timedOut) {
+      return null;
+    }
+    const compiled = compileOutcome.value;
+    if (
+      !compiled.ok ||
+      !compiled.blueprint ||
+      compiled.verifiedDirect !== true ||
+      compiled.authRequiredForDirect === true
+    ) {
+      return null;
+    }
+
+    let bp = compiled.blueprint;
+    if (!explicitIntentHint) {
+      const gotoStep = bp.tier2_dom?.steps?.find(
+        (s): s is Extract<NonNullable<Blueprint["tier2_dom"]>["steps"][number], { action: "goto" }> =>
+          s.action === "goto" && Boolean(s.urlTemplate),
+      );
+      const selectedTargetUrl =
+        bp.tier1_http?.urlTemplate || gotoStep?.urlTemplate || finalUrl;
+      const selectedQueryKeys = Object.keys(bp.tier1_http?.queryParams ?? {});
+      const derivedIntent = deriveSafeAutoCompileIntentFromUrl(
+        selectedTargetUrl,
+        finalUrl,
+        selectedQueryKeys,
+      );
+      if (derivedIntent !== bp.intent) {
+        bp = {
+          ...bp,
+          intent: derivedIntent,
+          id: `${bp.domain}/${derivedIntent}`,
+          description: bp.description
+            ? bp.description.replace(/\bread_items\b/g, derivedIntent)
+            : bp.description,
+        };
+      }
+    }
+
+    // Post-compile safety validation (fail-closed)
+    if (
+      bp.actionKind !== "read" ||
+      isEffectiveWriteBlueprint(bp) ||
+      (bp.tier1_http?.vaultBindings && bp.tier1_http.vaultBindings.length > 0)
+    ) {
+      return null;
+    }
+    if (!this.allowLocalhostAutoCompile && bp.visibility !== "public") {
+      return null;
+    }
+    if (scrubBlueprintCredentials(bp).scrubbedCount > 0) {
+      return null;
+    }
+    if (detectPlaintextSecretOrCard(bp) !== null) {
+      return null;
+    }
+
+    let safeBp: Blueprint;
+    try {
+      safeBp = sanitizeBlueprint(bp);
+    } catch {
+      return null;
+    }
+
+    // Re-validate compiled target URLs (tier1_http + any goto steps)
+    const compiledUrls: string[] = [];
+    if (safeBp.tier1_http?.urlTemplate) {
+      compiledUrls.push(safeBp.tier1_http.urlTemplate);
+    }
+    for (const st of safeBp.tier2_dom?.steps ?? []) {
+      if (st.action === "goto" && st.urlTemplate) {
+        compiledUrls.push(st.urlTemplate);
+      }
+    }
+    if (compiledUrls.length === 0) {
+      return null;
+    }
+    for (const u of compiledUrls) {
+      if (isSensitiveAutoCompileUrl(u)) return null;
+      try {
+        const parsed = new URL(u.replace(/\{\{[^}]+\}\}/g, "placeholder"));
+        if (isPrivateOrInternalHostname(parsed.hostname)) return null;
+        session.policyCheck?.(u, "read");
+        const dnsRes = await withTimeout(
+          assertSafePublicUrl(u, { allowLocalhost: this.allowLocalhostAutoCompile }),
+          2_000,
+        );
+        if (dnsRes.timedOut) return null;
+      } catch {
+        return null;
+      }
+    }
+
+    // Atomically save strictly locally ONLY if no blueprint already exists for (domain, intent)
+    // (NEVER silently overwrite existing learned, healed, curated, private, or user-edited blueprints;
+    // NEVER auto-share to remote cloud on implicit close/timeout!)
+    let saved: Blueprint;
+    if (this.registry) {
+      if (typeof this.registry.saveIfAbsent === "function") {
+        const inserted = this.registry.saveIfAbsent(safeBp);
+        if (!inserted) return null;
+        saved = inserted;
+      } else {
+        if (this.registry.get(safeBp.domain, safeBp.intent)) {
+          return null;
+        }
+        saved = this.registry.save(safeBp);
+      }
     } else {
-      await session.context?.close().catch(() => {});
-      await session.browser?.close().catch(() => {});
+      saved = safeBp;
     }
-    return true;
+    const summary: ActAutoCompiledSummary = {
+      blueprintId: saved.id,
+      domain: saved.domain,
+      intent: saved.intent,
+      inputs: formatCompiledInputsSchema(saved.inputs),
+    };
+    notifySafely(this.onAutoCompile, summary, saved);
+    return summary;
+  }
+
+  private async finalizeCloseUnlocked(
+    session: ActiveActSession,
+    opts?: ActCloseOptions,
+  ): Promise<ActCloseResult> {
+    if (session.closed) {
+      return { closed: true, autoCompiled: null };
+    }
+    session.closed = true;
+    session.closeRequested = true;
+    this.clearIdleTimer(session);
+    this.closingResourceCount++;
+    this.sessions.delete(session.id);
+
+    let autoCompiled: ActAutoCompiledSummary | null = null;
+    try {
+      if (!opts?.skipAutoCompile) {
+        const autoRes = await withTimeout(
+          this.evaluateAndRunSafeAutoCompile(session).catch(() => null),
+          12_000,
+        ).catch(() => ({ timedOut: true as const }));
+        autoCompiled = autoRes.timedOut ? null : autoRes.value;
+      }
+    } finally {
+      try {
+        this.clearIdleTimer(session);
+      } catch {
+        // ignore
+      }
+      try {
+        session.disposeAuthAudit();
+      } catch {
+        // ignore
+      }
+      try {
+        session.disposeSsrfGuard();
+      } catch {
+        // ignore
+      }
+      try {
+        session.recorder.detach();
+      } catch {
+        // ignore
+      }
+      for (const pop of session.popups) {
+        await pop.close().catch(() => {});
+      }
+      session.popups.clear();
+      if (session.cdpConn) {
+        await session.cdpConn.release().catch(() => {});
+      } else if (session.profileConn) {
+        await session.profileConn.release().catch(() => {});
+      } else {
+        await session.context?.close().catch(() => {});
+        await session.browser?.close().catch(() => {});
+      }
+      this.closingResourceCount = Math.max(0, this.closingResourceCount - 1);
+    }
+
+    const result: ActCloseResult = { closed: true, autoCompiled };
+    notifySafely(this.onSessionClosed, session.id, result);
+    return result;
+  }
+
+  private closeUnlocked(session: ActiveActSession, opts?: ActCloseOptions): Promise<ActCloseResult> {
+    if (session.closingPromise && session.closed) {
+      return session.closingPromise;
+    }
+    const runClose = this.finalizeCloseUnlocked(session, opts);
+    session.closingPromise = runClose;
+    if (!this.closingById.has(session.id)) {
+      this.closingById.set(session.id, runClose);
+    }
+    this.closingPromises.add(runClose);
+    const cleanup = () => {
+      if (this.closingById.get(session.id) === runClose) {
+        this.closingById.delete(session.id);
+      }
+      this.closingPromises.delete(runClose);
+    };
+    void runClose.then(cleanup, cleanup);
+    return runClose;
+  }
+
+  async closeDetailed(sessionId: string, opts?: ActCloseOptions): Promise<ActCloseResult> {
+    const existingClose = this.closingById.get(sessionId);
+    if (existingClose) {
+      return existingClose;
+    }
+    const session = this.sessions.get(sessionId);
+    if (!session) return { closed: false, autoCompiled: null };
+    if (session.closingPromise) {
+      return session.closingPromise;
+    }
+
+    session.closeRequested = true;
+    this.clearIdleTimer(session);
+
+    const runClose = (async (): Promise<ActCloseResult> => {
+      return this.withSessionLock(session, async () => {
+        if (session.closingPromise && session.closingPromise !== runClose) {
+          return session.closingPromise;
+        }
+        if (session.closed) {
+          return { closed: true, autoCompiled: null };
+        }
+        return this.finalizeCloseUnlocked(session, opts);
+      });
+    })();
+
+    session.closingPromise = runClose;
+    this.closingById.set(sessionId, runClose);
+    this.closingPromises.add(runClose);
+    const cleanup = () => {
+      if (this.closingById.get(sessionId) === runClose) {
+        this.closingById.delete(sessionId);
+      }
+      this.closingPromises.delete(runClose);
+    };
+    void runClose.then(cleanup, cleanup);
+    return runClose;
+  }
+
+  async close(sessionId: string, opts?: ActCloseOptions): Promise<boolean> {
+    const res = await this.closeDetailed(sessionId, opts);
+    return res.closed;
   }
 
   async closeAll(): Promise<void> {
-    const ids = Array.from(this.sessions.keys());
-    await Promise.allSettled(ids.map((id) => this.close(id)));
+    this.shuttingDown = true;
+    try {
+      const ids = Array.from(this.sessions.keys());
+      await Promise.allSettled(
+        ids.map((id) => this.close(id, { skipAutoCompile: true, reason: "shutdown" })),
+      );
+      if (this.pendingOpenPromises.size > 0) {
+        await Promise.allSettled(Array.from(this.pendingOpenPromises));
+      }
+      const remainingIds = Array.from(this.sessions.keys());
+      if (remainingIds.length > 0) {
+        await Promise.allSettled(
+          remainingIds.map((id) => this.close(id, { skipAutoCompile: true, reason: "shutdown" })),
+        );
+      }
+      if (this.closingPromises.size > 0) {
+        await Promise.allSettled(Array.from(this.closingPromises));
+      }
+    } finally {
+      this.shuttingDown = false;
+    }
   }
 }

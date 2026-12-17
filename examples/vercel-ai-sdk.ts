@@ -1,11 +1,10 @@
 /**
- * Vercel AI SDK integration example (copy-paste template).
- *
- * Install in your app:
- *   npm install ai @ai-sdk/anthropic zod webrail
+ * Vercel AI SDK v5 integration example.
+ * Install in your app: npm install ai@^5 @ai-sdk/anthropic@^2 zod@^4 webrail
+ * Direct SDK scripts read existing local config (run `npx -y webrail init` once or set `WEBRAIL_API_KEY` + `WEBRAIL_REGISTRY_URL`).
  */
 import { z } from "zod";
-import { createWebRail } from "../src/index.js";
+import { createWebRail } from "webrail";
 
 const rail = createWebRail();
 
@@ -13,17 +12,17 @@ const rail = createWebRail();
  * Drop these tool definitions directly into Vercel AI SDK `generateText({ tools })`
  * or `streamText({ tools })`.
  *
- * Full 3-tier execution out of the box:
- * - Tier 1 (catalog): ~0.2s direct HTTP
- * - Tier 1.5 (unseen public sites): auto-discovers JSON/Shopify/WordPress/Next.js/RSS/SSR on run 1 (0 browser)
- * - Tier 2 (unseen JS SPAs / interactive forms): `actOnPage` steps through compact [e1]..[e80] AX-Tree
- *   and auto-compiles a 0.2s blueprint on finish for all future runs!
+ * Full execution flow out of the box:
+ * - Direct HTTPS (verified sites): ~0.2s with 0 browser overhead
+ * - Automatic first-run discovery (unseen public sites): discovers JSON/Shopify/WordPress/Next.js/RSS/SSR over HTTPS on run 1 (0 browser)
+ * - Local browser fallback (unseen JS SPAs / interactive forms): `actOnPage` steps through interactive browser elements
+ *   and compiles a reusable 0.2s HTTPS workflow on finish for all future runs
  */
 export const webrailVercelTools = {
   runWebAction: {
     description:
-      "Run any site action over direct HTTP (~0.2s). On unseen public sites, automatically discovers structured HTTP endpoints on run 1 with 0 browser.",
-    parameters: z.object({
+      "Run any site action over direct HTTPS (~0.2s). On unseen public sites, automatic first-run discovery finds structured HTTPS endpoints on run 1 with 0 browser.",
+    inputSchema: z.object({
       domain: z.string(),
       intent: z.string(),
       query: z.string().optional(),
@@ -37,8 +36,8 @@ export const webrailVercelTools = {
 
   actOnPage: {
     description:
-      "1st-run interactive fallback for unseen JS SPAs or multi-step forms (open -> click/type via compact AX-Tree -> finish auto-compiles a 0.2s blueprint for run 2+).",
-    parameters: z.object({
+      "First-run local browser fallback for unseen JS SPAs or multi-step forms (open -> click/type on interactive browser elements -> finish compiles a 0.2s HTTPS workflow for run 2+).",
+    inputSchema: z.object({
       action: z.enum(["open", "click", "type", "finish", "close"]),
       sessionId: z.string().optional(),
       url: z.string().url().optional(),
@@ -70,8 +69,8 @@ export const webrailVercelTools = {
 
   searchProducts: {
     description:
-      "Search products across multiple stores in parallel (~300ms direct HTTP, 0 browser overhead).",
-    parameters: z.object({
+      "Search products across multiple stores in parallel (~300ms direct HTTPS, 0 browser overhead).",
+    inputSchema: z.object({
       query: z.string(),
       domains: z.array(z.string()).optional(),
       maxPrice: z.number().optional(),
@@ -94,8 +93,8 @@ export const webrailVercelTools = {
 
   searchJobs: {
     description:
-      "Search engineering and company job boards in parallel (~200ms direct HTTP, 10k-item local scan + BM25-lite diversity ranking).",
-    parameters: z.object({
+      "Search engineering and company job boards in parallel (~200ms direct HTTPS, 10k-item local scan + relevance/diversity ranking).",
+    inputSchema: z.object({
       query: z.string(),
       domains: z.array(z.string()).optional(),
       remoteOnly: z.boolean().optional(),
@@ -116,15 +115,66 @@ export const webrailVercelTools = {
   },
 };
 
-/*
-// Usage with Vercel AI SDK:
-import { generateText } from "ai";
-import { anthropic } from "@ai-sdk/anthropic";
+/**
+ * Structural Vercel AI SDK v5 `generateText` runner helper.
+ * Generic over the caller's `LanguageModel` and `StopCondition` types so real
+ * `generateText` and `stepCountIs` from `"ai"` (`npm install ai@^5 @ai-sdk/anthropic@^2 zod@^4 webrail`)
+ * type-check with zero casts:
+ *
+ *   const { text } = await runWithVercelAiSdk({
+ *     generateText,
+ *     stepCountIs,
+ *     model: anthropic("claude-sonnet-4-5"),
+ *   });
+ */
+export async function runWithVercelAiSdk<TModel, TStop, TResult extends { text: string } = { text: string }>(deps: {
+  generateText: (params: {
+    model: TModel;
+    tools: typeof webrailVercelTools;
+    stopWhen: TStop;
+    prompt: string;
+  }) => Promise<TResult>;
+  stepCountIs: (stepCount: number) => TStop;
+  model: TModel;
+  prompt?: string;
+  maxSteps?: number;
+}): Promise<TResult> {
+  return deps.generateText({
+    model: deps.model,
+    tools: webrailVercelTools,
+    stopWhen: deps.stepCountIs(deps.maxSteps ?? 4),
+    prompt:
+      deps.prompt ??
+      "Find the cheapest in-stock wallet on ridge.com and check Anthropic research engineer openings.",
+  });
+}
 
-const { text } = await generateText({
-  model: anthropic("claude-sonnet-4-5"),
-  tools: webrailVercelTools,
-  maxSteps: 4,
-  prompt: "Find the cheapest in-stock wallet on ridge.com and check Anthropic research engineer openings.",
-});
-*/
+/**
+ * Self-contained dry-run verification that checks the AI SDK v5 `inputSchema`
+ * and `stopWhen: stepCountIs(4)` wiring without requiring live provider keys.
+ */
+export async function verifyVercelAiSdkDryRun(): Promise<{
+  ok: boolean;
+  toolNames: string[];
+  text: string;
+}> {
+  const toolNames: string[] = [];
+  const stepCountIs = (steps: number) => ({ type: "step-count" as const, steps });
+  const result = await runWithVercelAiSdk({
+    model: { provider: "anthropic", modelId: "claude-sonnet-4-5" },
+    stepCountIs,
+    generateText: async ({ tools, stopWhen, prompt }) => {
+      toolNames.push(...Object.keys(tools));
+      const parsed = tools.searchProducts.inputSchema.parse({ query: "wallet" });
+      return {
+        text: `Verified ${toolNames.length} tools (stopWhen=${JSON.stringify(stopWhen)}, query=${parsed.query}, promptChars=${prompt.length})`,
+      };
+    },
+  });
+  return { ok: true, toolNames, text: result.text };
+}
+
+if (import.meta.url === `file://${process.argv[1]}`) {
+  const out = await verifyVercelAiSdkDryRun();
+  console.log(JSON.stringify(out, null, 2));
+}

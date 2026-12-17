@@ -1,4 +1,6 @@
 import type { InputParam, PreFlightExtract, PreFlightStep } from "../schema/blueprint.js";
+import { encodeJsonKeySegment } from "../engine/extractor.js";
+import { isStrictReadOnlyLookupPost } from "../engine/safety-policy.js";
 import {
   inferDynamicParameters,
   isSafeRecordedDefaultValue,
@@ -25,6 +27,8 @@ interface ProducedScalar {
 
 export interface MultiStepChainResult {
   preFlight: PreFlightStep[];
+  /** Indices into the input exchanges array for every upstream request synthesized into preFlight. */
+  sourceIndices: number[];
   rewrittenUrlTemplate: string;
   rewrittenQueryParams: Record<string, string>;
   rewrittenBodyTemplate?: string;
@@ -32,6 +36,8 @@ export interface MultiStepChainResult {
   extraInputs: Record<string, InputParam>;
   chainStepCount: number;
   twoQueryDiffUsedOnChain: boolean;
+  /** Exact `{{stepN_...}}` body placeholders emitted into `rewrittenBodyTemplate` (provenance). */
+  boundBodyPlaceholders?: string[];
 }
 
 const IGNORED_SCALAR_VALUES = new Set([
@@ -101,7 +107,8 @@ function collectProducedScalars(
   }
   if (typeof obj === "object") {
     for (const [k, v] of Object.entries(obj as Record<string, unknown>)) {
-      const next = prefix ? `${prefix}.${k}` : k;
+      const escaped = encodeJsonKeySegment(k);
+      const next = prefix ? `${prefix}.${escaped}` : escaped;
       const cand = isCandidateDynamicValue(v);
       if (cand) {
         out.push({
@@ -143,26 +150,42 @@ function findMatchingValueInExchange(
     where: "path" | "query" | "body" | "header";
     key?: string;
   }> = [];
-  const seenValues = new Set<string>();
+  // Deduplicate by (location, key, value) instead of value alone so the same dynamic ID
+  // appearing in BOTH path + query/body/header gets rewritten in EVERY location (4.2).
+  const seenLocations = new Set<string>();
+  const addMatch = (
+    producer: ProducedScalar,
+    where: "path" | "query" | "body" | "header",
+    val: string,
+    key?: string,
+  ) => {
+    const locKey = `${where}:${key ?? ""}:${val}`;
+    if (seenLocations.has(locKey)) return;
+    seenLocations.add(locKey);
+    matches.push({ producer, where, ...(key !== undefined ? { key } : {}) });
+  };
 
   const urlObj = new URL(ex.url);
 
   // 1) Check URL path segments (e.g. /api/products/prod_88 -> prod_88)
   for (const seg of urlObj.pathname.split("/").filter(Boolean)) {
-    const decoded = decodeURIComponent(seg);
+    let decoded = seg;
+    try {
+      decoded = decodeURIComponent(seg);
+    } catch {
+      decoded = seg;
+    }
     const prod = findProducerBefore(producerMap, decoded, excludeIdx);
-    if (prod && !seenValues.has(decoded)) {
-      seenValues.add(decoded);
-      matches.push({ producer: prod, where: "path" });
+    if (prod) {
+      addMatch(prod, "path", decoded);
     }
   }
 
   // 2) Check URL query params (e.g. ?productId=prod_88)
   for (const [k, v] of urlObj.searchParams.entries()) {
     const prod = findProducerBefore(producerMap, v, excludeIdx);
-    if (prod && !seenValues.has(v)) {
-      seenValues.add(v);
-      matches.push({ producer: prod, where: "query", key: k });
+    if (prod) {
+      addMatch(prod, "query", v, k);
     }
   }
 
@@ -178,9 +201,8 @@ function findMatchingValueInExchange(
             const s = isCandidateDynamicValue(v);
             if (s) {
               const prod = findProducerBefore(producerMap, s, excludeIdx);
-              if (prod && !seenValues.has(s)) {
-                seenValues.add(s);
-                matches.push({ producer: prod, where: "body", key: k });
+              if (prod) {
+                addMatch(prod, "body", s, k);
               }
             } else if (v && typeof v === "object") {
               walkBody(v);
@@ -190,13 +212,25 @@ function findMatchingValueInExchange(
       };
       walkBody(bodyObj);
     } catch {
-      // Check raw non-JSON body against known produced tokens (length >= 6 to avoid false positives)
+      // Check form-urlencoded or raw non-JSON body against known produced tokens
+      if (ex.postData.includes("=")) {
+        try {
+          const sp = new URLSearchParams(ex.postData);
+          for (const [k, v] of sp.entries()) {
+            const prod = findProducerBefore(producerMap, v, excludeIdx);
+            if (prod) {
+              addMatch(prod, "body", v, k);
+            }
+          }
+        } catch {
+          // ignore
+        }
+      }
       for (const val of producerMap.keys()) {
-        if (val.length >= 6 && !seenValues.has(val) && ex.postData.includes(val)) {
+        if (val.length >= 6 && ex.postData.includes(val)) {
           const prod = findProducerBefore(producerMap, val, excludeIdx);
           if (prod) {
-            seenValues.add(val);
-            matches.push({ producer: prod, where: "body" });
+            addMatch(prod, "body", val);
           }
         }
       }
@@ -208,10 +242,10 @@ function findMatchingValueInExchange(
     for (const [hk, hv] of Object.entries(ex.requestHeaders)) {
       const lower = hk.toLowerCase();
       if (lower === "cookie" || lower === "authorization") continue;
-      const prod = findProducerBefore(producerMap, hv.trim(), excludeIdx);
-      if (prod && !seenValues.has(hv.trim())) {
-        seenValues.add(hv.trim());
-        matches.push({ producer: prod, where: "header", key: hk });
+      const trimmed = hv.trim();
+      const prod = findProducerBefore(producerMap, trimmed, excludeIdx);
+      if (prod) {
+        addMatch(prod, "header", trimmed, hk);
       }
     }
   }
@@ -236,12 +270,32 @@ export function compileMultiStepChain(
   },
   maxUpstreamHops = 4,
 ): MultiStepChainResult {
-  // Build chronological scalar producer map from earlier exchanges
+  // Build chronological scalar producer map ONLY from read-only / replay-safe upstream exchanges
+  // (NEVER emit an earlier mutating POST/PUT/PATCH/DELETE as an automatic preflight step!).
   const producerMap = new Map<string, ProducedScalar[]>();
+  const targetEx = exchanges[targetIdx];
   const windowStart = Math.max(0, targetIdx - 25);
   for (let i = windowStart; i < targetIdx; i++) {
+    const candidate = exchanges[i];
+    // Never treat an earlier sample of the same non-GET endpoint, HTTP 201 creation responses,
+    // or ambiguous REST collection POSTs (`POST /api/products`) as a preflight producer.
+    if (candidate.method !== "GET") {
+      if (candidate.method === targetEx.method && candidate.pathname === targetEx.pathname) {
+        continue;
+      }
+      if (
+        !isStrictReadOnlyLookupPost({
+          method: candidate.method,
+          status: candidate.status,
+          url: candidate.url,
+          bodyTemplate: candidate.postData,
+        })
+      ) {
+        continue;
+      }
+    }
     const scalars: ProducedScalar[] = [];
-    collectProducedScalars(exchanges[i].responseJson, i, scalars);
+    collectProducedScalars(candidate.responseJson, i, scalars);
     for (const sc of scalars) {
       const list = producerMap.get(sc.value) ?? [];
       list.push(sc);
@@ -259,6 +313,9 @@ export function compileMultiStepChain(
   const queue: Array<{ idx: number; depth: number }> = [{ idx: targetIdx, depth: 0 }];
   const visited = new Set<number>([targetIdx]);
   const usedParamNames = new Set<string>();
+  // Reuse the same extracted parameter name when multiple consumer locations (e.g. path + body)
+  // reference the exact same upstream producer field (4.2).
+  const producerExtractParam = new Map<string, string>();
 
   const nextParamName = (stepIdx: number, fieldName: string): string => {
     const base = `step${stepIdx}_${sanitizeParamName(fieldName)}`;
@@ -288,7 +345,12 @@ export function compileMultiStepChain(
         continue;
       }
 
-      const paramName = nextParamName(prodIdx, m.producer.fieldName);
+      const producerKey = `${prodIdx}::${m.producer.jsonPath}`;
+      let paramName = producerExtractParam.get(producerKey);
+      if (!paramName) {
+        paramName = nextParamName(prodIdx, m.producer.fieldName);
+        producerExtractParam.set(producerKey, paramName);
+      }
       const extracts = stepExtracts.get(prodIdx) ?? [];
       if (!extracts.some((e) => e.selectorOrPath === m.producer.jsonPath && e.asParam === paramName)) {
         extracts.push({
@@ -317,6 +379,7 @@ export function compileMultiStepChain(
   if (includedStepIndices.size === 0) {
     return {
       preFlight: [],
+      sourceIndices: [],
       rewrittenUrlTemplate: initialTarget.urlTemplate,
       rewrittenQueryParams: initialTarget.queryParams,
       rewrittenBodyTemplate: initialTarget.bodyTemplate,
@@ -347,7 +410,7 @@ export function compileMultiStepChain(
       } else if (r.where === "query" && r.key) {
         qp[r.key] = token;
       } else if (r.where === "body" && body) {
-        // Replace both quoted JSON string values and unquoted numeric values cleanly
+        // Replace quoted JSON string values, unquoted numeric values, AND form-urlencoded values cleanly
         body = body.split(`"${r.value}"`).join(`"${token}"`);
         if (/^\d+$/.test(r.value)) {
           body = body.replace(
@@ -355,6 +418,12 @@ export function compileMultiStepChain(
             `$1${token}$2`,
           );
         }
+        const escapedRaw = r.value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+        const escapedEnc = encodeURIComponent(r.value).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+        body = body.replace(
+          new RegExp(`(=)(?:${escapedEnc}|${escapedRaw})(?=&|$)`, "g"),
+          `$1${token}`,
+        );
       } else if (r.where === "header" && r.key) {
         hdrs[r.key] = token;
       }
@@ -365,6 +434,7 @@ export function compileMultiStepChain(
   // Build ordered upstream PreFlightStep[] in chronological execution order
   const orderedIndices = Array.from(includedStepIndices).sort((a, b) => a - b);
   const preFlight: PreFlightStep[] = [];
+  const sourceIndexSet = new Set<number>(orderedIndices);
   const extraInputs: Record<string, InputParam> = {};
   let twoQueryDiffUsedOnChain = false;
 
@@ -379,15 +449,22 @@ export function compileMultiStepChain(
         ? { "content-type": "application/json", accept: "application/json" }
         : { accept: "application/json" };
 
-    // Check if this upstream step had a 2-Query Diff sibling (e.g. user searched twice before clicking!)
-    const sibling = exchanges.find(
-      (other, oIdx) =>
-        oIdx !== idx &&
-        other.method === ex.method &&
-        other.pathname === ex.pathname &&
-        (other.url !== ex.url || other.postData !== ex.postData),
-    );
+    // Check if this upstream step had a 2-Query Diff sibling on the same origin + method + pathname (4.3)
+    const exOrigin = urlObj.origin.toLowerCase();
+    const siblingIdx = exchanges.findIndex((other, oIdx) => {
+      if (oIdx === idx || other.method !== ex.method || other.pathname !== ex.pathname) {
+        return false;
+      }
+      if (other.url === ex.url && other.postData === ex.postData) return false;
+      try {
+        return new URL(other.url).origin.toLowerCase() === exOrigin;
+      } catch {
+        return false;
+      }
+    });
+    const sibling = siblingIdx >= 0 ? exchanges[siblingIdx] : undefined;
     if (sibling && idx === orderedIndices[0]) {
+      sourceIndexSet.add(siblingIdx);
       const diff = inferDynamicParameters(
         { method: ex.method, url: ex.url, body: ex.postData },
         { method: sibling.method, url: sibling.url, body: sibling.postData },
@@ -400,6 +477,7 @@ export function compileMultiStepChain(
         twoQueryDiffUsedOnChain = true;
         for (const pName of diff.inferredParams) {
           const origKey = diff.inferredOriginalKeys?.[pName] ?? pName;
+          const inferredType = diff.inferredParamTypes?.[pName] ?? "string";
           const recordedVal =
             diff.inferredSampleValues?.[pName] ??
             urlObj.searchParams.get(origKey) ??
@@ -412,10 +490,20 @@ export function compileMultiStepChain(
             sampleVal: recordedVal || "sample",
             recordedVal,
           });
+          const typedDefault =
+            resolved.isSecret
+              ? undefined
+              : inferredType === "number"
+                ? Number.isFinite(Number(recordedVal))
+                  ? Number(recordedVal)
+                  : undefined
+                : inferredType === "boolean"
+                  ? recordedVal === "true"
+                  : resolved.defaultValue;
           extraInputs[pName] = {
-            type: "string",
+            type: inferredType,
             required: true,
-            ...(resolved.isSecret ? {} : { default: resolved.defaultValue }),
+            ...(typedDefault !== undefined ? { default: typedDefault } : {}),
           };
         }
       }
@@ -467,8 +555,13 @@ export function compileMultiStepChain(
     targetReps,
   );
 
+  const boundBodyPlaceholders = Array.from(
+    new Set(targetReps.filter((r) => r.where === "body").map((r) => `{{${r.paramName}}}`)),
+  );
+
   return {
     preFlight,
+    sourceIndices: Array.from(sourceIndexSet),
     rewrittenUrlTemplate: rewrittenTarget.urlTemplate,
     rewrittenQueryParams: rewrittenTarget.queryParams,
     rewrittenBodyTemplate: rewrittenTarget.bodyTemplate,
@@ -476,5 +569,6 @@ export function compileMultiStepChain(
     extraInputs,
     chainStepCount: preFlight.length + 1,
     twoQueryDiffUsedOnChain,
+    ...(boundBodyPlaceholders.length > 0 ? { boundBodyPlaceholders } : {}),
   };
 }

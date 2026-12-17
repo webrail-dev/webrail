@@ -1,6 +1,17 @@
 import crypto from "node:crypto";
+import http from "node:http";
+import https from "node:https";
+import zlib from "node:zlib";
 import { Impit } from "impit";
-import { assertSafePublicUrl } from "./net-guard.js";
+import { assertSafePublicUrlWithIps, type VerifiedPublicUrl } from "./net-guard.js";
+import { assertNetworkAllowed } from "./safety-policy.js";
+import {
+  buildHttpCoalesceKey,
+  canCoalesceHttpRequest,
+  clonePublicHttpResponse,
+  HttpTimeoutError,
+  SingleflightGroup,
+} from "./singleflight.js";
 
 export interface AgentPassportConfig {
   agentId: string;
@@ -31,6 +42,22 @@ export interface HttpRequestOptions {
   vaultQueryParamNames?: string[];
   /** Invoked right before the first packet is dispatched on the wire (after URL + SSRF checks pass). */
   onBeforeTransport?: () => void;
+  /** Explicit offline flag (defaults to WEBRAIL_OFFLINE env). When true, blocks ALL network egress. */
+  offline?: boolean;
+  /** Pin the resolved SSRF-verified IP directly to the TCP socket (eliminates DNS rebinding). Enabled automatically for native transport. */
+  pinResolvedIp?: boolean;
+  /** Allow cross-origin redirects on mutating requests (default false, rejects 307/308 cross-origin body forwarding). */
+  allowCrossOriginWriteRedirect?: boolean;
+  /** Maximum redirect hops to follow (default 5; set 0 for webhooks to block all redirects). */
+  maxRedirects?: number;
+  /** Coalesce simultaneous identical unauthenticated public GET requests with 0ms staleness (default true when eligible). */
+  coalesce?: boolean;
+  /** Optional caller abort signal to cancel an in-flight request. */
+  signal?: AbortSignal;
+  /** Optional policy hook evaluated on initial URL and every HTTP 3xx redirect hop before connecting. */
+  policyCheck?: (url: string, actionKind: "read" | "write") => void;
+  /** Optional explicit actionKind for policyCheck evaluation (defaults to "read" for GET, "write" otherwise). */
+  actionKind?: "read" | "write";
 }
 
 /**
@@ -74,10 +101,14 @@ export interface HttpResponse {
   body: string;
   latencyMs: number;
   transport: "impit-chrome" | "impit-firefox" | "native-fetch";
+  /** Final URL after following any redirects (used for accurate relative URL resolution). */
+  finalUrl?: string;
   /** Transient cookie pairs parsed from Set-Cookie response headers for immediate post-action verification only. */
   ephemeralCookieHeader?: string;
   /** Origin/Path/Secure-scoped transient cookies for safe multi-step HTTP chains. */
   ephemeralCookies?: TransientCookie[];
+  /** True when this response was coalesced with an identical in-flight public GET request (0ms staleness). */
+  coalesced?: boolean;
 }
 
 let chromeClientNoRedirect: Impit | null = null;
@@ -105,32 +136,102 @@ const DEFAULT_MAX_RESPONSE_BYTES = 4 * 1024 * 1024; // 4MB cap against decompres
 async function readResponseBodyWithCap(
   res: Response,
   maxBytes = DEFAULT_MAX_RESPONSE_BYTES,
+  cancelOpts?: { signal?: AbortSignal; getCancelError?: () => Error },
 ): Promise<string> {
-  const contentLen = Number(res.headers.get("content-length") ?? "0");
-  if (Number.isFinite(contentLen) && contentLen > maxBytes) {
+  const signal = cancelOpts?.signal;
+  const makeCancelErr = () => {
+    if (cancelOpts?.getCancelError) return cancelOpts.getCancelError();
+    if (signal?.reason instanceof Error) return signal.reason;
+    const err = new Error(
+      typeof signal?.reason === "string" && signal.reason ? signal.reason : "Request aborted",
+    );
+    err.name = "AbortError";
+    return err;
+  };
+  const cancelBodySilently = async () => {
     try {
-      await res.body?.cancel();
+      await res.body?.cancel?.();
     } catch {
       // ignore cancel errors
     }
+  };
+  if (signal?.aborted) {
+    await cancelBodySilently();
+    throw makeCancelErr();
+  }
+
+  const contentLen = Number(res.headers.get("content-length") ?? "0");
+  if (Number.isFinite(contentLen) && contentLen > maxBytes) {
+    await cancelBodySilently();
     throw new Error(`Response body exceeds ${maxBytes} byte safety limit`);
   }
 
   const bodyStream = res.body;
   if (!bodyStream || typeof bodyStream.getReader !== "function") {
-    const text = await res.text();
-    if (Buffer.byteLength(text, "utf-8") > maxBytes) {
-      throw new Error(`Response body exceeds ${maxBytes} byte safety limit`);
+    let onAbort: (() => void) | null = null;
+    try {
+      const textPromise = res.text();
+      textPromise.catch(() => {});
+      const text = signal
+        ? await Promise.race([
+            textPromise,
+            new Promise<never>((_, reject) => {
+              onAbort = () => {
+                void cancelBodySilently();
+                reject(makeCancelErr());
+              };
+              if (signal.aborted) onAbort();
+              else signal.addEventListener("abort", onAbort, { once: true });
+            }),
+          ])
+        : await textPromise;
+      if (signal?.aborted) {
+        await cancelBodySilently();
+        throw makeCancelErr();
+      }
+      if (Buffer.byteLength(text, "utf-8") > maxBytes) {
+        throw new Error(`Response body exceeds ${maxBytes} byte safety limit`);
+      }
+      return text;
+    } finally {
+      if (signal && onAbort) {
+        signal.removeEventListener("abort", onAbort);
+      }
     }
-    return text;
   }
 
   const reader = bodyStream.getReader();
   const chunks: Uint8Array[] = [];
   let total = 0;
+  let onAbort: (() => void) | null = null;
+  const abortPromise = signal
+    ? new Promise<never>((_, reject) => {
+        onAbort = () => {
+          void reader.cancel().catch(() => {});
+          reject(makeCancelErr());
+        };
+        if (signal.aborted) onAbort();
+        else signal.addEventListener("abort", onAbort, { once: true });
+      })
+    : null;
+  // Prevent unhandled rejection if abort fires synchronously between loop iterations
+  abortPromise?.catch(() => {});
+
   try {
     while (true) {
-      const { done, value } = await reader.read();
+      if (signal?.aborted) {
+        await reader.cancel().catch(() => {});
+        throw makeCancelErr();
+      }
+      const readP = reader.read();
+      readP.catch(() => {});
+      const { done, value } = abortPromise
+        ? await Promise.race([readP, abortPromise])
+        : await readP;
+      if (signal?.aborted) {
+        await reader.cancel().catch(() => {});
+        throw makeCancelErr();
+      }
       if (done) break;
       if (value) {
         total += value.byteLength;
@@ -141,10 +242,23 @@ async function readResponseBodyWithCap(
         chunks.push(value);
       }
     }
+  } catch (err) {
+    await reader.cancel().catch(() => {});
+    throw err;
   } finally {
-    reader.releaseLock();
+    if (signal && onAbort) {
+      signal.removeEventListener("abort", onAbort);
+    }
+    try {
+      reader.releaseLock();
+    } catch {
+      // ignore if stream already cancelled/detached
+    }
   }
 
+  if (signal?.aborted) {
+    throw makeCancelErr();
+  }
   return Buffer.concat(chunks).toString("utf-8");
 }
 
@@ -303,121 +417,595 @@ function extractTransientCookiePairs(headers: Headers): string | undefined {
   return pairs.length > 0 ? pairs.join("; ") : undefined;
 }
 
+export const httpClientSingleflight = new SingleflightGroup<HttpResponse>();
+
+async function sleepWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) {
+    throw signal.reason instanceof Error ? signal.reason : new Error("Request aborted");
+  }
+  await new Promise<void>((resolve, reject) => {
+    let onAbort: (() => void) | undefined;
+    const timer = setTimeout(() => {
+      if (signal && onAbort) signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    if (signal) {
+      onAbort = () => {
+        clearTimeout(timer);
+        reject(signal.reason instanceof Error ? signal.reason : new Error("Request aborted"));
+      };
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
+  });
+}
+
+async function executeHttpWithThrottleRetry(
+  opts: HttpRequestOptions,
+): Promise<HttpResponse> {
+  if (opts.timeoutMs !== undefined && (!Number.isFinite(opts.timeoutMs) || opts.timeoutMs <= 0)) {
+    throw new HttpTimeoutError(Math.max(0, Number.isFinite(opts.timeoutMs) ? opts.timeoutMs : 0));
+  }
+  const totalTimeoutMs = opts.timeoutMs ?? 12_000;
+  const deadlineAt = Date.now() + totalTimeoutMs;
+  const retryOnThrottle = opts.retryOnThrottle ?? opts.method === "GET";
+  const first = await executeHttpOnce({ ...opts, timeoutMs: totalTimeoutMs });
+  if (retryOnThrottle && (first.status === 429 || first.status === 503)) {
+    const rawRetryAfter = first.headers["retry-after"];
+    let delayMs: number;
+    if (rawRetryAfter !== undefined && rawRetryAfter.trim() !== "") {
+      const retryAfterSec = Number(rawRetryAfter.trim());
+      if (Number.isFinite(retryAfterSec) && retryAfterSec >= 0 && retryAfterSec <= 2) {
+        delayMs = retryAfterSec * 1000;
+      } else {
+        // Respect long Retry-After (> 2s) or HTTP-date Retry-After by stopping immediately.
+        return first;
+      }
+    } else {
+      delayMs = 350 + Math.floor(Math.random() * 250);
+    }
+    const remBeforeSleep = deadlineAt - Date.now();
+    if (remBeforeSleep <= 0) {
+      throw new HttpTimeoutError(totalTimeoutMs);
+    }
+    if (delayMs >= remBeforeSleep) {
+      await sleepWithAbort(remBeforeSleep, opts.signal);
+      throw new HttpTimeoutError(totalTimeoutMs);
+    }
+    if (delayMs > 0) {
+      await sleepWithAbort(delayMs, opts.signal);
+    }
+    const remAfterSleep = deadlineAt - Date.now();
+    if (remAfterSleep <= 0) {
+      throw new HttpTimeoutError(totalTimeoutMs);
+    }
+    return executeHttpOnce({ ...opts, timeoutMs: remAfterSleep });
+  }
+  return first;
+}
+
 export async function executeHttp(
   opts: HttpRequestOptions,
 ): Promise<HttpResponse> {
-  const retryOnThrottle = opts.retryOnThrottle ?? opts.method === "GET";
-  const first = await executeHttpOnce(opts);
-  if (retryOnThrottle && (first.status === 429 || first.status === 503)) {
-    const retryAfterSec = Number(first.headers["retry-after"] ?? "0");
-    const delayMs =
-      Number.isFinite(retryAfterSec) && retryAfterSec > 0 && retryAfterSec <= 2
-        ? retryAfterSec * 1000
-        : 350 + Math.floor(Math.random() * 250);
-    await new Promise((r) => setTimeout(r, delayMs));
-    return executeHttpOnce(opts);
+  assertNetworkAllowed(`http ${opts.method} ${opts.url}`, opts.offline);
+  if (opts.timeoutMs !== undefined && (!Number.isFinite(opts.timeoutMs) || opts.timeoutMs <= 0)) {
+    throw new HttpTimeoutError(Math.max(0, Number.isFinite(opts.timeoutMs) ? opts.timeoutMs : 0));
   }
-  return first;
+  if (!opts.policyCheck && canCoalesceHttpRequest(opts)) {
+    const strictPin =
+      opts.pinResolvedIp ?? process.env.WEBRAIL_ALLOW_UNPINNED_IMPIT !== "true";
+    const impersonate = strictPin ? "none" : (opts.impersonate ?? "chrome");
+    const allowLocalEnv =
+      process.env.VITEST === "true" || process.env.WEBRAIL_ALLOW_LOCALHOST === "true";
+    const enforcePublicHost = opts.enforcePublicHost ?? !allowLocalEnv;
+    const key = buildHttpCoalesceKey({
+      ...opts,
+      namespace: "http-client",
+      impersonate,
+      maxResponseBytes: opts.maxResponseBytes ?? DEFAULT_MAX_RESPONSE_BYTES,
+      maxRedirects: Math.max(0, Math.min(opts.maxRedirects ?? 5, 10)),
+      allowLocalhost: !enforcePublicHost,
+      enforcePublicHost,
+      pinResolvedIp: strictPin,
+      retryOnThrottle: opts.retryOnThrottle ?? opts.method === "GET",
+    });
+    const timeoutMs = Math.max(1, opts.timeoutMs ?? 12_000);
+    const { value } = await httpClientSingleflight.do(
+      key,
+      timeoutMs,
+      (effTimeout, flightSignal) =>
+        executeHttpWithThrottleRetry({ ...opts, timeoutMs: effTimeout, signal: flightSignal }),
+      { cloneResult: clonePublicHttpResponse },
+    );
+    return value;
+  }
+  return executeHttpWithThrottleRetry(opts);
+}
+
+interface PinnedResponse {
+  status: number;
+  ok: boolean;
+  headers: Headers;
+  bodyText: string;
+}
+
+/**
+ * Executes a single HTTP/HTTPS hop over Node's built-in `http`/`https` modules while pinning the
+ * TCP connection directly to the SSRF-verified IP address(es) returned by `assertSafePublicUrlWithIps`.
+ * TLS SNI & certificate hostname validation remain bound to the original URL hostname,
+ * eliminating TOCTOU DNS-rebinding windows between validation and socket connect.
+ */
+async function executePinnedNativeHop(opts: {
+  url: URL;
+  resolvedIps: VerifiedPublicUrl["resolvedIps"];
+  method: HttpRequestOptions["method"];
+  headers: Record<string, string>;
+  body?: string;
+  timeoutMs: number;
+  totalTimeoutMs?: number;
+  maxResponseBytes: number;
+  signal: AbortSignal;
+  isDeadlineTimedOut?: () => boolean;
+}): Promise<PinnedResponse> {
+  const {
+    url,
+    resolvedIps,
+    method,
+    headers,
+    body,
+    timeoutMs,
+    totalTimeoutMs = timeoutMs,
+    maxResponseBytes,
+    signal,
+    isDeadlineTimedOut,
+  } = opts;
+  const isHttps = url.protocol === "https:";
+  const pinned = resolvedIps[0];
+  if (!pinned) {
+    throw new Error(`No verified IP available for ${url.hostname}`);
+  }
+
+  return new Promise<PinnedResponse>((resolve, reject) => {
+    const resolveAbortError = (): Error => {
+      if (isDeadlineTimedOut?.()) return new HttpTimeoutError(totalTimeoutMs);
+      if (signal.reason instanceof Error) return signal.reason;
+      return new Error("Request aborted");
+    };
+
+    if (signal.aborted) {
+      reject(resolveAbortError());
+      return;
+    }
+
+    const reqHeaders: Record<string, string> = {
+      ...headers,
+      host: url.host,
+    };
+    if (!Object.keys(reqHeaders).some((k) => k.toLowerCase() === "accept-encoding")) {
+      reqHeaders["accept-encoding"] = "gzip, deflate, br";
+    }
+    const bodyBuf = body !== undefined ? Buffer.from(body, "utf-8") : undefined;
+    if (bodyBuf && !Object.keys(reqHeaders).some((k) => k.toLowerCase() === "content-length")) {
+      reqHeaders["content-length"] = String(bodyBuf.byteLength);
+    }
+
+    const lookup: NonNullable<http.RequestOptions["lookup"]> = (
+      _hostname,
+      lookupOpts,
+      cb,
+    ) => {
+      if (typeof lookupOpts === "object" && lookupOpts !== null && "all" in lookupOpts && lookupOpts.all) {
+        (cb as (err: NodeJS.ErrnoException | null, addresses: Array<{ address: string; family: number }>) => void)(
+          null,
+          resolvedIps.map((ip) => ({ address: ip.address, family: ip.family })),
+        );
+      } else {
+        (cb as (err: NodeJS.ErrnoException | null, address: string, family: number) => void)(
+          null,
+          pinned.address,
+          pinned.family,
+        );
+      }
+    };
+
+    const reqOpts: https.RequestOptions = {
+      protocol: url.protocol,
+      hostname: url.hostname,
+      port: url.port ? Number(url.port) : isHttps ? 443 : 80,
+      path: `${url.pathname}${url.search}`,
+      method,
+      headers: reqHeaders,
+      lookup,
+      ...(isHttps ? { servername: url.hostname } : {}),
+    };
+
+    const mod = isHttps ? https : http;
+    let settled = false;
+    let activeAbortStreams: (() => void) | null = null;
+    const finishErr = (err: unknown) => {
+      if (settled) return;
+      settled = true;
+      activeAbortStreams?.();
+      activeAbortStreams = null;
+      signal.removeEventListener("abort", onAbort);
+      reject(err instanceof Error ? err : new Error(String(err)));
+    };
+
+    const req = mod.request(reqOpts, (res) => {
+      const status = res.statusCode ?? 0;
+      const outHeaders = new Headers();
+      for (const [k, v] of Object.entries(res.headers)) {
+        if (v === undefined) continue;
+        if (Array.isArray(v)) {
+          for (const item of v) outHeaders.append(k, item);
+        } else {
+          outHeaders.set(k, v);
+        }
+      }
+
+      const contentLen = Number(res.headers["content-length"] ?? "0");
+      if (Number.isFinite(contentLen) && contentLen > maxResponseBytes) {
+        res.destroy();
+        finishErr(new Error(`Response body exceeds ${maxResponseBytes} byte safety limit`));
+        return;
+      }
+
+      // Redirect responses do not need full decompression; drain immediately
+      if (status >= 300 && status < 400) {
+        res.resume();
+        settled = true;
+        signal.removeEventListener("abort", onAbort);
+        resolve({ status, ok: false, headers: outHeaders, bodyText: "" });
+        return;
+      }
+
+      const enc = String(res.headers["content-encoding"] ?? "").toLowerCase().trim();
+      if (enc.includes(",")) {
+        res.destroy();
+        finishErr(new Error(`UNSUPPORTED_CONTENT_ENCODING: Chained content-encoding "${enc}" rejected`));
+        return;
+      }
+      let stream: NodeJS.ReadableStream = res;
+      if (enc === "" || enc === "identity") {
+        stream = res;
+      } else if (enc === "gzip" || enc === "x-gzip") {
+        stream = res.pipe(zlib.createGunzip());
+      } else if (enc === "deflate") {
+        stream = res.pipe(zlib.createInflate());
+      } else if (enc === "br") {
+        stream = res.pipe(zlib.createBrotliDecompress());
+      } else {
+        res.destroy();
+        finishErr(new Error(`UNSUPPORTED_CONTENT_ENCODING: Unsupported content-encoding "${enc}" rejected`));
+        return;
+      }
+
+      const abortBoth = () => {
+        res.destroy();
+        if (stream !== res && "destroy" in stream && typeof stream.destroy === "function") {
+          stream.destroy();
+        }
+      };
+      activeAbortStreams = abortBoth;
+
+      const chunks: Buffer[] = [];
+      let total = 0;
+      stream.on("data", (chunk: Buffer | string) => {
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        total += buf.byteLength;
+        if (total > maxResponseBytes) {
+          abortBoth();
+          finishErr(new Error(`Response body exceeds ${maxResponseBytes} byte safety limit`));
+          return;
+        }
+        chunks.push(buf);
+      });
+      stream.on("end", () => {
+        if (settled) return;
+        settled = true;
+        activeAbortStreams = null;
+        signal.removeEventListener("abort", onAbort);
+        resolve({
+          status,
+          ok: status >= 200 && status < 300,
+          headers: outHeaders,
+          bodyText: Buffer.concat(chunks).toString("utf-8"),
+        });
+      });
+      stream.on("error", (err) => {
+        abortBoth();
+        finishErr(err);
+      });
+      res.on("error", (err) => {
+        abortBoth();
+        finishErr(err);
+      });
+    });
+
+    const onAbort = () => {
+      const err = resolveAbortError();
+      req.destroy(err);
+      finishErr(err);
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+
+    req.setTimeout(Math.max(1, Math.ceil(timeoutMs)), () => {
+      const err = new HttpTimeoutError(totalTimeoutMs);
+      req.destroy(err);
+      finishErr(err);
+    });
+    req.on("error", finishErr);
+
+    if (bodyBuf) {
+      req.write(bodyBuf);
+    }
+    req.end();
+  });
 }
 
 async function executeHttpOnce(
   opts: HttpRequestOptions,
 ): Promise<HttpResponse> {
+  assertNetworkAllowed(`http ${opts.method} ${opts.url}`, opts.offline);
+
   const start = performance.now();
+  if (opts.timeoutMs !== undefined && (!Number.isFinite(opts.timeoutMs) || opts.timeoutMs <= 0)) {
+    throw new HttpTimeoutError(Math.max(0, Number.isFinite(opts.timeoutMs) ? opts.timeoutMs : 0));
+  }
   const timeoutMs = opts.timeoutMs ?? 12000;
   const maxResponseBytes = opts.maxResponseBytes ?? DEFAULT_MAX_RESPONSE_BYTES;
-  const impersonate = opts.impersonate ?? "chrome";
+  // Default to DNS-pinned native HTTPS/HTTP sockets across ALL traffic to eliminate DNS-rebinding
+  // TOCTOU windows. Opt out only via explicit `pinResolvedIp: false` or `WEBRAIL_ALLOW_UNPINNED_IMPIT=true`.
+  const strictPin =
+    opts.pinResolvedIp ?? process.env.WEBRAIL_ALLOW_UNPINNED_IMPIT !== "true";
+  const impersonate = strictPin ? "none" : (opts.impersonate ?? "chrome");
   // Enforce SSRF guard by default EVERYWHERE (CLI, MCP, server, Docker) unless explicitly
   // running loopback unit tests or opted into local dev via WEBRAIL_ALLOW_LOCALHOST=true.
   const allowLocalEnv =
     process.env.VITEST === "true" || process.env.WEBRAIL_ALLOW_LOCALHOST === "true";
   const enforcePublic = opts.enforcePublicHost ?? !allowLocalEnv;
 
-  if (enforcePublic) {
-    await assertSafePublicUrl(opts.url, { allowLocalhost: false });
-  } else {
-    // Even in local dev/test mode, ALWAYS block cloud metadata & non-http(s) schemes!
-    await assertSafePublicUrl(opts.url, { allowLocalhost: true });
-  }
-
-  const passportHeaders: Record<string, string> = opts.passport
-    ? {
-        "webrail-agent-passport": buildAgentPassportHeader(
-          opts.method,
-          opts.url,
-          opts.passport,
-        ),
-      }
-    : {};
-
-  let domainForUa = "webrail.dev";
-  try {
-    domainForUa = new URL(opts.url).hostname.replace(/^www\./, "");
-  } catch {
-    // ignore malformed URL
-  }
-
-  let headers: Record<string, string> = {
-    "accept-language": "en-US,en;q=0.9",
-    ...(impersonate === "none" ? { "user-agent": buildHonestUserAgent(domainForUa) } : {}),
-    ...(opts.headers ?? {}),
-    ...passportHeaders,
-    ...(opts.ephemeralCookieHeader ? { cookie: opts.ephemeralCookieHeader } : {}),
+  const makeOuterAbortErr = (sig: AbortSignal): Error => {
+    if (sig.reason instanceof Error) return sig.reason;
+    const err = new Error(typeof sig.reason === "string" && sig.reason ? sig.reason : "Request aborted");
+    err.name = "AbortError";
+    return err;
   };
+  if (opts.signal?.aborted) {
+    throw makeOuterAbortErr(opts.signal);
+  }
 
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const outerSignal = opts.signal;
+  let deadlineTimedOut = false;
+  const onOuterAbort = () => controller.abort(outerSignal?.reason);
+  if (outerSignal) {
+    if (outerSignal.aborted) controller.abort(outerSignal.reason);
+    else outerSignal.addEventListener("abort", onOuterAbort, { once: true });
+  }
+  const deadlineAt = Date.now() + timeoutMs;
+  const timer = setTimeout(() => {
+    deadlineTimedOut = true;
+    controller.abort(new HttpTimeoutError(timeoutMs));
+  }, timeoutMs);
+
+  const checkCancelled = () => {
+    if (deadlineTimedOut) throw new HttpTimeoutError(timeoutMs);
+    if (controller.signal.aborted) throw makeOuterAbortErr(controller.signal);
+  };
+
   try {
+    const initialActionKind: "read" | "write" =
+      opts.actionKind ?? (opts.method === "GET" ? "read" : "write");
+    opts.policyCheck?.(opts.url, initialActionKind);
+    let verifiedHop: Awaited<ReturnType<typeof assertSafePublicUrlWithIps>>;
+    try {
+      verifiedHop = await assertSafePublicUrlWithIps(opts.url, {
+        allowLocalhost: !enforcePublic,
+        signal: controller.signal,
+      });
+    } catch (dnsErr) {
+      if (deadlineTimedOut) throw new HttpTimeoutError(timeoutMs);
+      throw dnsErr;
+    }
+    checkCancelled();
+
+    const passportHeaders: Record<string, string> = opts.passport
+      ? {
+          "webrail-agent-passport": buildAgentPassportHeader(
+            opts.method,
+            opts.url,
+            opts.passport,
+          ),
+        }
+      : {};
+
+    let domainForUa = "webrail.dev";
+    try {
+      domainForUa = new URL(opts.url).hostname.replace(/^www\./, "");
+    } catch {
+      // ignore malformed URL
+    }
+
+    const hasExplicitAccept = Object.keys(opts.headers ?? {}).some(
+      (k) => k.toLowerCase() === "accept",
+    );
+    let headers: Record<string, string> = {
+      ...(hasExplicitAccept
+        ? {}
+        : { accept: "text/html,application/xhtml+xml,application/xml;q=0.9,application/json;q=0.8,*/*;q=0.7" }),
+      "accept-language": "en-US,en;q=0.9",
+      ...(impersonate === "none" ? { "user-agent": buildHonestUserAgent(domainForUa) } : {}),
+      ...(opts.headers ?? {}),
+      ...passportHeaders,
+      ...(opts.ephemeralCookieHeader ? { cookie: opts.ephemeralCookieHeader } : {}),
+    };
+
     let currentUrl = opts.url;
     let currentMethod: HttpRequestOptions["method"] = opts.method;
     let currentBody = opts.method !== "GET" ? opts.body : undefined;
     let res: Response | null = null;
-    const maxHops = 5;
+    let pinnedRes: PinnedResponse | null = null;
+    const accumulatedCookies: TransientCookie[] = [];
+    const maxHops = Math.max(0, Math.min(opts.maxRedirects ?? 5, 10));
 
-    // Explicit hop-by-hop redirect loop (both Impit and native fetch run with manual redirects!):
-    // - Validates every redirect target against SSRF guard BEFORE connecting.
+    // Explicit hop-by-hop redirect loop (both Impit and pinned native HTTP run with manual redirects!):
+    // - Validates every redirect target against SSRF guard BEFORE connecting (and pins IP on native).
     // - Strips ALL non-allowlisted / Vault headers and Vault query params on cross-origin redirects.
+    // - NEVER forwards mutating request bodies across origins (even on 307/308).
+    // - Preserves origin/path/secure-scoped transient Set-Cookie values across intermediate hops.
     for (let hop = 0; hop <= maxHops; hop++) {
+      checkCancelled();
       if (hop === 0) {
         opts.onBeforeTransport?.();
       }
-      if (impersonate === "none") {
-        res = await fetch(currentUrl, {
-          method: currentMethod,
-          headers,
-          body: currentBody,
-          redirect: "manual",
-          signal: controller.signal,
-        });
-      } else {
-        const client = getImpitClient(impersonate);
-        res = (await client.fetch(currentUrl, {
-          method: currentMethod,
-          headers,
-          body: currentBody,
-          timeout: timeoutMs,
-        })) as unknown as Response;
+      if (hop > 0 && accumulatedCookies.length > 0) {
+        const hopCookie = selectTransientCookieHeader(accumulatedCookies, currentUrl);
+        if (hopCookie) {
+          headers = { ...headers, cookie: hopCookie };
+        } else {
+          for (const hk of Object.keys(headers)) {
+            if (hk.toLowerCase() === "cookie") delete headers[hk];
+          }
+        }
       }
 
-      if (res.status >= 300 && res.status < 400) {
-        const loc = res.headers.get("location");
+      res = null;
+      pinnedRes = null;
+      if (impersonate === "none") {
+        checkCancelled();
+        const remainingMs = deadlineAt - Date.now();
+        if (remainingMs <= 0) {
+          deadlineTimedOut = true;
+          throw new HttpTimeoutError(timeoutMs);
+        }
+        pinnedRes = await executePinnedNativeHop({
+          url: verifiedHop.url,
+          resolvedIps: verifiedHop.resolvedIps,
+          method: currentMethod,
+          headers,
+          body: currentBody,
+          timeoutMs: remainingMs,
+          totalTimeoutMs: timeoutMs,
+          maxResponseBytes,
+          signal: controller.signal,
+          isDeadlineTimedOut: () => deadlineTimedOut,
+        });
+      } else {
+        checkCancelled();
+        const remainingMs = deadlineAt - Date.now();
+        if (remainingMs <= 0) {
+          deadlineTimedOut = true;
+          throw new HttpTimeoutError(timeoutMs);
+        }
+        const client = getImpitClient(impersonate);
+        let onImpitAbort: (() => void) | null = null;
+        let raceResolved = false;
+        try {
+          const impitPromise = client.fetch(currentUrl, {
+            method: currentMethod,
+            headers,
+            body: currentBody,
+            timeout: remainingMs,
+            signal: controller.signal,
+          } as Parameters<typeof client.fetch>[1]);
+          impitPromise.then(
+            (lateRes) => {
+              if (!raceResolved && controller.signal.aborted) {
+                const bodyObj = (lateRes as unknown as Response | undefined)?.body;
+                void bodyObj?.cancel?.().catch(() => {});
+              }
+            },
+            () => {},
+          );
+          const abortRace = new Promise<never>((_, reject) => {
+            onImpitAbort = () => {
+              reject(
+                deadlineTimedOut
+                  ? new HttpTimeoutError(timeoutMs)
+                  : makeOuterAbortErr(controller.signal),
+              );
+            };
+            if (controller.signal.aborted) onImpitAbort();
+            else controller.signal.addEventListener("abort", onImpitAbort, { once: true });
+          });
+          res = (await Promise.race([impitPromise, abortRace])) as unknown as Response;
+          raceResolved = true;
+          checkCancelled();
+        } catch (fetchErr) {
+          if (deadlineTimedOut) {
+            throw new HttpTimeoutError(timeoutMs);
+          }
+          throw fetchErr;
+        } finally {
+          if (onImpitAbort) {
+            controller.signal.removeEventListener("abort", onImpitAbort);
+          }
+        }
+      }
+
+      const hopStatus = pinnedRes ? pinnedRes.status : res!.status;
+      const hopHeaders = pinnedRes
+        ? pinnedRes.headers
+        : (res!.headers as unknown as Headers);
+      const hopCookies = parseTransientCookies(hopHeaders, currentUrl);
+      if (hopCookies.length > 0) {
+        accumulatedCookies.push(...hopCookies);
+      }
+
+      if (hopStatus >= 300 && hopStatus < 400) {
+        const loc = hopHeaders.get("location");
         if (!loc) break;
         if (hop === maxHops) {
           throw new Error(`Exceeded maximum redirect hops (${maxHops})`);
         }
+        checkCancelled();
         const prevOrigin = new URL(currentUrl).origin;
         let nextUrl = new URL(loc, currentUrl).toString();
-        await assertSafePublicUrl(nextUrl, { allowLocalhost: !enforcePublic });
+        const nextOriginPreCheck = new URL(nextUrl).origin;
+        const isCrossOriginPreCheck = nextOriginPreCheck !== prevOrigin;
+        const isMethodDowngrade =
+          hopStatus === 301 || hopStatus === 302 || hopStatus === 303 || isCrossOriginPreCheck;
+        const nextMethodUpper = isMethodDowngrade ? "GET" : currentMethod.toUpperCase();
+        // Recompute hopActionKind from the effective outgoing method so a 302/303
+        // downgrade to GET followed by a same-origin 307/308 never reuses stale "write".
+        const hopActionKind: "read" | "write" =
+          isMethodDowngrade ||
+          nextMethodUpper === "GET" ||
+          nextMethodUpper === "HEAD" ||
+          nextMethodUpper === "OPTIONS"
+            ? "read"
+            : (opts.actionKind ?? "write");
+        // Enforce policy on EVERY 3xx redirect hop BEFORE DNS lookup or TCP connect
+        opts.policyCheck?.(nextUrl, hopActionKind);
+        try {
+          verifiedHop = await assertSafePublicUrlWithIps(nextUrl, {
+            allowLocalhost: !enforcePublic,
+            signal: controller.signal,
+          });
+        } catch (dnsErr) {
+          if (deadlineTimedOut) throw new HttpTimeoutError(timeoutMs);
+          throw dnsErr;
+        }
         const nextOrigin = new URL(nextUrl).origin;
-        if (nextOrigin !== prevOrigin) {
+        const isCrossOrigin = nextOrigin !== prevOrigin;
+        if (isCrossOrigin) {
+          if (
+            !opts.allowCrossOriginWriteRedirect &&
+            (currentBody !== undefined || (currentMethod !== "GET" && (hopStatus === 307 || hopStatus === 308)))
+          ) {
+            throw new Error(
+              `CROSS_ORIGIN_WRITE_REDIRECT_BLOCKED: Refused to forward ${currentMethod} request body across origin boundary (${prevOrigin} -> ${nextOrigin}) on HTTP ${hopStatus}.`,
+            );
+          }
           headers = stripSensitiveHeadersForCrossOrigin(headers, opts.vaultHeaderNames);
           nextUrl = stripVaultQueryParamsFromUrl(nextUrl, opts.vaultQueryParamNames);
+          verifiedHop = { ...verifiedHop, url: new URL(nextUrl) };
         }
         currentUrl = nextUrl;
-        if (res.status === 301 || res.status === 302 || res.status === 303) {
+        if (hopStatus === 301 || hopStatus === 302 || hopStatus === 303 || isCrossOrigin) {
           currentMethod = "GET";
           currentBody = undefined;
-          // Drop content-type when method downgrades to GET
+          // Drop content-type when method downgrades to GET or crosses origin
           for (const hk of Object.keys(headers)) {
             if (hk.toLowerCase() === "content-type") delete headers[hk];
           }
@@ -427,17 +1015,32 @@ async function executeHttpOnce(
       break;
     }
 
-    if (!res) {
+    if (!pinnedRes && !res) {
       throw new Error("HTTP request produced no response");
     }
-    const body = await readResponseBodyWithCap(res, maxResponseBytes);
+    const finalStatus = pinnedRes ? pinnedRes.status : res!.status;
+    const finalOk = pinnedRes ? pinnedRes.ok : res!.ok;
+    const finalHeadersObj = pinnedRes ? pinnedRes.headers : (res!.headers as unknown as Headers);
+    const body = pinnedRes
+      ? pinnedRes.bodyText
+      : await readResponseBodyWithCap(res!, maxResponseBytes, {
+          signal: controller.signal,
+          getCancelError: () =>
+            deadlineTimedOut
+              ? new HttpTimeoutError(timeoutMs)
+              : makeOuterAbortErr(controller.signal),
+        });
+    checkCancelled();
     const respHeaders: Record<string, string> = {};
-    res.headers.forEach((v, k) => {
+    finalHeadersObj.forEach((v, k) => {
       respHeaders[k.toLowerCase()] = v;
     });
+    const combinedCookieHeader =
+      selectTransientCookieHeader(accumulatedCookies, currentUrl) ??
+      extractTransientCookiePairs(finalHeadersObj);
     return {
-      status: res.status,
-      ok: res.ok,
+      status: finalStatus,
+      ok: finalOk,
       headers: respHeaders,
       body,
       latencyMs: Math.round(performance.now() - start),
@@ -447,10 +1050,12 @@ async function executeHttpOnce(
           : impersonate === "chrome"
             ? "impit-chrome"
             : "impit-firefox",
-      ephemeralCookieHeader: extractTransientCookiePairs(res.headers as unknown as Headers),
-      ephemeralCookies: parseTransientCookies(res.headers as unknown as Headers, currentUrl),
+      finalUrl: currentUrl,
+      ephemeralCookieHeader: combinedCookieHeader,
+      ephemeralCookies: accumulatedCookies,
     };
   } finally {
     clearTimeout(timer);
+    if (outerSignal) outerSignal.removeEventListener("abort", onOuterAbort);
   }
 }

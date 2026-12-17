@@ -1,10 +1,15 @@
 import { createWebRail } from "../src/index.js";
 
 /**
- * Multi-step 3-action live shopping agent flow with 0 browser & 0 LLM tokens:
- *   1) search_products (read)
- *   2) get_product (read live variant + in-stock availability)
- *   3) add_to_cart (POST write + GET /cart.js post-action state verification)
+ * Multi-step 3-action live shopping agent flow with 0 browser & 0 execution AI tokens:
+ *   1) search_products (read; bundled offline in `starter-blueprints/` and in hosted catalog)
+ *   2) get_product (read live variant + in-stock availability; requires hosted public catalog)
+ *   3) add_to_cart (POST write + GET /cart.js post-action state verification; requires hosted public catalog)
+ *
+ * Prerequisites:
+ *   Hosted public catalog access via existing local config: run `npx -y webrail init` once
+ *   (or set `WEBRAIL_API_KEY` and `WEBRAIL_REGISTRY_URL`). Direct SDK scripts read existing
+ *   local config rather than triggering auto-provisioning (which is run by CLI/MCP commands).
  *
  * Run: npx tsx examples/multi-step-shopping.ts
  */
@@ -31,10 +36,16 @@ async function main() {
   if (!detail.ok || !detail.items[0]?.variantId) {
     throw new Error("Product detail step failed");
   }
-  const variantId = Number(detail.items[0].variantId);
+  const product = detail.items[0];
+  const variantId = Number(product.variantId);
   console.log(
-    `2) get_product (${detail.latencyMs}ms, ${detail.mode}): variant=${variantId} inStock=${detail.items[0].available}`,
+    `2) get_product (${detail.latencyMs}ms, ${detail.mode}): variant=${variantId} inStock=${product.available}`,
   );
+
+  if (!product.available) {
+    console.log("3) add_to_cart skipped: selected variant is currently out of stock.");
+    return;
+  }
 
   const cart = await wr.run("ridge.com", "add_to_cart", {
     variantId,

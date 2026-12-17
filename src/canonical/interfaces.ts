@@ -1,6 +1,11 @@
 import type { BlueprintRegistry } from "../registry/store.js";
 import type { WebRailRunner, RunOptions, RunResult } from "../engine/runner.js";
-import type { ExtractedItem, ParamsMap } from "../engine/extractor.js";
+import { isOfflineMode } from "../engine/safety-policy.js";
+import {
+  parseLocalePriceNumber,
+  type ExtractedItem,
+  type ParamsMap,
+} from "../engine/extractor.js";
 import {
   INTERNAL_SCAN_LIMIT,
   rankAndSelectItems,
@@ -79,8 +84,7 @@ export function normalizePriceAndCurrency(raw: unknown): {
   else if (s.includes("¥") || /\bJPY\b/i.test(s)) currency = "JPY";
   else if (s.includes("₩") || /\bKRW\b/i.test(s)) currency = "KRW";
 
-  const match = s.replace(/,/g, "").match(/-?\d+(?:\.\d+)?/);
-  const price = match ? Number(match[0]) : null;
+  const price = parseLocalePriceNumber(s);
   return { price: price !== null && Number.isFinite(price) ? price : null, currency };
 }
 
@@ -106,8 +110,8 @@ const RELEVANCE_STOPWORDS = new Set([
 function queryTokens(query: string): string[] {
   return query
     .toLowerCase()
-    .split(/[^a-z0-9]+/)
-    .filter((w) => w.length >= 2 && !RELEVANCE_STOPWORDS.has(w));
+    .split(/[^\p{L}\p{N}]+/u)
+    .filter((w) => (w.length >= 2 || /[\p{Script=Han}\p{Script=Hangul}]/u.test(w)) && !RELEVANCE_STOPWORDS.has(w));
 }
 
 /**
@@ -190,12 +194,15 @@ function parseBool(v: unknown): boolean | null {
 }
 
 /**
- * Single-call Multi-Domain Parallel Fan-Out with Adaptive Quorum Cutoff ("Tail at Scale"):
+ * Single-call Multi-Domain Parallel Fan-Out with adaptive tail-latency cutoff ("Tail at Scale"):
  * - Computes an adaptive ceiling from target blueprints' historical latencies (never blindly chopping
  *   naturally slower categories at a fixed 1.5s wall).
  * - Once `quorumRatio` (default 80%) of targets settle, starts a short `quorumGraceMs` window
  *   (default 450ms) so fast stragglers finish while truly hanging 15s outliers are dropped cleanly.
  */
+/** Authoritative upper bound on parallel fanout domains across canonical engine, MCP tool schema, and API callers. */
+export const MAX_FANOUT_DOMAINS = 50;
+
 export async function fanoutRun(
   runner: WebRailRunner,
   targets: FanoutTarget[],
@@ -204,17 +211,25 @@ export async function fanoutRun(
     quorumRatio?: number;
     quorumGraceMs?: number;
     expectedMedianMs?: number;
-    /** When true, wait up to budgetMs for every explicitly requested domain instead of early quorum cutoff. */
+    /** When true, wait up to budgetMs for every explicitly requested domain instead of early tail cutoff. */
     requireAllTargets?: boolean;
   } = {},
 ): Promise<FanoutOutcome> {
   const start = performance.now();
-  // Deduplicate and cap total fan-out targets to prevent unbounded single-call amplification
-  const MAX_FANOUT_TARGETS = 25;
+  // Deduplicate by (domain, intent, canonical params) so calls to the same action with distinct params
+  // are never silently dropped.
+  const MAX_FANOUT_TARGETS = MAX_FANOUT_DOMAINS;
   const dedupedTargets: FanoutTarget[] = [];
   const seenTargets = new Set<string>();
+  const canonicalizeParams = (p?: ParamsMap): string => {
+    if (!p) return "";
+    const entries = Object.entries(p)
+      .filter(([, v]) => v !== undefined)
+      .sort(([a], [b]) => a.localeCompare(b));
+    return JSON.stringify(entries);
+  };
   for (const t of targets) {
-    const key = `${t.domain.toLowerCase().trim()}::${t.intent}`;
+    const key = `${t.domain.toLowerCase().trim()}::${t.intent}::${canonicalizeParams(t.params)}`;
     if (seenTargets.has(key)) continue;
     seenTargets.add(key);
     dedupedTargets.push(t);
@@ -225,6 +240,7 @@ export async function fanoutRun(
     ? Math.min(8000, Math.max(4000, Math.round(opts.expectedMedianMs * 2.5)))
     : 5000;
   const budgetMs = opts.budgetMs ?? adaptiveDefaultBudget;
+  const deadline = start + budgetMs;
   const quorumRatio = Math.min(1, Math.max(0.5, opts.quorumRatio ?? 0.8));
   const quorumGraceMs = opts.quorumGraceMs ?? 1200;
   const quorumTargetCount = Math.max(1, Math.ceil(activeTargets.length * quorumRatio));
@@ -249,22 +265,26 @@ export async function fanoutRun(
     };
   }
 
-  // Pre-warm any missing remote blueprints BEFORE starting the execution budgetMs timer
-  // so cold-start registry sync never drops fast upstream sites as stragglers.
-  // Always clear the pre-warm timer when settled so CLI/Node processes exit immediately.
-  let prewarmTimer: ReturnType<typeof setTimeout> | undefined;
-  try {
-    await Promise.race([
-      Promise.allSettled(
-        activeTargets.map((t) => runner.ensureBlueprint(t.domain, t.intent)),
-      ),
-      new Promise<void>((r) => {
-        prewarmTimer = setTimeout(r, 12_000);
-        if (typeof prewarmTimer.unref === "function") prewarmTimer.unref();
-      }),
-    ]);
-  } finally {
-    if (prewarmTimer) clearTimeout(prewarmTimer);
+  // Pre-warm missing remote blueprints WITHIN the overall budgetMs deadline so total fanout wall-clock
+  // never exceeds budgetMs (no artificial floor above remaining budget, and skipped when offline).
+  const prewarmCapMs = isOfflineMode(opts.offline)
+    ? 0
+    : Math.min(Math.floor(budgetMs * 0.4), Math.max(0, Math.floor(deadline - performance.now())));
+  if (prewarmCapMs > 0) {
+    let prewarmTimer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        Promise.allSettled(
+          activeTargets.map((t) => runner.ensureBlueprint(t.domain, t.intent)),
+        ),
+        new Promise<void>((r) => {
+          prewarmTimer = setTimeout(r, prewarmCapMs);
+          if (typeof prewarmTimer.unref === "function") prewarmTimer.unref();
+        }),
+      ]);
+    } finally {
+      if (prewarmTimer) clearTimeout(prewarmTimer);
+    }
   }
 
   let settledCount = 0;
@@ -274,68 +294,79 @@ export async function fanoutRun(
     { target: FanoutTarget; result: RunResult }
   >();
 
-  await new Promise<void>((resolveAll) => {
-    let finished = false;
-    let graceTimer: ReturnType<typeof setTimeout> | null = null;
-    const done = () => {
-      if (finished) return;
-      finished = true;
-      clearTimeout(hardTimer);
-      if (graceTimer) clearTimeout(graceTimer);
-      resolveAll();
-    };
+  const remainingBudgetMs = Math.max(0, Math.floor(deadline - performance.now()));
+  if (remainingBudgetMs > 0) {
+    await new Promise<void>((resolveAll) => {
+      let finished = false;
+      let graceTimer: ReturnType<typeof setTimeout> | null = null;
+      const done = () => {
+        if (finished) return;
+        finished = true;
+        clearTimeout(hardTimer);
+        if (graceTimer) clearTimeout(graceTimer);
+        resolveAll();
+      };
 
-    const hardTimer = setTimeout(done, budgetMs);
-    if (typeof hardTimer.unref === "function") hardTimer.unref();
+      const hardTimer = setTimeout(done, remainingBudgetMs);
+      if (typeof hardTimer.unref === "function") hardTimer.unref();
 
-    activeTargets.forEach((target, idx) => {
-      runner
-        .run(target.domain, target.intent, target.params ?? {}, {
-          ...opts,
-          allowBrowserFallback: opts.allowBrowserFallback ?? false,
-          autoHeal: opts.autoHeal ?? false,
-          timeoutMs: Math.min(opts.timeoutMs ?? budgetMs, budgetMs),
-        })
-        .catch(
-          (err): RunResult => ({
-            ok: false,
-            blueprintId: `${target.domain}/${target.intent}`,
-            version: 0,
-            actionKind: "read",
-            mode: "direct",
-            healed: false,
-            latencyMs: Math.round(performance.now() - start),
-            llmTokensUsed: 0,
-            estimatedCostUsd: 0,
-            items: [],
-            error: err instanceof Error ? err.message : String(err),
-          }),
-        )
-        .then((result) => {
-          if (finished) return;
-          settledMap.set(idx, { target, result });
-          settledCount++;
-          if (settledCount >= activeTargets.length) {
-            done();
-            return;
-          }
-          // Adaptive Quorum: only cut off hanging tail outliers when fanning out across >=4 wildcard sites;
-          // when the caller explicitly requests specific domains, wait up to budgetMs for all of them.
-          if (
-            !opts.requireAllTargets &&
-            activeTargets.length >= 4 &&
-            settledCount >= quorumTargetCount &&
-            !graceTimer
-          ) {
-            graceTimer = setTimeout(() => {
-              adaptiveQuorumTriggered = true;
+      activeTargets.forEach((target, idx) => {
+        const perCallTimeoutMs = Math.max(
+          10,
+          Math.min(opts.timeoutMs ?? remainingBudgetMs, remainingBudgetMs),
+        );
+        runner
+          .run(target.domain, target.intent, target.params ?? {}, {
+            ...opts,
+            allowBrowserFallback: opts.allowBrowserFallback ?? false,
+            autoHeal: opts.autoHeal ?? false,
+            timeoutMs: perCallTimeoutMs,
+          })
+          .catch(
+            (err): RunResult => ({
+              ok: false,
+              blueprintId: `${target.domain}/${target.intent}`,
+              version: 0,
+              actionKind: "read",
+              mode: "direct",
+              healed: false,
+              latencyMs: Math.round(performance.now() - start),
+              llmTokensUsed: 0,
+              estimatedCostUsd: 0,
+              items: [],
+              error: err instanceof Error ? err.message : String(err),
+            }),
+          )
+          .then((result) => {
+            if (finished) return;
+            settledMap.set(idx, { target, result });
+            settledCount++;
+            if (settledCount >= activeTargets.length) {
               done();
-            }, quorumGraceMs);
-            if (typeof graceTimer.unref === "function") graceTimer.unref();
-          }
-        });
+              return;
+            }
+            // Adaptive tail cutoff: only cut off hanging tail outliers when fanning out across >=4 wildcard sites;
+            // when the caller explicitly requests specific domains, wait up to remaining budgetMs for all of them.
+            if (
+              !opts.requireAllTargets &&
+              activeTargets.length >= 4 &&
+              settledCount >= quorumTargetCount &&
+              !graceTimer
+            ) {
+              const boundedGraceMs = Math.max(
+                10,
+                Math.min(quorumGraceMs, Math.floor(deadline - performance.now())),
+              );
+              graceTimer = setTimeout(() => {
+                adaptiveQuorumTriggered = true;
+                done();
+              }, boundedGraceMs);
+              if (typeof graceTimer.unref === "function") graceTimer.unref();
+            }
+          });
+      });
     });
-  });
+  }
 
   activeTargets.forEach((target, idx) => {
     const entry = settledMap.get(idx);
@@ -455,10 +486,9 @@ export function createCanonicalNamespaces(
           },
         );
 
-        const explicitDomains = Boolean(params.domains && params.domains.length > 0);
-        const useStrictTokenFilter =
-          params.strictRelevance === true ||
-          (params.strictRelevance !== false && !explicitDomains);
+        // Enforce strict relevance by default (`strictRelevance !== false`) consistently across both
+        // broad fan-out and explicit-domain searches, matching the documented contract.
+        const useStrictTokenFilter = params.strictRelevance !== false;
 
         const seen = new Set<string>();
         const candidates: CanonicalProduct[] = [];
@@ -529,9 +559,23 @@ export function createCanonicalNamespaces(
           }
         }
 
-        const ranked = rankAndSelectItems(candidates, {
+        // When strictRelevance is not explicitly disabled, filter out irrelevant fuzzy cross-store noise
+        // (e.g. a coffee store returning "Double Wall Carafe" on a "wallet" search) whenever at least one
+        // store returned genuinely query-relevant items, or unconditionally on broad unfiltered fan-outs.
+        const relevantCandidates =
+          params.strictRelevance === false
+            ? candidates
+            : candidates.filter((p) =>
+                isProductRelevantToQuery(params.query, p.title, p.vendor, p.url),
+              );
+        const finalCandidates =
+          useStrictTokenFilter || relevantCandidates.length > 0
+            ? relevantCandidates
+            : candidates;
+
+        const ranked = rankAndSelectItems(finalCandidates, {
           query: params.strictRelevance === false ? undefined : params.query,
-          limit: Math.max(candidates.length, 1),
+          limit: Math.max(finalCandidates.length, 1),
           offset: params.offset ?? 0,
           sortBy: params.sortBy ?? "relevance",
           matchMode: "score_only",

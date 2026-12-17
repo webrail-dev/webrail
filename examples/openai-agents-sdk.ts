@@ -22,8 +22,8 @@ const rail = createWebRail();
  * const agent = new Agent({
  *   name: "Fast Web Researcher",
  *   instructions:
- *     "Use webrail_fanout / webrail_run first (auto-discovers unseen public sites over Tier 1.5 HTTP on run 1). " +
- *     "Only use webrail_act when an unseen SPA or logged-in page needs clicks/forms, then finish to auto-compile a 0.2s blueprint.",
+ *     "Use webrail_fanout / webrail_run first (automatic first-run direct HTTPS discovery on unseen public sites). " +
+ *     "Only use webrail_act when an unseen SPA or logged-in page needs clicks/forms, then finish to compile a 0.2s HTTPS workflow.",
  *   mcpServers: [mcpServer],
  * });
  *
@@ -31,7 +31,7 @@ const rail = createWebRail();
  * console.log(result.finalOutput);
  */
 
-/** Pattern B: Direct zero-overhead TypeScript helper for OpenAI tool handlers (full 3-tier engine). */
+/** Pattern B: Direct zero-overhead TypeScript helper for OpenAI tool handlers (direct HTTPS with automatic discovery and local browser fallback). */
 export async function handleWebrailToolCall(
   name: "run_action" | "commerce_search" | "jobs_search" | "checkout_handoff",
   args: Record<string, unknown>,

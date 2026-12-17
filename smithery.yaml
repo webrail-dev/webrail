@@ -9,7 +9,7 @@ startCommand:
         description: Optional hosted webrail registry base URL (e.g. https://api.webrail.dev)
       WEBRAIL_API_KEY:
         type: string
-        description: Optional webrail API key for hosted blueprints and private vault access
+        description: Optional webrail API key for hosted blueprints and private team blueprints
   commandFunction: |-
     (config) => ({
       command: "npx",

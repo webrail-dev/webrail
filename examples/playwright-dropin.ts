@@ -3,7 +3,16 @@ import { accelerate } from "../src/index.js";
 
 /**
  * 1-line Playwright drop-in example:
- * Wraps any existing Playwright Page and accelerates compiled sites to ~200-350ms (0 LLM tokens).
+ * Wraps any existing Playwright Page and accelerates compiled sites to ~0.2s (0 execution AI tokens).
+ *
+ * Prerequisites:
+ *   npx playwright install chromium   # one-time browser binary install for Playwright
+ *
+ * Note: `allbirds.com` uses the hosted public catalog. Direct SDK scripts read existing local config
+ *       (run `npx -y webrail init` once, or set `WEBRAIL_API_KEY` and `WEBRAIL_REGISTRY_URL`),
+ *       since automatic key provisioning is run by CLI/MCP commands. `github.com/trending_repositories`
+ *       is also bundled offline in `starter-blueprints/`.
+ *
  * Run: npx tsx examples/playwright-dropin.ts
  */
 async function main() {

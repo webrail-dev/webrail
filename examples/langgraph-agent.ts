@@ -1,10 +1,14 @@
 /**
  * LangGraph / LangChain.js tool node integration example.
  *
- * Exposes `webrail` direct-HTTP actions as deterministic tools with:
- * - 10,000-item local filtering + BM25-lite IDF/diversity ranking
- * - Adaptive Quorum straggler cutoff (never hangs on 1 slow site)
- * - Deterministic offline VCR replay (`WEBRAIL_MODE=replay`) for fast CI evals
+ * Exposes `webrail` direct-HTTPS actions as deterministic tools with:
+ * - 10,000-item local filtering + relevance and diversity ranking
+ * - Adaptive straggler cutoff (never hangs on 1 slow site)
+ * - Deterministic offline VCR replay (`WEBRAIL_OFFLINE=1 WEBRAIL_MODE=replay`) for CI evals (0 network calls);
+ *   requires local blueprints and pre-recorded VCR fixtures (run once online with `WEBRAIL_MODE=record` first,
+ *   otherwise replay returns `VCR_FIXTURE_MISSING`).
+ * - Direct SDK scripts read existing local config (`npx -y webrail init` or `WEBRAIL_API_KEY` + `WEBRAIL_REGISTRY_URL`),
+ *   since automatic key provisioning is run by CLI/MCP commands.
  */
 import { createWebRail } from "../src/index.js";
 
@@ -25,7 +29,7 @@ export async function webrailFetchNode(
   state: LangGraphWebTaskState,
 ): Promise<Partial<LangGraphWebTaskState>> {
   if (state.category === "direct" && state.domain) {
-    // Tier 1 catalog (~0.2s) or Tier 1.5 auto-discovery on unseen public sites (0 browser on run 1!)
+    // Direct HTTPS (~0.2s) with automatic first-run discovery on unseen public sites (0 browser on run 1)
     const out = await rail.run(
       state.domain,
       state.intent ?? "search_products",
@@ -63,6 +67,8 @@ export async function webrailFetchNode(
   };
 }
 
+// For offline replay (`WEBRAIL_OFFLINE=1 WEBRAIL_MODE=replay`), ensure local blueprints exist
+// and run once online with `WEBRAIL_MODE=record` first to record VCR fixtures.
 if (import.meta.url === `file://${process.argv[1]}`) {
   const out = await webrailFetchNode({
     category: "jobs",

@@ -1,44 +1,26 @@
 #!/usr/bin/env node
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { execFileSync, spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
-import { BlueprintRegistry, normalizeDomain } from "./registry/store.js";
-import { WebRailRunner } from "./engine/runner.js";
-import { buildSanitizedProofSampleItems, type Blueprint } from "./schema/blueprint.js";
-import { closeSharedBrowser } from "./engine/dom-runner.js";
-import { createWebRailMcpServer } from "./mcp/server.js";
-import { createRemoteSyncHooks } from "./registry/remote-client.js";
-import { resolveDefaultBlueprintsDir } from "./adapter/playwright-dropin.js";
-import { LocalBlindVault } from "./vault/local-vault.js";
-import {
-  checkLockfile,
-  formatLockCheckMarkdown,
-  generateGithubActionsWorkflow,
-  pinBlueprintsInProject,
-  writeCodegenTypes,
-  writeLockfile,
-} from "./lockfile/lock-and-codegen.js";
-import { createCanonicalNamespaces } from "./canonical/interfaces.js";
+import type { Blueprint } from "./schema/blueprint.js";
+import type { BlueprintRegistry } from "./registry/store.js";
+import type { WebRailRunner } from "./engine/runner.js";
 import {
   ensureAutoProvisionedConnection,
   getUserConfigPath,
+  getWatchInBrowserPreference,
   isOfflineEnv,
   isShareDisabledEnv,
   normalizeRegistryOrigin,
+  resolveDefaultBlueprintsDir,
   resolveRuntimeConnection,
   saveUserConfig,
 } from "./config/user-config.js";
-import {
-  consumeMilestoneTip,
-  formatSavingsReceipt,
-  loadLocalStats,
-  resetLocalStats,
-} from "./config/local-stats.js";
+import { normalizeUserInputUrl, safeSlicePrefix } from "./engine/public-fetch.js";
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_BLUEPRINTS_DIR = resolveDefaultBlueprintsDir();
 
 function mergeJsonMcpServer(configPath: string): boolean {
@@ -122,54 +104,863 @@ function autoInstallMcpClients(target: string): string[] {
   return installed;
 }
 
-function parseFlags(args: string[]): Record<string, string> {
+const KNOWN_BOOLEAN_FLAGS = new Set([
+  "json",
+  "pretty",
+  "save",
+  "verify",
+  "no-open",
+  "show-browser",
+  "no-show-browser",
+  "headless",
+  "browser-only",
+  "help",
+  "all",
+  "dry-run",
+  "no-heal",
+  "no-cache",
+  "no-discover",
+  "no-llm",
+  "debug",
+  "force-direct",
+  "reuse-tab",
+  "reuse-existing-page",
+  "auto-submit",
+  "profile",
+  "llm",
+  "quiet",
+  "offline",
+  "no-lock",
+  "no-share",
+  "no-install",
+  "private",
+  "browser",
+  "http-first",
+  "write",
+  "force",
+  "remote",
+  "live",
+  "reset",
+  "status",
+  "allow-cdp",
+  "allow-client-tenant-scope",
+  "pin-mcp",
+  "with-ci",
+  "force-ci",
+  "no-fixture",
+  "share-public",
+  "last",
+  "list",
+  "audit",
+  "human-approved",
+  "card",
+  "no-scan",
+]);
+
+const RUN_BOOLEAN_FLAGS = new Set([
+  "no-heal",
+  "no-cache",
+  "no-discover",
+  "no-llm",
+  "debug",
+  "force-direct",
+  "dry-run",
+  "reuse-tab",
+  "reuse-existing-page",
+  "show-browser",
+  "no-show-browser",
+  "auto-submit",
+  "profile",
+  "llm",
+  "quiet",
+  "offline",
+]);
+
+const SNAPSHOT_BOOLEAN_FLAGS = new Set([
+  "no-lock",
+  "offline",
+  "debug",
+]);
+
+function parseFlags(
+  args: string[],
+  booleanFlags: ReadonlySet<string> = KNOWN_BOOLEAN_FLAGS,
+): Record<string, string> {
   const flags: Record<string, string> = {};
   for (let i = 0; i < args.length; i++) {
-    const token = args[i];
+    const token = args[i]!;
+    if (token === "--") break;
     if (token.startsWith("--")) {
-      const key = token.slice(2);
+      const raw = token.slice(2);
+      const eqIdx = raw.indexOf("=");
+      if (eqIdx >= 0) {
+        const key = raw.slice(0, eqIdx);
+        const val = raw.slice(eqIdx + 1);
+        if (key) flags[key] = val;
+        continue;
+      }
       const next = args[i + 1];
-      if (next && !next.startsWith("--")) {
-        flags[key] = next;
+      if (booleanFlags.has(raw)) {
+        if (next === "true" || next === "false") {
+          flags[raw] = next;
+          i++;
+        } else {
+          flags[raw] = "true";
+        }
+        continue;
+      }
+      if (next !== undefined && !next.startsWith("--")) {
+        flags[raw] = next;
         i++;
       } else {
-        flags[key] = "true";
+        flags[raw] = "true";
       }
     }
   }
   return flags;
 }
 
+interface SubcommandOptionSpec {
+  booleans: Set<string>;
+  values: Set<string>;
+}
+
+function hasHelpFlag(args: string[]): boolean {
+  for (const token of args) {
+    if (token === "--") break;
+    if (token === "-h" || token === "--help") return true;
+  }
+  return false;
+}
+
+function hasJsonFlag(args: string[]): boolean {
+  let wantJson = false;
+  let wantPretty = false;
+  for (let i = 0; i < args.length; i++) {
+    const token = args[i]!;
+    if (token === "--") break;
+    if (token === "--json" || token === "--pretty") {
+      const next = args[i + 1];
+      let val = true;
+      if (next && /^(?:false|0|no|off)$/i.test(next)) {
+        val = false;
+        i++;
+      } else if (next && /^(?:true|1|yes|on)$/i.test(next)) {
+        val = true;
+        i++;
+      }
+      if (token === "--json") wantJson = val;
+      else wantPretty = val;
+    } else if (/^--json=(?:1|true|yes|on)$/i.test(token)) {
+      wantJson = true;
+    } else if (/^--json=(?:0|false|no|off)$/i.test(token)) {
+      wantJson = false;
+    } else if (/^--pretty=(?:1|true|yes|on)$/i.test(token)) {
+      wantPretty = true;
+    } else if (/^--pretty=(?:0|false|no|off)$/i.test(token)) {
+      wantPretty = false;
+    }
+  }
+  return wantJson || wantPretty;
+}
+
+function emitCliValidationError(
+  message: string,
+  opts: { wantJson: boolean; helpText?: string; errorCode?: string } = { wantJson: false },
+): never {
+  if (opts.wantJson) {
+    console.log(
+      JSON.stringify(
+        {
+          ok: false,
+          errorCode: opts.errorCode ?? "INVALID_ARGS",
+          error: message,
+        },
+        null,
+        2,
+      ),
+    );
+  } else {
+    console.error(opts.helpText ? `Error: ${message}\n\n${opts.helpText}` : `Error: ${message}`);
+  }
+  process.exit(1);
+}
+
+function isLoopbackHostname(hostname: string): boolean {
+  const lower = hostname.toLowerCase();
+  return lower === "localhost" || lower === "127.0.0.1" || lower === "[::1]" || lower === "::1";
+}
+
+export function validateDashboardWebBase(rawUrl: string): string {
+  const trimmed = rawUrl.trim();
+  if (!trimmed || /[\x00-\x1f\x7f\s]/.test(trimmed)) {
+    throw new Error(
+      "INVALID_DASHBOARD_URL: Dashboard URL must be a valid https:// origin or loopback http:// origin without whitespace or control characters.",
+    );
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new Error(
+      `INVALID_DASHBOARD_URL: Invalid dashboard URL "${sanitizeSingleLineDisplay(trimmed)}".`,
+    );
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error(
+      "INVALID_DASHBOARD_URL: Dashboard URL must not contain embedded credentials.",
+    );
+  }
+  const hostOk = /^[a-z0-9.-]+$/i.test(parsed.hostname) || parsed.hostname === "[::1]";
+  const isHttps = parsed.protocol === "https:" && hostOk;
+  const isLoopbackHttp =
+    parsed.protocol === "http:" && hostOk && isLoopbackHostname(parsed.hostname);
+  if (!isHttps && !isLoopbackHttp) {
+    throw new Error(
+      `INVALID_DASHBOARD_URL: Refusing dashboard URL "${sanitizeSingleLineDisplay(trimmed)}". Only https:// origins or loopback http:// (localhost, 127.0.0.1, [::1]) are allowed.`,
+    );
+  }
+  if (parsed.search || parsed.hash || parsed.pathname.replace(/\/+$/, "") !== "") {
+    throw new Error(
+      "INVALID_DASHBOARD_URL: Dashboard URL must be an origin only (no path, query, or fragment).",
+    );
+  }
+  return parsed.origin;
+}
+
+export function buildBrowserOpenCommand(
+  url: string,
+  platform: NodeJS.Platform = process.platform,
+): {
+  command: string;
+  args: string[];
+  options: { detached: true; stdio: "ignore"; shell: false };
+} {
+  if (!url || /[\x00-\x1f\x7f]/.test(url)) {
+    throw new Error("INVALID_BROWSER_URL: Refusing to open URL containing control characters.");
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    throw new Error("INVALID_BROWSER_URL: Refusing to open malformed URL.");
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error("INVALID_BROWSER_URL: Refusing to open URL with embedded credentials.");
+  }
+  const isHttps = parsed.protocol === "https:";
+  const isLoopbackHttp = parsed.protocol === "http:" && isLoopbackHostname(parsed.hostname);
+  if (!isHttps && !isLoopbackHttp) {
+    throw new Error(
+      `INVALID_BROWSER_URL: Refusing to open unsupported URL scheme "${parsed.protocol}" or non-loopback HTTP host.`,
+    );
+  }
+  const options = { detached: true as const, stdio: "ignore" as const, shell: false as const };
+  if (platform === "darwin") {
+    return { command: "open", args: [url], options };
+  }
+  if (platform === "win32") {
+    return { command: "rundll32", args: ["url.dll,FileProtocolHandler", url], options };
+  }
+  return { command: "xdg-open", args: [url], options };
+}
+
+function openBrowserUrl(url: string): void {
+  const spec = buildBrowserOpenCommand(url);
+  const child = spawn(spec.command, spec.args, spec.options);
+  child.on("error", () => {});
+  child.unref();
+}
+
+function parseCommandOptions(
+  args: string[],
+  spec: SubcommandOptionSpec,
+): { flags: Record<string, string>; positionals: string[]; help: boolean } {
+  if (hasHelpFlag(args)) {
+    return { flags: {}, positionals: [], help: true };
+  }
+  const flags: Record<string, string> = {};
+  const positionals: string[] = [];
+  let help = false;
+  let afterDoubleDash = false;
+  for (let i = 0; i < args.length; i++) {
+    const token = args[i]!;
+    if (afterDoubleDash) {
+      positionals.push(token);
+      continue;
+    }
+    if (token === "--") {
+      afterDoubleDash = true;
+      continue;
+    }
+    if (token === "-h" || token === "--help") {
+      help = true;
+      continue;
+    }
+    if (token.startsWith("--")) {
+      const raw = token.slice(2);
+      const eqIdx = raw.indexOf("=");
+      const key = eqIdx >= 0 ? raw.slice(0, eqIdx) : raw;
+      const inlineVal = eqIdx >= 0 ? raw.slice(eqIdx + 1) : undefined;
+      if (spec.booleans.has(key)) {
+        if (inlineVal !== undefined) {
+          if (/^(?:true|1|yes|on)$/i.test(inlineVal)) flags[key] = "true";
+          else if (/^(?:false|0|no|off)$/i.test(inlineVal)) flags[key] = "false";
+          else throw new Error(`Invalid boolean value "${inlineVal}" for --${key}`);
+        } else {
+          const next = args[i + 1];
+          if (next === "true" || next === "false") {
+            flags[key] = next;
+            i++;
+          } else {
+            flags[key] = "true";
+          }
+        }
+        continue;
+      }
+      if (spec.values.has(key)) {
+        if (inlineVal !== undefined) {
+          if (!inlineVal.trim()) throw new Error(`Flag --${key} requires a value`);
+          flags[key] = inlineVal;
+        } else {
+          const next = args[i + 1];
+          if (next === undefined || !next.trim() || next.startsWith("--")) {
+            throw new Error(`Flag --${key} requires a value`);
+          }
+          flags[key] = next;
+          i++;
+        }
+        continue;
+      }
+      throw new Error(`Unknown flag "--${key}"`);
+    }
+    if (token.startsWith("-") && token.length > 1) {
+      throw new Error(`Unknown flag "${token}"`);
+    }
+    positionals.push(token);
+  }
+  return { flags, positionals, help };
+}
+
+function parseStrictNumericFlag(
+  raw: string | undefined,
+  flagName: string,
+  bounds: { min: number; max: number; integer?: boolean },
+): number | undefined {
+  if (raw === undefined) return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    throw new Error(`Flag --${flagName} requires a numeric value`);
+  }
+  const n = Number(trimmed);
+  if (!Number.isFinite(n) || (bounds.integer && !Number.isInteger(n)) || n < bounds.min || n > bounds.max) {
+    throw new Error(
+      `Invalid value "${raw}" for --${flagName} (expected ${bounds.integer ? "integer" : "number"} between ${bounds.min} and ${bounds.max})`,
+    );
+  }
+  return n;
+}
+
+function sanitizeSingleLineDisplay(input: string): string {
+  return input.replace(/[\r\n\x00-\x1f\x7f]+/g, " ").trim();
+}
+
+function extractDomainFromUrl(rawUrl: string): string {
+  try {
+    return new URL(rawUrl).hostname.toLowerCase();
+  } catch {
+    return rawUrl
+      .replace(/^[a-z][a-z0-9+.-]*:\/\//i, "")
+      .split("/")[0]!
+      .split("?")[0]!
+      .split(":")[0]!
+      .toLowerCase();
+  }
+}
+
+async function buildCliPolicyChecker(
+  cwd: string,
+  ctx?: import("./policy/policy-engine.js").PolicyUrlCheckContext,
+): Promise<((url: string, actionKind: "read" | "write") => void) | undefined> {
+  const { createPolicyUrlChecker, loadPolicy, resolvePolicyPath } = await import(
+    "./policy/policy-engine.js"
+  );
+  const resolved = resolvePolicyPath(cwd);
+  if (!resolved.exists) return undefined;
+  const loaded = loadPolicy({ cwd });
+  return createPolicyUrlChecker(loaded, ctx);
+}
+
+async function fetchPolicyAwarePageState(
+  targetUrl: string,
+  opts: import("./engine/page-state.js").FetchPageStateOptions,
+  policyCheck?: (url: string, actionKind: "read" | "write") => void,
+): Promise<import("./engine/page-state.js").PageStateFetchResult> {
+  const { fetchPageState } = await import("./engine/page-state.js");
+  // Forward policyCheck directly into fetchPageState so initial connect, robots.txt, and every 3xx hop are gated pre-wire
+  return fetchPageState(targetUrl, {
+    ...opts,
+    ...(policyCheck ? { policyCheck, coalesce: false } : {}),
+  });
+}
+
+async function resolveAndValidateCwdOutputPath(
+  rawPath: string,
+  cwd = process.cwd(),
+): Promise<string> {
+  const { assertNotSymlink, assertPathWithinRoot } = await import("./policy/policy-engine.js");
+  if (typeof rawPath !== "string" || rawPath.includes("\0")) {
+    throw new Error("INVALID_PATH: Output path contains an invalid NUL byte.");
+  }
+  const trimmed = rawPath.trim();
+  if (!trimmed) {
+    throw new Error("INVALID_PATH: Output path cannot be empty.");
+  }
+  const resolved = path.resolve(cwd, trimmed);
+  assertPathWithinRoot(resolved, cwd);
+  assertNotSymlink(resolved);
+  try {
+    const st = fs.lstatSync(resolved);
+    if (st.isSymbolicLink()) {
+      throw new Error(`SYMLINK_ESCAPE_BLOCKED: Refusing to write through symlink "${resolved}".`);
+    }
+    if (st.isDirectory()) {
+      throw new Error(`INVALID_PATH: Output path "${resolved}" is an existing directory.`);
+    }
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") {
+      throw err;
+    }
+  }
+  return resolved;
+}
+
+async function writeSafeOutputWithinCwd(
+  rawPath: string,
+  content: string,
+  cwd = process.cwd(),
+): Promise<string> {
+  const { assertNotSymlink, assertPathWithinRoot } = await import("./policy/policy-engine.js");
+  const resolved = await resolveAndValidateCwdOutputPath(rawPath, cwd);
+  const parentDir = path.dirname(resolved);
+  assertPathWithinRoot(parentDir, cwd);
+  fs.mkdirSync(parentDir, { recursive: true });
+  assertPathWithinRoot(resolved, cwd);
+  assertNotSymlink(resolved);
+  try {
+    const st = fs.lstatSync(resolved);
+    if (st.isDirectory()) {
+      throw new Error(`INVALID_PATH: Output path "${resolved}" is an existing directory.`);
+    }
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") {
+      throw err;
+    }
+  }
+  const tmpPath = `${resolved}.${process.pid}.${crypto.randomBytes(6).toString("hex")}.tmp`;
+  let tmpCreated = false;
+  try {
+    const fd = fs.openSync(tmpPath, "wx", 0o644);
+    tmpCreated = true;
+    try {
+      fs.writeFileSync(fd, content, "utf-8");
+    } finally {
+      fs.closeSync(fd);
+    }
+    assertPathWithinRoot(resolved, cwd);
+    assertNotSymlink(resolved);
+    try {
+      const st = fs.lstatSync(resolved);
+      if (st.isDirectory()) {
+        throw new Error(`INVALID_PATH: Output path "${resolved}" is an existing directory.`);
+      }
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") {
+        throw err;
+      }
+    }
+    fs.renameSync(tmpPath, resolved);
+    tmpCreated = false;
+  } catch (err) {
+    if (tmpCreated) {
+      try {
+        fs.unlinkSync(tmpPath);
+      } catch {
+        // best-effort cleanup of temp file on failure
+      }
+    }
+    throw err;
+  }
+  return resolved;
+}
+
+function derivePromoteSampleParams(
+  bp: Blueprint,
+  sdkSnippet: string,
+  isSensitiveKey: (k: string) => boolean,
+  isPaymentKey: (k: string) => boolean,
+): Record<string, string | number | boolean> | null {
+  const parsedFromSnippet: Record<string, string | number | boolean> = {};
+  const snippetMatch = sdkSnippet.match(/\(\s*(\{[\s\S]*\})\s*\)\s*;?\s*$/);
+  if (snippetMatch?.[1]) {
+    try {
+      const obj = JSON.parse(snippetMatch[1]) as unknown;
+      if (obj && typeof obj === "object" && !Array.isArray(obj)) {
+        for (const [k, v] of Object.entries(obj as Record<string, unknown>)) {
+          if (isSensitiveKey(k) || isPaymentKey(k)) continue;
+          if (typeof v === "string") {
+            const trimmed = v.trim();
+            if (trimmed.length > 0 && !/^<[^>]+>$/.test(trimmed)) {
+              parsedFromSnippet[k] = trimmed;
+            }
+          } else if (typeof v === "number" && Number.isFinite(v)) {
+            parsedFromSnippet[k] = v;
+          } else if (typeof v === "boolean") {
+            parsedFromSnippet[k] = v;
+          }
+        }
+      }
+    } catch {
+      // ignore unparseable snippet arg
+    }
+  }
+
+  const out: Record<string, string | number | boolean> = {};
+  for (const [k, def] of Object.entries(bp.inputs ?? {})) {
+    if (isSensitiveKey(k) || isPaymentKey(k)) {
+      if (def.required) return null;
+      continue;
+    }
+    const candidate = parsedFromSnippet[k] ?? def.default ?? def.example;
+    if (
+      candidate !== undefined &&
+      (typeof candidate !== "string" || candidate.trim().length > 0)
+    ) {
+      out[k] = candidate;
+    } else if (def.required) {
+      if (def.type === "number") {
+        out[k] = 1;
+      } else if (def.type === "boolean") {
+        out[k] = false;
+      } else {
+        const lower = k.toLowerCase();
+        if (
+          lower === "query" ||
+          lower === "q" ||
+          lower === "search" ||
+          lower === "term" ||
+          lower === "keyword"
+        ) {
+          out[k] = "HTTP";
+        } else if (lower === "url" || lower.endsWith("url")) {
+          out[k] = `https://${bp.domain}/`;
+        } else {
+          out[k] = "sample";
+        }
+      }
+    }
+  }
+  return out;
+}
+
+function formatPromoteSnapshotCommand(
+  domain: string,
+  intent: string,
+  sampleParams: Record<string, string | number | boolean> | null,
+): string {
+  const parts = ["npx webrail snapshot", domain, intent];
+  if (sampleParams) {
+    let added = 0;
+    for (const [k, v] of Object.entries(sampleParams)) {
+      if (added >= 3) break;
+      if (!/^[a-zA-Z0-9_-]+$/.test(k)) continue;
+      const strVal = String(v);
+      const formattedVal = /^[a-zA-Z0-9._:/-]+$/.test(strVal) ? strVal : JSON.stringify(strVal);
+      parts.push(`--${k}`, formattedVal);
+      added++;
+    }
+  }
+  return parts.join(" ");
+}
+
+const READ_HELP = [
+  "Usage: webrail read <url> [options]",
+  "",
+  "Read any public URL into a compact structured summary over direct HTTP (0 MB Chrome RAM).",
+  "",
+  "Options:",
+  "  --max-items <n>   Maximum items to return (1-200)",
+  "  --max-text <n>    Maximum mainText characters (0-20000)",
+  "  --timeout <ms>    HTTP request timeout in ms (500-20000, default: 8000)",
+  "  --json            Output full structured response as JSON",
+  "  --pretty          Pretty-print JSON output (implies --json)",
+  "  --quiet           Suppress quiet trace and next-step footer",
+  "  --offline         Disable outbound network calls",
+  "  -h, --help        Show this help message",
+].join("\n");
+
+const SCAN_HELP = [
+  "Usage: webrail scan <url> [options]",
+  "",
+  "Discover available forms, feeds, platforms, and candidate blueprints on any public URL (0 browser launches).",
+  "",
+  "Options:",
+  "  --max-scripts <n> Maximum first-party scripts to scan (0-8, default: 5)",
+  "  --verify          Live-verify up to 3 read-only GET candidate blueprints",
+  "  --save            Save validated/verified candidates to local blueprint registry",
+  "  --timeout <ms>    Total scan timeout budget in ms (1500-15000, default: 5500)",
+  "  --json            Output full scan report as JSON",
+  "  --pretty          Pretty-print JSON output (implies --json)",
+  "  --quiet           Suppress quiet trace and next-step footer",
+  "  --offline         Disable outbound network calls",
+  "  -h, --help        Show this help message",
+].join("\n");
+
+const REPLAY_HELP = [
+  "Usage: webrail replay [traceId|--last] [options]",
+  "",
+  "Replay a recorded flight trace with 0 network calls, 0 browser launches, and 0 side effects.",
+  "Verifies SHA-256 payload integrity and re-checks current webrail.policy.json rules for drift.",
+  "",
+  "Options:",
+  "  --last               Replay the most recent trace (default when no traceId is passed)",
+  "  --list               List recent recorded traces instead of replaying",
+  "  --limit <n>          Maximum traces to show with --list (1-200, default: 20)",
+  "  --policy <path>      Path to webrail.policy.json for policy drift evaluation",
+  "  --export-html <path> Export a standalone privacy-scrubbed, public read-only HTML report",
+  "  --json               Output replay result as JSON",
+  "  --pretty             Pretty-print JSON output (implies --json)",
+  "  -h, --help           Show this help message",
+].join("\n");
+
+const REPORT_HELP = [
+  "Usage: webrail report <url> [options]",
+  "",
+  "Grade any public URL on Agent-Readiness (A+ to F) over direct HTTP (0 MB Chrome RAM).",
+  "Compares standard browser token, RAM, and cost tax against direct HTTP extraction.",
+  "",
+  "Options:",
+  "  --svg <path>      Write a 1200x630 OG-ready SVG Report Card inside the current directory",
+  "  --no-scan         Skip lightweight action discovery scan",
+  "  --timeout <ms>    HTTP request timeout in ms (500-20000, default: 8000)",
+  "  --json            Output full report card result as JSON",
+  "  --pretty          Pretty-print JSON output (implies --json)",
+  "  --quiet           Suppress quiet trace and next-step footer",
+  "  --offline         Disable outbound network calls",
+  "  -h, --help        Show this help message",
+].join("\n");
+
+const STATS_HELP = [
+  "Usage: webrail stats [options]",
+  "",
+  "Show local speed, token, and browser RAM savings recorded on this machine (zero PII).",
+  "",
+  "Options:",
+  "  --card            Print a formatted Webrail Savings Receipt box and share blurb",
+  "  --svg <path>      Write a 960x540 SVG Savings Receipt inside the current directory",
+  "  --json            Output raw local stats as JSON",
+  "  --pretty          Pretty-print JSON output (implies --json)",
+  "  --reset           Reset local stats counter on this machine",
+  "  -h, --help        Show this help message",
+].join("\n");
+
+const INIT_CI_HELP = [
+  "Usage: webrail init-ci [options]",
+  "",
+  "Scaffold a GitHub Actions workflow (.github/workflows/webrail-check.yml)",
+  "for zero-network contract checks and sticky PR comment reports.",
+  "",
+  "Options:",
+  "  --out <path>      Output workflow path inside the current directory",
+  "  --force           Overwrite an existing workflow file",
+  "  --json            Output result as JSON",
+  "  -h, --help        Show this help message",
+].join("\n");
+
+const PROMOTE_HELP = [
+  "Usage: webrail promote <traceId|domain/intent> [options]",
+  "",
+  "Promote a recorded trace or action into Git-safe project assets:",
+  "webrail.lock, .webrail/generated.d.ts, .webrail/tools/<slug>.json, and optional offline CI fixtures.",
+  "",
+  "Options:",
+  "  --name <slug>     Custom tool slug (lowercase letters, digits, _, -)",
+  "  --pin-mcp         Opt in to register this tool directly in local MCP (max 5 pinned)",
+  "  --with-ci         Generate .github/workflows/webrail-check.yml for 0ms offline CI",
+  "  --force-ci        Overwrite existing .github/workflows/webrail-check.yml",
+  "  --no-fixture      Skip writing an offline replay fixture into .webrail/fixtures/",
+  "  --share-public    Explicitly contribute scrubbed public blueprint after 4 safety gates",
+  "  --list            List promoted project tools in .webrail/tools/",
+  "  --offline         Disable outbound network calls",
+  "  --json            Output promotion result as JSON",
+  "  --pretty          Pretty-print JSON output (implies --json)",
+  "  -h, --help        Show this help message",
+].join("\n");
+
+const POLICY_HELP = [
+  "Usage: webrail policy <init|show|check> [options]",
+  "",
+  "Manage and test Policy-as-Code rules in webrail.policy.json (Zero-PCI card guard always on).",
+  "",
+  "Subcommands:",
+  "  webrail policy init [--out <path>] [--audit] [--force] [--json]",
+  "  webrail policy show [--policy <path>] [--json]",
+  "  webrail policy check <domain> <read|write> [--amount <n>] [--idempotency-key <k>] [--dry-run] [--policy <path>] [--json]",
+  "",
+  "Exit codes for policy check: 0 = allow, 2 = require_watch, 1 = deny or error.",
+].join("\n");
+
+const STUDIO_HELP = [
+  "Usage: webrail studio [options]",
+  "",
+  "Start the local Webrail Studio visual inspector and AP-402 action sandbox.",
+  "",
+  "Options:",
+  "  --port <n>        Localhost port to bind (default: 8788)",
+  "  --no-open         Do not automatically open a browser window",
+  "  -h, --help        Show this help message",
+].join("\n");
+
+const PLAYWRIGHT_MCP_HELP = [
+  "Usage: webrail playwright-mcp [options]",
+  "",
+  "Start the 1-line drop-in MCP replacement for @playwright/mcp over stdio.",
+  "Uses fast direct HTTP reads first and escalates to SSRF-guarded Playwright only when needed.",
+  "",
+  "Options:",
+  "  --show-browser    Launch a visible local browser window (implies --browser-only)",
+  "  --headless        Run escalated browser headlessly (default: true)",
+  "  --browser-only    Skip direct HTTP fast path and always use local Playwright",
+  "  --cdp <url>       Attach to an existing local Chrome CDP endpoint",
+  "  --offline         Disable outbound network calls",
+  "  -h, --help        Show this help message",
+].join("\n");
+
+const MCP_HELP = [
+  "Usage: webrail mcp [options]",
+  "",
+  "Start the local Webrail MCP server over stdio for Claude Code, Cursor, Codex, or other MCP clients.",
+  "",
+  "Options:",
+  "  --offline         Disable outbound network calls and remote catalog sync",
+  "  --debug           Print detailed stack traces on errors",
+  "  -h, --help        Show this help message",
+].join("\n");
+
+const RUN_HELP = [
+  "Usage: webrail run <domain> <intent> [options]",
+  "",
+  "Run a compiled direct-HTTP action or promoted project tool.",
+  "",
+  "Options:",
+  "  --<param> <val>       Action input parameter (or pass --params '<json>')",
+  "  --limit <n>           Maximum items to return (default: 5)",
+  "  --dry-run             Preview a write action without transmitting a live request",
+  "  --idempotency-key <k> Deduplication key for write actions",
+  "  --show-browser        Run visibly in a local browser window for review",
+  "  --cdp <url>           Reuse an existing local Chrome CDP session",
+  "  --profile             Reuse saved local browser profile from `webrail login`",
+  "  --no-cache            Bypass the read cache",
+  "  --offline             Disable outbound network calls",
+  "  -h, --help            Show this help message",
+].join("\n");
+
+const DISCOVER_HELP = [
+  "Usage: webrail discover [options]",
+  "",
+  "Search compiled direct-HTTP actions across the local and remote catalog.",
+  "",
+  "Options:",
+  "  --domain <domain> Filter actions by website domain (e.g. github.com)",
+  "  --intent <intent> Filter actions by intent name (e.g. search_products)",
+  "  --query <text>    Search action IDs and descriptions by keyword",
+  "  --limit <n>       Maximum actions to display",
+  "  --all             Show all matching actions instead of the compact summary",
+  "  --offline         Search local catalog only without network calls",
+  "  -h, --help        Show this help message",
+].join("\n");
+
+const DASHBOARD_HELP = [
+  "Usage: webrail dashboard [options]",
+  "",
+  "Open your Webrail web account dashboard using a single-use login ticket.",
+  "",
+  "Options:",
+  "  --tab <name>      Target tab: usage, private, writes, or team",
+  "  --url <origin>    Dashboard origin (https:// or loopback http:// only)",
+  "  --no-open         Print the single-use login link without opening a browser",
+  "  --json            Output errors as JSON",
+  "  -h, --help        Show this help message",
+].join("\n");
+
+const DOCTOR_HELP = [
+  "Usage: webrail doctor [options]",
+  "",
+  "Run fast local diagnostics for Node.js, Playwright/Chromium, MCP clients,",
+  "local state permissions, project lockfile/policy, and hosted catalog reachability.",
+  "",
+  "Options:",
+  "  --json            Output full diagnostic report as JSON",
+  "  --pretty          Pretty-print JSON output (implies --json)",
+  "  --offline         Skip outbound hosted catalog health check",
+  "  --policy <path>   Validate a specific webrail.policy.json file",
+  "  --lock <path>     Validate a specific webrail.lock file",
+  "  -h, --help        Show this help message",
+].join("\n");
+
 async function main() {
   const [, , cmd, ...rest] = process.argv;
 
   if (cmd === "--version" || cmd === "-v" || cmd === "version") {
-    console.log("1.1.3");
+    console.log("1.2.0");
     return;
   }
 
   const usageText = [
-    "webrail CLI v1.1.3",
-    "Commands:",
-    "  webrail init [claude-code|cursor|codex] [--key <apiKey>] [--email <e>] [--write]",
-    "  webrail login [url] [--status]           (one-time local browser sign-in saved to ~/.webrail/chrome-profile)",
-    "  webrail resume [handoffId]               (complete human verification/login in visible Chrome, then let agent continue)",
-    "  webrail logout                           (wipe saved local ~/.webrail/chrome-profile cookies)",
-    "  webrail discover [--domain <d>] [--query <q>] [--intent <i>] [--limit <n>]",
-    "  webrail run <domain> <intent> [--query <q>] [--limit <n>] [--dry-run] [--idempotency-key <k>] [--profile] [--cdp <http://127.0.0.1:9222>] [--debug]",
-    "  webrail commerce search <query> [--domains a,b] [--maxPrice 100] [--sortBy price_asc]",
-    "  webrail jobs search [query] [--domains a,b] [--remote]",
-    "  webrail compile <url> <intent> [--actionKind read|write] [--private] [--no-lock] [--browser] [--headless] [--profile] [--cdp <http://127.0.0.1:9222>]",
-    "  webrail codegen [--domains a,b] [--lock webrail.lock] [--out .webrail/generated.d.ts]",
-    "  webrail snapshot <domain> <intent> [--query <q>] [--fixtures .webrail/fixtures]",
-    "  webrail init-ci [--out .github/workflows/webrail-check.yml] [--force]",
-    "  webrail check [--lock webrail.lock] [--offline] [--live] [--format json|markdown]",
-    "  webrail vault <set|list|delete> ...",
-    "  webrail stats [--json] [--reset]",
-    "  webrail dashboard [--tab usage|private|writes|team] [--no-open]",
-    "  webrail whoami",
-    "  webrail upgrade <pro|scale>",
-    "  webrail mcp",
+    "webrail CLI v1.2.0",
+    "",
+    "Quickstart:",
+    "  webrail read https://en.wikipedia.org/wiki/HTTP     Read any public page over direct HTTP (0 browser RAM)",
+    "  webrail scan https://en.wikipedia.org/wiki/HTTP     Discover forms, feeds, and reusable API actions",
+    "  webrail replay --last                               Deterministic 0-network replay with SHA-256 verification",
+    "",
+    "Core:",
+    "  webrail read <url> [--max-items <n>] [--max-text <n>] [--json]     Extract structured page content over direct HTTP",
+    "  webrail report <url> [--svg <path>] [--json]                       Grade Agent-Readiness (A+ to F) and compare browser vs direct HTTP",
+    "  webrail scan <url> [--verify] [--save] [--json]                    Discover endpoints and candidate actions (0 Chrome)",
+    "  webrail discover [--domain <d>] [--query <q>] [--intent <i>]       Search compiled catalog and project actions",
+    "  webrail run <domain> <intent> [--dry-run] [--show-browser]         Run a compiled action or promoted project tool",
+    "  webrail compile <url> <intent> [--actionKind read|write]           Compile a reusable direct-HTTP action from a URL",
+    "",
+    "Project & Replay:",
+    "  webrail replay [traceId|--last] [--list] [--export-html <path>]    Replay a flight trace (0 network) or export public read-only HTML",
+    "  webrail promote <traceId|domain/intent> [--pin-mcp] [--with-ci]    Pin lockfile, TypeScript SDK, fixture, and 0ms CI workflow",
+    "  webrail policy <init|show|check> [...] [--json]                    Manage Policy-as-Code rules in webrail.policy.json",
+    "  webrail check [--lock webrail.lock] [--offline] [--live] [--json]  Verify locked contracts and offline replay fixtures",
+    "  webrail snapshot <domain> <intent> [--fixtures .webrail/fixtures]  Record an offline replay fixture for a read action",
+    "  webrail codegen [--domains a,b] [--out .webrail/generated.d.ts]    Generate webrail.lock and TypeScript declarations",
+    "  webrail init-ci [--out .github/workflows/webrail-check.yml]        Scaffold a GitHub Actions contract check workflow",
+    "",
+    "Runtime & Tools:",
+    "  webrail mcp                                                        Start local MCP server over stdio",
+    "  webrail playwright-mcp [--show-browser] [--browser-only]           Start drop-in MCP replacement for @playwright/mcp",
+    "  webrail studio [--port 8788] [--no-open]                           Open local visual inspector and policy sandbox",
+    "  webrail init [claude-code|cursor|codex] [--key <apiKey>]           Configure MCP clients and optional cloud catalog sync",
+    "  webrail serve [--port 8787] [--token <t>]                          Start loopback-only local HTTP sidecar",
+    "  webrail stats [--card] [--svg <path>] [--json] [--reset]           Show local savings summary or shareable Savings Receipt card",
+    "  webrail doctor [--json] [--offline] [--policy <p>] [--lock <p>]    Run fast environment, MCP, permissions, and contract diagnostics",
+    "",
+    "Auth & Vault:",
+    "  webrail login [url] [--status]                                     One-time local browser sign-in (~/.webrail/chrome-profile)",
+    "  webrail resume [handoffId]                                         Complete human verification/login, then resume agent",
+    "  webrail logout                                                     Wipe saved local browser profile cookies",
+    "  webrail vault <set|list|delete> ...                                Store host-scoped credentials in local encrypted vault",
+    "  webrail dashboard [--tab usage|private|writes|team]                Open web account dashboard",
+    "  webrail whoami | webrail upgrade pro                               Inspect account identity or upgrade to Pro",
+    "",
+    "Examples:",
+    "  webrail commerce search <query> [--domains a,b] [--maxPrice 100]   Parallel multi-store product search",
+    "  webrail jobs search [query] [--domains a,b] [--remote]             Parallel multi-company job search",
   ].join("\n");
 
   if (!cmd || cmd === "--help" || cmd === "-h" || cmd === "help") {
@@ -177,28 +968,3214 @@ async function main() {
     return;
   }
 
-  const registry = new BlueprintRegistry(DEFAULT_BLUEPRINTS_DIR);
-  const cliOfflineFlag = rest.some(
-    (a) => a === "--offline" || /^--offline=(?:1|true|yes|on)$/i.test(a),
-  );
+  const parseCliOfflineFlag = (args: string[]): boolean => {
+    let seen: boolean | undefined;
+    for (let i = 0; i < args.length; i++) {
+      const a = args[i]!;
+      if (a === "--") break;
+      if (a === "--offline") {
+        const next = args[i + 1];
+        if (next && /^(?:false|0|no|off)$/i.test(next)) {
+          seen = false;
+          i++;
+        } else if (next && /^(?:true|1|yes|on)$/i.test(next)) {
+          seen = true;
+          i++;
+        } else {
+          seen = true;
+        }
+      } else if (/^--offline=(?:1|true|yes|on)$/i.test(a)) {
+        seen = true;
+      } else if (/^--offline=(?:0|false|no|off)$/i.test(a)) {
+        seen = false;
+      }
+    }
+    return seen === true;
+  };
+  const cliOfflineFlag = parseCliOfflineFlag(rest);
   const cliOffline = cliOfflineFlag || isOfflineEnv();
-  const autoProvisionCmds = new Set(["discover", "run", "codegen"]);
-  const conn =
-    !cliOffline && autoProvisionCmds.has(cmd)
-      ? await ensureAutoProvisionedConnection(undefined, { offline: cliOffline })
-      : resolveRuntimeConnection();
-  const remoteUrl = cliOffline ? undefined : conn.registryUrl;
-  const apiKey = cliOffline ? undefined : conn.apiKey;
   const orgId = process.env.WEBRAIL_ORG_ID;
-  const vault = new LocalBlindVault();
-  const syncReadOnly = Boolean(conn.autoProvisioned) || isShareDisabledEnv();
-  const syncHooks = remoteUrl
-    ? createRemoteSyncHooks(remoteUrl, apiKey, orgId, { readOnly: syncReadOnly })
-    : undefined;
-  const runner = new WebRailRunner(registry, syncHooks, { vault });
-  const canonical = createCanonicalNamespaces(registry, runner);
+
+  let lazyRegistry: BlueprintRegistry | null = null;
+  const getRegistry = async (): Promise<BlueprintRegistry> => {
+    if (!lazyRegistry) {
+      const { BlueprintRegistry } = await import("./registry/store.js");
+      lazyRegistry = new BlueprintRegistry(DEFAULT_BLUEPRINTS_DIR);
+    }
+    return lazyRegistry;
+  };
+
+  const loadRuntimeContext = async () => {
+    const registry = await getRegistry();
+    const autoProvisionCmds = new Set(["discover", "run", "codegen"]);
+    const conn =
+      !cliOffline && autoProvisionCmds.has(cmd)
+        ? await ensureAutoProvisionedConnection(undefined, { offline: cliOffline })
+        : resolveRuntimeConnection();
+    const remoteUrl = cliOffline ? undefined : conn.registryUrl;
+    const apiKey = cliOffline ? undefined : conn.apiKey;
+    const { LocalBlindVault } = await import("./vault/local-vault.js");
+    const { createRemoteSyncHooks } = await import("./registry/remote-client.js");
+    const { WebRailRunner } = await import("./engine/runner.js");
+    const { createCanonicalNamespaces } = await import("./canonical/interfaces.js");
+    const vault = new LocalBlindVault();
+    const syncReadOnly = Boolean(conn.autoProvisioned) || isShareDisabledEnv();
+    const syncHooks = remoteUrl
+      ? createRemoteSyncHooks(remoteUrl, apiKey, orgId, { readOnly: syncReadOnly })
+      : undefined;
+    const runner = new WebRailRunner(registry, syncHooks, { vault });
+    const canonical = createCanonicalNamespaces(registry, runner);
+    return { registry, conn, remoteUrl, apiKey, vault, syncHooks, runner, canonical };
+  };
+
+  let mayUseSharedBrowser = false;
 
   try {
+    if (cmd === "read" || cmd === "page-state") {
+      const preWantJson = hasJsonFlag(rest);
+      let parsedOpts: ReturnType<typeof parseCommandOptions>;
+      try {
+        parsedOpts = parseCommandOptions(rest, {
+          booleans: new Set(["json", "pretty", "offline", "debug", "quiet"]),
+          values: new Set(["max-items", "max-text", "timeout"]),
+        });
+      } catch (err) {
+        emitCliValidationError(err instanceof Error ? err.message : String(err), {
+          wantJson: preWantJson,
+          helpText: READ_HELP,
+        });
+      }
+      if (parsedOpts.help) {
+        console.log(READ_HELP);
+        return;
+      }
+      const { flags, positionals } = parsedOpts;
+      const wantJson = flags.json === "true" || flags.pretty === "true";
+      const rawTargetUrl = positionals[0];
+      if (!rawTargetUrl) {
+        emitCliValidationError(
+          "Usage: webrail read <url> [--max-items <n>] [--max-text <n>] [--timeout <ms>] [--json]",
+          { wantJson },
+        );
+      }
+      if (positionals.length > 1) {
+        emitCliValidationError(
+          `Unexpected extra argument "${positionals[1]}". Pass a single URL.`,
+          { wantJson },
+        );
+      }
+
+      let timeoutMs: number;
+      let maxItems: number | undefined;
+      let maxMainTextChars: number | undefined;
+      try {
+        timeoutMs =
+          parseStrictNumericFlag(flags.timeout, "timeout", { min: 500, max: 20_000 }) ?? 8000;
+        maxItems = parseStrictNumericFlag(flags["max-items"], "max-items", {
+          min: 1,
+          max: 200,
+          integer: true,
+        });
+        maxMainTextChars = parseStrictNumericFlag(flags["max-text"], "max-text", {
+          min: 0,
+          max: 20_000,
+          integer: true,
+        });
+      } catch (err) {
+        emitCliValidationError(err instanceof Error ? err.message : String(err), { wantJson });
+      }
+      const allowLocalhost =
+        process.env.VITEST === "true" || process.env.WEBRAIL_ALLOW_LOCALHOST === "true";
+
+      let targetUrl: string;
+      try {
+        targetUrl = normalizeUserInputUrl(rawTargetUrl, { allowLocalhost });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (wantJson) {
+          console.log(
+            JSON.stringify(
+              {
+                ok: false,
+                errorCode: /SSRF_BLOCKED/i.test(msg) ? "SSRF_BLOCKED" : "INVALID_URL",
+                error: msg,
+              },
+              null,
+              2,
+            ),
+          );
+          process.exitCode = 1;
+          return;
+        }
+        throw err;
+      }
+
+      if (cliOffline) {
+        const offlineMsg = `OFFLINE_BLOCKED: Live page read for ${targetUrl} is blocked in offline mode. Disable --offline / WEBRAIL_OFFLINE to permit network traffic.`;
+        if (wantJson) {
+          console.log(
+            JSON.stringify(
+              {
+                ok: false,
+                errorCode: "OFFLINE_BLOCKED",
+                error: offlineMsg,
+              },
+              null,
+              2,
+            ),
+          );
+        } else {
+          console.error(`Error: ${offlineMsg}`);
+        }
+        process.exitCode = 1;
+        return;
+      }
+
+      const readDomain = extractDomainFromUrl(targetUrl);
+      const { RuntimeHook } = await import("./engine/runtime-hook.js");
+      const before = RuntimeHook.beforeAction({
+        frontDoor: "cli_read",
+        domain: readDomain,
+        intent: "read_page",
+        actionKind: "read",
+        url: targetUrl,
+        method: "GET",
+      });
+      if (!before.allowed) {
+        const errCode = before.errorCode ?? "POLICY_DENIED";
+        const errMsg = before.error ?? "Blocked by webrail.policy.json.";
+        const traceId = before.blockedTrace?.traceId;
+        const tracePersisted = Boolean(before.blockedTracePersisted && traceId);
+        if (wantJson) {
+          console.log(
+            JSON.stringify(
+              {
+                ok: false,
+                errorCode: errCode,
+                error: errMsg,
+                ...(traceId ? { traceId } : {}),
+                policyDecision: before.policy.decision,
+                _webrail: {
+                  ...(traceId ? { traceId } : {}),
+                  ...(tracePersisted ? { replayCommand: `webrail replay ${traceId}` } : {}),
+                  policy: before.policy,
+                },
+              },
+              null,
+              2,
+            ),
+          );
+        } else {
+          console.error(`Policy Blocked (${errCode}): ${errMsg}`);
+          if (traceId && flags.quiet !== "true") {
+            console.error(
+              tracePersisted
+                ? `Trace: ${traceId} | Next: webrail replay ${traceId}`
+                : `Trace: ${traceId} (not persisted)`,
+            );
+          }
+        }
+        process.exitCode = 1;
+        return;
+      }
+
+      const { inferFormInputParamType } = await import("./engine/page-state.js");
+      const readPolicyCheck = await buildCliPolicyChecker(process.cwd());
+      let result: Awaited<ReturnType<typeof fetchPolicyAwarePageState>>;
+      try {
+        result = await fetchPolicyAwarePageState(
+          targetUrl,
+          {
+            respectRobots: true,
+            timeoutMs,
+            allowLocalhost,
+            offline: cliOffline,
+            coalesce: true,
+            ...(maxMainTextChars !== undefined ? { maxMainTextChars } : {}),
+            ...(maxItems !== undefined ? { limits: { maxItems } } : {}),
+          },
+          readPolicyCheck,
+        );
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        const polCodeMatch = msg.match(/^(POLICY_[A-Z0-9_]+):/);
+        if (wantJson) {
+          console.log(
+            JSON.stringify(
+              {
+                ok: false,
+                errorCode: polCodeMatch
+                  ? polCodeMatch[1]
+                  : /OFFLINE_BLOCKED/i.test(msg)
+                    ? "OFFLINE_BLOCKED"
+                    : /SSRF_BLOCKED/i.test(msg)
+                      ? "SSRF_BLOCKED"
+                      : /INVALID_URL/i.test(msg)
+                        ? "INVALID_URL"
+                        : /HTTP_TIMEOUT|timed?\s*out/i.test(msg)
+                          ? "HTTP_TIMEOUT"
+                          : "FETCH_FAILED",
+                error: msg,
+              },
+              null,
+              2,
+            ),
+          );
+          process.exitCode = 1;
+          return;
+        }
+        if (polCodeMatch) {
+          console.error(`Policy Blocked (${polCodeMatch[1]}): ${msg}`);
+          process.exitCode = 1;
+          return;
+        }
+        throw err;
+      }
+
+      const ps = result.pageState;
+      const isFailedBoundary =
+        ps.accessBoundary === "http_error" ||
+        ps.accessBoundary === "robots_disallowed" ||
+        ps.accessBoundary === "bot_or_waf_block" ||
+        ps.accessBoundary === "login_wall" ||
+        ps.accessBoundary === "rate_limited";
+      const isPublicOk = ps.accessBoundary === "public_ok";
+
+      const readLatencyMs = result.httpLatencyMs;
+      const finalReadDomain = extractDomainFromUrl(ps.finalUrl || targetUrl) || readDomain;
+      const hook = RuntimeHook.afterAction({
+        frontDoor: "cli_read",
+        ok: isPublicOk,
+        actionKind: "read",
+        mode: isPublicOk ? "direct" : "failed",
+        domain: finalReadDomain,
+        intent: "read_page",
+        method: "GET",
+        url: ps.finalUrl || targetUrl,
+        httpStatus: ps.status,
+        latencyMs: readLatencyMs,
+        itemCount: ps.items.length,
+        title: ps.title || undefined,
+        accessBoundary: ps.accessBoundary,
+        rawHtmlMetrics: ps.metrics,
+        outputTokens: ps.metrics.pageStateEstimatedTokens,
+        compressionRatio: ps.metrics.compressionRatio,
+        output: {
+          title: ps.title,
+          description: ps.description,
+          pageType: ps.pageType,
+          accessBoundary: ps.accessBoundary,
+          items: ps.items.slice(0, 20),
+          headings: ps.headings.slice(0, 12),
+          formsCount: ps.forms.length,
+          tablesCount: ps.tables.length,
+        },
+        ...(isFailedBoundary
+          ? {
+              errorCode: ps.accessBoundary.toUpperCase(),
+              error: ps.blocked?.reason ?? `HTTP ${ps.status}`,
+            }
+          : {}),
+        policy: before.policy,
+        guardrails: {
+          robotsTxt: ps.accessBoundary === "robots_disallowed" ? "disallowed" : "allowed",
+        },
+        statsAlreadyRecorded: false,
+      });
+
+      if (wantJson) {
+        console.log(
+          JSON.stringify(
+            {
+              ...result,
+              traceId: hook.traceId,
+              policyDecision: hook.policy.decision,
+              savings: hook.savings,
+              ...(hook.persisted && hook.replayCommand
+                ? {
+                    nextCommands: {
+                      replay: hook.replayCommand,
+                      ...(hook.promoteCommand ? { promote: hook.promoteCommand } : {}),
+                    },
+                  }
+                : {}),
+              _webrail: {
+                traceId: hook.traceId,
+                ...(hook.persisted && hook.replayCommand ? { replayCommand: hook.replayCommand } : {}),
+                ...(hook.persisted && hook.promoteCommand ? { promoteCommand: hook.promoteCommand } : {}),
+                savings: hook.savings,
+                policy: hook.policy,
+              },
+            },
+            null,
+            2,
+          ),
+        );
+        process.exitCode = isFailedBoundary ? 1 : 0;
+        return;
+      }
+
+      const rawTok = ps.metrics.rawHtmlEstimatedTokens.toLocaleString("en-US");
+      const outTok = ps.metrics.pageStateEstimatedTokens.toLocaleString("en-US");
+      const ratio = ps.metrics.compressionRatio;
+
+      console.log(`URL:         ${sanitizeSingleLineDisplay(ps.finalUrl)}`);
+      if (ps.accessBoundary === "robots_disallowed") {
+        console.log("Status:      Blocked (robots.txt)");
+        console.log(`Performance: ${readLatencyMs}ms | 0 MB Browser RAM`);
+      } else {
+        const boundaryNote =
+          ps.accessBoundary === "public_ok"
+            ? ""
+            : `, ${ps.accessBoundary.replace(/_/g, " ")}`;
+        console.log(`Status:      HTTP ${ps.status} (${ps.pageType}${boundaryNote})`);
+        console.log(`Performance: ${readLatencyMs}ms | 0 MB Browser RAM`);
+        if (!isFailedBoundary && ps.metrics.rawHtmlBytes > 0) {
+          if (ratio >= 1.05) {
+            console.log(
+              `Compression: ${ratio}x smaller (${rawTok} -> ${outTok} tokens, ${ps.metrics.pageStateBytes.toLocaleString("en-US")} bytes)`,
+            );
+          } else {
+            console.log(
+              `Compression: compact summary (tiny ${ps.metrics.rawHtmlBytes.toLocaleString("en-US")} B source, ${rawTok} -> ${outTok} tokens)`,
+            );
+          }
+        }
+      }
+
+      if (ps.title) {
+        console.log(`Title:       ${ps.title}`);
+      }
+      if (ps.description) {
+        console.log(`Description: ${ps.description}`);
+      }
+
+      if (ps.accessBoundary === "robots_disallowed") {
+        console.log(`\nBlocked:     ${ps.blocked?.reason ?? "Disallowed by robots.txt"}`);
+        console.log("Hint:        Webrail respects RFC 9309 robots.txt rules by default.");
+        if (flags.quiet !== "true") console.log(`\n${hook.footerLine}`);
+        process.exitCode = 1;
+        return;
+      }
+      if (ps.accessBoundary === "bot_or_waf_block") {
+        console.log(`\nBlocked:     ${ps.blocked?.reason ?? "Anti-bot or WAF challenge detected"}`);
+        console.log("Hint:        Webrail stops cleanly without bypassing anti-bot or CAPTCHA challenges.");
+        if (flags.quiet !== "true") console.log(`\n${hook.footerLine}`);
+        process.exitCode = 1;
+        return;
+      }
+      if (ps.accessBoundary === "login_wall") {
+        console.log(`\nLogin Wall:  ${ps.blocked?.reason ?? "Authentication required"}`);
+        console.log(
+          `Hint:        Sign in once locally with \`npx -y webrail login ${sanitizeSingleLineDisplay(ps.finalUrl)}\` (or pass \`--cdp <url>\` with \`webrail run\` / \`webrail compile\`) for authenticated sites.`,
+        );
+        if (flags.quiet !== "true") console.log(`\n${hook.footerLine}`);
+        process.exitCode = 1;
+        return;
+      }
+      if (ps.accessBoundary === "rate_limited") {
+        console.log("\nRate Limit:  Target returned HTTP 429.");
+        console.log("Hint:        Wait briefly before retrying this host.");
+        if (flags.quiet !== "true") console.log(`\n${hook.footerLine}`);
+        process.exitCode = 1;
+        return;
+      }
+      if (ps.accessBoundary === "http_error") {
+        console.log(`\nHTTP Error:  Target returned HTTP ${ps.status}.`);
+        console.log(
+          ps.status === 404
+            ? "Hint:        Check the URL path for typos or verify the page exists."
+            : ps.status >= 500
+              ? "Hint:        Target server returned a 5xx error. Retry shortly."
+              : "Hint:        Target rejected this request with an HTTP error status.",
+        );
+        if (flags.quiet !== "true") console.log(`\n${hook.footerLine}`);
+        process.exitCode = 1;
+        return;
+      }
+      if (ps.accessBoundary === "spa_shell") {
+        console.log(`\nSPA Shell:   ${ps.needsBrowserReason ?? "Page requires client-side JavaScript rendering"}`);
+        console.log(
+          `Hint:        Inspect JS-rendered pages with \`npx -y webrail studio\`, compile an action with \`npx -y webrail compile ${sanitizeSingleLineDisplay(ps.finalUrl)} <intent>\`, or connect \`webrail playwright-mcp\` to your MCP client.`,
+        );
+      }
+
+      if (ps.mainText && ps.mainText.trim().length > 0) {
+        const cleanBody = ps.mainText.replace(/\r\n/g, "\n").replace(/\n{3,}/g, "\n\n").trim();
+        const maxExcerpt = ps.items.length > 0 ? 320 : 500;
+        const preview = safeSlicePrefix(cleanBody, maxExcerpt).trim();
+        const lines = preview.split("\n").slice(0, 5).join("\n");
+        const truncated = cleanBody.length > lines.length;
+        console.log(`\nSummary:\n  ${lines.replace(/\n/g, "\n  ")}${truncated ? "..." : ""}`);
+      }
+
+      if (ps.headings.length > 0) {
+        const shownHeadings = ps.headings.slice(0, 10);
+        console.log(`\nHeadings (${ps.headings.length}):`);
+        for (const h of shownHeadings) {
+          console.log(`  - ${h}`);
+        }
+        if (ps.headings.length > shownHeadings.length) {
+          console.log(`  ... (+${ps.headings.length - shownHeadings.length} more)`);
+        }
+      }
+
+      if (ps.items.length > 0) {
+        const displayMax = maxItems ?? 10;
+        const shownItems = ps.items.slice(0, displayMax);
+        const totalItems = ps.completeness.counts.items?.total ?? ps.items.length;
+        console.log(`\nItems (${shownItems.length}/${totalItems}):`);
+        for (const item of shownItems) {
+          const priceStr = item.price !== undefined ? ` [${item.price}${item.currency ? ` ${item.currency}` : ""}]` : "";
+          const urlStr = item.url ? ` (${item.url})` : "";
+          console.log(`  - ${item.title}${priceStr}${urlStr}`);
+        }
+        if (totalItems > shownItems.length) {
+          console.log(`  ... (+${totalItems - shownItems.length} more)`);
+        }
+      }
+
+      if (ps.forms.length > 0) {
+        const shownForms = ps.forms.slice(0, 8);
+        console.log(`\nForms (${ps.forms.length}):`);
+        for (const f of shownForms) {
+          const inpSummary = f.inputs
+            .filter((i) => !i.hidden)
+            .slice(0, 6)
+            .map((i) => `${i.name}:${inferFormInputParamType(i)}`)
+            .join(", ");
+          console.log(`  - [${f.method}] ${f.purpose} -> ${f.action}${inpSummary ? ` (${inpSummary})` : ""}`);
+        }
+        if (ps.forms.length > shownForms.length) {
+          console.log(`  ... (+${ps.forms.length - shownForms.length} more)`);
+        }
+      }
+
+      if (ps.tables.length > 0) {
+        const shownTables = ps.tables.slice(0, 5);
+        console.log(`\nTables (${ps.tables.length}):`);
+        for (const t of shownTables) {
+          const hdrs = t.headers.filter(Boolean).join(" | ");
+          console.log(`  - ${t.id}: ${t.totalRows} row(s)${hdrs ? ` [${hdrs}]` : ""}`);
+        }
+        if (ps.tables.length > shownTables.length) {
+          console.log(`  ... (+${ps.tables.length - shownTables.length} more)`);
+        }
+      }
+
+      if (ps.images.length > 0) {
+        const shownImages = ps.images.slice(0, 6);
+        console.log(`\nImages (${ps.images.length}, 0 binary downloads):`);
+        for (const img of shownImages) {
+          console.log(`  - ${img.imageUrl}${img.alt ? ` (alt: "${img.alt}")` : ""}`);
+        }
+        if (ps.images.length > shownImages.length) {
+          console.log(`  ... (+${ps.images.length - shownImages.length} more)`);
+        }
+      }
+
+      if (ps.rawApiData) {
+        console.log(`\nEmbedded Data: ${ps.rawApiData.source} (${ps.rawApiData.summary})`);
+      }
+
+      if (flags.quiet !== "true") {
+        console.log(`\n${hook.footerLine}`);
+      }
+      return;
+    }
+
+    if (cmd === "report") {
+      const preWantJson = hasJsonFlag(rest);
+      let parsedOpts: ReturnType<typeof parseCommandOptions>;
+      try {
+        parsedOpts = parseCommandOptions(rest, {
+          booleans: new Set(["json", "pretty", "no-scan", "quiet", "offline", "debug"]),
+          values: new Set(["svg", "timeout"]),
+        });
+      } catch (err) {
+        emitCliValidationError(err instanceof Error ? err.message : String(err), {
+          wantJson: preWantJson,
+          helpText: REPORT_HELP,
+        });
+      }
+      if (parsedOpts.help) {
+        console.log(REPORT_HELP);
+        return;
+      }
+      const { flags, positionals } = parsedOpts;
+      const wantJson = flags.json === "true" || flags.pretty === "true";
+      const rawTargetUrl = positionals[0];
+      if (!rawTargetUrl) {
+        emitCliValidationError("Usage: webrail report <url> [--svg <path>] [--json]", {
+          wantJson,
+        });
+      }
+      if (positionals.length > 1) {
+        emitCliValidationError(
+          `Unexpected extra argument "${positionals[1]}". Pass a single URL.`,
+          { wantJson },
+        );
+      }
+
+      if (flags.svg) {
+        try {
+          await resolveAndValidateCwdOutputPath(flags.svg);
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          const errorCode = msg.startsWith("SYMLINK_ESCAPE_BLOCKED")
+            ? "SYMLINK_ESCAPE_BLOCKED"
+            : "INVALID_PATH";
+          if (wantJson) {
+            console.log(JSON.stringify({ ok: false, errorCode, error: msg }, null, 2));
+          } else {
+            console.error(`Error: ${msg}`);
+          }
+          process.exitCode = 1;
+          return;
+        }
+      }
+
+      let timeoutMs: number;
+      try {
+        timeoutMs =
+          parseStrictNumericFlag(flags.timeout, "timeout", { min: 500, max: 20_000 }) ?? 8000;
+      } catch (err) {
+        emitCliValidationError(err instanceof Error ? err.message : String(err), { wantJson });
+      }
+      const allowLocalhost =
+        process.env.VITEST === "true" || process.env.WEBRAIL_ALLOW_LOCALHOST === "true";
+
+      let targetUrl: string;
+      try {
+        targetUrl = normalizeUserInputUrl(rawTargetUrl, { allowLocalhost });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (wantJson) {
+          console.log(
+            JSON.stringify(
+              {
+                ok: false,
+                errorCode: /SSRF_BLOCKED/i.test(msg) ? "SSRF_BLOCKED" : "INVALID_URL",
+                error: msg,
+              },
+              null,
+              2,
+            ),
+          );
+          process.exitCode = 1;
+          return;
+        }
+        throw err;
+      }
+
+      if (cliOffline) {
+        const offlineMsg = `OFFLINE_BLOCKED: Live agent report for ${targetUrl} is blocked in offline mode. Disable --offline / WEBRAIL_OFFLINE to permit network traffic.`;
+        if (wantJson) {
+          console.log(JSON.stringify({ ok: false, errorCode: "OFFLINE_BLOCKED", error: offlineMsg }, null, 2));
+        } else {
+          console.error(`Error: ${offlineMsg}`);
+        }
+        process.exitCode = 1;
+        return;
+      }
+
+      const reportDomain = extractDomainFromUrl(targetUrl);
+      const { RuntimeHook } = await import("./engine/runtime-hook.js");
+      const before = RuntimeHook.beforeAction({
+        frontDoor: "cli_read",
+        domain: reportDomain,
+        intent: "agent_report",
+        actionKind: "read",
+        url: targetUrl,
+        method: "GET",
+      });
+      if (!before.allowed) {
+        const errCode = before.errorCode ?? "POLICY_DENIED";
+        const errMsg = before.error ?? "Blocked by webrail.policy.json.";
+        const traceId = before.blockedTrace?.traceId;
+        const tracePersisted = Boolean(before.blockedTracePersisted && traceId);
+        if (wantJson) {
+          console.log(
+            JSON.stringify(
+              {
+                ok: false,
+                errorCode: errCode,
+                error: errMsg,
+                ...(traceId ? { traceId } : {}),
+                policyDecision: before.policy.decision,
+                _webrail: {
+                  ...(traceId ? { traceId } : {}),
+                  ...(tracePersisted ? { replayCommand: `webrail replay ${traceId}` } : {}),
+                  policy: before.policy,
+                },
+              },
+              null,
+              2,
+            ),
+          );
+        } else {
+          console.error(`Policy Blocked (${errCode}): ${errMsg}`);
+          if (traceId && flags.quiet !== "true") {
+            console.error(
+              tracePersisted
+                ? `Trace: ${traceId} | Next: webrail replay ${traceId}`
+                : `Trace: ${traceId} (not persisted)`,
+            );
+          }
+        }
+        process.exitCode = 1;
+        return;
+      }
+
+      const reportPolicyCheck = await buildCliPolicyChecker(process.cwd());
+      let result: Awaited<ReturnType<typeof fetchPolicyAwarePageState>>;
+      try {
+        result = await fetchPolicyAwarePageState(
+          targetUrl,
+          {
+            respectRobots: true,
+            timeoutMs,
+            allowLocalhost,
+            offline: cliOffline,
+            coalesce: true,
+          },
+          reportPolicyCheck,
+        );
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        const polCodeMatch = msg.match(/^(POLICY_[A-Z0-9_]+):/);
+        if (wantJson) {
+          console.log(
+            JSON.stringify(
+              {
+                ok: false,
+                errorCode: polCodeMatch
+                  ? polCodeMatch[1]
+                  : /OFFLINE_BLOCKED/i.test(msg)
+                    ? "OFFLINE_BLOCKED"
+                    : /SSRF_BLOCKED/i.test(msg)
+                      ? "SSRF_BLOCKED"
+                      : /INVALID_URL/i.test(msg)
+                        ? "INVALID_URL"
+                        : /HTTP_TIMEOUT|timed?\s*out/i.test(msg)
+                          ? "HTTP_TIMEOUT"
+                          : "FETCH_FAILED",
+                error: msg,
+              },
+              null,
+              2,
+            ),
+          );
+          process.exitCode = 1;
+          return;
+        }
+        if (polCodeMatch) {
+          console.error(`Policy Blocked (${polCodeMatch[1]}): ${msg}`);
+          process.exitCode = 1;
+          return;
+        }
+        throw err;
+      }
+
+      const ps = result.pageState;
+      const isPublicOk = ps.accessBoundary === "public_ok" && !ps.needsBrowser;
+      let scanActionsCount = 0;
+      let scanStructuredCount = 0;
+      let hasWellKnownManifest = ps.links.some((l) =>
+        l.url.toLowerCase().includes("/.well-known/webrail.json"),
+      );
+
+      if (flags["no-scan"] !== "true" && isPublicOk) {
+        try {
+          const { runStaticActionBot } = await import("./compiler/action-bot.js");
+          const scanReport = await runStaticActionBot({
+            url: ps.finalUrl || targetUrl,
+            maxScripts: 2,
+            verifyCandidates: false,
+            totalTimeoutMs: Math.min(timeoutMs, 3500),
+            allowLocalhost,
+            offline: cliOffline,
+            ...(reportPolicyCheck ? { policyCheck: reportPolicyCheck } : {}),
+          });
+          if (scanReport.ok) {
+            scanActionsCount =
+              scanReport.jsEndpoints.length + scanReport.candidateBlueprints.length;
+            scanStructuredCount =
+              scanReport.feedsAndSpecs.length + scanReport.jsonLdActions.length;
+            if (
+              scanReport.feedsAndSpecs.some(
+                (spec) =>
+                  typeof spec.url === "string" &&
+                  spec.url.toLowerCase().includes("/.well-known/webrail.json"),
+              )
+            ) {
+              hasWellKnownManifest = true;
+            }
+          }
+        } catch {
+          // Optional lightweight scan must not fail the report card
+        }
+      }
+
+      const finalReportDomain = extractDomainFromUrl(ps.finalUrl || targetUrl) || reportDomain;
+      const structuredSignalsCount =
+        (ps.rawApiData ? 1 : 0) + (ps.tables.length > 0 ? 1 : 0) + scanStructuredCount;
+      const discoveredActionsCount = ps.actions.length + ps.forms.length + scanActionsCount;
+
+      const {
+        computeAgentReadinessGrade,
+        formatAgentReportCardText,
+        renderAgentReportCardSvg,
+      } = await import("./viral/report-card.js");
+
+      const reportCard = computeAgentReadinessGrade({
+        domain: finalReportDomain,
+        url: ps.finalUrl || targetUrl,
+        title: ps.title || undefined,
+        httpStatus: ps.status,
+        accessBoundary: ps.accessBoundary,
+        needsBrowser: ps.needsBrowser,
+        rawHtmlTokens: ps.metrics.rawHtmlEstimatedTokens,
+        outputTokens: ps.metrics.pageStateEstimatedTokens,
+        compressionRatio: ps.metrics.compressionRatio,
+        directLatencyMs: result.httpLatencyMs,
+        structuredSignalsCount,
+        discoveredActionsCount,
+        extractedItemsCount: ps.items.length,
+        hasStructuredData: structuredSignalsCount > 0,
+        hasWellKnownManifest,
+        blockedReason: ps.blocked?.reason,
+      });
+
+      const hook = RuntimeHook.afterAction({
+        frontDoor: "cli_read",
+        ok: isPublicOk,
+        actionKind: "read",
+        mode: isPublicOk ? "direct" : "failed",
+        domain: finalReportDomain,
+        intent: "agent_report",
+        method: "GET",
+        url: ps.finalUrl || targetUrl,
+        httpStatus: ps.status,
+        latencyMs: result.httpLatencyMs,
+        itemCount: ps.items.length,
+        title: ps.title || undefined,
+        accessBoundary: ps.accessBoundary,
+        rawHtmlMetrics: ps.metrics,
+        outputTokens: ps.metrics.pageStateEstimatedTokens,
+        compressionRatio: ps.metrics.compressionRatio,
+        output: {
+          grade: reportCard.grade,
+          score: reportCard.score,
+          headline: reportCard.headline,
+          agentTaxLabel: reportCard.agentTaxLabel,
+          siteOwnerCta: reportCard.siteOwnerCta,
+          title: ps.title,
+          description: ps.description,
+          accessBoundary: ps.accessBoundary,
+          items: ps.items.slice(0, 10),
+          headings: ps.headings.slice(0, 8),
+          formsCount: ps.forms.length,
+          tablesCount: ps.tables.length,
+          discoveredActionsCount,
+          structuredSignalsCount,
+          hasWellKnownManifest,
+          needsBrowser: Boolean(ps.needsBrowser),
+        },
+        ...(!isPublicOk
+          ? {
+              errorCode: ps.accessBoundary.toUpperCase(),
+              error: ps.blocked?.reason ?? `HTTP ${ps.status}`,
+            }
+          : {}),
+        policy: before.policy,
+        guardrails: {
+          robotsTxt: ps.accessBoundary === "robots_disallowed" ? "disallowed" : "allowed",
+        },
+        statsAlreadyRecorded: false,
+      });
+
+      let savedSvgPath: string | undefined;
+      if (flags.svg) {
+        try {
+          savedSvgPath = await writeSafeOutputWithinCwd(
+            flags.svg,
+            renderAgentReportCardSvg(reportCard),
+          );
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          const errorCode = msg.startsWith("SYMLINK_ESCAPE_BLOCKED")
+            ? "SYMLINK_ESCAPE_BLOCKED"
+            : msg.startsWith("INVALID_PATH")
+              ? "INVALID_PATH"
+              : "SVG_WRITE_FAILED";
+          if (wantJson) {
+            console.log(JSON.stringify({ ok: false, errorCode, error: msg }, null, 2));
+          } else {
+            console.error(`Error: ${msg}`);
+          }
+          process.exitCode = 1;
+          return;
+        }
+      }
+
+      if (wantJson) {
+        console.log(
+          JSON.stringify(
+            {
+              ok: true,
+              report: reportCard,
+              ...(savedSvgPath ? { svgPath: savedSvgPath } : {}),
+              traceId: hook.traceId,
+              policyDecision: hook.policy.decision,
+              savings: hook.savings,
+              _webrail: {
+                traceId: hook.traceId,
+                ...(hook.persisted && hook.replayCommand ? { replayCommand: hook.replayCommand } : {}),
+                savings: hook.savings,
+                policy: hook.policy,
+              },
+            },
+            null,
+            2,
+          ),
+        );
+        return;
+      }
+
+      console.log(formatAgentReportCardText(reportCard));
+      if (savedSvgPath) {
+        console.log(`\nSaved SVG Report Card: ${savedSvgPath}`);
+      }
+      if (flags.quiet !== "true") {
+        console.log(`\n${hook.footerLine}`);
+      }
+      return;
+    }
+
+    if (cmd === "scan") {
+      const preWantJson = hasJsonFlag(rest);
+      let parsedOpts: ReturnType<typeof parseCommandOptions>;
+      try {
+        parsedOpts = parseCommandOptions(rest, {
+          booleans: new Set(["json", "pretty", "save", "verify", "offline", "debug", "quiet"]),
+          values: new Set(["max-scripts", "timeout"]),
+        });
+      } catch (err) {
+        emitCliValidationError(err instanceof Error ? err.message : String(err), {
+          wantJson: preWantJson,
+          helpText: SCAN_HELP,
+        });
+      }
+      if (parsedOpts.help) {
+        console.log(SCAN_HELP);
+        return;
+      }
+      const { flags, positionals } = parsedOpts;
+      const wantJson = flags.json === "true" || flags.pretty === "true";
+      const wantSave = flags.save === "true";
+      const verifyCandidates = flags.verify === "true";
+      const rawTargetUrl = positionals[0];
+      if (!rawTargetUrl) {
+        emitCliValidationError(
+          "Usage: webrail scan <url> [--max-scripts <n>] [--verify] [--save] [--timeout <ms>] [--json]",
+          { wantJson },
+        );
+      }
+      if (positionals.length > 1) {
+        emitCliValidationError(
+          `Unexpected extra argument "${positionals[1]}". Pass a single URL.`,
+          { wantJson },
+        );
+      }
+
+      let maxScripts: number | undefined;
+      let totalTimeoutMs: number | undefined;
+      try {
+        maxScripts = parseStrictNumericFlag(flags["max-scripts"], "max-scripts", {
+          min: 0,
+          max: 8,
+          integer: true,
+        });
+        totalTimeoutMs = parseStrictNumericFlag(flags.timeout, "timeout", {
+          min: 1500,
+          max: 15_000,
+        });
+      } catch (err) {
+        emitCliValidationError(err instanceof Error ? err.message : String(err), { wantJson });
+      }
+      const allowLocalhost =
+        process.env.VITEST === "true" || process.env.WEBRAIL_ALLOW_LOCALHOST === "true";
+
+      let targetUrl: string;
+      try {
+        targetUrl = normalizeUserInputUrl(rawTargetUrl, { allowLocalhost });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (wantJson) {
+          console.log(
+            JSON.stringify(
+              {
+                ok: false,
+                url: sanitizeSingleLineDisplay(rawTargetUrl),
+                error: msg,
+                platforms: [],
+                forms: [],
+                jsonLdActions: [],
+                feedsAndSpecs: [],
+                jsEndpoints: [],
+                candidateBlueprints: [],
+                rejectedCandidates: [],
+              },
+              null,
+              2,
+            ),
+          );
+          process.exitCode = 1;
+          return;
+        }
+        console.error(`Error: ${msg}`);
+        process.exitCode = 1;
+        return;
+      }
+
+      if (cliOffline) {
+        const offlineMsg = `OFFLINE_BLOCKED: Live site scan for ${targetUrl} is blocked in offline mode. Disable --offline / WEBRAIL_OFFLINE to permit network traffic.`;
+        if (wantJson) {
+          console.log(
+            JSON.stringify(
+              {
+                ok: false,
+                errorCode: "OFFLINE_BLOCKED",
+                url: targetUrl,
+                error: offlineMsg,
+                platforms: [],
+                forms: [],
+                jsonLdActions: [],
+                feedsAndSpecs: [],
+                jsEndpoints: [],
+                candidateBlueprints: [],
+                rejectedCandidates: [],
+              },
+              null,
+              2,
+            ),
+          );
+        } else {
+          console.error(`Error: ${offlineMsg}`);
+        }
+        process.exitCode = 1;
+        return;
+      }
+
+      const scanDomain = extractDomainFromUrl(targetUrl);
+      const { RuntimeHook } = await import("./engine/runtime-hook.js");
+      const beforeScan = RuntimeHook.beforeAction({
+        frontDoor: "cli_scan",
+        domain: scanDomain,
+        intent: "scan_site",
+        actionKind: "read",
+        url: targetUrl,
+        method: "GET",
+      });
+      if (!beforeScan.allowed) {
+        const errCode = beforeScan.errorCode ?? "POLICY_DENIED";
+        const errMsg = beforeScan.error ?? "Blocked by webrail.policy.json.";
+        const traceId = beforeScan.blockedTrace?.traceId;
+        const tracePersisted = Boolean(beforeScan.blockedTracePersisted && traceId);
+        if (wantJson) {
+          console.log(
+            JSON.stringify(
+              {
+                ok: false,
+                errorCode: errCode,
+                url: targetUrl,
+                error: errMsg,
+                ...(traceId ? { traceId } : {}),
+                policyDecision: beforeScan.policy.decision,
+                _webrail: {
+                  ...(traceId ? { traceId } : {}),
+                  ...(tracePersisted ? { replayCommand: `webrail replay ${traceId}` } : {}),
+                  policy: beforeScan.policy,
+                },
+                platforms: [],
+                forms: [],
+                jsonLdActions: [],
+                feedsAndSpecs: [],
+                jsEndpoints: [],
+                candidateBlueprints: [],
+                rejectedCandidates: [],
+              },
+              null,
+              2,
+            ),
+          );
+        } else {
+          console.error(`Policy Blocked (${errCode}): ${errMsg}`);
+          if (traceId && flags.quiet !== "true") {
+            console.error(
+              tracePersisted
+                ? `Trace: ${traceId} | Next: webrail replay ${traceId}`
+                : `Trace: ${traceId} (not persisted)`,
+            );
+          }
+        }
+        process.exitCode = 1;
+        return;
+      }
+
+      const { runStaticActionBot, buildExecutableBlueprintFromCandidate } = await import("./compiler/action-bot.js");
+      const scanPolicyCheck = await buildCliPolicyChecker(process.cwd());
+      const report = await runStaticActionBot({
+        url: targetUrl,
+        maxScripts,
+        verifyCandidates,
+        totalTimeoutMs,
+        allowLocalhost,
+        offline: cliOffline,
+        ...(scanPolicyCheck ? { policyCheck: scanPolicyCheck } : {}),
+      });
+
+      // Fail closed if runStaticActionBot blocked a redirect/script/probe hop via policyCheck
+      if (!report.ok && report.errorCode?.startsWith("POLICY_")) {
+        const polCode = report.errorCode;
+        const msg = report.error ?? "Blocked by webrail.policy.json.";
+        if (wantJson) {
+          console.log(
+            JSON.stringify(
+              {
+                ok: false,
+                errorCode: polCode,
+                url: report.finalUrl ?? report.url,
+                error: msg,
+                policyDecision: "deny",
+                platforms: [],
+                forms: [],
+                jsonLdActions: [],
+                feedsAndSpecs: [],
+                jsEndpoints: [],
+                candidateBlueprints: [],
+                rejectedCandidates: [],
+              },
+              null,
+              2,
+            ),
+          );
+        } else {
+          console.error(`Policy Blocked (${polCode}): ${msg}`);
+        }
+        process.exitCode = 1;
+        return;
+      }
+
+      // Enforce policy on final redirect destination if scan redirected cross-domain
+      const scanFinalUrl = report.finalUrl ?? report.url;
+      if (scanPolicyCheck && scanFinalUrl) {
+        try {
+          scanPolicyCheck(scanFinalUrl, "read");
+        } catch (polErr) {
+          const msg = polErr instanceof Error ? polErr.message : String(polErr);
+          const polCode = msg.match(/^(POLICY_[A-Z0-9_]+):/)?.[1] ?? "POLICY_DOMAIN_DENIED";
+          if (wantJson) {
+            console.log(
+              JSON.stringify(
+                {
+                  ok: false,
+                  errorCode: polCode,
+                  url: scanFinalUrl,
+                  error: msg,
+                  platforms: [],
+                  forms: [],
+                  jsonLdActions: [],
+                  feedsAndSpecs: [],
+                  jsEndpoints: [],
+                  candidateBlueprints: [],
+                  rejectedCandidates: [],
+                },
+                null,
+                2,
+              ),
+            );
+          } else {
+            console.error(`Policy Blocked (${polCode}): ${msg}`);
+          }
+          process.exitCode = 1;
+          return;
+        }
+      }
+
+      const savedIds: string[] = [];
+      const saveErrors: Array<{ blueprintId: string; error: string }> = [];
+      let topCandidateBp: Blueprint | undefined;
+      if (report.ok && report.candidateBlueprints.length > 0) {
+        const { sanitizeBlueprint } = await import("./schema/blueprint.js");
+        const topCand =
+          report.candidateBlueprints.find((c) => c.lifecycle === "verified") ??
+          report.candidateBlueprints.find((c) => c.lifecycle === "validated");
+        if (topCand) {
+          try {
+            topCandidateBp = sanitizeBlueprint(
+              topCand.executableBlueprint ?? buildExecutableBlueprintFromCandidate(topCand.blueprint),
+            );
+          } catch {
+            topCandidateBp = undefined;
+          }
+        }
+        if (wantSave) {
+          const registry = await getRegistry();
+          for (const cand of report.candidateBlueprints) {
+            if (cand.lifecycle !== "validated" && cand.lifecycle !== "verified") continue;
+            let validBp;
+            try {
+              validBp = sanitizeBlueprint(
+                cand.executableBlueprint ?? buildExecutableBlueprintFromCandidate(cand.blueprint),
+              );
+            } catch {
+              // Skip any candidate that fails full BlueprintSchema sanitization
+              continue;
+            }
+            try {
+              registry.save(validBp);
+              savedIds.push(validBp.id);
+            } catch (saveErr) {
+              saveErrors.push({
+                blueprintId: validBp.id,
+                error: saveErr instanceof Error ? saveErr.message : String(saveErr),
+              });
+            }
+          }
+        }
+      }
+
+      const saveFailed = wantSave && saveErrors.length > 0;
+      const finalScanDomain = extractDomainFromUrl(report.finalUrl ?? report.url) || scanDomain;
+      const scanHook = RuntimeHook.afterAction({
+        frontDoor: "cli_scan",
+        ok: report.ok && !saveFailed,
+        actionKind: "read",
+        mode: report.ok && !saveFailed ? "direct" : "failed",
+        domain: finalScanDomain,
+        intent: "scan_site",
+        candidateBlueprint: topCandidateBp,
+        method: "GET",
+        url: report.finalUrl ?? report.url,
+        httpStatus: report.status,
+        latencyMs: report.telemetry?.totalMs ?? 0,
+        itemCount: report.candidateBlueprints.length,
+        accessBoundary: report.ok
+          ? "public_ok"
+          : report.blockedByRobots
+            ? "robots_disallowed"
+            : report.blocked?.kind,
+        output: {
+          platforms: report.platforms,
+          formsCount: report.forms.length,
+          feedsCount: report.feedsAndSpecs.length,
+          endpointsCount: report.jsEndpoints.length,
+          candidateBlueprintIds: report.candidateBlueprints.map((c) => c.blueprint.id),
+        },
+        ...(saveFailed
+          ? { errorCode: "SAVE_FAILED", error: saveErrors[0]?.error }
+          : !report.ok
+            ? { errorCode: report.errorCode, error: report.error ?? report.blocked?.reason ?? report.robotsReason }
+            : {}),
+        policy: beforeScan.policy,
+        guardrails: {
+          robotsTxt: report.blockedByRobots ? "disallowed" : "allowed",
+        },
+        statsAlreadyRecorded: false,
+      });
+
+      if (wantJson) {
+        console.log(
+          JSON.stringify(
+            {
+              ...report,
+              ...(saveFailed ? { ok: false, errorCode: "SAVE_FAILED" } : {}),
+              ...(wantSave
+                ? {
+                    savedBlueprintIds: savedIds,
+                    ...(saveErrors.length > 0 ? { saveErrors } : {}),
+                  }
+                : {}),
+              traceId: scanHook.traceId,
+              policyDecision: scanHook.policy.decision,
+              ...(scanHook.persisted && scanHook.replayCommand
+                ? {
+                    nextCommands: {
+                      replay: scanHook.replayCommand,
+                      ...(scanHook.promoteCommand ? { promote: scanHook.promoteCommand } : {}),
+                    },
+                  }
+                : {}),
+              _webrail: {
+                traceId: scanHook.traceId,
+                ...(scanHook.persisted && scanHook.replayCommand ? { replayCommand: scanHook.replayCommand } : {}),
+                ...(scanHook.persisted && scanHook.promoteCommand ? { promoteCommand: scanHook.promoteCommand } : {}),
+                savings: scanHook.savings,
+                policy: scanHook.policy,
+              },
+            },
+            null,
+            2,
+          ),
+        );
+        process.exitCode = report.ok && !saveFailed ? 0 : 1;
+        return;
+      }
+
+      if (!report.ok && !report.blockedByRobots && !report.blocked && (!report.status || report.status === 0) && report.error) {
+        console.error(`Error: ${report.error}`);
+        process.exitCode = 1;
+        return;
+      }
+
+      const t = report.telemetry;
+      const safeTargetDisplay = sanitizeSingleLineDisplay(report.finalUrl ?? report.url);
+      console.log(`Target:      ${safeTargetDisplay}`);
+      console.log(
+        `Status:      ${report.ok ? `HTTP ${report.status}` : report.blockedByRobots ? "BLOCKED BY ROBOTS.TXT" : report.blocked ? `HTTP ${report.status ?? 0} (${report.blocked.kind})` : `HTTP ${report.status ?? 0}`}`,
+      );
+      if (t) {
+        console.log(
+          `Performance: ${t.totalMs}ms (HTTP ${t.htmlFetchMs}ms, robots ${t.robotsFetchMs}ms) | 0 MB Browser RAM`,
+        );
+      }
+
+      if (!report.ok) {
+        if (report.blockedByRobots) {
+          console.log(`Reason:      ${report.robotsReason ?? "Disallowed by robots.txt"}`);
+        } else if (report.blocked) {
+          console.log(`Reason:      ${report.blocked.reason}`);
+        } else if (report.error) {
+          console.log(`Reason:      ${report.error}`);
+        } else if (report.status && report.status >= 400) {
+          console.log(`Reason:      Target returned HTTP ${report.status}`);
+        }
+        process.exitCode = 1;
+        return;
+      }
+
+      if (report.platforms.length > 0) {
+        console.log(
+          `\nPlatforms (${report.platforms.length}): ${report.platforms.map((p) => `${p.name} (${Math.round(p.confidence * 100)}%)`).join(", ")}`,
+        );
+      }
+      if (report.forms.length > 0) {
+        console.log(`\nForms (${report.forms.length}):`);
+        for (const f of report.forms.slice(0, 8)) {
+          console.log(`  - [${f.method}] ${f.purpose} -> ${f.action} (${f.inputs.length} input(s))`);
+        }
+      }
+      if (report.feedsAndSpecs.length > 0) {
+        console.log(`\nFeeds & Specs (${report.feedsAndSpecs.length}):`);
+        for (const fd of report.feedsAndSpecs.slice(0, 8)) {
+          console.log(`  - [${fd.kind}] ${fd.url}${fd.title ? ` (${fd.title})` : ""}`);
+        }
+      }
+      if (report.jsEndpoints.length > 0) {
+        const concrete = report.jsEndpoints.filter((e) => !e.informationalOnly && e.method !== "UNKNOWN");
+        const leads = report.jsEndpoints.length - concrete.length;
+        console.log(`\nDiscovered Endpoints (${concrete.length} endpoints, ${leads} leads):`);
+        for (const ep of report.jsEndpoints.slice(0, 12)) {
+          const tag = ep.informationalOnly ? "lead" : ep.detector;
+          console.log(`  - [${ep.method}] ${ep.urlTemplate} (${tag})`);
+        }
+      }
+      if (report.candidateBlueprints.length > 0) {
+        console.log(`\nCandidate Blueprints (${report.candidateBlueprints.length}):`);
+        for (const c of report.candidateBlueprints) {
+          console.log(
+            `  - ${c.blueprint.id} [${c.lifecycle}] (${c.blueprint.tier1_http.method} ${c.blueprint.tier1_http.urlTemplate})`,
+          );
+        }
+      } else {
+        console.log("\nCandidate Blueprints: 0 synthesized from static signals.");
+      }
+      if (report.rejectedCandidates.length > 0) {
+        console.log(`Rejected Candidates: ${report.rejectedCandidates.length}`);
+      }
+      if (wantSave) {
+        console.log(`\nSaved ${savedIds.length} candidate blueprint(s) to local registry${savedIds.length > 0 ? `: ${savedIds.join(", ")}` : "."}`);
+        if (saveErrors.length > 0) {
+          for (const se of saveErrors) {
+            console.error(`Error saving blueprint ${se.blueprintId}: ${se.error}`);
+          }
+          process.exitCode = 1;
+        }
+      }
+      if (flags.quiet !== "true") {
+        const promoteSuffix =
+          scanHook.persisted && report.candidateBlueprints.length > 0 && scanHook.promoteCommand
+            ? `${scanHook.promoteCommand} --with-ci`
+            : scanHook.persisted
+              ? scanHook.promoteCommand
+              : undefined;
+        const nextLine =
+          scanHook.persisted && scanHook.replayCommand
+            ? promoteSuffix
+              ? `${scanHook.replayCommand} | ${promoteSuffix}`
+              : scanHook.replayCommand
+            : "";
+        const savedStr =
+          scanHook.savings.counted && scanHook.savings.savedUsd > 0
+            ? ` | Saved ~$${scanHook.savings.savedUsd.toFixed(2)}`
+            : "";
+        console.log(
+          nextLine
+            ? `\nTrace: ${scanHook.traceId}${savedStr}\nNext:  ${nextLine}`
+            : `\nTrace: ${scanHook.traceId} (not persisted)${savedStr}`,
+        );
+      }
+      return;
+    }
+
+    if (cmd === "replay") {
+      const preWantJson = hasJsonFlag(rest);
+      let parsedOpts: ReturnType<typeof parseCommandOptions>;
+      try {
+        parsedOpts = parseCommandOptions(rest, {
+          booleans: new Set(["last", "list", "json", "pretty", "offline", "debug"]),
+          values: new Set(["limit", "policy", "export-html"]),
+        });
+      } catch (err) {
+        emitCliValidationError(err instanceof Error ? err.message : String(err), {
+          wantJson: preWantJson,
+          helpText: REPLAY_HELP,
+        });
+      }
+      if (parsedOpts.help) {
+        console.log(REPLAY_HELP);
+        return;
+      }
+      const { flags, positionals } = parsedOpts;
+      const wantJson = flags.json === "true" || flags.pretty === "true";
+      const { listFlightTraces, replayFlightTrace } = await import("./engine/flight-recorder.js");
+
+      if (flags.list === "true") {
+        if (flags["export-html"] || flags.last === "true" || positionals.length > 0) {
+          const msg =
+            "CONFLICTING_FLAGS: --list cannot be combined with --export-html, --last, or a traceId.";
+          if (wantJson) {
+            console.log(
+              JSON.stringify({ ok: false, errorCode: "CONFLICTING_FLAGS", error: msg }, null, 2),
+            );
+          } else {
+            console.error(`Error: ${msg}`);
+          }
+          process.exitCode = 1;
+          return;
+        }
+        let limit: number;
+        try {
+          limit =
+            parseStrictNumericFlag(flags.limit, "limit", { min: 1, max: 200, integer: true }) ?? 20;
+        } catch (err) {
+          emitCliValidationError(err instanceof Error ? err.message : String(err), { wantJson });
+        }
+        const traces = listFlightTraces({ cwd: process.cwd(), limit });
+        if (wantJson) {
+          console.log(JSON.stringify({ ok: true, count: traces.length, traces }, null, 2));
+          return;
+        }
+        if (traces.length === 0) {
+          console.log("No flight traces recorded yet. Run `webrail read`, `webrail scan`, or `webrail run` first.");
+          return;
+        }
+        console.log(`Recorded Flight Traces (${traces.length}):`);
+        for (const t of traces) {
+          const status = t.ok ? "OK" : t.errorCode ?? "FAIL";
+          console.log(
+            `  ${t.traceId} | ${status} | ${t.frontDoor} | ${t.domain}/${t.intent} | ${t.latencyMs}ms | policy=${t.policyDecision}`,
+          );
+        }
+        return;
+      }
+
+      if (positionals.length > 1) {
+        emitCliValidationError(
+          `Unexpected extra argument "${positionals[1]}". Pass a single traceId or --last.`,
+          { wantJson },
+        );
+      }
+
+      if (flags.last === "true" && positionals.length > 0) {
+        const msg =
+          "CONFLICTING_FLAGS: --last cannot be combined with an explicit traceId.";
+        if (wantJson) {
+          console.log(
+            JSON.stringify({ ok: false, errorCode: "CONFLICTING_FLAGS", error: msg }, null, 2),
+          );
+        } else {
+          console.error(`Error: ${msg}`);
+        }
+        process.exitCode = 1;
+        return;
+      }
+
+      const exportHtmlFlag = flags["export-html"];
+      if (exportHtmlFlag) {
+        try {
+          await resolveAndValidateCwdOutputPath(exportHtmlFlag);
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          const errorCode = msg.startsWith("SYMLINK_ESCAPE_BLOCKED")
+            ? "SYMLINK_ESCAPE_BLOCKED"
+            : "INVALID_PATH";
+          if (wantJson) {
+            console.log(JSON.stringify({ ok: false, errorCode, error: msg }, null, 2));
+          } else {
+            console.error(`Error: ${msg}`);
+          }
+          process.exitCode = 1;
+          return;
+        }
+      }
+
+      const targetId = flags.last === "true" ? "--last" : (positionals[0] ?? "--last");
+      let replayed: ReturnType<typeof replayFlightTrace>;
+      try {
+        replayed = replayFlightTrace(targetId, {
+          cwd: process.cwd(),
+          policyPath: flags.policy,
+        });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        const errorCode = msg.startsWith("INVALID_TRACE_ID")
+          ? "INVALID_TRACE_ID"
+          : msg.startsWith("TRACE_NOT_FOUND")
+            ? "TRACE_NOT_FOUND"
+            : msg.startsWith("POLICY_SECRET_REJECTED")
+              ? "POLICY_SECRET_REJECTED"
+              : msg.startsWith("POLICY_INVALID")
+                ? "POLICY_INVALID"
+                : "REPLAY_FAILED";
+        if (wantJson) {
+          console.log(JSON.stringify({ ok: false, errorCode, error: msg }, null, 2));
+        } else {
+          console.error(`Error: ${msg}`);
+        }
+        process.exitCode = 1;
+        return;
+      }
+
+      if (exportHtmlFlag) {
+        const { exportVerifiedPublicReplay } = await import("./viral/report-card.js");
+        const exported = exportVerifiedPublicReplay(replayed.trace);
+        if (!exported.ok) {
+          if (wantJson) {
+            console.log(
+              JSON.stringify(
+                {
+                  ok: false,
+                  exported: false,
+                  traceId: replayed.traceId,
+                  errorCode: exported.code,
+                  error: exported.message,
+                },
+                null,
+                2,
+              ),
+            );
+          } else {
+            console.error(`Privacy Gate Blocked (${exported.code}): ${exported.message}`);
+          }
+          process.exitCode = 1;
+          return;
+        }
+
+        let htmlOutPath: string;
+        try {
+          htmlOutPath = await writeSafeOutputWithinCwd(exportHtmlFlag, exported.html);
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          const errorCode = msg.match(/^([A-Z0-9_]+):/)?.[1] ?? "REPLAY_EXPORT_FAILED";
+          if (wantJson) {
+            console.log(
+              JSON.stringify(
+                {
+                  ok: false,
+                  exported: false,
+                  traceId: replayed.traceId,
+                  errorCode,
+                  error: msg,
+                },
+                null,
+                2,
+              ),
+            );
+          } else {
+            console.error(`Error: ${msg}`);
+          }
+          process.exitCode = 1;
+          return;
+        }
+
+        if (wantJson) {
+          console.log(
+            JSON.stringify(
+              {
+                ok: true,
+                exported: true,
+                traceId: replayed.traceId,
+                htmlPath: htmlOutPath,
+                integrityVerified: replayed.integrityVerified,
+                privacyLocks: {
+                  readOnly: true,
+                  publicDomain: true,
+                  integrityVerified: true,
+                  zeroSecretsVerified: true,
+                },
+                privacyProof: exported.privacyProof,
+              },
+              null,
+              2,
+            ),
+          );
+          return;
+        }
+
+        console.log(`Exported standalone replay report: ${htmlOutPath}`);
+        console.log(
+          `Trace:       ${replayed.traceId} (SHA-256 verified · Public read-only · 0 cookies · 0 auth tokens · 0 secrets)`,
+        );
+        console.log(
+          "Safety:      Strict CSP enabled (0 scripts, 0 external network calls).",
+        );
+        return;
+      }
+
+      if (wantJson) {
+        console.log(JSON.stringify(replayed, null, 2));
+        return;
+      }
+
+      const tr = replayed.trace;
+      const curPol = replayed.currentPolicyEvaluation;
+      const curDecision = curPol.wouldDecision ?? curPol.decision;
+      console.log(`Trace:       ${tr.traceId}`);
+      console.log(`Recorded:    ${tr.recordedAt} (${tr.frontDoor})`);
+      console.log(`Target:      ${tr.domain}/${tr.intent} (${tr.actionKind}, mode=${tr.mode}, ok=${tr.ok})`);
+      console.log(
+        `Replay:      ${replayed.replayLatencyMs}ms | 0 network calls | 0 browser | 0 write side effects`,
+      );
+      console.log(
+        `Integrity:   ${replayed.integrityVerified ? `SHA-256 Verified (${tr.payloadHash})` : `INTEGRITY MISMATCH (${tr.payloadHash})`}`,
+      );
+      console.log(
+        `Policy:      ${curDecision} (recorded: ${tr.policy.decision} | drift: ${replayed.policyDrift ? `DRIFT DETECTED${curPol.code ? ` (${curPol.code})` : ""}` : "none"})`,
+      );
+      const showCardGuard = tr.actionKind === "write" || tr.guardrails.zeroPci !== "pass";
+      const guardrailParts = [
+        ...(showCardGuard ? [`cardGuard=${tr.guardrails.zeroPci}`] : []),
+        `ssrf=${tr.guardrails.ssrf}`,
+        ...(tr.guardrails.robotsTxt ? [`robots=${tr.guardrails.robotsTxt}`] : []),
+      ];
+      console.log(`Guardrails:  ${guardrailParts.join(" | ")}`);
+      const rawOutTokens =
+        typeof tr.response.outputTokens === "number" && Number.isFinite(tr.response.outputTokens)
+          ? Math.max(0, Math.round(tr.response.outputTokens))
+          : 0;
+      const netSavedTokens =
+        tr.savings.browserTokens > 0 &&
+        rawOutTokens > 0 &&
+        tr.savings.savedTokens === tr.savings.browserTokens
+          ? Math.max(0, tr.savings.browserTokens - rawOutTokens)
+          : Math.max(0, Math.round(tr.savings.savedTokens));
+      const baselineSec =
+        tr.savings.browserMs > 0
+          ? (tr.savings.browserMs / 1000).toFixed(tr.savings.browserMs % 1000 === 0 ? 0 : 1)
+          : "10";
+      const savedLine =
+        tr.savings.counted && tr.savings.savedUsd > 0
+          ? ` | Saved ~$${tr.savings.savedUsd.toFixed(2)} (${netSavedTokens.toLocaleString("en-US")} net tokens, ${tr.savings.savedMs}ms vs ~${baselineSec}s est. browser baseline)`
+          : tr.savings.counted && tr.savings.savedMs > 0
+            ? ` | Saved ${tr.savings.savedMs}ms vs ~${baselineSec}s est. browser baseline (${netSavedTokens.toLocaleString("en-US")} net tokens)`
+            : "";
+      console.log(`Latency:     ${tr.response.latencyMs}ms${savedLine}`);
+      if (tr.response.title) {
+        console.log(`Title:       ${tr.response.title}`);
+      }
+      const outItems = Array.isArray(tr.response.output?.items)
+        ? (tr.response.output.items as Array<Record<string, unknown>>)
+        : [];
+      console.log(`Output:      ${tr.response.itemCount} item(s)`);
+      for (const item of outItems.slice(0, 3)) {
+        const label =
+          typeof item.title === "string"
+            ? item.title
+            : typeof item.name === "string"
+              ? item.name
+              : JSON.stringify(item).slice(0, 100);
+        console.log(`  - ${sanitizeSingleLineDisplay(label)}`);
+      }
+      if (replayed.promoteCommand) {
+        console.log(`\nPromote:     ${replayed.promoteCommand}`);
+      }
+      console.log("Tip:         pass --json to inspect full replayed payload");
+      return;
+    }
+
+    if (cmd === "promote") {
+      const preWantJson = hasJsonFlag(rest);
+      let parsedOpts: ReturnType<typeof parseCommandOptions>;
+      try {
+        parsedOpts = parseCommandOptions(rest, {
+          booleans: new Set([
+            "pin-mcp",
+            "with-ci",
+            "force-ci",
+            "no-fixture",
+            "share-public",
+            "list",
+            "json",
+            "pretty",
+            "offline",
+            "debug",
+          ]),
+          values: new Set(["name"]),
+        });
+      } catch (err) {
+        emitCliValidationError(err instanceof Error ? err.message : String(err), {
+          wantJson: preWantJson,
+          helpText: PROMOTE_HELP,
+        });
+      }
+      if (parsedOpts.help) {
+        console.log(PROMOTE_HELP);
+        return;
+      }
+      const { flags, positionals } = parsedOpts;
+      const wantJson = flags.json === "true" || flags.pretty === "true";
+      const {
+        commitPromotedAutoCaptureFixture,
+        getProjectAssetStatus,
+        promoteToProject,
+      } = await import("./lockfile/promoter.js");
+
+      if (flags.list === "true") {
+        const status = getProjectAssetStatus(process.cwd());
+        if (wantJson) {
+          console.log(JSON.stringify({ ok: true, ...status }, null, 2));
+          return;
+        }
+        console.log(`Project:     ${status.projectName}`);
+        console.log(
+          `Lockfile:    ${status.lockfile.exists ? `${status.lockfile.actionCount} contract(s)` : "not created"}`,
+        );
+        console.log(`Types:       ${status.typesFile.exists ? ".webrail/generated.d.ts" : "not created"}`);
+        console.log(`Fixtures:    ${status.fixtures.count} file(s)`);
+        console.log(
+          `CI Workflow: ${status.ciWorkflow.exists ? ".github/workflows/webrail-check.yml" : "not created"}`,
+        );
+        console.log(`Tools:       ${status.tools.length} promoted (${status.pinnedCount} pinned to MCP)`);
+        for (const t of status.tools) {
+          console.log(`  - ${t.slug} (${t.domain}/${t.intent}, ${t.actionKind}${t.pinned ? ", pinned" : ""})`);
+        }
+        return;
+      }
+
+      const target = positionals[0];
+      if (!target) {
+        emitCliValidationError("Missing target.", { wantJson, helpText: PROMOTE_HELP });
+      }
+      if (positionals.length > 1) {
+        emitCliValidationError(
+          `Unexpected extra argument "${positionals[1]}". Pass a single traceId or <domain>/<intent>.`,
+          { wantJson },
+        );
+      }
+
+      const registry = await getRegistry();
+      const wantShare = flags["share-public"] === "true";
+      const conn = wantShare || (!cliOffline && target.includes("/")) ? resolveRuntimeConnection() : undefined;
+      let syncHooksForPromote: import("./engine/runner.js").RemoteSyncHooks | undefined;
+      if (!cliOffline && target.includes("/") && conn?.registryUrl) {
+        const { createRemoteSyncHooks } = await import("./registry/remote-client.js");
+        syncHooksForPromote = createRemoteSyncHooks(conn.registryUrl, conn.apiKey, orgId, {
+          readOnly: true,
+        });
+      }
+
+      let promoted: Awaited<ReturnType<typeof promoteToProject>>;
+      try {
+        promoted = await promoteToProject({
+          target,
+          name: flags.name,
+          pinMcp: flags["pin-mcp"] === "true" ? true : undefined,
+          withCi: flags["with-ci"] === "true",
+          forceCi: flags["force-ci"] === "true",
+          saveFixture: flags["no-fixture"] === "true" ? false : true,
+          sharePublic: wantShare,
+          ...(wantShare
+            ? {
+                sharePublicOpts: {
+                  registryUrl: conn?.registryUrl,
+                  apiKey: conn?.apiKey,
+                  orgId,
+                  offline: cliOffline,
+                },
+              }
+            : {}),
+          cwd: process.cwd(),
+          registry,
+          syncHooks: syncHooksForPromote,
+          offline: cliOffline,
+        });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        const colonIdx = msg.indexOf(":");
+        const errorCode =
+          colonIdx > 0 && /^[A-Z0-9_]+$/.test(msg.slice(0, colonIdx))
+            ? msg.slice(0, colonIdx)
+            : "PROMOTE_FAILED";
+        if (wantJson) {
+          console.log(JSON.stringify({ ok: false, errorCode, error: msg }, null, 2));
+        } else {
+          console.error(`Error: ${msg}`);
+        }
+        process.exitCode = 1;
+        return;
+      }
+
+      const [
+        { isEffectiveWriteBlueprint },
+        { isPaymentPciParamKey, isSensitiveParamKey },
+        { VcrFixtureStore },
+      ] = await Promise.all([
+        import("./engine/safety-policy.js"),
+        import("./schema/blueprint.js"),
+        import("./engine/vcr.js"),
+      ]);
+      const fixturesDir = path.resolve(process.cwd(), ".webrail/fixtures");
+      const sampleParams =
+        promoted.tool.actionKind === "read" && !isEffectiveWriteBlueprint(promoted.tool.blueprint)
+          ? derivePromoteSampleParams(
+              promoted.tool.blueprint,
+              promoted.sdkSnippet,
+              isSensitiveParamKey,
+              isPaymentPciParamKey,
+            )
+          : null;
+
+      // When promoting a public read action from a scan trace
+      // (no captured items yet), capture live items with `vcrMode: "off"` and commit the scrubbed fixture,
+      // retire obsolete promote-owned fixtures, and emit offline CI atomically under `.webrail/.promote.lock`
+      // ONLY if the on-disk tool still matches the exact promoted version & contractHash (and NEVER fall back
+      // to stale wrong-version fixtures when auth/private recording is suppressed!).
+      const isAuthScopedPromoteBp =
+        promoted.tool.blueprint.visibility === "private" ||
+        Boolean(promoted.tool.blueprint.tier1_http?.vaultBindings?.length) ||
+        Boolean(process.env.WEBRAIL_CDP_URL?.trim());
+      const canAutoRecordFixture =
+        !isAuthScopedPromoteBp || process.env.WEBRAIL_ALLOW_AUTH_VCR_RECORD === "true";
+      if (
+        !promoted.fixturePath &&
+        promoted.fixtureSkippedReason &&
+        !cliOffline &&
+        flags["no-fixture"] !== "true" &&
+        canAutoRecordFixture &&
+        promoted.tool.actionKind === "read" &&
+        !isEffectiveWriteBlueprint(promoted.tool.blueprint) &&
+        sampleParams !== null
+      ) {
+        try {
+          const [{ WebRailRunner: CaptureRunner }, promotePolicyCheck] = await Promise.all([
+            import("./engine/runner.js"),
+            buildCliPolicyChecker(process.cwd()),
+          ]);
+          const captureRunner = new CaptureRunner(registry, undefined);
+          const neededMin = Math.max(1, Math.min(promoted.tool.blueprint.outputContract?.minItems ?? 1, 10));
+          const sampleLimit = Math.max(5, neededMin);
+          const captureRes = await captureRunner.run(
+            promoted.tool.domain,
+            promoted.tool.intent,
+            sampleParams,
+            {
+              limit: sampleLimit,
+              vcrMode: "off",
+              fixturesDir,
+              allowBrowserFallback: false,
+              autoHeal: false,
+              noCache: true,
+              offline: false,
+              cwd: process.cwd(),
+              policyCheck: promotePolicyCheck,
+              skipLocalStats: true,
+              disableProjectOverlay: false,
+            },
+          );
+          if (
+            captureRes.ok &&
+            captureRes.items.length > 0 &&
+            captureRes.version === promoted.tool.blueprint.version
+          ) {
+            const commitRes = commitPromotedAutoCaptureFixture({
+              slug: promoted.slug,
+              promotedBlueprint: promoted.tool.blueprint,
+              sampleParams,
+              limit: sampleLimit,
+              items: captureRes.items,
+              postActionVerified: captureRes.postActionVerified,
+              checkoutHandoffUrl: captureRes.checkoutHandoffUrl,
+              withCi: flags["with-ci"] === "true" && !promoted.ciWorkflowPath,
+              forceCi: flags["force-ci"] === "true",
+              cwd: process.cwd(),
+              registry,
+            });
+            if (commitRes.committed && commitRes.fixturePath) {
+              const { fixtureSkippedReason: _dropFixReason, ...withoutFixSkip } = promoted;
+              promoted = {
+                ...withoutFixSkip,
+                fixturePath: commitRes.fixturePath,
+              };
+              if (commitRes.ciWorkflowPath) {
+                const { ciSkippedReason: _dropCiReason, ...withoutCiSkip } = promoted;
+                promoted = {
+                  ...withoutCiSkip,
+                  ciWorkflowPath: commitRes.ciWorkflowPath,
+                  ciWorkflowCreated: commitRes.ciWorkflowCreated,
+                };
+              }
+            }
+          }
+        } catch {
+          // Leave original fixtureSkippedReason / ciSkippedReason intact and surface honest next step below
+        }
+      }
+
+      const shareFailed = Boolean(wantShare && promoted.publicShare && !promoted.publicShare.ok);
+      if (wantJson) {
+        console.log(JSON.stringify(promoted, null, 2));
+        process.exitCode = shareFailed ? 1 : 0;
+        return;
+      }
+
+      const rel = (fp: string) => path.relative(process.cwd(), fp) || fp;
+      console.log(`Promoted:    ${promoted.slug} (${promoted.tool.domain}/${promoted.tool.intent})`);
+      console.log("Assets:");
+      console.log(`  - ${rel(promoted.toolPath)} (pinned to MCP: ${promoted.tool.pinned ? "yes" : "no"})`);
+      console.log(`  - ${rel(promoted.lockPath)} (${promoted.totalLocked} contract(s))`);
+      console.log(`  - ${rel(promoted.typesPath)}`);
+      if (promoted.fixturePath) {
+        console.log(`  - ${rel(promoted.fixturePath)} (0ms offline fixture)`);
+      } else if (promoted.fixtureSkippedReason) {
+        console.log(`  - Fixture skipped: ${promoted.fixtureSkippedReason}`);
+      }
+      if (promoted.ciWorkflowPath) {
+        console.log(
+          `  - ${rel(promoted.ciWorkflowPath)}${promoted.ciWorkflowCreated === false ? " (kept existing)" : ""}`,
+        );
+      } else if (promoted.ciSkippedReason) {
+        console.log(`  - CI skipped: ${promoted.ciSkippedReason}`);
+      }
+      if (promoted.publicShare) {
+        console.log(
+          `PublicShare: ${promoted.publicShare.ok ? "accepted" : `blocked (${promoted.publicShare.code ?? "REJECTED"}: ${promoted.publicShare.reason ?? "not shared"})`}`,
+        );
+      }
+      const hasOfflineFixture =
+        Boolean(promoted.fixturePath || promoted.ciWorkflowPath) ||
+        new VcrFixtureStore(fixturesDir)
+          .listForAction(promoted.tool.domain, promoted.tool.intent)
+          .some(
+            (f) =>
+              f.items.length > 0 &&
+              (f.version === undefined || f.version === promoted.tool.blueprint.version),
+          );
+      const nextCommand = hasOfflineFixture
+        ? "npx webrail check --offline"
+        : promoted.tool.actionKind === "read" && !isEffectiveWriteBlueprint(promoted.tool.blueprint)
+          ? formatPromoteSnapshotCommand(promoted.tool.domain, promoted.tool.intent, sampleParams)
+          : `npx webrail run ${promoted.tool.domain} ${promoted.tool.intent} --dry-run`;
+      console.log(`Next:        ${nextCommand}`);
+      console.log(`\nTypeScript SDK:\n${promoted.sdkSnippet}`);
+      process.exitCode = shareFailed ? 1 : 0;
+      return;
+    }
+
+    if (cmd === "policy") {
+      if (rest.length === 0 || rest[0] === "-h" || rest[0] === "--help") {
+        console.log(POLICY_HELP);
+        return;
+      }
+      const [sub, ...subArgs] = rest;
+      const { evaluatePolicy, initProjectPolicy, loadPolicy } = await import(
+        "./policy/policy-engine.js"
+      );
+
+      if (sub === "init") {
+        const preWantJson = hasJsonFlag(subArgs);
+        let parsedOpts: ReturnType<typeof parseCommandOptions>;
+        try {
+          parsedOpts = parseCommandOptions(subArgs, {
+            booleans: new Set(["audit", "force", "json", "pretty", "debug"]),
+            values: new Set(["out"]),
+          });
+        } catch (err) {
+          emitCliValidationError(err instanceof Error ? err.message : String(err), {
+            wantJson: preWantJson,
+            helpText: POLICY_HELP,
+          });
+        }
+        if (parsedOpts.help) {
+          console.log(POLICY_HELP);
+          return;
+        }
+        const { flags } = parsedOpts;
+        const wantJson = flags.json === "true" || flags.pretty === "true";
+        if (parsedOpts.positionals.length > 0) {
+          emitCliValidationError(`Unexpected extra argument "${parsedOpts.positionals[0]}".`, {
+            wantJson,
+            helpText: POLICY_HELP,
+          });
+        }
+        const initRes = initProjectPolicy(process.cwd(), {
+          outPath: flags.out,
+          mode: flags.audit === "true" ? "audit" : "enforce",
+          force: flags.force === "true",
+        });
+        if (wantJson) {
+          console.log(
+            JSON.stringify(
+              {
+                ok: true,
+                created: initRes.created,
+                policyPath: initRes.policyPath,
+                policy: initRes.policy,
+              },
+              null,
+              2,
+            ),
+          );
+          return;
+        }
+        const relPath = path.relative(process.cwd(), initRes.policyPath) || initRes.policyPath;
+        console.log(
+          initRes.created
+            ? `Created ${relPath} (mode=${initRes.policy.mode}, cardGuard=always on)`
+            : `Policy already exists at ${relPath} (pass --force to overwrite)`,
+        );
+        console.log("Next:        webrail policy check example.com write --amount 1500 --idempotency-key demo_001");
+        return;
+      }
+
+      if (sub === "show") {
+        const preWantJson = hasJsonFlag(subArgs);
+        let parsedOpts: ReturnType<typeof parseCommandOptions>;
+        try {
+          parsedOpts = parseCommandOptions(subArgs, {
+            booleans: new Set(["json", "pretty", "debug"]),
+            values: new Set(["policy"]),
+          });
+        } catch (err) {
+          emitCliValidationError(err instanceof Error ? err.message : String(err), {
+            wantJson: preWantJson,
+            helpText: POLICY_HELP,
+          });
+        }
+        if (parsedOpts.help) {
+          console.log(POLICY_HELP);
+          return;
+        }
+        const { flags } = parsedOpts;
+        const wantJson = flags.json === "true" || flags.pretty === "true";
+        if (parsedOpts.positionals.length > 0) {
+          emitCliValidationError(`Unexpected extra argument "${parsedOpts.positionals[0]}".`, {
+            wantJson,
+            helpText: POLICY_HELP,
+          });
+        }
+        let loaded: ReturnType<typeof loadPolicy>;
+        try {
+          loaded = loadPolicy({ cwd: process.cwd(), policyPath: flags.policy });
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          const errorCode = msg.startsWith("POLICY_SECRET_REJECTED")
+            ? "POLICY_SECRET_REJECTED"
+            : "POLICY_INVALID";
+          if (wantJson) {
+            console.log(JSON.stringify({ ok: false, errorCode, error: msg }, null, 2));
+          } else {
+            console.error(`Error: ${msg}`);
+          }
+          process.exitCode = 1;
+          return;
+        }
+        if (wantJson) {
+          console.log(
+            JSON.stringify(
+              {
+                ok: true,
+                source: loaded.source,
+                exists: loaded.exists,
+                policyPath: loaded.policyPath,
+                policy: loaded.policy,
+              },
+              null,
+              2,
+            ),
+          );
+          return;
+        }
+        console.log(
+          `Source:      ${loaded.exists && loaded.policyPath ? `file (${path.relative(process.cwd(), loaded.policyPath) || loaded.policyPath})` : "default (no webrail.policy.json)"}`,
+        );
+        console.log(`Mode:        ${loaded.policy.mode}`);
+        console.log("Zero-PCI:    always on");
+        console.log(
+          `Defaults:    read=${loaded.policy.defaults.allowRead} | write=${loaded.policy.defaults.allowWrite} | idempotencyRequired=${loaded.policy.defaults.requireIdempotencyKeyForWrites}`,
+        );
+        if (loaded.policy.defaults.maxWriteUsd !== undefined || loaded.policy.defaults.requireWatchInBrowserAboveUsd !== undefined) {
+          console.log(
+            `Limits:      maxWriteUsd=${loaded.policy.defaults.maxWriteUsd ?? "none"} | watchAboveUsd=${loaded.policy.defaults.requireWatchInBrowserAboveUsd ?? "none"}`,
+          );
+        }
+        const fmtDomainList = (items: string[] | undefined) =>
+          items && items.length > 0 ? items.join(", ") : "(none)";
+        console.log(`Allow:       ${fmtDomainList(loaded.policy.allowDomains)}`);
+        console.log(`Deny:        ${fmtDomainList(loaded.policy.denyDomains)}`);
+        if (loaded.policy.allowReadDomains?.length) {
+          console.log(`Allow Read:  ${loaded.policy.allowReadDomains.join(", ")}`);
+        }
+        if (loaded.policy.denyReadDomains?.length) {
+          console.log(`Deny Read:   ${loaded.policy.denyReadDomains.join(", ")}`);
+        }
+        if (loaded.policy.allowWriteDomains?.length) {
+          console.log(`Allow Write: ${loaded.policy.allowWriteDomains.join(", ")}`);
+        }
+        if (loaded.policy.denyWriteDomains?.length) {
+          console.log(`Deny Write:  ${loaded.policy.denyWriteDomains.join(", ")}`);
+        }
+        const domainRuleNames = Object.keys(loaded.policy.domains);
+        console.log(
+          `Domain rules:${domainRuleNames.length > 0 ? ` ${domainRuleNames.join(", ")}` : " (none)"}`,
+        );
+        return;
+      }
+
+      if (sub === "check") {
+        const preWantJson = hasJsonFlag(subArgs);
+        let parsedOpts: ReturnType<typeof parseCommandOptions>;
+        try {
+          parsedOpts = parseCommandOptions(subArgs, {
+            booleans: new Set(["dry-run", "human-approved", "auto-submit", "json", "pretty", "debug"]),
+            values: new Set(["amount", "idempotency-key", "policy"]),
+          });
+        } catch (err) {
+          emitCliValidationError(err instanceof Error ? err.message : String(err), {
+            wantJson: preWantJson,
+            helpText: POLICY_HELP,
+          });
+        }
+        if (parsedOpts.help) {
+          console.log(POLICY_HELP);
+          return;
+        }
+        const { flags, positionals } = parsedOpts;
+        const wantJson = flags.json === "true" || flags.pretty === "true";
+        const domain = positionals[0];
+        const rawKind = positionals[1];
+        if (!domain || (rawKind !== "read" && rawKind !== "write")) {
+          const errMsg =
+            "Usage: webrail policy check <domain> <read|write> [--amount <n>] [--idempotency-key <k>] [--dry-run] [--json]";
+          emitCliValidationError(errMsg, { wantJson });
+        }
+        let amountUsd: number | undefined;
+        try {
+          amountUsd = parseStrictNumericFlag(flags.amount, "amount", {
+            min: 0,
+            max: 10_000_000,
+          });
+        } catch (err) {
+          emitCliValidationError(err instanceof Error ? err.message : String(err), { wantJson });
+        }
+        let loaded: ReturnType<typeof loadPolicy>;
+        try {
+          loaded = loadPolicy({ cwd: process.cwd(), policyPath: flags.policy });
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          const errorCode = msg.startsWith("POLICY_SECRET_REJECTED")
+            ? "POLICY_SECRET_REJECTED"
+            : "POLICY_INVALID";
+          if (wantJson) {
+            console.log(JSON.stringify({ ok: false, errorCode, error: msg }, null, 2));
+          } else {
+            console.error(`Error: ${msg}`);
+          }
+          process.exitCode = 1;
+          return;
+        }
+
+        const evalRes = evaluatePolicy(loaded, {
+          domain,
+          actionKind: rawKind,
+          amountUsd,
+          idempotencyKey: flags["idempotency-key"],
+          dryRun: flags["dry-run"] === "true",
+          humanApproved: flags["human-approved"] === "true",
+          autoSubmit: flags["auto-submit"] === "true",
+        });
+
+        const exitCode =
+          evalRes.decision === "allow" ? 0 : evalRes.decision === "require_watch" ? 2 : 1;
+
+        if (wantJson) {
+          console.log(JSON.stringify({ ok: evalRes.allowed, ...evalRes }, null, 2));
+          process.exitCode = exitCode;
+          return;
+        }
+        console.log(`Decision:    ${evalRes.decision.toUpperCase()} (allowed=${evalRes.allowed})`);
+        console.log(`Target:      ${domain} (${rawKind})`);
+        console.log(`Policy:      ${evalRes.policySource} (mode=${evalRes.policyMode})`);
+        if (evalRes.code) {
+          console.log(`Code:        ${evalRes.code}`);
+        }
+        if (evalRes.reason) {
+          console.log(`Reason:      ${evalRes.reason}`);
+        }
+        process.exitCode = exitCode;
+        return;
+      }
+
+      emitCliValidationError(`Unknown policy subcommand "${sub}".`, {
+        wantJson: hasJsonFlag(rest),
+        helpText: POLICY_HELP,
+      });
+    }
+
+    if (cmd === "playwright-mcp") {
+      let parsedOpts: ReturnType<typeof parseCommandOptions>;
+      try {
+        parsedOpts = parseCommandOptions(rest, {
+          booleans: new Set(["show-browser", "headless", "browser-only", "offline", "debug"]),
+          values: new Set(["cdp"]),
+        });
+      } catch (err) {
+        console.error(
+          `Error: ${err instanceof Error ? err.message : String(err)}\n\n${PLAYWRIGHT_MCP_HELP}`,
+        );
+        process.exit(1);
+      }
+      if (parsedOpts.help) {
+        console.log(PLAYWRIGHT_MCP_HELP);
+        return;
+      }
+      const { flags } = parsedOpts;
+      const showBrowser = flags["show-browser"] === "true";
+      const browserOnly = flags["browser-only"] === "true";
+      const headless = flags.headless === "false" ? false : !showBrowser;
+      const cdpUrl = flags.cdp && flags.cdp !== "true" ? flags.cdp : undefined;
+      const { startPlaywrightDropInStdioServer } = await import(
+        "./mcp/playwright-dropin-server.js"
+      );
+      await startPlaywrightDropInStdioServer({
+        registryDir: DEFAULT_BLUEPRINTS_DIR,
+        showBrowser,
+        headless,
+        browserOnly,
+        cdpUrl,
+        offline: cliOffline,
+      });
+      return;
+    }
+
+    if (cmd === "studio") {
+      let parsedOpts: ReturnType<typeof parseCommandOptions>;
+      try {
+        parsedOpts = parseCommandOptions(rest, {
+          booleans: new Set(["no-open", "offline", "debug"]),
+          values: new Set(["port"]),
+        });
+      } catch (err) {
+        console.error(
+          `Error: ${err instanceof Error ? err.message : String(err)}\n\n${STUDIO_HELP}`,
+        );
+        process.exit(1);
+      }
+      if (parsedOpts.help) {
+        console.log(STUDIO_HELP);
+        return;
+      }
+      let port: number;
+      try {
+        port =
+          parseStrictNumericFlag(parsedOpts.flags.port, "port", {
+            min: 0,
+            max: 65535,
+            integer: true,
+          }) ?? 8788;
+      } catch (err) {
+        console.error(
+          `Error: ${err instanceof Error ? err.message : String(err)}\n\n${STUDIO_HELP}`,
+        );
+        process.exit(1);
+      }
+      const studioSpec = "./studio/server.js";
+      let mod: {
+        createStudioServer?: (
+          dir: string,
+          port: number,
+          opts?: { offline?: boolean },
+        ) => {
+          server?: { closeAllConnections?: () => void };
+          start: () => Promise<{ url: string; port?: number }>;
+          stop?: () => Promise<void>;
+        };
+      };
+      try {
+        mod = (await import(studioSpec)) as typeof mod;
+      } catch (err) {
+        const errCode = (err as NodeJS.ErrnoException)?.code;
+        const errMsg = err instanceof Error ? err.message : String(err);
+        const isMissingStudioModule =
+          (errCode === "ERR_MODULE_NOT_FOUND" || errCode === "MODULE_NOT_FOUND") &&
+          /Cannot find module ['"][^'"]*studio[\\/]server\.(?:js|ts)['"]/i.test(errMsg);
+        if (isMissingStudioModule) {
+          console.error("Studio UI is not included in the thin client package.");
+          process.exit(1);
+        }
+        throw err;
+      }
+      if (!mod?.createStudioServer) {
+        console.error("Error: Studio server module failed to initialize (missing createStudioServer export).");
+        process.exit(1);
+      }
+      const studio = mod.createStudioServer(DEFAULT_BLUEPRINTS_DIR, port, { offline: cliOffline });
+      let started: { url: string; port?: number };
+      try {
+        started = await studio.start();
+      } catch (err) {
+        const errCode = (err as NodeJS.ErrnoException)?.code;
+        if (errCode === "EADDRINUSE") {
+          const suggestedPort = port > 0 && port < 65535 ? port + 1 : 8789;
+          console.error(
+            `Error: Port ${port} is already in use. Re-run with another port, e.g. \`webrail studio --port ${suggestedPort}\` (or \`--port 0\` for an automatic port).`,
+          );
+          process.exit(1);
+        }
+        throw err;
+      }
+      const shouldOpen =
+        parsedOpts.flags["no-open"] !== "true" &&
+        process.env.VITEST !== "true" &&
+        process.env.CI !== "true" &&
+        process.env.CI !== "1" &&
+        Boolean(process.stdout.isTTY);
+      if (shouldOpen) {
+        try {
+          openBrowserUrl(started.url);
+        } catch {
+          // Non-fatal: local Studio URL is printed below
+        }
+      }
+      console.log(`webrail studio running locally at ${started.url}`);
+
+      let shuttingDown = false;
+      const shutdown = async () => {
+        if (shuttingDown) return;
+        shuttingDown = true;
+        const forceTimer = setTimeout(() => {
+          process.exit(0);
+        }, 2000);
+        forceTimer.unref?.();
+        try {
+          studio.server?.closeAllConnections?.();
+          if (typeof studio.stop === "function") {
+            await Promise.race([
+              studio.stop().catch(() => {}),
+              new Promise((r) => setTimeout(r, 1500)),
+            ]);
+          }
+          const { closeSharedBrowser } = await import("./engine/dom-runner.js");
+          await Promise.race([
+            closeSharedBrowser().catch(() => {}),
+            new Promise((r) => setTimeout(r, 1500)),
+          ]);
+        } finally {
+          clearTimeout(forceTimer);
+          process.exit(0);
+        }
+      };
+      process.once("SIGTERM", () => void shutdown());
+      process.once("SIGINT", () => void shutdown());
+      return;
+    }
+
+    if (cmd === "mcp") {
+      let parsedOpts: ReturnType<typeof parseCommandOptions>;
+      try {
+        parsedOpts = parseCommandOptions(rest, {
+          booleans: new Set(["offline", "debug"]),
+          values: new Set(),
+        });
+      } catch (err) {
+        console.error(
+          `Error: ${err instanceof Error ? err.message : String(err)}\n\n${MCP_HELP}`,
+        );
+        process.exit(1);
+      }
+      if (parsedOpts.help) {
+        console.log(MCP_HELP);
+        return;
+      }
+      if (parsedOpts.positionals.length > 0) {
+        console.error(
+          `Error: Unexpected extra argument "${parsedOpts.positionals[0]}".\n\n${MCP_HELP}`,
+        );
+        process.exit(1);
+      }
+      const [{ StdioServerTransport }, { createWebRailMcpServer }] = await Promise.all([
+        import("@modelcontextprotocol/sdk/server/stdio.js"),
+        import("./mcp/server.js"),
+      ]);
+      const server = createWebRailMcpServer(DEFAULT_BLUEPRINTS_DIR, {
+        disableRemoteSync: cliOffline,
+        offline: cliOffline,
+      });
+      const transport = new StdioServerTransport();
+      await server.connect(transport);
+      return;
+    }
+
+    if (cmd === "stats") {
+      const preWantJson = hasJsonFlag(rest);
+      let parsedOpts: ReturnType<typeof parseCommandOptions>;
+      try {
+        parsedOpts = parseCommandOptions(rest, {
+          booleans: new Set(["card", "json", "pretty", "reset", "offline", "debug"]),
+          values: new Set(["svg"]),
+        });
+      } catch (err) {
+        emitCliValidationError(err instanceof Error ? err.message : String(err), {
+          wantJson: preWantJson,
+          helpText: STATS_HELP,
+        });
+      }
+      if (parsedOpts.help) {
+        console.log(STATS_HELP);
+        return;
+      }
+      const { flags } = parsedOpts;
+      const wantJson = flags.json === "true" || flags.pretty === "true";
+      if (parsedOpts.positionals.length > 0) {
+        emitCliValidationError(`Unexpected extra argument "${parsedOpts.positionals[0]}".`, {
+          wantJson,
+          helpText: STATS_HELP,
+        });
+      }
+      const { formatSavingsReceipt, loadLocalStats, resetLocalStats } = await import(
+        "./config/local-stats.js"
+      );
+      if (flags.reset === "true") {
+        if (flags.svg || flags.card === "true") {
+          const msg = "CONFLICTING_FLAGS: --reset cannot be combined with --card or --svg.";
+          if (wantJson) {
+            console.log(
+              JSON.stringify({ ok: false, errorCode: "CONFLICTING_FLAGS", error: msg }, null, 2),
+            );
+          } else {
+            console.error(`Error: ${msg}`);
+          }
+          process.exitCode = 1;
+          return;
+        }
+        try {
+          resetLocalStats();
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          if (wantJson) {
+            console.log(
+              JSON.stringify({ ok: false, errorCode: "STATS_RESET_FAILED", error: msg }, null, 2),
+            );
+          } else {
+            console.error(`Error: Failed to reset local stats: ${msg}`);
+          }
+          process.exitCode = 1;
+          return;
+        }
+        console.log(JSON.stringify({ ok: true, reset: true }, null, 2));
+        return;
+      }
+      const stats = loadLocalStats();
+      let savedSvgPath: string | undefined;
+      if (flags.svg) {
+        const { renderSavingsReceiptSvg } = await import("./viral/report-card.js");
+        try {
+          savedSvgPath = await writeSafeOutputWithinCwd(
+            flags.svg,
+            renderSavingsReceiptSvg(stats),
+          );
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          const errorCode = msg.startsWith("SYMLINK_ESCAPE_BLOCKED")
+            ? "SYMLINK_ESCAPE_BLOCKED"
+            : msg.startsWith("INVALID_PATH")
+              ? "INVALID_PATH"
+              : "SVG_WRITE_FAILED";
+          if (wantJson) {
+            console.log(JSON.stringify({ ok: false, errorCode, error: msg }, null, 2));
+          } else {
+            console.error(`Error: ${msg}`);
+          }
+          process.exitCode = 1;
+          return;
+        }
+      }
+      if (wantJson) {
+        const { computeSavingsReceiptMetrics } = await import("./viral/report-card.js");
+        console.log(
+          JSON.stringify(
+            {
+              ok: true,
+              ...stats,
+              uniqueSites: stats.uniqueDomainHashes.length,
+              ...(flags.card === "true" || savedSvgPath
+                ? { receipt: computeSavingsReceiptMetrics(stats) }
+                : {}),
+              ...(savedSvgPath ? { svgPath: savedSvgPath } : {}),
+            },
+            null,
+            2,
+          ),
+        );
+        return;
+      }
+      if (flags.card === "true" || savedSvgPath) {
+        const { formatSavingsReceiptText } = await import("./viral/report-card.js");
+        console.log(formatSavingsReceiptText(stats));
+        if (savedSvgPath) {
+          console.log(`\nSaved SVG receipt: ${savedSvgPath}`);
+        }
+        return;
+      }
+      console.log(formatSavingsReceipt(stats));
+      return;
+    }
+
+    if (cmd === "doctor") {
+      const preWantJson = hasJsonFlag(rest);
+      let parsedOpts: ReturnType<typeof parseCommandOptions>;
+      try {
+        parsedOpts = parseCommandOptions(rest, {
+          booleans: new Set(["json", "pretty", "offline", "debug"]),
+          values: new Set(["policy", "lock"]),
+        });
+      } catch (err) {
+        emitCliValidationError(err instanceof Error ? err.message : String(err), {
+          wantJson: preWantJson,
+          helpText: DOCTOR_HELP,
+        });
+      }
+      if (parsedOpts.help) {
+        console.log(DOCTOR_HELP);
+        return;
+      }
+      const { flags, positionals } = parsedOpts;
+      const wantJson = flags.json === "true" || flags.pretty === "true";
+      if (positionals.length > 0) {
+        emitCliValidationError(`Unexpected extra argument "${positionals[0]}".`, {
+          wantJson,
+          helpText: DOCTOR_HELP,
+        });
+      }
+      const { formatDoctorReport, runDoctorDiagnostics } = await import("./cli/doctor.js");
+      const report = await runDoctorDiagnostics({
+        cwd: process.cwd(),
+        offline: flags.offline === "true" || isOfflineEnv(),
+        ...(flags.policy ? { policyPath: flags.policy } : {}),
+        ...(flags.lock ? { lockPath: flags.lock } : {}),
+      });
+      if (wantJson) {
+        console.log(JSON.stringify(report, null, 2));
+      } else {
+        console.log(formatDoctorReport(report));
+      }
+      process.exitCode = report.ok ? 0 : 1;
+      return;
+    }
+
+    if (cmd === "logout") {
+      const { wipeSavedChromeProfile } = await import("./engine/cdp-fallback.js");
+      const res = wipeSavedChromeProfile();
+      console.log(
+        JSON.stringify(
+          {
+            ok: true,
+            wiped: res.wiped,
+            profileDir: res.profileDir,
+            message: res.wiped
+              ? "Removed saved local webrail browser profile and cookies."
+              : "No saved local webrail browser profile found.",
+          },
+          null,
+          2,
+        ),
+      );
+      return;
+    }
+
+    if (cmd === "init-ci") {
+      const preWantJson = hasJsonFlag(rest);
+      let parsedOpts: ReturnType<typeof parseCommandOptions>;
+      try {
+        parsedOpts = parseCommandOptions(rest, {
+          booleans: new Set(["force", "json", "pretty", "offline", "debug"]),
+          values: new Set(["out"]),
+        });
+      } catch (err) {
+        emitCliValidationError(err instanceof Error ? err.message : String(err), {
+          wantJson: preWantJson,
+          helpText: INIT_CI_HELP,
+        });
+      }
+      if (parsedOpts.help) {
+        console.log(INIT_CI_HELP);
+        return;
+      }
+      const wantJsonInitCi =
+        parsedOpts.flags.json === "true" || parsedOpts.flags.pretty === "true";
+      if (parsedOpts.positionals.length > 0) {
+        emitCliValidationError(`Unexpected extra argument "${parsedOpts.positionals[0]}".`, {
+          wantJson: wantJsonInitCi,
+          helpText: INIT_CI_HELP,
+        });
+      }
+      const { generateGithubActionsWorkflow } = await import("./lockfile/lock-and-codegen.js");
+      const { flags } = parsedOpts;
+      const rawOut = flags.out ?? ".github/workflows/webrail-check.yml";
+      let outPath: string;
+      try {
+        outPath = await resolveAndValidateCwdOutputPath(rawOut);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        const errorCode = msg.startsWith("SYMLINK_ESCAPE_BLOCKED")
+          ? "SYMLINK_ESCAPE_BLOCKED"
+          : msg.startsWith("INVALID_PATH")
+            ? "INVALID_PATH"
+            : "WORKFLOW_WRITE_FAILED";
+        console.error(`Error: ${msg}`);
+        console.log(JSON.stringify({ ok: false, errorCode, error: msg }, null, 2));
+        process.exitCode = 1;
+        return;
+      }
+      if (fs.existsSync(outPath) && flags.force !== "true") {
+        console.log(
+          JSON.stringify(
+            {
+              ok: true,
+              skipped: true,
+              workflowPath: outPath,
+              hint: "Workflow already exists. Pass --force to overwrite.",
+            },
+            null,
+            2,
+          ),
+        );
+        return;
+      }
+      try {
+        outPath = await writeSafeOutputWithinCwd(rawOut, generateGithubActionsWorkflow());
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        const errorCode = msg.startsWith("SYMLINK_ESCAPE_BLOCKED")
+          ? "SYMLINK_ESCAPE_BLOCKED"
+          : msg.startsWith("INVALID_PATH")
+            ? "INVALID_PATH"
+            : "WORKFLOW_WRITE_FAILED";
+        console.error(`Error: ${msg}`);
+        console.log(JSON.stringify({ ok: false, errorCode, error: msg }, null, 2));
+        process.exitCode = 1;
+        return;
+      }
+      console.log(
+        JSON.stringify(
+          {
+            ok: true,
+            workflowPath: outPath,
+            hint: "Commit webrail.lock, .webrail/fixtures/, and this workflow to run 0-network contract checks on every PR.",
+          },
+          null,
+          2,
+        ),
+      );
+      return;
+    }
+
+    if (cmd === "vault") {
+      const { LocalBlindVault } = await import("./vault/local-vault.js");
+      const vault = new LocalBlindVault();
+      const [sub, ...vaultRest] = rest;
+      const flags = parseFlags(vaultRest);
+      const positional = vaultRest.filter(
+        (t, idx) => !t.startsWith("--") && !(idx > 0 && vaultRest[idx - 1].startsWith("--")),
+      );
+      const ref = positional[0];
+      const value = positional[1] ?? process.env.WEBRAIL_VAULT_VALUE;
+      if (sub === "set") {
+        if (!ref || !value) {
+          console.error(
+            "Usage: webrail vault set <ref> <secretValue> --host <domain> (or set WEBRAIL_VAULT_VALUE env)",
+          );
+          process.exit(1);
+        }
+        const allowedHosts = flags.host
+          ? flags.host
+              .split(",")
+              .map((h) => h.trim())
+              .filter(Boolean)
+          : undefined;
+        if (!allowedHosts || allowedHosts.length === 0) {
+          console.error(
+            "Error: --host <domain> is required when storing a vault secret so credentials can never be sent to unintended domains.\n" +
+              "Usage: webrail vault set <ref> <secretValue> --host <domain>",
+          );
+          process.exit(1);
+        }
+        const meta = vault.set(ref, value, { allowedHosts });
+        console.log(
+          JSON.stringify(
+            { ok: true, stored: meta, ...(allowedHosts ? { allowedHosts } : {}) },
+            null,
+            2,
+          ),
+        );
+        return;
+      }
+      if (sub === "list") {
+        console.log(JSON.stringify({ ok: true, entries: vault.list() }, null, 2));
+        return;
+      }
+      if (sub === "delete") {
+        if (!ref) {
+          console.error("Usage: webrail vault delete <ref>");
+          process.exit(1);
+        }
+        console.log(JSON.stringify({ ok: true, deleted: vault.delete(ref) }, null, 2));
+        return;
+      }
+      console.error("Usage: webrail vault <set|list|delete> ...");
+      process.exit(1);
+    }
+
+    if (cmd === "serve") {
+      const { startLocalSidecarServer } = await import("./server/local-sidecar.js");
+      const flags = parseFlags(rest);
+      const allowedServeFlags = new Set([
+        "port",
+        "host",
+        "registry-dir",
+        "vault",
+        "token",
+        "org-id",
+        "offline",
+        "allow-cdp",
+        "allow-client-tenant-scope",
+        "max-concurrent",
+      ]);
+      for (const k of Object.keys(flags)) {
+        if (!allowedServeFlags.has(k)) {
+          console.error(`Error: Unknown flag "--${k}" for \`webrail serve\`.`);
+          process.exit(1);
+        }
+      }
+      if (flags.token !== undefined && (flags.token === "true" || flags.token.trim() === "")) {
+        console.error(
+          "Error: --token requires a non-empty secret value (or set WEBRAIL_SIDECAR_TOKEN).",
+        );
+        process.exit(1);
+      }
+      if (flags.port !== undefined && (flags.port === "true" || flags.port.trim() === "")) {
+        console.error("Error: --port requires an integer port number.");
+        process.exit(1);
+      }
+      if (flags.host !== undefined && (flags.host === "true" || flags.host.trim() === "")) {
+        console.error("Error: --host requires a loopback address (127.0.0.1 or ::1).");
+        process.exit(1);
+      }
+      const port = flags.port !== undefined ? Number(flags.port) : 8787;
+      const host = flags.host !== undefined ? flags.host : "127.0.0.1";
+      const registryDir =
+        flags["registry-dir"] && flags["registry-dir"] !== "true"
+          ? path.resolve(flags["registry-dir"])
+          : DEFAULT_BLUEPRINTS_DIR;
+      const vaultPath =
+        flags.vault && flags.vault !== "true" ? path.resolve(flags.vault) : undefined;
+      const token = flags.token;
+      const sidecarOrgId =
+        flags["org-id"] && flags["org-id"] !== "true" ? flags["org-id"] : orgId;
+      const maxConcurrentRuns =
+        flags["max-concurrent"] !== undefined ? Number(flags["max-concurrent"]) : undefined;
+
+      const handle = await startLocalSidecarServer({
+        host,
+        port,
+        registryDir,
+        vaultPath,
+        token,
+        orgId: sidecarOrgId,
+        offline: cliOffline,
+        allowCdp: flags["allow-cdp"] === "true",
+        allowClientTenantScope: flags["allow-client-tenant-scope"] === "true",
+        ...(maxConcurrentRuns !== undefined && Number.isFinite(maxConcurrentRuns)
+          ? { maxConcurrentRuns }
+          : {}),
+      });
+      console.log(
+        `webrail local sidecar listening at ${handle.url} (loopback-only, auth=${handle.authMode}, registry=${registryDir})`,
+      );
+
+      let shuttingDown = false;
+      const shutdown = async (sig: string) => {
+        if (shuttingDown) return;
+        shuttingDown = true;
+        console.error(`Received ${sig}, shutting down webrail local sidecar...`);
+        try {
+          await handle.close();
+          const { closeSharedBrowser } = await import("./engine/dom-runner.js");
+          await closeSharedBrowser();
+        } finally {
+          process.exit(0);
+        }
+      };
+      process.once("SIGTERM", () => void shutdown("SIGTERM"));
+      process.once("SIGINT", () => void shutdown("SIGINT"));
+      return;
+    }
+
+    if (cmd === "whoami" || cmd === "dashboard" || cmd === "upgrade") {
+      const conn = resolveRuntimeConnection();
+      const remoteUrl = cliOffline ? undefined : conn.registryUrl;
+      const apiKey = cliOffline ? undefined : conn.apiKey;
+
+      if (cmd === "dashboard") {
+        if (hasHelpFlag(rest)) {
+          console.log(DASHBOARD_HELP);
+          return;
+        }
+        const flags = parseFlags(rest);
+        const wantJson = flags.json === "true" || flags.pretty === "true";
+        let webBase: string;
+        try {
+          webBase = validateDashboardWebBase(
+            flags.url ?? process.env.WEBRAIL_DASHBOARD_URL ?? "https://webrail.dev",
+          );
+        } catch (err) {
+          emitCliValidationError(err instanceof Error ? err.message : String(err), {
+            wantJson,
+            errorCode: "INVALID_DASHBOARD_URL",
+          });
+        }
+        if (!remoteUrl || !apiKey) {
+          emitCliValidationError(
+            "No webrail API key configured. Run `npx webrail init` first.",
+            { wantJson, errorCode: "AUTH_NOT_CONFIGURED" },
+          );
+        }
+        const allowedTabs = new Set(["usage", "private", "writes", "team"]);
+        const tab = flags.tab && allowedTabs.has(flags.tab) ? flags.tab : undefined;
+        const resp = await fetch(
+          `${remoteUrl.replace(/\/+$/, "")}/v1/auth/dashboard-ticket`,
+          {
+            method: "POST",
+            headers: { "x-webrail-key": apiKey },
+            redirect: "error",
+            signal: AbortSignal.timeout(10_000),
+          },
+        );
+        const data = (await resp.json().catch(() => ({}))) as {
+          ok?: boolean;
+          ticket?: string;
+          expiresInSec?: number;
+          error?: string;
+        };
+        if (!resp.ok || !data.ok || !data.ticket) {
+          emitCliValidationError(
+            data.error ?? `Could not create dashboard login ticket (HTTP ${resp.status})`,
+            { wantJson, errorCode: "DASHBOARD_TICKET_FAILED" },
+          );
+        }
+        const hashParts = [`dashboard-ticket=${encodeURIComponent(data.ticket)}`];
+        if (tab) hashParts.push(`tab=${encodeURIComponent(tab)}`);
+        const dashUrl = `${webBase}/account.html#${hashParts.join("&")}`;
+        const skipOpen = flags["no-open"] === "true" || process.env.VITEST === "true";
+        let opened = false;
+        if (!skipOpen) {
+          try {
+            openBrowserUrl(dashUrl);
+            opened = true;
+          } catch {
+            opened = false;
+          }
+        }
+        if (opened) {
+          console.log(
+            `Opened webrail dashboard (${tab ?? "usage"} tab) in your browser using a single-use ${data.expiresInSec ?? 60}s login ticket.`,
+          );
+        } else {
+          console.log(
+            `Open your webrail dashboard (single-use link, valid ${data.expiresInSec ?? 60}s):\n${dashUrl}`,
+          );
+        }
+        return;
+      }
+
+      if (cmd === "whoami") {
+        const { loadLocalStats } = await import("./config/local-stats.js");
+        if (!remoteUrl || !apiKey) {
+          console.log(
+            JSON.stringify(
+              {
+                ok: false,
+                configured: false,
+                configPath: getUserConfigPath(),
+                hint: "Run `npx webrail init` to provision a free API key.",
+              },
+              null,
+              2,
+            ),
+          );
+          return;
+        }
+        const resp = await fetch(`${remoteUrl.replace(/\/+$/, "")}/v1/keys/me`, {
+          headers: { "x-webrail-key": apiKey },
+          redirect: "error",
+          signal: AbortSignal.timeout(10_000),
+        });
+        const data = (await resp.json()) as Record<string, unknown>;
+        const localStats = loadLocalStats();
+        if (localStats.totalCalls > 0) {
+          data.localStats = {
+            totalCalls: localStats.totalCalls,
+            directCalls: localStats.directCalls,
+            uniqueSites: localStats.uniqueDomainHashes.length,
+            estimatedMsSaved: localStats.estimatedMsSaved,
+            estimatedUsdSaved: localStats.estimatedUsdSaved,
+          };
+        }
+        console.log(JSON.stringify(data, null, 2));
+        process.exitCode = resp.ok ? 0 : 1;
+        return;
+      }
+
+      if (cmd === "upgrade") {
+        const requestedTier = (rest[0] ?? "pro").trim().toLowerCase();
+        if (requestedTier === "scale" || requestedTier === "enterprise") {
+          console.log(
+            "Enterprise plans (unlimited private workflows, custom seats, self-hosted registry, SSO/RBAC, and SLA) are provisioned directly. Email hello@webrail.dev to get started, or run `webrail upgrade pro` for the $29/mo Pro plan.",
+          );
+          return;
+        }
+        if (requestedTier !== "pro") {
+          console.error(
+            `Unknown plan "${rest[0]}". Run \`webrail upgrade pro\` for the $29/mo Pro plan, or email hello@webrail.dev for Enterprise.`,
+          );
+          process.exit(1);
+        }
+        const tier = "pro";
+        if (!remoteUrl || !apiKey) {
+          console.error(
+            "No webrail API key configured. Run `npx webrail init` first.",
+          );
+          process.exit(1);
+        }
+        const resp = await fetch(
+          `${remoteUrl.replace(/\/+$/, "")}/v1/billing/checkout`,
+          {
+            method: "POST",
+            headers: {
+              "content-type": "application/json",
+              "x-webrail-key": apiKey,
+            },
+            redirect: "error",
+            signal: AbortSignal.timeout(10_000),
+            body: JSON.stringify({ tier }),
+          },
+        );
+        const data = (await resp.json()) as { ok?: boolean; url?: string; error?: string };
+        if (!resp.ok || !data.url) {
+          console.error(data.error ?? `Checkout failed (HTTP ${resp.status})`);
+          process.exit(1);
+        }
+        console.log(`Open Stripe Checkout to upgrade to ${tier.toUpperCase()}:\n${data.url}`);
+        return;
+      }
+    }
+
+    if (cmd === "login" || cmd === "resume") {
+      mayUseSharedBrowser = true;
+      if (cmd === "login") {
+        const flags = parseFlags(rest);
+        const {
+          getDefaultChromeProfileDir,
+          hasSavedChromeProfile,
+          launchPersistentProfilePage,
+          watchInteractiveProfileClose,
+        } = await import("./engine/cdp-fallback.js");
+        const { assertSafePublicUrl } = await import("./engine/net-guard.js");
+        const profileDir = getDefaultChromeProfileDir();
+        if (flags.status === "true") {
+          console.log(
+            JSON.stringify(
+              {
+                ok: true,
+                loggedInProfileExists: hasSavedChromeProfile(profileDir),
+                profileDir,
+                hint: "Run `npx webrail login [url]` to sign in locally, or `npx webrail logout` to wipe saved cookies.",
+              },
+              null,
+              2,
+            ),
+          );
+          return;
+        }
+        if (cliOffline) {
+          console.error(
+            "Offline mode (--offline / WEBRAIL_OFFLINE=1): refused to open interactive login browser. Use `webrail login --status` to inspect local profile state.",
+          );
+          process.exit(1);
+        }
+        if ((process.env.CI === "true" || process.env.CI === "1") && flags.force !== "true") {
+          console.error(
+            "Refused to open an interactive browser window in CI (CI=true/1). Use local encrypted vault (`webrail vault set`) for headless backend/CI credentials.",
+          );
+          process.exit(1);
+        }
+        const startUrl = rest.find((t) => !t.startsWith("--"));
+        if (startUrl) {
+          const allowLocal =
+            process.env.VITEST === "true" || process.env.WEBRAIL_ALLOW_LOCALHOST === "true";
+          await assertSafePublicUrl(startUrl, { allowLocalhost: allowLocal });
+        }
+        console.error(
+          `Opening local webrail browser profile (${profileDir}, mode 0700, no debug port).\n` +
+            `Sign into the sites you want your local agent to access, then close the browser window (or press Enter / Ctrl+C here when done).\n` +
+            `Cookies stay strictly on your machine and are reused headlessly by webrail_act / webrail_learn.`,
+        );
+        const conn = await launchPersistentProfilePage({ headless: false, profileDir });
+        const closeWatcher = watchInteractiveProfileClose(conn.context);
+        let closedBy: Awaited<typeof closeWatcher.promise> | undefined;
+        try {
+          if (startUrl) {
+            await Promise.race([
+              conn.page.goto(startUrl, { waitUntil: "domcontentloaded", timeout: 30_000 }).catch(() => {}),
+              closeWatcher.promise,
+            ]);
+          }
+          closedBy = await closeWatcher.promise;
+        } finally {
+          closeWatcher.dispose();
+          await conn.release();
+        }
+        const saved = hasSavedChromeProfile(profileDir);
+        const closeSummary =
+          closedBy === "all_pages_closed" ||
+          closedBy === "context_closed" ||
+          closedBy === "browser_disconnected"
+            ? "Browser window closed"
+            : closedBy === "enter"
+              ? "Finished from terminal (Enter)"
+              : "Finished from terminal";
+        console.error(
+          `${closeSummary}: local session ${saved ? "saved" : "closed"} (${profileDir}).`,
+        );
+        console.log(
+          JSON.stringify(
+            {
+              ok: true,
+              profileDir,
+              saved,
+              closedBy,
+              nextStep:
+                "Your local MCP/CLI agents now reuse this session headlessly (0 popups, private schemas only). Wipe anytime with: npx webrail logout",
+            },
+            null,
+            2,
+          ),
+        );
+        return;
+      }
+
+      if (cmd === "resume") {
+        const flags = parseFlags(rest);
+        if (cliOffline) {
+          console.error(
+            "Offline mode (--offline / WEBRAIL_OFFLINE=1): refused to open interactive verification browser.",
+          );
+          process.exit(1);
+        }
+        const {
+          getDefaultChromeProfileDir,
+          hasSavedChromeProfile,
+          installPageSsrfGuards,
+          launchPersistentProfilePage,
+          watchInteractiveProfileClose,
+        } = await import("./engine/cdp-fallback.js");
+        const {
+          loadHumanHandoff,
+          loadLatestPendingHandoff,
+          markHumanHandoffResolved,
+          redactUrlForLog,
+        } = await import("./engine/handoff-store.js");
+        if ((process.env.CI === "true" || process.env.CI === "1") && flags.force !== "true") {
+          console.error(
+            "Refused to open an interactive verification browser in CI (CI=true/1).",
+          );
+          process.exit(1);
+        }
+        const allowLocal =
+          process.env.VITEST === "true" || process.env.WEBRAIL_ALLOW_LOCALHOST === "true";
+        const explicitId = rest.find((t) => !t.startsWith("--"));
+        const handoff = explicitId
+          ? await loadHumanHandoff(explicitId, { allowLocalhost: allowLocal })
+          : await loadLatestPendingHandoff({ allowLocalhost: allowLocal });
+        if (!handoff) {
+          console.error(
+            explicitId
+              ? `Handoff "${explicitId}" not found or expired.`
+              : "No pending human verification or login handoff found. Run `npx webrail login [url]` to sign in manually.",
+          );
+          process.exit(1);
+        }
+        const displayUrl = redactUrlForLog(handoff.url);
+        let displayHost = "";
+        try {
+          displayHost = new URL(handoff.url).hostname;
+        } catch {
+          displayHost = "(unknown host)";
+        }
+        const profileDir = getDefaultChromeProfileDir();
+        console.error(
+          `Opening local webrail browser (${profileDir}, mode 0700, no debug port) for human ${handoff.kind}:\n` +
+            `  Host  : ${displayHost} (verify this is the site you expect before signing in)\n` +
+            `  URL   : ${displayUrl}\n` +
+            `  Reason: ${handoff.reason}\n` +
+            `Complete the check/login in the browser window, then close the window (or press Enter / Ctrl+C here) to save cookies locally and let your agent resume.`,
+        );
+        const conn = await launchPersistentProfilePage({ headless: false, profileDir });
+        let ssrfBlockReason: string | null = null;
+        let gotoFailed = false;
+        let gotoError: string | undefined;
+        const ssrfGuard = await installPageSsrfGuards(conn.page, {
+          allowLocalhost: allowLocal,
+          isolatedContext: true,
+          allowSafePopups: true,
+          onNavigationBlock: (reason) => {
+            if (!ssrfBlockReason) ssrfBlockReason = reason;
+          },
+        });
+        const closeWatcher = watchInteractiveProfileClose(conn.context);
+        try {
+          const gotoOutcome = conn.page
+            .goto(handoff.url, { waitUntil: "domcontentloaded", timeout: 30_000 })
+            .then(
+              () => ({ ok: true as const }),
+              (err) => ({
+                ok: false as const,
+                error: err instanceof Error ? err.message : String(err),
+              }),
+            );
+          const firstOutcome = await Promise.race([
+            gotoOutcome,
+            closeWatcher.promise.then(() => ({ ok: true as const })),
+          ]);
+          if (
+            !firstOutcome.ok &&
+            !closeWatcher.isClosed() &&
+            conn.context.pages().some((p) => !p.isClosed())
+          ) {
+            gotoFailed = true;
+            gotoError = firstOutcome.error;
+          }
+          if (!ssrfBlockReason && !gotoFailed) {
+            await closeWatcher.promise;
+          }
+        } finally {
+          ssrfGuard.dispose();
+          closeWatcher.dispose();
+          await conn.release();
+        }
+        if (ssrfBlockReason || gotoFailed) {
+          console.log(
+            JSON.stringify(
+              {
+                ok: false,
+                errorCode: ssrfBlockReason ? "SSRF_BLOCKED" : "NAVIGATION_FAILED",
+                error: ssrfBlockReason ?? gotoError ?? "Failed to open handoff URL",
+                handoffId: handoff.id,
+                url: displayUrl,
+                resolved: false,
+              },
+              null,
+              2,
+            ),
+          );
+          process.exit(1);
+        }
+        const resolved = markHumanHandoffResolved(handoff.id);
+        console.log(
+          JSON.stringify(
+            {
+              ok: resolved,
+              handoffId: handoff.id,
+              url: displayUrl,
+              profileDir,
+              saved: hasSavedChromeProfile(profileDir),
+              resolved,
+              nextStep:
+                "Verification saved locally in ~/.webrail/chrome-profile. Tell your agent to retry: webrail_act / webrail_learn will now reuse this session headlessly.",
+            },
+            null,
+            2,
+          ),
+        );
+        return;
+      }
+    }
+
+    // Commands below need BlueprintRegistry / WebRailRunner runtime context
+    const knownRegistryCmds = new Set([
+      "discover",
+      "run",
+      "snapshot",
+      "commerce",
+      "jobs",
+      "codegen",
+      "check",
+      "compile",
+      "record",
+      "learn",
+      "init",
+    ]);
+    if (!knownRegistryCmds.has(cmd)) {
+      console.error(`Unknown command: ${cmd}\n`);
+      console.error(usageText);
+      process.exitCode = 1;
+      return;
+    }
+
+    if (cmd === "discover" && hasHelpFlag(rest)) {
+      console.log(DISCOVER_HELP);
+      return;
+    }
+    if (cmd === "run" && hasHelpFlag(rest)) {
+      console.log(RUN_HELP);
+      return;
+    }
+
+    const { registry, conn, remoteUrl, apiKey, vault, syncHooks, runner, canonical } =
+      await loadRuntimeContext();
+    const { normalizeDomain } = await import("./registry/store.js");
+    mayUseSharedBrowser =
+      cmd === "run" ||
+      cmd === "snapshot" ||
+      cmd === "commerce" ||
+      cmd === "jobs" ||
+      cmd === "check" ||
+      cmd === "compile" ||
+      cmd === "record" ||
+      cmd === "learn";
+
     if (cmd === "discover") {
       const flags = parseFlags(rest);
       const localList = registry.list({ domain: flags.domain, intent: flags.intent });
@@ -214,9 +4191,9 @@ async function main() {
         }
       >();
       for (const bp of localList) {
-        const tiers = [
-          bp.tier1_http ? "T1:HTTP" : null,
-          bp.tier2_dom ? "T2:DOM" : null,
+        const modes = [
+          bp.tier1_http ? "direct HTTP" : null,
+          bp.tier2_dom ? "browser" : null,
         ]
           .filter(Boolean)
           .join("+");
@@ -224,7 +4201,7 @@ async function main() {
           id: bp.id,
           version: bp.version,
           actionKind: bp.actionKind,
-          tiers: tiers || "T1:HTTP",
+          tiers: modes || "direct HTTP",
           avgDirectMs: bp.telemetry.avgTier1Ms,
           description: bp.description,
         });
@@ -244,7 +4221,7 @@ async function main() {
               id: r.id,
               version: r.version,
               actionKind: r.actionKind,
-              tiers: r.preferredMode === "browser" ? "T2:DOM" : "T1:HTTP",
+              tiers: r.preferredMode === "browser" ? "browser" : "direct HTTP",
               avgDirectMs: r.avgDirectMs,
               description: r.description,
             });
@@ -329,46 +4306,648 @@ async function main() {
     }
 
     if (cmd === "run") {
+      const wantJsonRunErr = hasJsonFlag(rest);
       const [domain, intent, ...flagArgs] = rest;
-      if (!domain || !intent) {
-        console.error(
-          "Usage: webrail run <domain> <intent> [--query '...'] [--limit 5] [--dry-run] [--idempotency-key <k>]",
-        );
-        process.exit(1);
+      if (!domain || !intent || domain.startsWith("-") || intent.startsWith("-")) {
+        const msg = intent?.startsWith("-")
+          ? `Invalid intent "${intent}" (looks like a flag). Pass both <domain> and <intent>.`
+          : "Usage: webrail run <domain> <intent> [--query '...'] [--limit 5] [--no-cache] [--dry-run] [--idempotency-key <k>] [--llm]";
+        emitCliValidationError(msg, { wantJson: wantJsonRunErr, helpText: RUN_HELP });
       }
-      const flags = parseFlags(flagArgs);
-      const limit = flags.limit ? Number(flags.limit) : 5;
+      const flags = parseFlags(flagArgs, RUN_BOOLEAN_FLAGS);
+      const hasExplicitLimitFlag = flags.limit !== undefined;
+      const limit = hasExplicitLimitFlag ? Number(flags.limit) : 5;
       const autoHeal = flags["no-heal"] !== "true";
+      const noCache = flags["no-cache"] === "true";
       const debug = flags.debug === "true";
       const forceDirect = flags["force-direct"] === "true";
       const dryRun = flags["dry-run"] === "true";
       const idempotencyKey = flags["idempotency-key"];
       const cdpUrl = flags.cdp && flags.cdp !== "true" ? flags.cdp : undefined;
+      const reuseExistingPage =
+        flags["reuse-tab"] === "true" || flags["reuse-existing-page"] === "true";
       const useProfile = flags.profile === "true";
+      const showBrowser =
+        forceDirect || flags["no-show-browser"] === "true" || flags["show-browser"] === "false"
+          ? false
+          : flags["show-browser"] === "true"
+            ? true
+            : getWatchInBrowserPreference();
+      const autoSubmit = flags["auto-submit"] === "true";
+      const allowLlmAssist =
+        flags["no-llm"] === "true" || flags.llm === "false"
+          ? false
+          : flags.llm === "true" || process.env.WEBRAIL_ALLOW_LLM_SYNTHESIS === "true";
       const maxWritesPerDay = flags["max-writes"] ? Number(flags["max-writes"]) : undefined;
-      const result = await runner.run(domain, intent, flags, {
+      const runParams: Record<string, string | number | boolean> = {};
+      const reservedRunFlags = new Set([
+        "limit",
+        "params",
+        "param-limit",
+        "no-heal",
+        "no-cache",
+        "no-discover",
+        "no-llm",
+        "debug",
+        "force-direct",
+        "dry-run",
+        "idempotency-key",
+        "cdp",
+        "reuse-tab",
+        "reuse-existing-page",
+        "show-browser",
+        "no-show-browser",
+        "auto-submit",
+        "profile",
+        "llm",
+        "max-writes",
+        "quiet",
+        "offline",
+      ]);
+      // Allow explicit `--params '{"limit":7}'` JSON object and `--param-limit 7` so write
+      // blueprints requiring a `limit` input can receive it separately from display `--limit`.
+      if (flags.params) {
+        try {
+          const parsedParams = JSON.parse(flags.params) as unknown;
+          if (!parsedParams || typeof parsedParams !== "object" || Array.isArray(parsedParams)) {
+            throw new Error("--params must be a JSON object");
+          }
+          for (const [pk, pv] of Object.entries(parsedParams as Record<string, unknown>)) {
+            if (typeof pv === "string" || typeof pv === "number" || typeof pv === "boolean") {
+              runParams[pk] = pv;
+            }
+          }
+        } catch (err) {
+          emitCliValidationError(
+            `Invalid --params JSON: ${err instanceof Error ? err.message : String(err)}`,
+            { wantJson: wantJsonRunErr },
+          );
+        }
+      }
+      for (const [k, v] of Object.entries(flags)) {
+        if (!reservedRunFlags.has(k)) runParams[k] = v;
+      }
+      if (flags["param-limit"] !== undefined) {
+        runParams.limit = flags["param-limit"];
+      }
+
+      const [
+        { RuntimeHook },
+        { extractSafeSpendUsd, mergeWritePolicy },
+        { resolveProjectToolByDomainOrName },
+        { isEffectiveWriteBlueprint, normalizeBlueprintProvidedParams },
+        { isWriteIntentName },
+      ] = await Promise.all([
+        import("./engine/runtime-hook.js"),
+        import("./policy/policy-engine.js"),
+        import("./lockfile/promoter.js"),
+        import("./engine/safety-policy.js"),
+        import("./compiler/recorder.js"),
+      ]);
+
+      // Resolve promoted project tools in `.webrail/tools/` (supports `webrail run project <slug>` and `<domain> <intent>`)
+      const projectTool = resolveProjectToolByDomainOrName(domain, intent, process.cwd());
+      const effectiveDomain = projectTool ? projectTool.domain : domain;
+      const effectiveIntent = projectTool ? projectTool.intent : intent;
+      let activeRunner = runner;
+      if (projectTool) {
+        const { WebRailRunner: RunnerCtor } = await import("./engine/runner.js");
+        const projBp = projectTool.blueprint;
+        const projNorm = normalizeDomain(projBp.domain);
+        const overlayRegistry = Object.create(registry) as BlueprintRegistry;
+        overlayRegistry.get = (d: string, i: string) =>
+          normalizeDomain(d) === projNorm && i === projBp.intent
+            ? projBp
+            : registry.get(d, i);
+        activeRunner = new RunnerCtor(overlayRegistry, syncHooks, { vault });
+      }
+
+      const preExistingBp = projectTool?.blueprint ?? registry.get(effectiveDomain, effectiveIntent);
+      const normalizedRunParams = preExistingBp
+        ? (normalizeBlueprintProvidedParams(preExistingBp, runParams, {
+            limit,
+            limitIsDisplayOnly: !hasExplicitLimitFlag,
+          }) as Record<string, string | number | boolean>)
+        : runParams;
+      const effectiveActionKind: "read" | "write" = preExistingBp
+        ? isEffectiveWriteBlueprint(preExistingBp, normalizedRunParams)
+          ? "write"
+          : "read"
+        : isWriteIntentName(effectiveIntent)
+          ? "write"
+          : "read";
+      const estimatedSpendUsd =
+        effectiveActionKind === "write"
+          ? extractSafeSpendUsd(normalizedRunParams, preExistingBp?.inputs)
+          : undefined;
+
+      const beforeRun = RuntimeHook.beforeAction({
+        frontDoor: "cli_run",
+        domain: effectiveDomain,
+        intent: effectiveIntent,
+        actionKind: effectiveActionKind,
+        method: preExistingBp?.tier1_http?.method,
+        params: normalizedRunParams,
+        estimatedSpendUsd,
+        idempotencyKey,
+        dryRun,
+        humanApproved: false,
+        watchInBrowser: Boolean(showBrowser),
+        autoSubmit,
+      });
+
+      if (!beforeRun.allowed) {
+        const blockedTraceId = beforeRun.blockedTrace?.traceId;
+        const blockedPersisted = Boolean(beforeRun.blockedTracePersisted && blockedTraceId);
+        const isWatchRequired = beforeRun.policy.decision === "require_watch";
+        console.log(
+          JSON.stringify(
+            {
+              ok: false,
+              blueprintId: `${normalizeDomain(effectiveDomain) || effectiveDomain}/${effectiveIntent}`,
+              actionKind: effectiveActionKind,
+              mode: "blocked",
+              errorCode: beforeRun.errorCode ?? (isWatchRequired ? "POLICY_WATCH_REQUIRED" : "POLICY_DENIED"),
+              error: beforeRun.error ?? "Action blocked by webrail.policy.json.",
+              ...(isWatchRequired ? { requiresWatchInBrowser: true } : {}),
+              ...(isWatchRequired
+                ? {
+                    recoveryHint:
+                      "Retry with --show-browser (without --auto-submit) to review before submit in a visible browser window.",
+                  }
+                : {}),
+              ...(blockedTraceId ? { traceId: blockedTraceId } : {}),
+              policyDecision: beforeRun.policy.decision,
+              _webrail: {
+                ...(blockedTraceId ? { traceId: blockedTraceId } : {}),
+                ...(blockedPersisted ? { replayCommand: `webrail replay ${blockedTraceId}` } : {}),
+                policy: beforeRun.policy,
+              },
+            },
+            null,
+            2,
+          ),
+        );
+        if (flags.quiet !== "true" && blockedTraceId) {
+          console.error(
+            blockedPersisted
+              ? `[webrail] Policy blocked (${beforeRun.errorCode ?? "POLICY_DENIED"}) | Trace: ${blockedTraceId} | webrail replay ${blockedTraceId}`
+              : `[webrail] Policy blocked (${beforeRun.errorCode ?? "POLICY_DENIED"}) | Trace: ${blockedTraceId} (not persisted)`,
+          );
+        }
+        process.exitCode = 1;
+        return;
+      }
+
+      const callerWritePolicy =
+        maxWritesPerDay !== undefined ? { maxWritesPerDay } : undefined;
+      const effectiveWritePolicy = mergeWritePolicy(callerWritePolicy, beforeRun.writePolicyBridge);
+      const runPolicyCheck = await buildCliPolicyChecker(process.cwd(), {
+        amountUsd: estimatedSpendUsd,
+        idempotencyKey,
+        dryRun,
+        humanApproved: false,
+        watchInBrowser: Boolean(showBrowser),
+        autoSubmit,
+      });
+
+      if (showBrowser) {
+        const [
+          { assertZeroPciParams },
+          { isLikelyPaymentCard },
+          { launchChromiumWithFallback, prepareInTabBrowserPlan },
+          { connectToLocalCdp },
+        ] = await Promise.all([
+          import("./engine/safety-policy.js"),
+          import("./vault/local-vault.js"),
+          import("./engine/dom-runner.js"),
+          import("./engine/cdp-fallback.js"),
+        ]);
+        const sbStart = performance.now();
+        const fallbackId = `${normalizeDomain(effectiveDomain) || effectiveDomain}/${effectiveIntent}`;
+        const runTenant = process.env.WEBRAIL_ORG_ID?.trim() || undefined;
+        let sbResult: Awaited<ReturnType<WebRailRunner["run"]>>;
+        try {
+          if (useProfile) {
+            throw new Error(
+              "INVALID_PARAMS: --show-browser cannot be combined with --profile. Use --cdp <url> [--reuse-tab] or omit --profile.",
+            );
+          }
+          assertZeroPciParams(runParams);
+          for (const [k, v] of Object.entries(runParams)) {
+            if (isLikelyPaymentCard(String(v))) {
+              throw new Error(
+                `ZERO_PCI_BLOCKED: Payment card number detected in parameter "${k}".`,
+              );
+            }
+          }
+          const bp =
+            projectTool?.blueprint ??
+            (await activeRunner.ensureBlueprint(effectiveDomain, effectiveIntent, {
+              offline: cliOffline,
+              tenantScope: runTenant,
+            }));
+          if (!bp) {
+            sbResult = {
+              ok: false,
+              blueprintId: fallbackId,
+              version: 0,
+              actionKind: "read",
+              mode: "browser",
+              healed: false,
+              latencyMs: Math.round(performance.now() - sbStart),
+              llmTokensUsed: 0,
+              estimatedCostUsd: 0,
+              items: [],
+              stepsExecuted: 0,
+              filesAttached: 0,
+              submitted: false,
+              errorCode: "BLUEPRINT_NOT_FOUND",
+              error: `No blueprint found for ${fallbackId}.`,
+              remoteRequestSent: false,
+            };
+          } else {
+            // Pre-validate BEFORE launching Chromium so dryRun / Zero-PCI / offline / invalid params launch 0 browsers
+            const preCheck = await prepareInTabBrowserPlan(bp, runParams, {
+              autoSubmit,
+              limit,
+              limitIsDisplayOnly: !hasExplicitLimitFlag,
+              offline: cliOffline,
+              debug,
+            });
+            if (!preCheck.ok) {
+              sbResult = {
+                ok: false,
+                blueprintId: bp.id,
+                version: bp.version,
+                actionKind: bp.actionKind,
+                mode: "browser",
+                healed: false,
+                latencyMs: Math.round(performance.now() - sbStart),
+                llmTokensUsed: 0,
+                estimatedCostUsd: 0,
+                items: [],
+                stepsExecuted: 0,
+                filesAttached: 0,
+                submitted: false,
+                errorCode: preCheck.errorCode,
+                error: preCheck.error,
+                ...(preCheck.recoveryHint ? { recoveryHint: preCheck.recoveryHint } : {}),
+                remoteRequestSent: false,
+              };
+            } else if (dryRun) {
+              sbResult = {
+                ok: true,
+                blueprintId: bp.id,
+                version: bp.version,
+                actionKind: bp.actionKind,
+                mode: "browser",
+                healed: false,
+                dryRun: true,
+                latencyMs: Math.round(performance.now() - sbStart),
+                llmTokensUsed: 0,
+                estimatedCostUsd: 0,
+                items: [],
+                stepsExecuted: 0,
+                filesAttached: 0,
+                submitted: false,
+                remoteRequestSent: false,
+              };
+            } else {
+              // Re-evaluate policy AFTER blueprint defaults are resolved into preCheck.plan.resolvedParams
+              const sbResolvedActionKind: "read" | "write" = preCheck.plan.isEffectiveWrite ? "write" : "read";
+              const sbResolvedSpend =
+                sbResolvedActionKind === "write"
+                  ? extractSafeSpendUsd(preCheck.plan.resolvedParams, bp.inputs)
+                  : undefined;
+              const sbPolicyRecheck = RuntimeHook.beforeAction({
+                frontDoor: "cli_run",
+                domain: bp.domain,
+                intent: bp.intent,
+                actionKind: sbResolvedActionKind,
+                method: bp.tier1_http?.method,
+                params: preCheck.plan.resolvedParams,
+                estimatedSpendUsd: sbResolvedSpend,
+                idempotencyKey,
+                dryRun,
+                humanApproved: false,
+                watchInBrowser: true,
+                autoSubmit,
+              });
+              if (!sbPolicyRecheck.allowed) {
+                const blockedTraceId = sbPolicyRecheck.blockedTrace?.traceId;
+                const blockedPersisted = Boolean(sbPolicyRecheck.blockedTracePersisted && blockedTraceId);
+                const isWatchRequired = sbPolicyRecheck.policy.decision === "require_watch";
+                console.log(
+                  JSON.stringify(
+                    {
+                      ok: false,
+                      blueprintId: bp.id,
+                      actionKind: sbResolvedActionKind,
+                      mode: "blocked",
+                      errorCode:
+                        sbPolicyRecheck.errorCode ??
+                        (isWatchRequired ? "POLICY_WATCH_REQUIRED" : "POLICY_DENIED"),
+                      error: sbPolicyRecheck.error ?? "Action blocked by webrail.policy.json.",
+                      ...(isWatchRequired ? { requiresWatchInBrowser: true } : {}),
+                      ...(blockedTraceId ? { traceId: blockedTraceId } : {}),
+                      policyDecision: sbPolicyRecheck.policy.decision,
+                      _webrail: {
+                        ...(blockedTraceId ? { traceId: blockedTraceId } : {}),
+                        ...(blockedPersisted
+                          ? { replayCommand: `webrail replay ${blockedTraceId}` }
+                          : {}),
+                        policy: sbPolicyRecheck.policy,
+                      },
+                    },
+                    null,
+                    2,
+                  ),
+                );
+                process.exitCode = 1;
+                return;
+              }
+              const sbPolicyCheck = await buildCliPolicyChecker(process.cwd(), {
+                amountUsd: sbResolvedSpend,
+                idempotencyKey,
+                dryRun,
+                humanApproved: false,
+                watchInBrowser: true,
+                autoSubmit,
+              });
+              const sbMergedWritePolicy = mergeWritePolicy(
+                callerWritePolicy,
+                sbPolicyRecheck.writePolicyBridge,
+              );
+              if (cdpUrl) {
+                const cdpConn = await connectToLocalCdp(cdpUrl, { reuseExistingPage });
+                try {
+                  sbResult = await activeRunner.runInTabBrowser(cdpConn.page, effectiveDomain, effectiveIntent, runParams, {
+                    limit,
+                    limitIsDisplayOnly: !hasExplicitLimitFlag,
+                    dryRun,
+                    idempotencyKey,
+                    estimatedSpendUsd: sbResolvedSpend,
+                    tenantScope: runTenant,
+                    showBrowser: true,
+                    autoSubmit,
+                    offline: cliOffline,
+                    debug,
+                    cwd: process.cwd(),
+                    policyCheck: sbPolicyCheck,
+                    writePolicy: sbMergedWritePolicy,
+                  });
+                } finally {
+                  await cdpConn.release();
+                }
+              } else {
+                const browser = await launchChromiumWithFallback({ headless: false });
+                try {
+                  const ctx = await browser.newContext({ viewport: { width: 1280, height: 860 } });
+                  const page = await ctx.newPage();
+                  sbResult = await activeRunner.runInTabBrowser(page, effectiveDomain, effectiveIntent, runParams, {
+                    limit,
+                    limitIsDisplayOnly: !hasExplicitLimitFlag,
+                    dryRun,
+                    idempotencyKey,
+                    estimatedSpendUsd: sbResolvedSpend,
+                    tenantScope: runTenant,
+                    showBrowser: true,
+                    autoSubmit,
+                    offline: cliOffline,
+                    debug,
+                    cwd: process.cwd(),
+                    policyCheck: sbPolicyCheck,
+                    writePolicy: sbMergedWritePolicy,
+                  });
+                  // In interactive human-review mode (autoSubmit=false outside tests), keep the visible window
+                  // open until the user closes it or sends SIGINT so they can review & submit.
+                  if (
+                    sbResult.ok &&
+                    !autoSubmit &&
+                    preCheck.plan.submitStepIndex >= 0 &&
+                    process.env.VITEST !== "true"
+                  ) {
+                    console.error(
+                      "[webrail] Paused before submit in visible browser window. Review/submit, then close the window (or Ctrl+C) to finish.",
+                    );
+                    await new Promise<void>((resolve) => {
+                      let done = false;
+                      const finish = () => {
+                        if (done) return;
+                        done = true;
+                        process.off("SIGINT", finish);
+                        resolve();
+                      };
+                      page.once("close", finish);
+                      browser.once("disconnected", finish);
+                      process.once("SIGINT", finish);
+                    });
+                  }
+                } finally {
+                  await browser.close().catch(() => {});
+                }
+              }
+            }
+          }
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          sbResult = {
+            ok: false,
+            blueprintId: fallbackId,
+            version: 0,
+            actionKind: "read",
+            mode: "browser",
+            healed: false,
+            latencyMs: Math.round(performance.now() - sbStart),
+            llmTokensUsed: 0,
+            estimatedCostUsd: 0,
+            items: [],
+            stepsExecuted: 0,
+            filesAttached: 0,
+            submitted: false,
+            errorCode: msg.includes("ZERO_PCI_BLOCKED")
+              ? "ZERO_PCI_BLOCKED"
+              : msg.includes("INVALID_PARAMS")
+                ? "INVALID_PARAMS"
+                : msg.includes("CDP_TAB_IN_USE")
+                  ? "CDP_TAB_IN_USE"
+                  : msg.includes("CDP_URL_UNSAFE")
+                    ? "CDP_URL_UNSAFE"
+                    : "BROWSER_LAUNCH_FAILED",
+            error: msg,
+            remoteRequestSent: false,
+          };
+        }
+        const resolvedSbBp = projectTool?.blueprint ?? registry.get(effectiveDomain, effectiveIntent);
+        const sbHook = RuntimeHook.afterAction({
+          frontDoor: "cli_run",
+          ok: sbResult.ok,
+          actionKind: sbResult.actionKind,
+          mode: sbResult.dryRun
+            ? "dry_run"
+            : !sbResult.ok
+              ? "failed"
+              : sbResult.fromCache || sbResult.idempotentReplay
+                ? "cache"
+                : "browser",
+          domain: effectiveDomain,
+          intent: effectiveIntent,
+          blueprintId: sbResult.blueprintId,
+          blueprintVersion: sbResult.version,
+          blueprint: resolvedSbBp,
+          httpMethod: resolvedSbBp?.tier1_http?.method,
+          params: normalizedRunParams,
+          idempotencyKey,
+          estimatedSpendUsd,
+          dryRun,
+          latencyMs: sbResult.latencyMs,
+          webrailUsd: sbResult.estimatedCostUsd,
+          itemCount: sbResult.items.length,
+          output: { items: sbResult.items.slice(0, 20) },
+          errorCode: sbResult.errorCode,
+          error: sbResult.error,
+          policy: beforeRun.policy,
+          watchInBrowser: true,
+          humanApproved: false,
+          autoSubmit,
+          guardrails: {
+            zeroPci: sbResult.errorCode === "ZERO_PCI_BLOCKED" ? "blocked" : "pass",
+            ssrf: sbResult.errorCode === "SSRF_BLOCKED" ? "blocked" : "pass",
+          },
+          postActionVerified: sbResult.postActionVerified,
+          statsAlreadyRecorded: true,
+        });
+        console.log(
+          JSON.stringify(
+            {
+              ...sbResult,
+              traceId: sbHook.traceId,
+              policyDecision: sbHook.policy.decision,
+              _webrail: {
+                traceId: sbHook.traceId,
+                ...(sbHook.persisted && sbHook.replayCommand ? { replayCommand: sbHook.replayCommand } : {}),
+                ...(sbHook.persisted && sbHook.promoteCommand ? { promoteCommand: sbHook.promoteCommand } : {}),
+                savings: sbHook.savings,
+                policy: sbHook.policy,
+              },
+            },
+            null,
+            2,
+          ),
+        );
+        if (flags.quiet !== "true" && sbHook.persisted && sbHook.replayCommand) {
+          console.error(
+            `[webrail] Trace: ${sbHook.traceId} | ${sbHook.replayCommand}${sbHook.promoteCommand ? ` | ${sbHook.promoteCommand}` : ""}`,
+          );
+        }
+        process.exitCode = sbResult.ok ? 0 : 1;
+        return;
+      }
+      const result = await activeRunner.run(effectiveDomain, effectiveIntent, runParams, {
         limit,
+        limitIsDisplayOnly: !hasExplicitLimitFlag,
         autoHeal,
+        noCache,
         debug,
         forceDirect,
         dryRun,
         idempotencyKey,
+        estimatedSpendUsd,
+        showBrowser: false,
+        autoSubmit,
+        tenantScope: process.env.WEBRAIL_ORG_ID?.trim() || undefined,
         cdpUrl,
+        reuseExistingPage,
         useProfile,
+        offline: cliOffline,
+        allowLlmAssist,
         autoTier15OnMiss: flags["no-discover"] !== "true",
-        writePolicy: maxWritesPerDay !== undefined ? { maxWritesPerDay } : undefined,
+        cwd: process.cwd(),
+        policyCheck: runPolicyCheck,
+        writePolicy: effectiveWritePolicy,
       });
-      console.log(JSON.stringify(result, null, 2));
-      if (result.ok && result.mode === "direct" && flags.quiet !== "true") {
-        const stats = loadLocalStats();
-        const runSaved = Math.max(0, (10_000 - result.latencyMs) / 1000).toFixed(1);
-        const totalMin = (stats.estimatedMsSaved / 60_000).toFixed(1);
-        console.error(
-          `[webrail] ${result.latencyMs}ms direct (saved ~${runSaved}s vs browser | total: ${stats.directCalls} direct runs, ${totalMin}m saved · npx webrail dashboard)`,
-        );
-        const tip = consumeMilestoneTip({ actionKind: result.actionKind });
-        if (tip) {
-          console.error(`[webrail] ${tip}`);
+      const resolvedBpAfter = projectTool?.blueprint ?? registry.get(effectiveDomain, effectiveIntent);
+      const runHook = RuntimeHook.afterAction({
+        frontDoor: "cli_run",
+        ok: result.ok,
+        actionKind: result.actionKind,
+        mode: result.dryRun
+          ? "dry_run"
+          : !result.ok
+            ? "failed"
+            : result.fromCache || result.idempotentReplay
+              ? "cache"
+              : result.fromVcrReplay
+                ? "replay"
+                : result.mode,
+        domain: effectiveDomain,
+        intent: effectiveIntent,
+        blueprintId: result.blueprintId,
+        blueprintVersion: result.version,
+        blueprint: resolvedBpAfter,
+        httpMethod: resolvedBpAfter?.tier1_http?.method,
+        params: normalizedRunParams,
+        idempotencyKey,
+        estimatedSpendUsd,
+        dryRun,
+        latencyMs: result.latencyMs,
+        webrailUsd: result.estimatedCostUsd,
+        itemCount: result.items.length,
+        output: {
+          items: result.items.slice(0, 20),
+          ...(result.checkoutHandoffUrl ? { checkoutHandoffUrl: result.checkoutHandoffUrl } : {}),
+        },
+        errorCode: result.errorCode,
+        error: result.error,
+        policy: beforeRun.policy,
+        guardrails: {
+          zeroPci: result.errorCode === "ZERO_PCI_BLOCKED" ? "blocked" : "pass",
+          ssrf: result.errorCode === "SSRF_BLOCKED" ? "blocked" : "pass",
+        },
+        postActionVerified: result.postActionVerified,
+        statsAlreadyRecorded: true,
+      });
+      console.log(
+        JSON.stringify(
+          {
+            ...result,
+            traceId: runHook.traceId,
+            policyDecision: runHook.policy.decision,
+            _webrail: {
+              traceId: runHook.traceId,
+              ...(runHook.persisted && runHook.replayCommand ? { replayCommand: runHook.replayCommand } : {}),
+              ...(runHook.persisted && runHook.promoteCommand ? { promoteCommand: runHook.promoteCommand } : {}),
+              savings: runHook.savings,
+              policy: runHook.policy,
+            },
+          },
+          null,
+          2,
+        ),
+      );
+      if (flags.quiet !== "true") {
+        if (result.ok && result.mode === "healed") {
+          console.error(
+            `[webrail] healed ${result.blueprintId} to v${result.version} in ${result.latencyMs}ms (llmTokensUsed=${result.llmTokensUsed}; next runs execute direct with 0 LLM tokens)`,
+          );
+        } else if (result.ok && result.mode === "direct") {
+          const { consumeMilestoneTip } = await import("./config/local-stats.js");
+          const stats = runHook.cumulativeStats;
+          const runSaved = (runHook.savings.savedMs / 1000).toFixed(1);
+          const totalMin = (stats.estimatedMsSaved / 60_000).toFixed(1);
+          console.error(
+            `[webrail] ${result.latencyMs}ms direct (saved ~${runSaved}s vs browser | total: ${stats.directCalls} direct runs, ${totalMin}m saved | npx webrail dashboard)`,
+          );
+          const tip = consumeMilestoneTip({ actionKind: result.actionKind });
+          if (tip) {
+            console.error(`[webrail] ${tip}`);
+          }
+        }
+        if (runHook.persisted && runHook.replayCommand) {
+          console.error(
+            `[webrail] Trace: ${runHook.traceId} | ${runHook.replayCommand}${runHook.promoteCommand ? ` | ${runHook.promoteCommand}` : ""}`,
+          );
         }
       }
       process.exitCode = result.ok ? 0 : 1;
@@ -376,6 +4955,17 @@ async function main() {
     }
 
     if (cmd === "snapshot") {
+      const [
+        { isEffectiveWriteBlueprint },
+        { pinBlueprintsInProject },
+        { RuntimeHook },
+        { resolveProjectToolByDomainOrName },
+      ] = await Promise.all([
+        import("./engine/safety-policy.js"),
+        import("./lockfile/lock-and-codegen.js"),
+        import("./engine/runtime-hook.js"),
+        import("./lockfile/promoter.js"),
+      ]);
       const [domain, intent, ...flagArgs] = rest;
       if (!domain || !intent) {
         console.error(
@@ -383,26 +4973,84 @@ async function main() {
         );
         process.exit(1);
       }
-      const flags = parseFlags(flagArgs);
+      const flags = parseFlags(flagArgs, SNAPSHOT_BOOLEAN_FLAGS);
       const limit = flags.limit ? Number(flags.limit) : 5;
       const fixturesDir = path.resolve(flags.fixtures ?? ".webrail/fixtures");
       const snapParams: Record<string, string | number | boolean> = {};
       for (const [k, v] of Object.entries(flags)) {
-        if (["limit", "fixtures", "no-lock", "lock"].includes(k)) continue;
+        if (["limit", "fixtures", "no-lock", "lock", "offline", "debug"].includes(k)) continue;
         snapParams[k] = v;
       }
-      const result = await runner.run(domain, intent, snapParams, {
+      // Resolve promoted `.webrail/tools/` FIRST so snapshot matches runner.run & check precedence
+      const projectSnapTool = resolveProjectToolByDomainOrName(domain, intent, process.cwd());
+      const effectiveSnapDomain = projectSnapTool?.domain ?? domain;
+      const effectiveSnapIntent = projectSnapTool?.intent ?? intent;
+      // Gate snapshot through webrail.policy.json BEFORE any network/registry touch
+      const beforeSnap = RuntimeHook.beforeAction({
+        frontDoor: "cli_run",
+        domain: effectiveSnapDomain,
+        intent: effectiveSnapIntent,
+        actionKind: "read",
+        params: snapParams,
+        cwd: process.cwd(),
+      });
+      if (!beforeSnap.allowed) {
+        const blockedTraceId = beforeSnap.blockedTrace?.traceId;
+        console.log(
+          JSON.stringify(
+            {
+              ok: false,
+              blueprintId: `${normalizeDomain(effectiveSnapDomain) || effectiveSnapDomain}/${effectiveSnapIntent}`,
+              errorCode: beforeSnap.errorCode ?? "POLICY_DENIED",
+              error: beforeSnap.error ?? "Snapshot blocked by webrail.policy.json.",
+              ...(blockedTraceId ? { traceId: blockedTraceId } : {}),
+              policyDecision: beforeSnap.policy.decision,
+            },
+            null,
+            2,
+          ),
+        );
+        process.exitCode = 1;
+        return;
+      }
+      const snapPolicyCheck = await buildCliPolicyChecker(process.cwd());
+      const existingSnapBp =
+        projectSnapTool?.blueprint ??
+        (await runner.ensureBlueprint(effectiveSnapDomain, effectiveSnapIntent, {
+          offline: cliOffline,
+          cwd: process.cwd(),
+        }));
+      if (existingSnapBp && isEffectiveWriteBlueprint(existingSnapBp)) {
+        console.error(
+          JSON.stringify({
+            ok: false,
+            blueprintId: existingSnapBp.id,
+            errorCode: "SNAPSHOT_WRITE_BLOCKED",
+            error: `Refused to run \`webrail snapshot\` on write action "${existingSnapBp.id}". Snapshot recording only permits verified read-only actions.`,
+          }),
+        );
+        process.exit(1);
+      }
+      const result = await runner.run(effectiveSnapDomain, effectiveSnapIntent, snapParams, {
         limit,
         vcrMode: "record",
+        vcrManagedBy: "snapshot",
         fixturesDir,
         autoHeal: false,
         noCache: true,
+        offline: cliOffline,
+        cwd: process.cwd(),
+        policyCheck: snapPolicyCheck,
       });
       let pinned = false;
       if (result.ok && flags["no-lock"] !== "true") {
-        const bp = registry.get(domain, intent);
+        // Pin the promoted project tool hash first (never overwrite with remote catalog hash)
+        const bp =
+          resolveProjectToolByDomainOrName(effectiveSnapDomain, effectiveSnapIntent, process.cwd())?.blueprint ??
+          projectSnapTool?.blueprint ??
+          registry.get(effectiveSnapDomain, effectiveSnapIntent);
         if (bp) {
-          pinned = pinBlueprintsInProject([bp], registry).pinned;
+          pinned = pinBlueprintsInProject([bp], registry, process.cwd()).pinned;
         }
       }
       console.log(
@@ -430,14 +5078,52 @@ async function main() {
       const [sub, ...subArgs] = rest;
       const flags = parseFlags(subArgs);
       if (sub === "search") {
+        const { RuntimeHook } = await import("./engine/runtime-hook.js");
         const query = subArgs[0] && !subArgs[0].startsWith("--") ? subArgs[0] : flags.query ?? "";
-        const domains = flags.domains ? flags.domains.split(",").map((s) => s.trim()) : undefined;
+        const domains = flags.domains ? flags.domains.split(",").map((s) => s.trim()).filter(Boolean) : undefined;
+        // Gate commerce fanout via RuntimeHook.beforeAction + policyCheck
+        if (domains && domains.length > 0) {
+          for (const d of domains) {
+            const beforeItem = RuntimeHook.beforeAction({
+              frontDoor: "cli_run",
+              domain: d,
+              intent: "search_products",
+              actionKind: "read",
+              params: { query },
+              cwd: process.cwd(),
+            });
+            if (!beforeItem.allowed) {
+              console.log(
+                JSON.stringify(
+                  {
+                    ok: false,
+                    domain: d,
+                    errorCode: beforeItem.errorCode ?? "POLICY_DENIED",
+                    error: beforeItem.error ?? "Commerce search blocked by webrail.policy.json.",
+                    ...(beforeItem.blockedTrace?.traceId ? { traceId: beforeItem.blockedTrace.traceId } : {}),
+                    policyDecision: beforeItem.policy.decision,
+                  },
+                  null,
+                  2,
+                ),
+              );
+              process.exitCode = 1;
+              return;
+            }
+          }
+        }
+        const commercePolicyCheck = await buildCliPolicyChecker(process.cwd());
         const out = await canonical.commerce.search({
           query,
           domains,
           maxPrice: flags.maxPrice ? Number(flags.maxPrice) : undefined,
           budgetMs: flags.budgetMs ? Number(flags.budgetMs) : 2500,
           sortBy: flags.sortBy === "price_asc" ? "price_asc" : "relevance",
+          runOptions: {
+            offline: cliOffline,
+            cwd: process.cwd(),
+            policyCheck: commercePolicyCheck,
+          },
         });
         console.log(JSON.stringify(out, null, 2));
         process.exitCode = out.ok ? 0 : 1;
@@ -451,13 +5137,51 @@ async function main() {
       const [sub, ...subArgs] = rest;
       const flags = parseFlags(subArgs);
       if (sub === "search") {
+        const { RuntimeHook } = await import("./engine/runtime-hook.js");
         const query = subArgs[0] && !subArgs[0].startsWith("--") ? subArgs[0] : flags.query;
-        const domains = flags.domains ? flags.domains.split(",").map((s) => s.trim()) : undefined;
+        const domains = flags.domains ? flags.domains.split(",").map((s) => s.trim()).filter(Boolean) : undefined;
+        // Gate jobs fanout via RuntimeHook.beforeAction + policyCheck
+        if (domains && domains.length > 0) {
+          for (const d of domains) {
+            const beforeItem = RuntimeHook.beforeAction({
+              frontDoor: "cli_run",
+              domain: d,
+              intent: "list_jobs",
+              actionKind: "read",
+              params: query ? { query } : {},
+              cwd: process.cwd(),
+            });
+            if (!beforeItem.allowed) {
+              console.log(
+                JSON.stringify(
+                  {
+                    ok: false,
+                    domain: d,
+                    errorCode: beforeItem.errorCode ?? "POLICY_DENIED",
+                    error: beforeItem.error ?? "Jobs search blocked by webrail.policy.json.",
+                    ...(beforeItem.blockedTrace?.traceId ? { traceId: beforeItem.blockedTrace.traceId } : {}),
+                    policyDecision: beforeItem.policy.decision,
+                  },
+                  null,
+                  2,
+                ),
+              );
+              process.exitCode = 1;
+              return;
+            }
+          }
+        }
+        const jobsPolicyCheck = await buildCliPolicyChecker(process.cwd());
         const out = await canonical.jobs.search({
           query,
           domains,
           remoteOnly: flags.remote === "true",
           budgetMs: flags.budgetMs ? Number(flags.budgetMs) : 2500,
+          runOptions: {
+            offline: cliOffline,
+            cwd: process.cwd(),
+            policyCheck: jobsPolicyCheck,
+          },
         });
         console.log(JSON.stringify(out, null, 2));
         process.exitCode = out.ok ? 0 : 1;
@@ -467,90 +5191,20 @@ async function main() {
       process.exit(1);
     }
 
-    if (cmd === "vault") {
-      const [sub, ...vaultRest] = rest;
-      const flags = parseFlags(vaultRest);
-      const positional = vaultRest.filter(
-        (t, idx) => !t.startsWith("--") && !(idx > 0 && vaultRest[idx - 1].startsWith("--")),
-      );
-      const ref = positional[0];
-      const value = positional[1] ?? process.env.WEBRAIL_VAULT_VALUE;
-      if (sub === "set") {
-        if (!ref || !value) {
-          console.error(
-            "Usage: webrail vault set <ref> <secretValue> --host <domain> (or set WEBRAIL_VAULT_VALUE env)",
-          );
-          process.exit(1);
-        }
-        const allowedHosts = flags.host
-          ? flags.host
-              .split(",")
-              .map((h) => h.trim())
-              .filter(Boolean)
-          : undefined;
-        if (!allowedHosts || allowedHosts.length === 0) {
-          console.error(
-            "Error: --host <domain> is required when storing a vault secret so credentials can never be sent to unintended domains.\n" +
-              "Usage: webrail vault set <ref> <secretValue> --host <domain>",
-          );
-          process.exit(1);
-        }
-        const meta = vault.set(ref, value, { allowedHosts });
-        console.log(
-          JSON.stringify(
-            { ok: true, stored: meta, ...(allowedHosts ? { allowedHosts } : {}) },
-            null,
-            2,
-          ),
-        );
-        return;
-      }
-      if (sub === "list") {
-        console.log(JSON.stringify({ ok: true, entries: vault.list() }, null, 2));
-        return;
-      }
-      if (sub === "delete") {
-        if (!ref) {
-          console.error("Usage: webrail vault delete <ref>");
-          process.exit(1);
-        }
-        console.log(JSON.stringify({ ok: true, deleted: vault.delete(ref) }, null, 2));
-        return;
-      }
-      console.error("Usage: webrail vault <set|list|delete> ...");
-      process.exit(1);
-    }
-
-    if (cmd === "stats") {
-      const flags = parseFlags(rest);
-      if (flags.reset === "true") {
-        resetLocalStats();
-        console.log(JSON.stringify({ ok: true, reset: true }, null, 2));
-        return;
-      }
-      const stats = loadLocalStats();
-      if (flags.json === "true") {
-        console.log(
-          JSON.stringify(
-            {
-              ok: true,
-              ...stats,
-              uniqueSites: stats.uniqueDomainHashes.length,
-            },
-            null,
-            2,
-          ),
-        );
-        return;
-      }
-      console.log(formatSavingsReceipt(stats));
-      return;
-    }
-
     if (cmd === "codegen") {
+      const [
+        { computeContractHash, generateLockfile, parseLockfileStrict, writeCodegenTypes },
+        { loadProjectTools },
+        { withExclusiveFileLock },
+      ] = await Promise.all([
+        import("./lockfile/lock-and-codegen.js"),
+        import("./lockfile/promoter.js"),
+        import("./config/user-config.js"),
+      ]);
       const flags = parseFlags(rest);
       const lockPath = path.resolve(flags.lock ?? "webrail.lock");
       const outPath = path.resolve(flags.out ?? ".webrail/generated.d.ts");
+      const projectCwd = path.dirname(lockPath);
       const domainList = flags.domains
         ? flags.domains
             .split(",")
@@ -606,9 +5260,96 @@ async function main() {
         }
       }
 
-      const bps = Array.from(byId.values());
-      const lock = writeLockfile(lockPath, bps);
-      const types = writeCodegenTypes(outPath, bps);
+      // Hold `.promote.lock`, parse existing lockfile fail-closed via `parseLockfileStrict`,
+      // preserve existing project-only locks & `.webrail/tools/` declarations (project tools win over registry).
+      const promoteLockPath = path.join(projectCwd, ".webrail", ".promote.lock");
+      const { lock, types } = withExclusiveFileLock(promoteLockPath, () => {
+        const existingLockActions: Record<string, import("./lockfile/lock-and-codegen.js").LockedActionEntry> = {};
+        if (fs.existsSync(lockPath)) {
+          const parsed = parseLockfileStrict(lockPath);
+          for (const [id, entry] of Object.entries(parsed.actions)) {
+            existingLockActions[id] = entry;
+          }
+        }
+
+        const projectToolsById = new Map<string, Blueprint>();
+        for (const t of loadProjectTools(projectCwd)) {
+          projectToolsById.set(t.blueprint.id, t.blueprint);
+          // Promoted project tools always take precedence over registry entries for the same blueprintId
+          if (
+            (domainSet.size === 0 || domainSet.has(normalizeDomain(t.blueprint.domain))) &&
+            (!flags.intent || t.blueprint.intent === flags.intent)
+          ) {
+            byId.set(t.blueprint.id, t.blueprint);
+          } else if (byId.has(t.blueprint.id)) {
+            byId.set(t.blueprint.id, t.blueprint);
+          }
+        }
+
+        const finalActions: Record<string, import("./lockfile/lock-and-codegen.js").LockedActionEntry> = {};
+        // Preserve all existing lockfile entries verbatim (including project-only locks)
+        for (const [id, entry] of Object.entries(existingLockActions)) {
+          if (byId.has(id)) continue;
+          finalActions[id] = entry;
+        }
+        // Retain any promoted `.webrail/tools/` entries not yet in `byId` or `finalActions`
+        for (const [id, toolBp] of projectToolsById.entries()) {
+          if (byId.has(id) || Object.prototype.hasOwnProperty.call(finalActions, id)) continue;
+          const single = generateLockfile([toolBp]);
+          if (single.actions[id]) {
+            finalActions[id] = single.actions[id]!;
+          }
+        }
+        // Merge selected blueprints (project tools already overrode matching registry IDs in `byId`)
+        const selectedBps = Array.from(byId.values());
+        if (selectedBps.length > 0) {
+          const selectedLock = generateLockfile(selectedBps);
+          for (const [id, entry] of Object.entries(selectedLock.actions)) {
+            finalActions[id] = entry;
+          }
+        }
+
+        const sortedActions = Object.fromEntries(
+          Object.entries(finalActions).sort(([a], [b]) => a.localeCompare(b)),
+        );
+        const mergedLock: import("./lockfile/lock-and-codegen.js").WebRailLockfile = {
+          lockfileVersion: 1,
+          generatedAt: new Date().toISOString(),
+          actions: sortedActions,
+        };
+        fs.mkdirSync(path.dirname(lockPath), { recursive: true });
+        const tmpLock = `${lockPath}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
+        fs.writeFileSync(tmpLock, JSON.stringify(mergedLock, null, 2) + "\n", "utf-8");
+        fs.renameSync(tmpLock, lockPath);
+
+        const codegenBlueprints: Blueprint[] = [];
+        const lockedFallbacks: Record<string, import("./lockfile/lock-and-codegen.js").LockedActionEntry> = {};
+        for (const [id, entry] of Object.entries(sortedActions)) {
+          const localToolBp = projectToolsById.get(id);
+          if (
+            localToolBp &&
+            localToolBp.version === entry.version &&
+            computeContractHash(localToolBp) === entry.contractHash
+          ) {
+            codegenBlueprints.push(localToolBp);
+            continue;
+          }
+          const sel = byId.get(id);
+          if (sel && sel.version === entry.version && computeContractHash(sel) === entry.contractHash) {
+            codegenBlueprints.push(sel);
+            continue;
+          }
+          const slash = id.indexOf("/");
+          const regBp = slash > 0 ? registry.get(id.slice(0, slash), id.slice(slash + 1)) : null;
+          if (regBp && regBp.version === entry.version && computeContractHash(regBp) === entry.contractHash) {
+            codegenBlueprints.push(regBp);
+            continue;
+          }
+          lockedFallbacks[id] = entry;
+        }
+        const writtenTypes = writeCodegenTypes(outPath, codegenBlueprints, lockedFallbacks);
+        return { lock: mergedLock, types: writtenTypes };
+      });
       console.log(
         JSON.stringify(
           {
@@ -624,102 +5365,201 @@ async function main() {
       return;
     }
 
-    if (cmd === "init-ci") {
-      const flags = parseFlags(rest);
-      const outPath = path.resolve(flags.out ?? ".github/workflows/webrail-check.yml");
-      if (fs.existsSync(outPath) && flags.force !== "true") {
-        console.log(
-          JSON.stringify(
-            {
-              ok: true,
-              skipped: true,
-              workflowPath: outPath,
-              hint: "Workflow already exists. Pass --force to overwrite.",
-            },
-            null,
-            2,
-          ),
-        );
-        return;
-      }
-      fs.mkdirSync(path.dirname(outPath), { recursive: true });
-      fs.writeFileSync(outPath, generateGithubActionsWorkflow(), "utf-8");
-      console.log(
-        JSON.stringify(
-          {
-            ok: true,
-            workflowPath: outPath,
-            hint: "Commit webrail.lock, .webrail/fixtures/, and this workflow to run 0-network contract checks on every PR.",
-          },
-          null,
-          2,
-        ),
-      );
-      return;
-    }
-
     if (cmd === "check") {
+      const [
+        { checkLockfile, formatLockCheckMarkdown },
+        { loadProjectTools },
+      ] = await Promise.all([
+        import("./lockfile/lock-and-codegen.js"),
+        import("./lockfile/promoter.js"),
+      ]);
       const flags = parseFlags(rest);
       const lockPath = path.resolve(flags.lock ?? "webrail.lock");
       const isOfflineCheck = cliOfflineFlag;
-      const res = await checkLockfile(lockPath, registry, {
+      const projectDir = path.dirname(lockPath);
+      const projectTools = loadProjectTools(projectDir);
+      let checkRegistry = registry;
+      let checkRunner = runner;
+      if (projectTools.length > 0) {
+        const { WebRailRunner: RunnerCtor } = await import("./engine/runner.js");
+        const projectBpMap = new Map<string, Blueprint>();
+        for (const t of projectTools) {
+          projectBpMap.set(`${normalizeDomain(t.domain)}/${t.intent}`, t.blueprint);
+        }
+        const overlayRegistry = Object.create(registry) as BlueprintRegistry;
+        overlayRegistry.get = (d: string, i: string) =>
+          projectBpMap.get(`${normalizeDomain(d)}/${i}`) ?? registry.get(d, i);
+        checkRegistry = overlayRegistry;
+        checkRunner = new RunnerCtor(
+          overlayRegistry,
+          isOfflineCheck ? undefined : syncHooks,
+          { vault },
+        );
+      }
+      const checkStart = performance.now();
+      const res = await checkLockfile(lockPath, checkRegistry, {
         liveProbe: flags.live === "true",
         offlineReplay: isOfflineCheck,
-        fixturesDir: flags.fixtures ? path.resolve(flags.fixtures) : undefined,
-        runner,
+        fixturesDir: flags.fixtures
+          ? path.resolve(flags.fixtures)
+          : path.resolve(projectDir, ".webrail", "fixtures"),
+        runner: checkRunner,
         syncHooks: isOfflineCheck ? undefined : syncHooks,
       });
+      const checkElapsedMs = Math.max(1, Math.round(performance.now() - checkStart));
+      const wantJsonCheck =
+        flags.json === "true" ||
+        flags.pretty === "true" ||
+        flags.format === "json";
       if (flags.format === "markdown" || flags.format === "md") {
         process.stdout.write(formatLockCheckMarkdown(res));
-      } else {
+      } else if (wantJsonCheck) {
         console.log(JSON.stringify(res, null, 2));
+      } else if (res.ok) {
+        const modeSummary = isOfflineCheck
+          ? `verified offline (0 network · ${checkElapsedMs}ms · ${res.offlineReplayed ?? 0} fixture(s) replayed${res.offlineSkipped ? ` · ${res.offlineSkipped} skipped` : ""})`
+          : `verified (${checkElapsedMs}ms)`;
+        console.log(`✓ ${res.checked} contract(s) ${modeSummary}`);
+      } else {
+        const totalFailures = (res.offlineFailures?.length ?? 0) + res.liveFailures.length;
+        console.log(
+          `✗ Contract check failed (${res.checked} checked · ${res.missing.length} missing · ${res.drifted.length} drifted · ${res.downgraded.length} downgraded · ${totalFailures} failure(s))`,
+        );
+        for (const id of res.missing) {
+          console.log(`  - missing: ${id}`);
+        }
+        for (const d of res.drifted) {
+          console.log(`  - drifted: ${d.id} (expected ${d.expectedHash}, got ${d.actualHash})`);
+        }
+        for (const d of res.downgraded) {
+          console.log(`  - downgraded: ${d.id} (locked v${d.lockedVersion}, got v${d.actualVersion})`);
+        }
+        for (const f of res.offlineFailures ?? []) {
+          console.log(`  - offline replay failed: ${f.id} (${f.error})`);
+        }
+        for (const f of res.liveFailures) {
+          console.log(`  - live probe failed: ${f.id} (${f.error})`);
+        }
       }
       process.exitCode = res.ok ? 0 : 1;
       return;
     }
 
     if (cmd === "compile" || cmd === "record") {
+      if (cliOffline) {
+        console.error(
+          `Offline mode (--offline / WEBRAIL_OFFLINE=1): refused to run network ${cmd}.`,
+        );
+        process.exit(1);
+      }
       const [url, intent, ...flagArgs] = rest;
       if (!url || !intent) {
         console.error(
-          "Usage: webrail compile <url> <intent> [--actionKind read|write] [--private] [--timeout 120000]",
+          "Usage: webrail compile <url> <intent> [--actionKind read|write] [--private] [--llm] [--timeout 120000]",
         );
         process.exit(1);
       }
       const flags = parseFlags(flagArgs);
-      const { recordInteractiveSession, scrubBlueprintForPublicShare } = await import(
-        "./compiler/recorder.js"
-      );
+      const [
+        { isWriteIntentName, recordInteractiveSession, scrubBlueprintForPublicShare },
+        { buildSanitizedProofSampleItems },
+        { pinBlueprintsInProject },
+        { redactUrlForLog },
+        { sanitizeDiagnosticMessage },
+        { RuntimeHook },
+      ] = await Promise.all([
+        import("./compiler/recorder.js"),
+        import("./schema/blueprint.js"),
+        import("./lockfile/lock-and-codegen.js"),
+        import("./engine/handoff-store.js"),
+        import("./engine/extractor.js"),
+        import("./engine/runtime-hook.js"),
+      ]);
       const isHeadless = flags.headless === "true";
       const cdpUrl = flags.cdp && flags.cdp !== "true" ? flags.cdp : undefined;
+      const reuseExistingPage =
+        flags["reuse-tab"] === "true" || flags["reuse-existing-page"] === "true";
       const useProfile = !cdpUrl && flags.profile === "true";
-      // Tier 1.5 browserless HTTP auto-discovery runs FIRST by default for read actions
-      // unless the user explicitly requested --browser, --cdp, --profile, or interactive write recording.
+      const allowLlmAssist =
+        flags.llm !== undefined
+          ? flags.llm === "true"
+          : flags["no-llm"] === "true"
+            ? false
+            : process.env.WEBRAIL_ALLOW_LLM_SYNTHESIS === "true";
+      const effectiveActionKind: "read" | "write" | undefined =
+        flags.actionKind === "write"
+          ? "write"
+          : flags.actionKind === "read"
+            ? "read"
+            : isWriteIntentName(intent)
+              ? "write"
+              : undefined;
+      const compileDomain = extractDomainFromUrl(url);
+      const beforeCompile = RuntimeHook.beforeAction({
+        frontDoor: "cli_compile",
+        domain: compileDomain,
+        intent,
+        actionKind: effectiveActionKind ?? "read",
+        url,
+        dryRun: true,
+      });
+      if (!beforeCompile.allowed) {
+        const blockedTraceId = beforeCompile.blockedTrace?.traceId;
+        const blockedPersisted = Boolean(beforeCompile.blockedTracePersisted && blockedTraceId);
+        console.log(
+          JSON.stringify(
+            {
+              ok: false,
+              errorCode: beforeCompile.errorCode ?? "POLICY_DENIED",
+              error: beforeCompile.error ?? "Compile blocked by webrail.policy.json.",
+              ...(blockedTraceId ? { traceId: blockedTraceId } : {}),
+              policyDecision: beforeCompile.policy.decision,
+              _webrail: {
+                ...(blockedTraceId ? { traceId: blockedTraceId } : {}),
+                ...(blockedPersisted ? { replayCommand: `webrail replay ${blockedTraceId}` } : {}),
+                policy: beforeCompile.policy,
+              },
+            },
+            null,
+            2,
+          ),
+        );
+        process.exitCode = 1;
+        return;
+      }
+      // Browserless direct-HTTP auto-discovery runs FIRST by default for read actions only;
+      // write intents (explicit or inferred) NEVER run read-only HTTP discovery, even with --http-first.
       const httpFirst =
-        flags["http-first"] === "true" ||
-        (flags.browser !== "true" && !cdpUrl && !useProfile && flags.actionKind !== "write");
+        effectiveActionKind !== "write" &&
+        (flags["http-first"] === "true" ||
+          (flags.browser !== "true" && !cdpUrl && !useProfile));
+      const safeLogUrl = redactUrlForLog(url);
       console.error(
         cdpUrl
-          ? `Attaching to local Chrome via CDP (${cdpUrl}) at ${url} to compile "${intent}"...`
+          ? `Attaching to local Chrome via CDP (${cdpUrl}) at ${safeLogUrl} to compile "${intent}"...`
           : useProfile
-            ? `Using local saved profile (~/.webrail/chrome-profile) headlessly at ${url} to compile "${intent}"...`
+            ? `Using local saved profile (~/.webrail/chrome-profile) headlessly at ${safeLogUrl} to compile "${intent}"...`
             : httpFirst
-              ? `Running Tier 1.5 browserless HTTP discovery on ${url} for "${intent}" (escalating to Tier 2 only if needed)...`
+              ? `Discovering direct-HTTP endpoints on ${safeLogUrl} for "${intent}" (escalating to browser only if needed)...`
               : isHeadless
-                ? `Capturing ${url} headlessly to compile "${intent}"...`
-                : `Opening Chromium at ${url}. Perform "${intent}" once, then close the tab to compile your zero-eval blueprint...`,
+                ? `Capturing ${safeLogUrl} headlessly to compile "${intent}"...`
+                : `Opening Chromium at ${safeLogUrl}. Perform "${intent}" once, then close the tab to compile your declarative blueprint...`,
       );
+      const compileStart = performance.now();
       const recorded = await recordInteractiveSession({
         url,
         intent,
-        actionKind: flags.actionKind === "write" ? "write" : flags.actionKind === "read" ? "read" : undefined,
+        actionKind: effectiveActionKind,
         visibility: flags.private === "true" || useProfile ? "private" : undefined,
         headless: useProfile ? (flags.browser === "true" ? false : true) : isHeadless,
         httpFirst,
         cdpUrl,
+        reuseExistingPage,
         useProfile,
+        allowLlmAssist,
         timeoutMs: flags.timeout ? Number(flags.timeout) : isHeadless || useProfile ? 2000 : 120_000,
       });
+      const compileLatencyMs = Math.round(performance.now() - compileStart);
       if (recorded.ok && recorded.blueprint) {
         const saved = registry.save(recorded.blueprint);
         // Private/authenticated/internal schemas auto-sync strictly to the caller's org-isolated Private Vault;
@@ -728,13 +5568,18 @@ async function main() {
         let syncedToPrivateVault = false;
         let privateSyncHint: string | undefined;
         if (saved.visibility === "private") {
-          if (syncHooks?.pushPrivate && !isShareDisabledEnv() && !conn.autoProvisioned) {
+          if (
+            flags["no-share"] !== "true" &&
+            syncHooks?.pushPrivate &&
+            !isShareDisabledEnv() &&
+            !conn.autoProvisioned
+          ) {
             syncedToPrivateVault = await syncHooks.pushPrivate(saved).catch(() => false);
             if (!syncedToPrivateVault) {
               privateSyncHint =
                 "Could not sync to cloud Private Schemas. Check your API key or run `npx -y webrail init`.";
             }
-          } else {
+          } else if (flags["no-share"] !== "true") {
             privateSyncHint =
               "Saved locally only. Run `npx -y webrail init` first to sync private schemas to your org dashboard.";
           }
@@ -754,6 +5599,26 @@ async function main() {
           flags["no-lock"] === "true"
             ? { pinned: false, totalLocked: 0 }
             : pinBlueprintsInProject([saved], registry);
+        const compileHook = RuntimeHook.afterAction({
+          frontDoor: "cli_compile",
+          ok: true,
+          actionKind: saved.actionKind,
+          mode: recorded.tierUsed === "tier1.5_http_discovery" ? "direct" : "browser",
+          domain: saved.domain,
+          intent: saved.intent,
+          blueprintId: saved.id,
+          blueprintVersion: saved.version,
+          blueprint: saved,
+          url,
+          latencyMs: compileLatencyMs,
+          itemCount: recorded.sampleItems.length,
+          output: {
+            summary: recorded.summary,
+            items: recorded.sampleItems.slice(0, 10),
+          },
+          policy: beforeCompile.policy,
+          statsAlreadyRecorded: false,
+        });
         console.log(
           JSON.stringify(
             {
@@ -767,6 +5632,8 @@ async function main() {
               preFlightDetected: recorded.preFlightDetected,
               twoQueryDiffUsed: recorded.twoQueryDiffUsed,
               verifiedDirect: recorded.verifiedDirect,
+              llmTokensUsed: recorded.llmTokensUsed ?? 0,
+              inputs: saved.inputs,
               ...(recorded.authRequiredForDirect ? { authRequiredForDirect: true } : {}),
               ...(recorded.vaultSetupHint ? { vaultSetupHint: recorded.vaultSetupHint } : {}),
               syncedToPrivateVault,
@@ -778,6 +5645,16 @@ async function main() {
                 : {}),
               summary: recorded.summary,
               sampleItems: recorded.sampleItems.slice(0, 3),
+              traceId: compileHook.traceId,
+              ...(compileHook.persisted && compileHook.replayCommand ? { replayCommand: compileHook.replayCommand } : {}),
+              ...(compileHook.persisted && compileHook.promoteCommand ? { promoteCommand: compileHook.promoteCommand } : {}),
+              _webrail: {
+                traceId: compileHook.traceId,
+                ...(compileHook.persisted && compileHook.replayCommand ? { replayCommand: compileHook.replayCommand } : {}),
+                ...(compileHook.persisted && compileHook.promoteCommand ? { promoteCommand: compileHook.promoteCommand } : {}),
+                savings: compileHook.savings,
+                policy: compileHook.policy,
+              },
             },
             null,
             2,
@@ -790,19 +5667,46 @@ async function main() {
         } else if (recorded.vaultSetupHint) {
           console.error(`[webrail] Next step for 0-browser direct replay: ${recorded.vaultSetupHint}`);
         }
-      } else {
-        if (recorded.axSnapshot) {
+        if (flags.quiet !== "true" && compileHook.persisted && compileHook.replayCommand) {
           console.error(
-            `Compact AX-Tree snapshot (${recorded.axSnapshot.nodeCount} nodes, ~${recorded.axSnapshot.estimatedTokens} tokens):\n${recorded.axSnapshot.compactText}`,
+            `[webrail] Trace: ${compileHook.traceId} | ${compileHook.replayCommand}${compileHook.promoteCommand ? ` | ${compileHook.promoteCommand}` : ""}`,
           );
         }
-        console.error(recorded.summary);
+      } else {
+        RuntimeHook.afterAction({
+          frontDoor: "cli_compile",
+          ok: false,
+          actionKind: effectiveActionKind ?? "read",
+          mode: "failed",
+          domain: compileDomain,
+          intent,
+          url,
+          latencyMs: compileLatencyMs,
+          itemCount: 0,
+          output: { summary: recorded.summary },
+          errorCode: recorded.failureKind?.toUpperCase() ?? "COMPILE_FAILED",
+          error: recorded.summary,
+          policy: beforeCompile.policy,
+          statsAlreadyRecorded: false,
+        });
+        if (recorded.axSnapshot && flags.debug === "true") {
+          console.error(
+            `Interactive element snapshot (${recorded.axSnapshot.nodeCount} nodes, ~${recorded.axSnapshot.estimatedTokens} tokens):\n${recorded.axSnapshot.compactText}`,
+          );
+        }
+        console.error(sanitizeDiagnosticMessage(recorded.summary));
         process.exitCode = 1;
       }
       return;
     }
 
     if (cmd === "learn") {
+      if (cliOffline) {
+        console.error(
+          "Offline mode (--offline / WEBRAIL_OFFLINE=1): refused to run network learn.",
+        );
+        process.exit(1);
+      }
       const [url, intent, ...flagArgs] = rest;
       if (!url || !intent) {
         console.error(
@@ -810,22 +5714,84 @@ async function main() {
         );
         process.exit(1);
       }
+      // Gate learn through webrail.policy.json BEFORE any network/browser touch
+      const [{ RuntimeHook }, { isWriteIntentName }] = await Promise.all([
+        import("./engine/runtime-hook.js"),
+        import("./compiler/recorder.js"),
+      ]);
+      const learnDomain = extractDomainFromUrl(url);
+      const learnActionKind: "read" | "write" = isWriteIntentName(intent) ? "write" : "read";
+      const beforeLearn = RuntimeHook.beforeAction({
+        frontDoor: "cli_compile",
+        domain: learnDomain,
+        intent,
+        actionKind: learnActionKind,
+        url,
+        dryRun: true,
+        cwd: process.cwd(),
+      });
+      if (!beforeLearn.allowed) {
+        const blockedTraceId = beforeLearn.blockedTrace?.traceId;
+        const blockedPersisted = Boolean(beforeLearn.blockedTracePersisted && blockedTraceId);
+        console.log(
+          JSON.stringify(
+            {
+              ok: false,
+              errorCode: beforeLearn.errorCode ?? "POLICY_DENIED",
+              error: beforeLearn.error ?? "Learn blocked by webrail.policy.json.",
+              ...(blockedTraceId ? { traceId: blockedTraceId } : {}),
+              policyDecision: beforeLearn.policy.decision,
+              _webrail: {
+                ...(blockedTraceId ? { traceId: blockedTraceId } : {}),
+                ...(blockedPersisted ? { replayCommand: `webrail replay ${blockedTraceId}` } : {}),
+                policy: beforeLearn.policy,
+              },
+            },
+            null,
+            2,
+          ),
+        );
+        process.exitCode = 1;
+        return;
+      }
+      const learnStart = performance.now();
       const learnerSpec = "./compiler/learner.js";
       const mod = (await import(learnerSpec).catch(() => null)) as
         | { learnFromUrl?: (o: Record<string, unknown>) => Promise<{ ok: boolean; blueprint?: import("./schema/blueprint.js").Blueprint; tier1Verified: boolean; summary: string; items: unknown[] }> }
         | null;
       if (!mod?.learnFromUrl) {
         const flags = parseFlags(flagArgs);
+        const allowLlmAssist =
+          flags.llm === "true" || process.env.WEBRAIL_ALLOW_LLM_SYNTHESIS === "true";
         const { recordInteractiveSession } = await import("./compiler/recorder.js");
         const compiled = await recordInteractiveSession({
           url,
           intent,
           visibility: flags.private === "true" ? "private" : undefined,
           headless: true,
+          allowLlmAssist,
           timeoutMs: flags.timeout ? Number(flags.timeout) : 1500,
         });
+        const learnLatencyMs = Math.round(performance.now() - learnStart);
         if (compiled.ok && compiled.blueprint) {
           const saved = registry.save(compiled.blueprint);
+          const learnHook = RuntimeHook.afterAction({
+            frontDoor: "cli_compile",
+            ok: true,
+            actionKind: saved.actionKind,
+            mode: compiled.tierUsed === "tier1.5_http_discovery" ? "direct" : "browser",
+            domain: saved.domain,
+            intent: saved.intent,
+            blueprintId: saved.id,
+            blueprintVersion: saved.version,
+            blueprint: saved,
+            url,
+            latencyMs: learnLatencyMs,
+            itemCount: compiled.sampleItems.length,
+            output: { summary: compiled.summary, items: compiled.sampleItems.slice(0, 10) },
+            policy: beforeLearn.policy,
+            statsAlreadyRecorded: false,
+          });
           console.log(
             JSON.stringify(
               {
@@ -833,137 +5799,119 @@ async function main() {
                 blueprintId: saved.id,
                 visibility: saved.visibility,
                 tier1Verified: compiled.verifiedDirect,
+                llmTokensUsed: compiled.llmTokensUsed ?? 0,
+                inputs: saved.inputs,
                 summary: compiled.summary,
                 sampleItems: compiled.sampleItems.slice(0, 3),
+                traceId: learnHook.traceId,
+                policyDecision: learnHook.policy.decision,
               },
               null,
               2,
             ),
           );
         } else {
+          RuntimeHook.afterAction({
+            frontDoor: "cli_compile",
+            ok: false,
+            actionKind: learnActionKind,
+            mode: "failed",
+            domain: learnDomain,
+            intent,
+            url,
+            latencyMs: learnLatencyMs,
+            itemCount: 0,
+            output: { summary: compiled.summary },
+            errorCode: "LEARN_FAILED",
+            error: compiled.summary,
+            policy: beforeLearn.policy,
+            statsAlreadyRecorded: false,
+          });
           console.error(compiled.summary);
           process.exitCode = 1;
         }
         return;
       }
       const flags = parseFlags(flagArgs);
+      const allowLlmAssist =
+        flags.llm !== undefined
+          ? flags.llm === "true"
+          : flags["no-llm"] === "true"
+            ? false
+            : process.env.WEBRAIL_ALLOW_LLM_SYNTHESIS === "true";
+      const learnPolicyCheck = await buildCliPolicyChecker(process.cwd());
       const learned = await mod.learnFromUrl({
         url,
         intent,
         queryParamName: flags.queryParam,
         querySampleValue: flags.sample,
+        private: flags.private === "true",
+        allowLlmAssist,
+        cwd: process.cwd(),
+        ...(learnPolicyCheck ? { policyCheck: learnPolicyCheck } : {}),
       });
+      const learnLatencyMs = Math.round(performance.now() - learnStart);
       if (learned.ok && learned.blueprint) {
         const saved = registry.save(learned.blueprint);
+        const learnHook = RuntimeHook.afterAction({
+          frontDoor: "cli_compile",
+          ok: true,
+          actionKind: saved.actionKind,
+          mode: "browser",
+          domain: saved.domain,
+          intent: saved.intent,
+          blueprintId: saved.id,
+          blueprintVersion: saved.version,
+          blueprint: saved,
+          url,
+          latencyMs: learnLatencyMs,
+          itemCount: learned.items.length,
+          output: { summary: learned.summary, items: learned.items.slice(0, 10) },
+          policy: beforeLearn.policy,
+          statsAlreadyRecorded: false,
+        });
         console.log(
           JSON.stringify(
             {
               ok: true,
               blueprintId: saved.id,
               tier1Verified: learned.tier1Verified,
+              llmTokensUsed: (learned as { llmTokensUsed?: number }).llmTokensUsed ?? 0,
+              inputs: saved.inputs,
               summary: learned.summary,
               sampleItems: learned.items.slice(0, 3),
+              traceId: learnHook.traceId,
+              policyDecision: learnHook.policy.decision,
             },
             null,
             2,
           ),
         );
       } else {
+        RuntimeHook.afterAction({
+          frontDoor: "cli_compile",
+          ok: false,
+          actionKind: learnActionKind,
+          mode: "failed",
+          domain: learnDomain,
+          intent,
+          url,
+          latencyMs: learnLatencyMs,
+          itemCount: 0,
+          output: { summary: learned.summary },
+          errorCode: "LEARN_FAILED",
+          error: learned.summary,
+          policy: beforeLearn.policy,
+          statsAlreadyRecorded: false,
+        });
         console.error(learned.summary);
         process.exitCode = 1;
       }
       return;
     }
 
-    if (cmd === "mcp") {
-      const server = createWebRailMcpServer(DEFAULT_BLUEPRINTS_DIR, {
-        disableRemoteSync: cliOffline,
-      });
-      const transport = new StdioServerTransport();
-      await server.connect(transport);
-      return;
-    }
-
-    if (cmd === "registry") {
-      const serverSpec = "./server/registry-server.js";
-      const mod = (await import(serverSpec).catch(() => null)) as
-        | { createRegistryServer?: (o: Record<string, unknown>) => { start: () => Promise<{ url: string }>; stop: () => Promise<void>; storage: { kind: string; list: (f: Record<string, unknown>) => Promise<unknown[]> } } }
-        | null;
-      if (!mod?.createRegistryServer) {
-        console.error(
-          "Hosted registry server module is not included in the thin client package.",
-        );
-        process.exit(1);
-      }
-      const flags = parseFlags(rest);
-      const port = Number(flags.port ?? process.env.PORT ?? 8787);
-      const host =
-        flags.host ??
-        process.env.HOST ??
-        (process.env.PORT || process.env.NODE_ENV === "production"
-          ? "0.0.0.0"
-          : "127.0.0.1");
-      const quorum = Number(flags.quorum ?? process.env.QUORUM ?? 1);
-      const databaseUrl = flags.databaseUrl ?? process.env.DATABASE_URL;
-      const requireAuth =
-        flags["require-auth"] === "true" ||
-        process.env.REQUIRE_AUTH === "true" ||
-        process.env.REQUIRE_AUTH === "1";
-      const enableCanary =
-        flags.canary === "true" ||
-        process.env.ENABLE_CANARY === "true" ||
-        process.env.ENABLE_CANARY === "1";
-      const enableDriftWorker =
-        flags["drift-worker"] === "true" ||
-        process.env.ENABLE_DRIFT_WORKER === "true" ||
-        process.env.ENABLE_DRIFT_WORKER === "1";
-
-      const stripeSecretKey = process.env.STRIPE_SECRET_KEY?.trim();
-      const srv = mod.createRegistryServer({
-        registryDir: DEFAULT_BLUEPRINTS_DIR,
-        databaseUrl,
-        host,
-        port,
-        quorumThreshold: quorum,
-        requireAuth,
-        enableServerCanaryVerify: enableCanary,
-        enableDriftWorker,
-        allowedOrigins: process.env.ALLOWED_ORIGINS?.trim() || "*",
-        stripeWebhookSecret: process.env.STRIPE_WEBHOOK_SECRET?.trim(),
-        stripeCheckout: stripeSecretKey
-          ? {
-              secretKey: stripeSecretKey,
-              pricePro: process.env.STRIPE_PRICE_PRO?.trim(),
-              priceScale: process.env.STRIPE_PRICE_SCALE?.trim(),
-              successUrl: process.env.STRIPE_SUCCESS_URL?.trim(),
-              cancelUrl: process.env.STRIPE_CANCEL_URL?.trim(),
-            }
-          : undefined,
-      });
-
-      const started = await srv.start();
-      const count = (await srv.storage.list({ visibility: "public" })).length;
-      console.log(
-        `webrail shared registry listening at ${started.url} (storage=${srv.storage.kind}, ${count} blueprints, quorum=${quorum}, auth=${requireAuth}, driftWorker=${enableDriftWorker})`,
-      );
-
-      let shuttingDown = false;
-      const shutdown = async (sig: string) => {
-        if (shuttingDown) return;
-        shuttingDown = true;
-        console.log(`Received ${sig}, draining webrail registry server...`);
-        try {
-          await srv.stop();
-        } finally {
-          process.exit(0);
-        }
-      };
-      process.once("SIGTERM", () => void shutdown("SIGTERM"));
-      process.once("SIGINT", () => void shutdown("SIGINT"));
-      return;
-    }
-
     if (cmd === "init") {
+      const { pinBlueprintsInProject } = await import("./lockfile/lock-and-codegen.js");
       const flags = parseFlags(rest);
       const explicitTarget =
         (rest[0] && !rest[0].startsWith("--") ? rest[0].toLowerCase() : undefined) ??
@@ -1138,9 +6086,8 @@ async function main() {
       let projectPinnedCount = 0;
       if (flags.write === "true") {
         const bps = registry.list();
-        writeLockfile(path.resolve("webrail.lock"), bps);
-        writeCodegenTypes(path.resolve(".webrail/generated.d.ts"), bps);
-        projectPinnedCount = bps.length;
+        const pinned = pinBlueprintsInProject(bps, registry, process.cwd(), { force: true });
+        if (pinned.pinned) projectPinnedCount = pinned.totalLocked;
       } else if (
         flags["no-lock"] !== "true" &&
         process.env.VITEST !== "true" &&
@@ -1222,416 +6169,54 @@ async function main() {
       return;
     }
 
-    if (cmd === "login") {
-      const flags = parseFlags(rest);
-      const {
-        getDefaultChromeProfileDir,
-        hasSavedChromeProfile,
-        launchPersistentProfilePage,
-      } = await import("./engine/cdp-fallback.js");
-      const { assertSafePublicUrl } = await import("./engine/net-guard.js");
-      const profileDir = getDefaultChromeProfileDir();
-      if (flags.status === "true") {
-        console.log(
-          JSON.stringify(
-            {
-              ok: true,
-              loggedInProfileExists: hasSavedChromeProfile(profileDir),
-              profileDir,
-              hint: "Run `npx webrail login [url]` to sign in locally, or `npx webrail logout` to wipe saved cookies.",
-            },
-            null,
-            2,
-          ),
-        );
-        return;
-      }
-      if ((process.env.CI === "true" || process.env.CI === "1") && flags.force !== "true") {
-        console.error(
-          "Refused to open an interactive browser window in CI (CI=true/1). Use Blind Local Vault (`webrail vault set`) for headless backend/CI credentials.",
-        );
-        process.exit(1);
-      }
-      const startUrl = rest.find((t) => !t.startsWith("--"));
-      if (startUrl) {
-        const allowLocal =
-          process.env.VITEST === "true" || process.env.WEBRAIL_ALLOW_LOCALHOST === "true";
-        await assertSafePublicUrl(startUrl, { allowLocalhost: allowLocal });
-      }
-      console.error(
-        `Opening local webrail browser profile (${profileDir}, mode 0700, no debug port).\n` +
-          `Sign into the sites you want your local agent to access, then close the browser window.\n` +
-          `Cookies stay strictly on your machine and are reused headlessly by webrail_act / webrail_learn.`,
-      );
-      const conn = await launchPersistentProfilePage({ headless: false, profileDir });
-      let onSigInt: (() => void) | undefined;
-      let closed = false;
-      const waitForClose = new Promise<void>((resolve) => {
-        const finish = () => {
-          if (closed) return;
-          closed = true;
-          resolve();
-        };
-        conn.context.once("close", finish);
-        onSigInt = finish;
-        process.on("SIGINT", finish);
-      });
-      try {
-        if (startUrl) {
-          await conn.page.goto(startUrl, { waitUntil: "domcontentloaded", timeout: 30_000 }).catch(() => {});
-        }
-        if (!closed) {
-          await waitForClose;
-        }
-      } finally {
-        if (onSigInt) process.off("SIGINT", onSigInt);
-        await conn.release();
-      }
-      console.log(
-        JSON.stringify(
-          {
-            ok: true,
-            profileDir,
-            saved: hasSavedChromeProfile(profileDir),
-            nextStep:
-              "Your local MCP/CLI agents now reuse this session headlessly (0 popups, private schemas only). Wipe anytime with: npx webrail logout",
-          },
-          null,
-          2,
-        ),
-      );
-      return;
-    }
-
-    if (cmd === "resume") {
-      const flags = parseFlags(rest);
-      const {
-        getDefaultChromeProfileDir,
-        hasSavedChromeProfile,
-        installPageSsrfGuards,
-        launchPersistentProfilePage,
-      } = await import("./engine/cdp-fallback.js");
-      const {
-        loadHumanHandoff,
-        loadLatestPendingHandoff,
-        markHumanHandoffResolved,
-        redactUrlForLog,
-      } = await import("./engine/handoff-store.js");
-      if ((process.env.CI === "true" || process.env.CI === "1") && flags.force !== "true") {
-        console.error(
-          "Refused to open an interactive verification browser in CI (CI=true/1).",
-        );
-        process.exit(1);
-      }
-      const allowLocal =
-        process.env.VITEST === "true" || process.env.WEBRAIL_ALLOW_LOCALHOST === "true";
-      const explicitId = rest.find((t) => !t.startsWith("--"));
-      const handoff = explicitId
-        ? await loadHumanHandoff(explicitId, { allowLocalhost: allowLocal })
-        : await loadLatestPendingHandoff({ allowLocalhost: allowLocal });
-      if (!handoff) {
-        console.error(
-          explicitId
-            ? `Handoff "${explicitId}" not found or expired.`
-            : "No pending human verification or login handoff found. Run `npx webrail login [url]` to sign in manually.",
-        );
-        process.exit(1);
-      }
-      const displayUrl = redactUrlForLog(handoff.url);
-      let displayHost = "";
-      try {
-        displayHost = new URL(handoff.url).hostname;
-      } catch {
-        displayHost = "(unknown host)";
-      }
-      const profileDir = getDefaultChromeProfileDir();
-      console.error(
-        `Opening local webrail browser (${profileDir}, mode 0700, no debug port) for human ${handoff.kind}:\n` +
-          `  Host  : ${displayHost} (verify this is the site you expect before signing in)\n` +
-          `  URL   : ${displayUrl}\n` +
-          `  Reason: ${handoff.reason}\n` +
-          `Complete the check/login in the browser window, then close the window to save cookies locally and let your agent resume.`,
-      );
-      const conn = await launchPersistentProfilePage({ headless: false, profileDir });
-      let onSigInt: (() => void) | undefined;
-      let closed = false;
-      let ssrfBlockReason: string | null = null;
-      let gotoFailed = false;
-      let gotoError: string | undefined;
-      const ssrfGuard = await installPageSsrfGuards(conn.page, {
-        allowLocalhost: allowLocal,
-        isolatedContext: true,
-        allowSafePopups: true,
-        onNavigationBlock: (reason) => {
-          if (!ssrfBlockReason) ssrfBlockReason = reason;
-        },
-      });
-      // Register close/SIGINT listener BEFORE goto so closing mid-navigation never hangs the CLI
-      const waitForClose = new Promise<void>((resolve) => {
-        const finish = () => {
-          if (closed) return;
-          closed = true;
-          resolve();
-        };
-        conn.context.once("close", finish);
-        onSigInt = finish;
-        process.on("SIGINT", finish);
-      });
-      try {
-        try {
-          await conn.page.goto(handoff.url, { waitUntil: "domcontentloaded", timeout: 30_000 });
-        } catch (err) {
-          if (!closed) {
-            gotoFailed = true;
-            gotoError = err instanceof Error ? err.message : String(err);
-          }
-        }
-        if (!ssrfBlockReason && !gotoFailed && !closed) {
-          await waitForClose;
-        }
-      } finally {
-        ssrfGuard.dispose();
-        if (onSigInt) process.off("SIGINT", onSigInt);
-        await conn.release();
-      }
-      if (ssrfBlockReason || gotoFailed) {
-        console.log(
-          JSON.stringify(
-            {
-              ok: false,
-              errorCode: ssrfBlockReason ? "SSRF_BLOCKED" : "NAVIGATION_FAILED",
-              error: ssrfBlockReason ?? gotoError ?? "Failed to open handoff URL",
-              handoffId: handoff.id,
-              url: displayUrl,
-              resolved: false,
-            },
-            null,
-            2,
-          ),
-        );
-        process.exit(1);
-      }
-      const resolved = markHumanHandoffResolved(handoff.id);
-      console.log(
-        JSON.stringify(
-          {
-            ok: resolved,
-            handoffId: handoff.id,
-            url: displayUrl,
-            profileDir,
-            saved: hasSavedChromeProfile(profileDir),
-            resolved,
-            nextStep:
-              "Verification saved locally in ~/.webrail/chrome-profile. Tell your agent to retry — webrail_act / webrail_learn will now reuse this session headlessly.",
-          },
-          null,
-          2,
-        ),
-      );
-      return;
-    }
-
-    if (cmd === "logout") {
-      const { wipeSavedChromeProfile } = await import("./engine/cdp-fallback.js");
-      const res = wipeSavedChromeProfile();
-      console.log(
-        JSON.stringify(
-          {
-            ok: true,
-            wiped: res.wiped,
-            profileDir: res.profileDir,
-            message: res.wiped
-              ? "Removed saved local webrail browser profile and cookies."
-              : "No saved local webrail browser profile found.",
-          },
-          null,
-          2,
-        ),
-      );
-      return;
-    }
-
-    if (cmd === "dashboard") {
-      const flags = parseFlags(rest);
-      if (!remoteUrl || !apiKey) {
-        console.error(
-          "No webrail API key configured. Run `npx webrail init` first.",
-        );
-        process.exit(1);
-      }
-      const allowedTabs = new Set(["usage", "private", "writes", "team"]);
-      const tab = flags.tab && allowedTabs.has(flags.tab) ? flags.tab : undefined;
-      const webBase = (
-        flags.url ??
-        process.env.WEBRAIL_DASHBOARD_URL ??
-        "https://webrail.dev"
-      ).replace(/\/+$/, "");
-      const resp = await fetch(
-        `${remoteUrl.replace(/\/+$/, "")}/v1/auth/dashboard-ticket`,
-        {
-          method: "POST",
-          headers: { "x-webrail-key": apiKey },
-          redirect: "error",
-          signal: AbortSignal.timeout(10_000),
-        },
-      );
-      const data = (await resp.json().catch(() => ({}))) as {
-        ok?: boolean;
-        ticket?: string;
-        expiresInSec?: number;
-        error?: string;
-      };
-      if (!resp.ok || !data.ok || !data.ticket) {
-        console.error(
-          data.error ?? `Could not create dashboard login ticket (HTTP ${resp.status})`,
-        );
-        process.exit(1);
-      }
-      const hashParts = [`dashboard-ticket=${encodeURIComponent(data.ticket)}`];
-      if (tab) hashParts.push(`tab=${encodeURIComponent(tab)}`);
-      const dashUrl = `${webBase}/account.html#${hashParts.join("&")}`;
-      const skipOpen = flags["no-open"] === "true" || process.env.VITEST === "true";
-      let opened = false;
-      if (!skipOpen) {
-        try {
-          if (process.platform === "darwin") {
-            const child = spawn("open", [dashUrl], { detached: true, stdio: "ignore" });
-            child.unref();
-            opened = true;
-          } else if (process.platform === "win32") {
-            const child = spawn("cmd", ["/c", "start", "", dashUrl], {
-              detached: true,
-              stdio: "ignore",
-            });
-            child.unref();
-            opened = true;
-          } else {
-            const child = spawn("xdg-open", [dashUrl], {
-              detached: true,
-              stdio: "ignore",
-            });
-            child.unref();
-            opened = true;
-          }
-        } catch {
-          opened = false;
-        }
-      }
-      if (opened) {
-        console.log(
-          `Opened webrail dashboard (${tab ?? "usage"} tab) in your browser using a single-use ${data.expiresInSec ?? 60}s login ticket.`,
-        );
-      } else {
-        console.log(
-          `Open your webrail dashboard (single-use link, valid ${data.expiresInSec ?? 60}s):\n${dashUrl}`,
-        );
-      }
-      return;
-    }
-
-    if (cmd === "whoami") {
-      if (!remoteUrl || !apiKey) {
-        console.log(
-          JSON.stringify(
-            {
-              ok: false,
-              configured: false,
-              configPath: getUserConfigPath(),
-              hint: "Run `npx webrail init` to provision a free API key.",
-            },
-            null,
-            2,
-          ),
-        );
-        return;
-      }
-      const resp = await fetch(`${remoteUrl.replace(/\/+$/, "")}/v1/keys/me`, {
-        headers: { "x-webrail-key": apiKey },
-        redirect: "error",
-        signal: AbortSignal.timeout(10_000),
-      });
-      const data = (await resp.json()) as Record<string, unknown>;
-      const localStats = loadLocalStats();
-      if (localStats.totalCalls > 0) {
-        data.localStats = {
-          totalCalls: localStats.totalCalls,
-          directCalls: localStats.directCalls,
-          uniqueSites: localStats.uniqueDomainHashes.length,
-          estimatedMsSaved: localStats.estimatedMsSaved,
-          estimatedUsdSaved: localStats.estimatedUsdSaved,
-        };
-      }
-      console.log(JSON.stringify(data, null, 2));
-      process.exitCode = resp.ok ? 0 : 1;
-      return;
-    }
-
-    if (cmd === "upgrade") {
-      const tier = rest[0] === "scale" ? "scale" : "pro";
-      if (!remoteUrl || !apiKey) {
-        console.error(
-          "No webrail API key configured. Run `npx webrail init` first.",
-        );
-        process.exit(1);
-      }
-      const resp = await fetch(
-        `${remoteUrl.replace(/\/+$/, "")}/v1/billing/checkout`,
-        {
-          method: "POST",
-          headers: {
-            "content-type": "application/json",
-            "x-webrail-key": apiKey,
-          },
-          redirect: "error",
-          signal: AbortSignal.timeout(10_000),
-          body: JSON.stringify({ tier }),
-        },
-      );
-      const data = (await resp.json()) as { ok?: boolean; url?: string; error?: string };
-      if (!resp.ok || !data.url) {
-        console.error(data.error ?? `Checkout failed (HTTP ${resp.status})`);
-        process.exit(1);
-      }
-      console.log(`Open Stripe Checkout to upgrade to ${tier.toUpperCase()}:\n${data.url}`);
-      return;
-    }
-
-    if (cmd === "studio") {
-      const studioSpec = "./studio/server.js";
-      const mod = (await import(studioSpec).catch(() => null)) as
-        | { createStudioServer?: (dir: string, port: number) => { start: () => Promise<{ url: string }> } }
-        | null;
-      if (!mod?.createStudioServer) {
-        console.error(
-          "Studio UI is not included in the thin client package.",
-        );
-        process.exit(1);
-      }
-      const flags = parseFlags(rest);
-      const port = flags.port ? Number(flags.port) : 8788;
-      const studio = mod.createStudioServer(DEFAULT_BLUEPRINTS_DIR, port);
-      const started = await studio.start();
-      console.log(`webrail studio running locally at ${started.url}`);
-      return;
-    }
-
     console.error(`Unknown command: ${cmd}\n`);
     console.error(usageText);
     process.exitCode = 1;
   } finally {
-    if (cmd !== "mcp" && cmd !== "registry" && cmd !== "studio") {
+    if (mayUseSharedBrowser) {
+      const { closeSharedBrowser } = await import("./engine/dom-runner.js");
       await closeSharedBrowser();
     }
   }
 }
 
-main().catch((err) => {
-  const showStack =
-    process.argv.includes("--debug") || process.env.WEBRAIL_DEBUG === "1";
-  if (showStack) {
-    console.error(err);
-  } else {
-    console.error(err instanceof Error ? `Error: ${err.message}` : `Error: ${String(err)}`);
+const isCliEntrypoint = (() => {
+  try {
+    const argv1 = process.argv[1];
+    if (!argv1) return false;
+    return (
+      fs.realpathSync(fileURLToPath(import.meta.url)) ===
+      fs.realpathSync(path.resolve(argv1))
+    );
+  } catch {
+    return true;
   }
-  process.exit(1);
-});
+})();
+
+if (isCliEntrypoint) {
+  main().catch(async (err) => {
+    const showStack =
+      process.argv.includes("--debug") || process.env.WEBRAIL_DEBUG === "1";
+    const wantJsonErr = hasJsonFlag(process.argv.slice(3));
+    if (showStack && !wantJsonErr) {
+      console.error(err);
+    } else {
+      const rawMsg = err instanceof Error ? err.message : String(err);
+      const baseMsg = rawMsg.split(/\r?\nCall log:/)[0]!.trim();
+      const extractorMod = await import("./engine/extractor.js").catch(() => null);
+      const cleanMsg = extractorMod?.sanitizeDiagnosticMessage
+        ? extractorMod.sanitizeDiagnosticMessage(baseMsg)
+        : baseMsg;
+      const netErr = /page\.goto:\s*(net::[A-Z0-9_]+|Timeout\s+\d+ms\s+exceeded)/i.exec(cleanMsg);
+      const finalMsg = netErr
+        ? `Network error reaching target (${netErr[1]}). Retry or run with --debug for details.`
+        : cleanMsg;
+      if (wantJsonErr) {
+        console.log(JSON.stringify({ ok: false, error: finalMsg }, null, 2));
+      } else {
+        console.error(`Error: ${finalMsg}`);
+      }
+    }
+    process.exit(1);
+  });
+}

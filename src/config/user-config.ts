@@ -70,6 +70,8 @@ export interface WebRailUserConfig {
   email?: string;
   /** True when lazily provisioned for read-only public catalog discovery (never uploads learned blueprints). */
   autoProvisioned?: boolean;
+  /** Global default for live visible browser execution (`showBrowser`). Defaults to false (fast Direct HTTP). */
+  watchInBrowser?: boolean;
   /** Per-registry-origin credential map so switching --registry / WEBRAIL_REGISTRY_URL never leaks another origin's key. */
   keysByOrigin?: Record<
     string,
@@ -94,96 +96,231 @@ export function getUserConfigPath(): string {
   return path.join(os.homedir(), ".webrail", "config.json");
 }
 
+function isPidAliveForLock(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException)?.code === "EPERM";
+  }
+}
+
+/**
+ * Cross-process exclusive file lock for atomic read-modify-write persistence on config/stats files.
+ */
+export function withExclusiveFileLock<T>(
+  targetPath: string,
+  fn: () => T,
+  opts?: { timeoutMs?: number; staleMs?: number },
+): T {
+  const lockPath = `${targetPath}.lock`;
+  const lockToken = `${process.pid}:${Date.now()}:${crypto.randomBytes(6).toString("hex")}`;
+  const dir = path.dirname(targetPath);
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const deadline = Date.now() + (opts?.timeoutMs ?? 2000);
+  const staleMs = opts?.staleMs ?? 10_000;
+  let acquired = false;
+
+  while (!acquired) {
+    try {
+      const fd = fs.openSync(
+        lockPath,
+        fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_WRONLY,
+        0o600,
+      );
+      try {
+        fs.writeFileSync(fd, `${lockToken}\n`);
+      } finally {
+        fs.closeSync(fd);
+      }
+      acquired = true;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code !== "EEXIST") throw err;
+      // Reclaim lock ONLY if recorded owner PID is dead or lock without PID is stale
+      let reclaimed = false;
+      try {
+        const st = fs.statSync(lockPath);
+        const content = fs.readFileSync(lockPath, "utf-8").trim();
+        const pidMatch = /^(\d+)(?::|$)/.exec(content);
+        if (pidMatch) {
+          const ownerPid = Number(pidMatch[1]);
+          if (!isPidAliveForLock(ownerPid)) {
+            const st2 = fs.statSync(lockPath);
+            if (st2.ino === st.ino) {
+              fs.unlinkSync(lockPath);
+              reclaimed = true;
+            }
+          }
+        } else if (Date.now() - st.mtimeMs > staleMs) {
+          const st2 = fs.statSync(lockPath);
+          if (st2.ino === st.ino) {
+            fs.unlinkSync(lockPath);
+            reclaimed = true;
+          }
+        }
+      } catch (statErr) {
+        const statCode = (statErr as NodeJS.ErrnoException)?.code;
+        if (statCode === "ENOENT") {
+          reclaimed = true;
+        } else if (Date.now() >= deadline) {
+          throw statErr;
+        }
+      }
+      if (Date.now() >= deadline) {
+        throw new Error(`FILE_LOCK_TIMEOUT: Timed out waiting for lock on ${path.basename(targetPath)}.`);
+      }
+      if (reclaimed) continue;
+      try {
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
+      } catch {
+        // ignore if Atomics.wait unsupported
+      }
+    }
+  }
+
+  try {
+    return fn();
+  } finally {
+    try {
+      const cur = fs.readFileSync(lockPath, "utf-8").trim();
+      if (cur === lockToken) {
+        fs.unlinkSync(lockPath);
+      }
+    } catch {
+      // ignore if already removed
+    }
+  }
+}
+
 export function loadUserConfig(configPath = getUserConfigPath()): WebRailUserConfig {
   if (!fs.existsSync(configPath)) return {};
   try {
     const raw = JSON.parse(fs.readFileSync(configPath, "utf-8")) as WebRailUserConfig;
-    return raw && typeof raw === "object" ? raw : {};
+    return raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {};
   } catch {
     return {};
   }
+}
+
+function loadUserConfigStrict(configPath: string): WebRailUserConfig {
+  if (!fs.existsSync(configPath)) return {};
+  const rawText = fs.readFileSync(configPath, "utf-8").trim();
+  if (!rawText) return {};
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawText);
+  } catch (err) {
+    throw new Error(
+      `CONFIG_CORRUPT: Refused to overwrite malformed config file (${err instanceof Error ? err.message : String(err)}).`,
+    );
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error("CONFIG_CORRUPT: Existing config file must be a JSON object.");
+  }
+  return parsed as WebRailUserConfig;
 }
 
 export function saveUserConfig(
   patch: Partial<WebRailUserConfig>,
   configPath = getUserConfigPath(),
 ): WebRailUserConfig {
-  const prev = loadUserConfig(configPath);
-  const nextKeysByOrigin = {
-    ...(prev.keysByOrigin ?? {}),
-    ...(patch.keysByOrigin ?? {}),
-  };
-  const prevOrigin = normalizeRegistryOrigin(prev.registryUrl);
-  if (prevOrigin && prev.apiKey && !nextKeysByOrigin[prevOrigin]) {
-    nextKeysByOrigin[prevOrigin] = {
-      apiKey: prev.apiKey,
-      keyPrefix: prev.keyPrefix,
-      tier: prev.tier,
-      ...(prev.autoProvisioned ? { autoProvisioned: true } : {}),
-    };
-  }
-  const targetOrigin = normalizeRegistryOrigin(patch.registryUrl ?? prev.registryUrl);
-  const originChanged = Boolean(patch.registryUrl && prevOrigin && targetOrigin && targetOrigin !== prevOrigin);
-
-  let nextApiKey = patch.apiKey;
-  let nextKeyPrefix = patch.keyPrefix;
-  let nextTier = patch.tier;
-  let nextAutoProvisioned = patch.autoProvisioned;
-  if (nextApiKey && targetOrigin) {
-    const resolvedAuto = patch.autoProvisioned === true;
-    nextAutoProvisioned = resolvedAuto ? true : undefined;
-    nextKeysByOrigin[targetOrigin] = {
-      apiKey: nextApiKey,
-      keyPrefix: nextKeyPrefix ?? nextApiKey.slice(0, 14),
-      tier: nextTier ?? "free",
-      ...(resolvedAuto ? { autoProvisioned: true } : {}),
-    };
-  } else if (originChanged) {
-    // Switching to a different registry origin MUST NOT carry over the previous origin's API key!
-    const existingForOrigin = targetOrigin ? nextKeysByOrigin[targetOrigin] : undefined;
-    nextApiKey = existingForOrigin?.apiKey;
-    nextKeyPrefix = existingForOrigin?.keyPrefix;
-    nextTier = existingForOrigin?.tier;
-    nextAutoProvisioned = existingForOrigin?.autoProvisioned ? true : undefined;
-  } else {
-    nextApiKey = patch.apiKey !== undefined ? patch.apiKey : prev.apiKey;
-    nextKeyPrefix = patch.keyPrefix !== undefined ? patch.keyPrefix : prev.keyPrefix;
-    nextTier = patch.tier !== undefined ? patch.tier : prev.tier;
-    nextAutoProvisioned =
-      patch.autoProvisioned !== undefined ? (patch.autoProvisioned ? true : undefined) : prev.autoProvisioned;
-    if (patch.autoProvisioned === false && targetOrigin && nextKeysByOrigin[targetOrigin]) {
-      const { autoProvisioned: _drop, ...restEntry } = nextKeysByOrigin[targetOrigin];
-      nextKeysByOrigin[targetOrigin] = restEntry;
-    }
-  }
-
-  const next: WebRailUserConfig = {
-    ...prev,
-    ...patch,
-    apiKey: nextApiKey,
-    keyPrefix: nextKeyPrefix,
-    tier: nextTier,
-    autoProvisioned: nextAutoProvisioned,
-    ...(Object.keys(nextKeysByOrigin).length > 0 ? { keysByOrigin: nextKeysByOrigin } : {}),
-    updatedAt: new Date().toISOString(),
-  };
   const cfgDir = path.dirname(configPath);
   fs.mkdirSync(cfgDir, { recursive: true, mode: 0o700 });
   if (path.basename(cfgDir) === ".webrail") {
     ensurePrivateDirMode(cfgDir);
   }
-  const tmp = `${configPath}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(next, null, 2) + "\n", {
-    encoding: "utf-8",
-    mode: 0o600,
+  return withExclusiveFileLock(configPath, () => {
+    const prev = loadUserConfigStrict(configPath);
+    const nextKeysByOrigin = {
+      ...(prev.keysByOrigin ?? {}),
+      ...(patch.keysByOrigin ?? {}),
+    };
+    const prevOrigin = normalizeRegistryOrigin(prev.registryUrl);
+    if (prevOrigin && prev.apiKey && !nextKeysByOrigin[prevOrigin]) {
+      nextKeysByOrigin[prevOrigin] = {
+        apiKey: prev.apiKey,
+        keyPrefix: prev.keyPrefix,
+        tier: prev.tier,
+        ...(prev.autoProvisioned ? { autoProvisioned: true } : {}),
+      };
+    }
+    const targetOrigin = normalizeRegistryOrigin(patch.registryUrl ?? prev.registryUrl);
+    const originChanged = Boolean(
+      patch.registryUrl && prevOrigin && targetOrigin && targetOrigin !== prevOrigin,
+    );
+
+    let nextApiKey = patch.apiKey;
+    let nextKeyPrefix = patch.keyPrefix;
+    let nextTier = patch.tier;
+    let nextAutoProvisioned = patch.autoProvisioned;
+    if (nextApiKey && targetOrigin) {
+      const resolvedAuto = patch.autoProvisioned === true;
+      nextAutoProvisioned = resolvedAuto ? true : undefined;
+      nextKeysByOrigin[targetOrigin] = {
+        apiKey: nextApiKey,
+        keyPrefix: nextKeyPrefix ?? nextApiKey.slice(0, 14),
+        tier: nextTier ?? "free",
+        ...(resolvedAuto ? { autoProvisioned: true } : {}),
+      };
+    } else if (originChanged) {
+      // Switching to a different registry origin MUST NOT carry over the previous origin's API key!
+      const existingForOrigin = targetOrigin ? nextKeysByOrigin[targetOrigin] : undefined;
+      nextApiKey = existingForOrigin?.apiKey;
+      nextKeyPrefix = existingForOrigin?.keyPrefix;
+      nextTier = existingForOrigin?.tier;
+      nextAutoProvisioned = existingForOrigin?.autoProvisioned ? true : undefined;
+    } else {
+      nextApiKey = patch.apiKey !== undefined ? patch.apiKey : prev.apiKey;
+      nextKeyPrefix = patch.keyPrefix !== undefined ? patch.keyPrefix : prev.keyPrefix;
+      nextTier = patch.tier !== undefined ? patch.tier : prev.tier;
+      nextAutoProvisioned =
+        patch.autoProvisioned !== undefined
+          ? patch.autoProvisioned
+            ? true
+            : undefined
+          : prev.autoProvisioned;
+      if (patch.autoProvisioned === false && targetOrigin && nextKeysByOrigin[targetOrigin]) {
+        const { autoProvisioned: _drop, ...restEntry } = nextKeysByOrigin[targetOrigin];
+        nextKeysByOrigin[targetOrigin] = restEntry;
+      }
+    }
+
+    const next: WebRailUserConfig = {
+      ...prev,
+      ...patch,
+      apiKey: nextApiKey,
+      keyPrefix: nextKeyPrefix,
+      tier: nextTier,
+      autoProvisioned: nextAutoProvisioned,
+      ...(Object.keys(nextKeysByOrigin).length > 0 ? { keysByOrigin: nextKeysByOrigin } : {}),
+      updatedAt: new Date().toISOString(),
+    };
+    const tmp = `${configPath}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(next, null, 2) + "\n", {
+      encoding: "utf-8",
+      mode: 0o600,
+    });
+    fs.renameSync(tmp, configPath);
+    try {
+      fs.chmodSync(configPath, 0o600);
+    } catch {
+      // Ignore on platforms where chmod is unsupported
+    }
+    return next;
   });
-  fs.renameSync(tmp, configPath);
-  try {
-    fs.chmodSync(configPath, 0o600);
-  } catch {
-    // Ignore on platforms where chmod is unsupported
-  }
-  return next;
+}
+
+export function getWatchInBrowserPreference(configPath = getUserConfigPath()): boolean {
+  return loadUserConfig(configPath).watchInBrowser === true;
+}
+
+export function setWatchInBrowserPreference(
+  enabled: boolean,
+  configPath = getUserConfigPath(),
+): WebRailUserConfig {
+  return saveUserConfig({ watchInBrowser: Boolean(enabled) }, configPath);
 }
 
 export function resolveRuntimeConnection(configPath = getUserConfigPath()): {

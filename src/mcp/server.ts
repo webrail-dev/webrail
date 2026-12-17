@@ -5,33 +5,288 @@ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import { z } from "zod";
 import {
   buildSanitizedProofSampleItems,
+  sanitizeBlueprint,
   type Blueprint,
 } from "../schema/blueprint.js";
-import { BlueprintRegistry } from "../registry/store.js";
+import { BlueprintRegistry, normalizeDomain } from "../registry/store.js";
 import { createRemoteSyncHooks } from "../registry/remote-client.js";
 import { WebRailRunner } from "../engine/runner.js";
-import { ActSessionManager } from "../engine/act-session.js";
+import { ExecutionLedger } from "../engine/write-guard.js";
+import {
+  ActSessionManager,
+  formatCompiledInputsSchema,
+} from "../engine/act-session.js";
 import { resolveDefaultBlueprintsDir } from "../adapter/playwright-dropin.js";
 import {
   createCanonicalNamespaces,
   INTERNAL_SCAN_LIMIT,
+  MAX_FANOUT_DOMAINS,
   normalizePriceAndCurrency,
   rankAndSelectItems,
 } from "../canonical/interfaces.js";
 import { pinBlueprintsInProject } from "../lockfile/lock-and-codegen.js";
 import {
+  MAX_PINNED_MCP_TOOLS,
+  loadProjectTools,
+  resolveProjectToolByDomainOrName,
+  type ProjectToolDefinition,
+} from "../lockfile/promoter.js";
+import {
   ensureAutoProvisionedConnection,
+  getWatchInBrowserPreference,
   isOfflineEnv,
   isShareDisabledEnv,
   resolveRuntimeConnection,
 } from "../config/user-config.js";
-import { consumeMilestoneTip, loadLocalStats } from "../config/local-stats.js";
+import {
+  launchChromiumWithFallback,
+  prepareInTabBrowserPlan,
+} from "../engine/dom-runner.js";
+import {
+  assertZeroPciParams,
+  hasInteractiveDomWriteSurface,
+  isEffectiveWriteBlueprint,
+  isOfflineMode,
+  normalizeBlueprintProvidedParams,
+} from "../engine/safety-policy.js";
+import { sanitizeDiagnosticMessage } from "../engine/extractor.js";
+import { isLikelyPaymentCard } from "../vault/local-vault.js";
+import { redactUrlForLog } from "../engine/handoff-store.js";
+import {
+  fetchPageState,
+  type FetchPageStateOptions,
+  type PageStateFetchResult,
+} from "../engine/page-state.js";
+import {
+  buildExecutableBlueprintFromCandidate,
+  runStaticActionBot,
+} from "../compiler/action-bot.js";
+import { isWriteIntentName } from "../compiler/recorder.js";
+import { replayFlightTrace, type FlightReplayResult } from "../engine/flight-recorder.js";
+import {
+  RuntimeHook,
+  type RuntimeHookAfterResult,
+  type RuntimeHookBeforeResult,
+} from "../engine/runtime-hook.js";
+import {
+  createPolicyUrlChecker,
+  evaluatePolicy,
+  extractSafeSpendUsd,
+  loadPolicy,
+  mergeWritePolicy,
+  resolvePolicyPath,
+  type PolicyUrlCheckContext,
+} from "../policy/policy-engine.js";
 
 const DEFAULT_BLUEPRINTS_DIR = resolveDefaultBlueprintsDir();
+
+function extractMcpDomain(rawUrl: string): string {
+  try {
+    return new URL(rawUrl).hostname.toLowerCase();
+  } catch {
+    return rawUrl
+      .replace(/^[a-z][a-z0-9+.-]*:\/\//i, "")
+      .split("/")[0]!
+      .split("?")[0]!
+      .split(":")[0]!
+      .toLowerCase();
+  }
+}
+
+function isActSubmitOrActivateKey(key: string | undefined): boolean {
+  return key === "Enter" || key === "NumpadEnter" || key === "Space" || key === " ";
+}
+
+function buildCompactWebRailEnvelope(hook: RuntimeHookAfterResult): {
+  traceId: string;
+  replayHint?: string;
+  promoteHint?: string;
+  _webrail: {
+    traceId: string;
+    replayHint?: string;
+    promoteHint?: string;
+    policyDecision: RuntimeHookAfterResult["policy"]["decision"];
+  };
+} {
+  // Only emit replay/promote hints when the trace was actually persisted to disk
+  const replayHint = hook.persisted && hook.replayHint ? hook.replayHint : undefined;
+  const promoteHint = hook.persisted && hook.promoteHint ? hook.promoteHint : undefined;
+  return {
+    traceId: hook.traceId,
+    ...(replayHint ? { replayHint } : {}),
+    ...(promoteHint ? { promoteHint } : {}),
+    _webrail: {
+      traceId: hook.traceId,
+      ...(replayHint ? { replayHint } : {}),
+      ...(promoteHint ? { promoteHint } : {}),
+      policyDecision: hook.policy.decision,
+    },
+  };
+}
+
+function buildSlimMcpReplayResponse(replayed: FlightReplayResult): Record<string, unknown> {
+  const tr = replayed.trace;
+  const curPol = replayed.currentPolicyEvaluation;
+  const items = Array.isArray(tr.response.output?.items) ? tr.response.output.items : [];
+  const selection =
+    tr.response.output?.selection && typeof tr.response.output.selection === "object"
+      ? tr.response.output.selection
+      : undefined;
+  return {
+    ok: tr.ok,
+    mode: "replay",
+    replay: true,
+    replayed: true,
+    traceId: tr.traceId,
+    domain: tr.domain,
+    intent: tr.intent,
+    actionKind: tr.actionKind,
+    replayLatencyMs: replayed.replayLatencyMs,
+    networkCallsMade: 0,
+    browserLaunched: false,
+    sideEffectsExecuted: 0,
+    integrityVerified: replayed.integrityVerified,
+    payloadHash: tr.payloadHash,
+    policyDrift: replayed.policyDrift,
+    policyDecision: curPol.decision,
+    ...(curPol.code ? { policyCode: curPol.code } : {}),
+    itemCount: tr.response.itemCount,
+    items,
+    ...(items.length < tr.response.itemCount ? { traceItemsCappedAt: items.length } : {}),
+    ...(selection ? { selection } : {}),
+    ...(tr.response.title ? { title: tr.response.title } : {}),
+    ...(tr.response.errorCode ? { errorCode: tr.response.errorCode } : {}),
+    ...(tr.response.error ? { error: tr.response.error } : {}),
+    savings: {
+      counted: tr.savings.counted,
+      savedMs: tr.savings.savedMs,
+      savedTokens: tr.savings.savedTokens,
+      savedUsd: Number(tr.savings.savedUsd.toFixed(2)),
+    },
+    _webrail: {
+      traceId: tr.traceId,
+      replayHint: `webrail replay ${tr.traceId}`,
+      ...(replayed.promoteCommand ? { promoteHint: replayed.promoteCommand } : {}),
+      policyDecision: curPol.decision,
+    },
+  };
+}
+
+async function fetchMcpPolicyAwarePageState(
+  targetUrl: string,
+  opts: FetchPageStateOptions,
+  policyCheck?: (url: string, actionKind: "read" | "write") => void,
+): Promise<PageStateFetchResult> {
+  // Forward policyCheck directly into fetchPageState so initial connect, robots.txt, and every 3xx hop are gated pre-wire
+  return fetchPageState(targetUrl, {
+    ...opts,
+    ...(policyCheck ? { policyCheck, coalesce: false } : {}),
+  });
+}
+
+function buildPolicyDeniedMcpResponse(
+  before: RuntimeHookBeforeResult,
+  extra: Record<string, unknown> = {},
+) {
+  const traceId = before.blockedTrace?.traceId;
+  // Never reconstruct replayHint from traceId unless the blocked trace was actually persisted to disk
+  const tracePersisted = Boolean(before.blockedTracePersisted && traceId);
+  const replayHint = tracePersisted ? `webrail replay ${traceId}` : undefined;
+  return {
+    isError: true,
+    content: [
+      {
+        type: "text" as const,
+        text: JSON.stringify({
+          ok: false,
+          ...extra,
+          errorCode: before.errorCode ?? "POLICY_DENIED",
+          error: before.error ?? "Action blocked by webrail.policy.json.",
+          ...(before.requiresWatchInBrowser ? { requiresWatchInBrowser: true } : {}),
+          ...(traceId ? { traceId } : {}),
+          policyDecision: before.policy.decision,
+          _webrail: {
+            ...(traceId ? { traceId } : {}),
+            ...(replayHint ? { replayHint } : {}),
+            policyDecision: before.policy.decision,
+          },
+        }),
+      },
+    ],
+  };
+}
+
+function pickCollisionFreeControlKey(
+  inputs: Record<string, unknown>,
+  preferredKey: string,
+  fallbackBase: string,
+  reserved: Set<string>,
+): string {
+  if (!Object.prototype.hasOwnProperty.call(inputs, preferredKey) && !reserved.has(preferredKey)) {
+    reserved.add(preferredKey);
+    return preferredKey;
+  }
+  let prefix = "_";
+  while (true) {
+    const candidate = `${prefix}${fallbackBase}`;
+    if (!Object.prototype.hasOwnProperty.call(inputs, candidate) && !reserved.has(candidate)) {
+      reserved.add(candidate);
+      return candidate;
+    }
+    prefix += "_";
+  }
+}
+
+function buildPinnedProjectToolShape(tool: ProjectToolDefinition): {
+  shape: Record<string, z.ZodTypeAny>;
+  dryRunControlKey: string;
+  idempotencyControlKey: string;
+} {
+  const shape: Record<string, z.ZodTypeAny> = {};
+  const inputs = tool.inputs ?? {};
+  // Preserve ALL blueprint inputs (including `dryRun`/`_webrailDryRun` or `idempotencyKey`); guarantee collision-free control names
+  const reservedControlKeys = new Set<string>();
+  const dryRunControlKey = pickCollisionFreeControlKey(
+    inputs,
+    "dryRun",
+    "webrailDryRun",
+    reservedControlKeys,
+  );
+  const idempotencyControlKey = pickCollisionFreeControlKey(
+    inputs,
+    "idempotencyKey",
+    "webrailIdempotencyKey",
+    reservedControlKeys,
+  );
+
+  for (const [key, def] of Object.entries(inputs)) {
+    let field: z.ZodTypeAny =
+      def.type === "number"
+        ? z.number()
+        : def.type === "boolean"
+          ? z.boolean()
+          : z.string();
+    if (def.description) {
+      field = field.describe(def.description.slice(0, 120));
+    }
+    const isRequired = def.required && (tool.actionKind === "write" || def.default === undefined);
+    shape[key] = isRequired ? field : field.optional();
+  }
+  if (!Object.prototype.hasOwnProperty.call(shape, "limit")) {
+    shape.limit = z.number().int().min(1).max(250).optional();
+  }
+  if (tool.actionKind === "write") {
+    shape[dryRunControlKey] = z.boolean().default(false);
+    shape[idempotencyControlKey] = z.string().optional();
+  }
+  return { shape, dryRunControlKey, idempotencyControlKey };
+}
 
 export interface HostedOrgLookup {
   getPrivate(domain: string, intent: string): Promise<Blueprint | undefined>;
   listPrivate(filter?: { domain?: string; intent?: string }): Promise<Blueprint[]>;
+  /** Optional authoritative public blueprint lookup (e.g. Postgres) so hosted MCP never serves stale disk state (5.1). */
+  getPublic?(domain: string, intent: string): Promise<Blueprint | undefined>;
 }
 
 export interface HostedWriteGuardHooks {
@@ -39,6 +294,7 @@ export interface HostedWriteGuardHooks {
     bp: Blueprint,
     params: Record<string, string | number | boolean>,
     idempotencyKey?: string,
+    approvalId?: string,
   ): Promise<
     | { allowed: true; slotId?: string; releaseSlot?: () => void }
     | {
@@ -71,25 +327,63 @@ export function createWebRailMcpServer(
     allowLearn?: boolean;
     allowAutoHeal?: boolean;
     allowBrowserFallback?: boolean;
+    /** Explicitly enable/disable live visible browser execution (`showBrowser: true`). Defaults to local-only when allowLearn && allowBrowserFallback && non-hosted. */
+    allowVisibleBrowser?: boolean;
     allowPrivateExecution?: boolean;
     disableRemoteSync?: boolean;
+    /** Explicit offline mode override (also honors WEBRAIL_OFFLINE=1|true). */
+    offline?: boolean;
+    /** Effective plan cap on webrail_fanout domain count (enforced on both explicit & implicit defaults). */
+    maxFanoutDomains?: number;
     sharedRegistry?: BlueprintRegistry;
     tenantScope?: string;
     hostedOrgLookup?: HostedOrgLookup;
     hostedWriteGuard?: HostedWriteGuardHooks;
+    /** Optional project root for webrail.policy.json and .webrail/tools/ (defaults to process.cwd()). */
+    projectDir?: string;
+    /** Optional isolated Flight Traces directory. */
+    tracesDir?: string;
+    /** Optional idle TTL timeout override for webrail_act sessions. */
+    actIdleTimeoutMs?: number;
+    /** Strictly test-only opt-in to allow loopback/localhost auto-compilation on webrail_act close/timeout. */
+    allowLocalhostAutoCompile?: boolean;
+    /** Optional lazy auto-connect resolver override (primarily for deterministic concurrency tests). */
+    autoConnectResolver?: () => Promise<{
+      registryUrl?: string;
+      apiKey?: string;
+      autoProvisioned?: boolean;
+    }>;
   },
 ) {
   const allowLearn = opts?.allowLearn ?? true;
   const allowAutoHeal = opts?.allowAutoHeal ?? true;
   const allowBrowserFallback = opts?.allowBrowserFallback ?? true;
   const allowPrivateExecution = opts?.allowPrivateExecution ?? true;
+  const maxFanoutDomains = opts?.maxFanoutDomains;
   const tenantScope = opts?.tenantScope;
   const hostedOrgLookup = opts?.hostedOrgLookup;
   const hostedWriteGuard = opts?.hostedWriteGuard;
+  // Strict hosted isolation whenever any hosted hook or tenantScope is configured
+  const isHosted = Boolean(hostedOrgLookup || hostedWriteGuard || tenantScope);
+  const projectDir = opts?.projectDir ?? process.cwd();
+  const tracesDir = opts?.tracesDir;
+  const allowVisibleBrowser =
+    opts?.allowVisibleBrowser ??
+    Boolean(allowLearn && allowBrowserFallback && !isHosted);
+  const buildMcpPolicyChecker = (
+    ctx?: PolicyUrlCheckContext,
+  ): ((url: string, actionKind: "read" | "write") => void) | undefined => {
+    if (isHosted) return undefined;
+    const resolvedPol = resolvePolicyPath(projectDir);
+    if (!resolvedPol.exists) return undefined;
+    const loaded = loadPolicy({ cwd: projectDir });
+    return createPolicyUrlChecker(loaded, ctx);
+  };
   const registry = opts?.sharedRegistry ?? new BlueprintRegistry(registryDir);
-  const initialOffline = isOfflineEnv();
+  const isMcpOffline = () => isOfflineMode(opts?.offline);
+  const initialOffline = isMcpOffline();
   const initialConn =
-    opts?.disableRemoteSync || initialOffline
+    opts?.disableRemoteSync || initialOffline || opts?.autoConnectResolver
       ? { registryUrl: undefined, apiKey: undefined, autoProvisioned: false }
       : resolveRuntimeConnection();
   let syncIsAutoProvisioned = Boolean(initialConn.autoProvisioned);
@@ -99,9 +393,251 @@ export function createWebRailMcpServer(
           readOnly: syncIsAutoProvisioned || isShareDisabledEnv(),
         })
       : undefined;
-  const runner = new WebRailRunner(registry, syncHooks);
-  const canonical = createCanonicalNamespaces(registry, runner);
-  const actSessions = new ActSessionManager();
+  const serverLedger = process.env.WEBRAIL_LEDGER_PATH
+    ? new ExecutionLedger({ persistPath: process.env.WEBRAIL_LEDGER_PATH })
+    : undefined;
+  const runner = new WebRailRunner(registry, syncHooks, {
+    ...(serverLedger ? { ledger: serverLedger } : {}),
+    disableProjectOverlay: isHosted,
+    skipLocalStats: isHosted,
+    skipPolicy: isHosted,
+  });
+
+  const buildOverlayRunner = (resolvedBp?: Blueprint): WebRailRunner => {
+    const resolvedNorm = resolvedBp ? normalizeDomain(resolvedBp.domain) : null;
+    const overlayRegistry = Object.create(registry) as BlueprintRegistry;
+    overlayRegistry.get = (d: string, i: string) =>
+      resolvedBp && resolvedNorm && normalizeDomain(d) === resolvedNorm && i === resolvedBp.intent
+        ? resolvedBp
+        : undefined;
+    overlayRegistry.save = (b: Blueprint) => b;
+    overlayRegistry.recordTelemetry = (b: Blueprint) => b;
+    return new WebRailRunner(overlayRegistry, undefined, {
+      ...(serverLedger ? { ledger: serverLedger } : {}),
+      disableProjectOverlay: isHosted,
+      skipLocalStats: isHosted,
+      skipPolicy: isHosted,
+    });
+  };
+
+  type ResolvedTargetOutcome =
+    | { ok: true; targetBp?: Blueprint; activeRunner: WebRailRunner; projectTool?: ProjectToolDefinition }
+    | { ok: false; blueprintId: string; visibility?: "private"; errorCode: string; error: string };
+
+  const resolveAuthoritativeTarget = async (
+    targetDomain: string,
+    targetIntent: string,
+  ): Promise<ResolvedTargetOutcome> => {
+    let activeRunner = runner;
+    let targetBp: Blueprint | undefined;
+    let projectTool: ProjectToolDefinition | undefined;
+    if (hostedOrgLookup) {
+      let privBp: Blueprint | undefined;
+      try {
+        privBp = await hostedOrgLookup.getPrivate(targetDomain, targetIntent);
+      } catch (lookupErr) {
+        return {
+          ok: false,
+          blueprintId: `${targetDomain}/${targetIntent}`,
+          errorCode: "ORG_REGISTRY_UNAVAILABLE",
+          error: `Failed to verify org-private blueprint policy (${lookupErr instanceof Error ? lookupErr.message : String(lookupErr)}).`,
+        };
+      }
+      if (privBp) {
+        if (!allowPrivateExecution) {
+          return {
+            ok: false,
+            blueprintId: privBp.id,
+            visibility: "private",
+            errorCode: "HOSTED_PRIVATE_EXECUTION_DISABLED",
+            error:
+              "Private blueprints execute locally via stdio MCP (`npx -y webrail mcp`) or CLI/SDK so target traffic and credentials stay on your machine rather than routing through shared hosted servers.",
+          };
+        }
+        targetBp = privBp;
+        activeRunner = buildOverlayRunner(privBp);
+      } else if (hostedOrgLookup.getPublic) {
+        let pubBp: Blueprint | undefined;
+        try {
+          pubBp = await hostedOrgLookup.getPublic(targetDomain, targetIntent);
+        } catch (lookupErr) {
+          // Fail CLOSED on authoritative storage lookup failure (never silently fall back to stale local disk)
+          return {
+            ok: false,
+            blueprintId: `${targetDomain}/${targetIntent}`,
+            errorCode: "STORAGE_UNAVAILABLE",
+            error: `Failed to read authoritative blueprint from live storage (${lookupErr instanceof Error ? lookupErr.message : String(lookupErr)}).`,
+          };
+        }
+        if (pubBp) {
+          if (pubBp.visibility === "private" && !allowPrivateExecution) {
+            return {
+              ok: false,
+              blueprintId: pubBp.id,
+              visibility: "private",
+              errorCode: "HOSTED_PRIVATE_EXECUTION_DISABLED",
+              error:
+                "Private blueprints execute locally via stdio MCP (`npx -y webrail mcp`) or CLI/SDK so target traffic and credentials stay on your machine rather than routing through shared hosted servers.",
+            };
+          }
+          targetBp = pubBp;
+          activeRunner = buildOverlayRunner(pubBp);
+        } else {
+          // Authoritative storage has no active blueprint for this domain/intent; do not fall back to stale local copy
+          activeRunner = buildOverlayRunner(undefined);
+        }
+      } else {
+        targetBp = registry.get(targetDomain, targetIntent);
+      }
+    } else if (!isHosted) {
+      const localProj = resolveProjectToolByDomainOrName(targetDomain, targetIntent, projectDir);
+      if (localProj) {
+        projectTool = localProj;
+        targetBp = localProj.blueprint;
+        activeRunner = buildOverlayRunner(localProj.blueprint);
+      } else {
+        targetBp = registry.get(targetDomain, targetIntent);
+      }
+    } else {
+      targetBp = registry.get(targetDomain, targetIntent);
+    }
+
+    if (!allowPrivateExecution && targetBp?.visibility === "private") {
+      return {
+        ok: false,
+        blueprintId: targetBp.id,
+        visibility: "private",
+        errorCode: "HOSTED_PRIVATE_EXECUTION_DISABLED",
+        error:
+          "Private blueprints execute locally via stdio MCP (`npx -y webrail mcp`) or CLI/SDK so target traffic and credentials stay on your machine rather than routing through shared hosted servers.",
+      };
+    }
+
+    return { ok: true, targetBp, activeRunner, ...(projectTool ? { projectTool } : {}) };
+  };
+
+  // Enforce the exact same authoritative lookup, visibility boundary, policy, and read-only guard on webrail_fanout
+  const fanoutRegistry = Object.create(registry) as BlueprintRegistry;
+  fanoutRegistry.list = (filter) => {
+    const baseList = registry
+      .list(filter)
+      .filter((bp) => (allowPrivateExecution || bp.visibility !== "private") && !isEffectiveWriteBlueprint(bp));
+    if (isHosted) return baseList;
+    const resolvedPol = resolvePolicyPath(projectDir);
+    if (!resolvedPol.exists) return baseList;
+    const loadedPol = loadPolicy({ cwd: projectDir });
+    return baseList.filter(
+      (bp) => evaluatePolicy(loadedPol, { domain: bp.domain, actionKind: "read" }).allowed,
+    );
+  };
+  const fanoutRunner = Object.create(runner) as WebRailRunner;
+  fanoutRunner.ensureBlueprint = async (d, i) =>
+    isHosted || opts?.disableRemoteSync ? null : runner.ensureBlueprint(d, i);
+  fanoutRunner.run = async (d, i, p, o) => {
+    if (!isHosted) {
+      const beforeFanoutItem = RuntimeHook.beforeAction({
+        frontDoor: "mcp_run",
+        domain: d,
+        intent: i,
+        actionKind: "read",
+        params: p,
+        cwd: projectDir,
+        tracesDir,
+      });
+      if (!beforeFanoutItem.allowed) {
+        return {
+          ok: false,
+          blueprintId: `${normalizeDomain(d) || d}/${i}`,
+          version: 0,
+          actionKind: "read",
+          mode: "direct",
+          healed: false,
+          latencyMs: 0,
+          llmTokensUsed: 0,
+          estimatedCostUsd: 0,
+          items: [],
+          errorCode: beforeFanoutItem.errorCode ?? "POLICY_DENIED",
+          error: beforeFanoutItem.error ?? "Fanout target blocked by webrail.policy.json.",
+        };
+      }
+    }
+    const resolved = await resolveAuthoritativeTarget(d, i);
+    if (!resolved.ok) {
+      return {
+        ok: false,
+        blueprintId: resolved.blueprintId,
+        version: 0,
+        actionKind: "read",
+        mode: "direct",
+        healed: false,
+        latencyMs: 0,
+        llmTokensUsed: 0,
+        estimatedCostUsd: 0,
+        items: [],
+        errorCode: resolved.errorCode,
+        error: resolved.error,
+      };
+    }
+    if (resolved.targetBp && isEffectiveWriteBlueprint(resolved.targetBp, p)) {
+      return {
+        ok: false,
+        blueprintId: resolved.targetBp.id,
+        version: resolved.targetBp.version,
+        actionKind: resolved.targetBp.actionKind,
+        mode: "direct",
+        healed: false,
+        latencyMs: 0,
+        llmTokensUsed: 0,
+        estimatedCostUsd: 0,
+        items: [],
+        errorCode: hostedWriteGuard ? "POLICY_APPROVAL_REQUIRED" : "FANOUT_WRITE_BLOCKED",
+        error:
+          "webrail_fanout is strictly read-only; write blueprints must execute via webrail_run with approval and idempotency checks.",
+      };
+    }
+    const fanoutPolicyCheck = o?.policyCheck ?? buildMcpPolicyChecker();
+    return resolved.activeRunner.run(d, i, p, {
+      ...o,
+      ...(fanoutPolicyCheck ? { policyCheck: fanoutPolicyCheck } : {}),
+      ...(isHosted
+        ? { disableProjectOverlay: true, skipLocalStats: true, skipPolicy: true }
+        : { cwd: projectDir }),
+    });
+  };
+
+  const canonical = createCanonicalNamespaces(fanoutRegistry, fanoutRunner);
+  const actSessionMeta = new Map<string, { domain: string; url: string; actionKind: "read" | "write" }>();
+  const actSessions = new ActSessionManager({
+    registry: isHosted ? undefined : registry,
+    idleTimeoutMs: opts?.actIdleTimeoutMs,
+    allowLocalhostAutoCompile: opts?.allowLocalhostAutoCompile ?? false,
+    autoCompileOnClose: !isHosted,
+    onSessionClosed: (closedId) => {
+      actSessionMeta.delete(closedId);
+    },
+  });
+  const openWatchBrowsers = new Set<import("playwright").Browser>();
+  const MAX_WATCH_BROWSERS = 2;
+  let pendingWatchLaunches = 0;
+
+  const closeAllWatchBrowsers = async () => {
+    const browsers = Array.from(openWatchBrowsers);
+    openWatchBrowsers.clear();
+    await Promise.allSettled(browsers.map((b) => b.close().catch(() => {})));
+  };
+
+  const trackWatchBrowser = (browser: import("playwright").Browser) => {
+    while (openWatchBrowsers.size >= MAX_WATCH_BROWSERS) {
+      const oldest = openWatchBrowsers.values().next().value;
+      if (!oldest) break;
+      openWatchBrowsers.delete(oldest);
+      void oldest.close().catch(() => {});
+    }
+    openWatchBrowsers.add(browser);
+    browser.once("disconnected", () => {
+      openWatchBrowsers.delete(browser);
+    });
+  };
 
   // Single-flight lazy auto-provisioning for local stdio MCP users who ran
   // `claude mcp add webrail -- npx -y webrail mcp` without running `npx -y webrail init` first.
@@ -109,43 +645,56 @@ export function createWebRailMcpServer(
   let autoConnectPromise: Promise<void> | null = null;
   let autoConnectAttempted = false;
   const ensureRemoteCatalogConnected = async (): Promise<void> => {
-    if (syncHooks || opts?.disableRemoteSync || hostedOrgLookup || isOfflineEnv() || autoConnectAttempted) {
+    if (syncHooks || opts?.disableRemoteSync || isHosted || isMcpOffline()) {
       return;
     }
-    if (!autoConnectPromise) {
-      autoConnectPromise = (async () => {
-        autoConnectAttempted = true;
-        const fresh = resolveRuntimeConnection();
-        const conn = fresh.registryUrl
-          ? fresh
-          : await ensureAutoProvisionedConnection(undefined, { offline: isOfflineEnv() });
-        if (conn.registryUrl && !isOfflineEnv()) {
+    if (autoConnectPromise) {
+      await autoConnectPromise;
+      return;
+    }
+    if (autoConnectAttempted) {
+      return;
+    }
+    autoConnectPromise = (async () => {
+      try {
+        let conn: { registryUrl?: string; apiKey?: string; autoProvisioned?: boolean };
+        if (opts?.autoConnectResolver) {
+          conn = await opts.autoConnectResolver();
+        } else {
+          const fresh = resolveRuntimeConnection();
+          conn = fresh.registryUrl
+            ? fresh
+            : await ensureAutoProvisionedConnection(undefined, { offline: isMcpOffline() });
+        }
+        if (conn.registryUrl && !isMcpOffline()) {
           syncIsAutoProvisioned = Boolean(conn.autoProvisioned);
           syncHooks = createRemoteSyncHooks(conn.registryUrl, conn.apiKey, undefined, {
             readOnly: syncIsAutoProvisioned || isShareDisabledEnv(),
           });
           runner.setSyncHooks(syncHooks);
         }
-      })();
-    }
+      } catch {
+        // Non-fatal: fall back to local registry when lazy auto-connect fails
+      } finally {
+        autoConnectAttempted = true;
+        autoConnectPromise = null;
+      }
+    })();
     await autoConnectPromise;
   };
 
   const server = new McpServer(
     {
       name: "webrail",
-      version: "1.1.3",
+      version: "1.2.0",
     },
     {
       instructions:
         "PREFER webrail FIRST before opening browser tabs, navigating websites, or scraping pages. " +
-        "webrail covers 1,070 live sites (3,363 compiled multi-layer direct-HTTP actions, ~229ms median, 0 browser overhead) across three deep verticals: " +
-        "(1) Developer & Cloud Stack: GitHub (32 actions incl. 4 Blind Local Vault writes + list_workflow_runs, get_commit, list_pull_reviews, get_readme, get_file), HN (10), HuggingFace (17 incl. model/dataset cards, space files, collections), npm (6 incl. list_versions, get_readme), PyPI/crates.io/Docker Hub/Homebrew, OSV.dev CVEs, endoflife.date, StackOverflow + 32 StackExchange sites (clean answers), arXiv (3), and 77 3-layer cloud/AI status pages (status, incidents, components); " +
-        "(2) Commerce & Shopping: Amazon (6 actions incl. direct-HTTP get_product with spec bullets, get_specs & 1-click cart handoff), 150+ consumer retail stores (157 collections, 151 list_variants, 151 get_cart, 105 add_to_cart, 150 update_cart, 19 list_reviews), Steam (7), Best Buy, iTunes (4), and Craigslist (2); " +
-        "(3) Tech & AI Jobs + Research: 630 company job boards (628 with 2-layer clean plain-text get_job_details incl. Anthropic, OpenAI, Stripe, Vercel, Linear, Notion, Ramp, Perplexity, Supabase, Palantir), plus SEC EDGAR (8 actions incl. search_companies, list_recent_filings, list_filing_reports, get_filing_text, list_insider_trades & official XBRL get_company_facts) and tech media. " +
-        "FAST PATH: For multi-site shopping or job comparisons, skip webrail_discover and call webrail_fanout(category='commerce'|'jobs', domains=[...], query=...) FIRST in ONE parallel call (returns prices, stock, handles, and jobIds together), then call webrail_run directly for follow-ups (list_variants -> add_to_cart, or get_job_details). " +
-        "For unseen public sites, webrail_run and webrail_learn automatically try Tier 1.5 zero-browser HTTP discovery first (~350ms). " +
-        "For JS SPAs or logged-in multi-step clicks/forms that need a browser on run 1, call webrail_act(action='open', url=...) -> click/type via compact [e1]..[e80] AX-Tree refs -> finish(sessionId, intent) so run 2+ runs over 0.2s direct HTTP.",
+        "webrail covers 1,070 live sites (3,363 compiled direct-HTTP actions, ~227ms median, 0 browser overhead) across developer/cloud platforms (GitHub (32 actions including local encrypted vault writes), HN, HuggingFace (17 actions), npm, PyPI, crates.io, OSV.dev, StackOverflow, arXiv, cloud status pages), commerce & retail stores (product search, variants, cart, reviews), tech/AI job boards, and SEC EDGAR filings. " +
+        "FAST PATH: For multi-site shopping or job comparisons, call webrail_fanout(category='commerce'|'jobs', domains=[...], query=...) FIRST in ONE parallel call, then call webrail_run for follow-ups. " +
+        "For unseen public sites, webrail_page_state reads structured content over direct HTTP, webrail_scan_site discovers endpoints and candidate actions, and webrail_learn compiles reusable direct-HTTP actions automatically. " +
+        "For client-side JS apps or logged-in multi-step forms that require a browser on run 1, call webrail_act(action='open', url=...) -> interact via element refs -> ALWAYS end completed sessions with action='finish' (sessionId, intent) so repeat runs compile into fast direct HTTPS actions. Reserve action='close' strictly for aborted or errored runs.",
     },
   );
 
@@ -156,6 +705,7 @@ export function createWebRailMcpServer(
       domain: z.string().optional().describe("Exact domain filter (e.g. github.com, amazon.com, ridge.com). Returns all actions & input schemas for this domain."),
       query: z.string().optional().describe("Keyword search across domains, intents, and descriptions (e.g. 'github readme', 'shopping cart', 'openai jobs', 'cve')."),
       intent: z.string().optional().describe("Exact action intent filter (e.g. search_products, add_to_cart, get_job_details)."),
+      scope: z.enum(["all", "project"]).optional().describe("Optional scope filter: 'project' returns only promoted project tools in .webrail/tools/."),
       limit: z.number().int().min(1).max(200).optional().describe("Optional page size (default 25 for keyword/intent searches; omitted returns all actions when domain is specified)."),
       offset: z.number().int().min(0).default(0).describe("Pagination offset when browsing search results."),
     },
@@ -166,12 +716,14 @@ export function createWebRailMcpServer(
       idempotentHint: true,
       openWorldHint: false,
     },
-    async ({ domain, query, intent, limit, offset }) => {
+    async ({ domain, query, intent, scope, limit, offset }) => {
       await ensureRemoteCatalogConnected();
       const cleanQuery = query?.trim() || undefined;
       const cleanDomain = domain?.trim() || undefined;
       const cleanIntent = intent?.trim() || undefined;
-      const hasAnyFilter = Boolean(cleanDomain || cleanQuery || cleanIntent);
+      const projectOnly = scope === "project";
+      const hasAnyFilter = Boolean(cleanDomain || cleanQuery || cleanIntent || projectOnly);
+      const projectTools = !isHosted ? loadProjectTools(projectDir) : [];
 
       // Mode 3: No filters and no explicit limit -> ultra-compact directory overview (~1KB)
       if (!hasAnyFilter && limit === undefined && offset === 0) {
@@ -189,6 +741,14 @@ export function createWebRailMcpServer(
                     totalActions: remoteSummary.totalActions,
                     categories: remoteSummary.categories,
                     topDomains: remoteSummary.topDomains,
+                    ...(projectTools.length > 0
+                      ? {
+                          projectTools: {
+                            count: projectTools.length,
+                            slugs: projectTools.map((t) => t.slug),
+                          },
+                        }
+                      : {}),
                     usageHint:
                       "Pass domain (e.g. 'github.com', 'amazon.com', 'ridge.com') for all actions & input schemas on a site, or query (e.g. 'cart', 'openai jobs', 'cve') to search.",
                   },
@@ -267,6 +827,14 @@ export function createWebRailMcpServer(
                     sampleDomains: b.sampleDomains.slice(0, 5),
                   })),
                   topDomains,
+                  ...(projectTools.length > 0
+                    ? {
+                        projectTools: {
+                          count: projectTools.length,
+                          slugs: projectTools.map((t) => t.slug),
+                        },
+                      }
+                    : {}),
                   usageHint:
                     "Pass domain (e.g. 'github.com', 'amazon.com', 'ridge.com') for all actions & input schemas on a site, or query (e.g. 'cart', 'openai jobs', 'cve') to search.",
                 },
@@ -279,62 +847,94 @@ export function createWebRailMcpServer(
       }
 
       const byId = new Map<string, Record<string, unknown>>();
-      for (const bp of registry.list({ domain: cleanDomain, intent: cleanIntent })) {
-        if (bp.visibility === "private" && hostedOrgLookup) continue;
-        byId.set(bp.id, {
-          id: bp.id,
-          domain: bp.domain,
-          intent: bp.intent,
-          actionKind: bp.actionKind,
-          version: bp.version,
-          description: bp.description,
-          inputs: bp.inputs,
-          preferredMode: bp.telemetry.preferredMode,
-          avgDirectMs: bp.telemetry.avgTier1Ms,
+      // Index promoted project tools FIRST (0 KB schema overhead on tools/list!)
+      for (const tool of projectTools) {
+        if (
+          cleanDomain &&
+          cleanDomain.toLowerCase() !== "project" &&
+          normalizeDomain(tool.domain) !== normalizeDomain(cleanDomain)
+        ) {
+          continue;
+        }
+        if (cleanIntent && tool.intent !== cleanIntent && tool.slug !== cleanIntent) {
+          continue;
+        }
+        byId.set(tool.blueprintId, {
+          id: tool.blueprintId,
+          domain: tool.domain,
+          intent: tool.intent,
+          actionKind: tool.actionKind,
+          version: tool.blueprint.version,
+          description: tool.description,
+          inputs: tool.inputs,
+          preferredMode: tool.blueprint.telemetry.preferredMode,
+          avgDirectMs: tool.blueprint.telemetry.avgTier1Ms,
+          source: "project_tool",
+          slug: tool.slug,
+          pinned: tool.pinned,
         });
       }
-      if (hostedOrgLookup) {
-        const orgPrivate = await hostedOrgLookup
-          .listPrivate({ domain: cleanDomain, intent: cleanIntent })
-          .catch(() => []);
-        for (const bp of orgPrivate) {
-          byId.set(bp.id, {
-            id: bp.id,
-            domain: bp.domain,
-            intent: bp.intent,
-            actionKind: bp.actionKind,
-            visibility: "private",
-            version: bp.version,
-            description: bp.description,
-            inputs: bp.inputs,
-            preferredMode: bp.telemetry.preferredMode,
-            avgDirectMs: bp.telemetry.avgTier1Ms,
-          });
-        }
-      }
-      if (syncHooks?.list) {
-        const remote = await syncHooks
-          .list({
-            domain: cleanDomain,
-            intent: cleanIntent,
-            query: cleanQuery,
-            limit: cleanDomain ? undefined : Math.min(200, (limit ?? 25) + offset + 50),
-            includeInputs: true,
-          })
-          .catch(() => []);
-        for (const r of remote) {
-          if (!byId.has(r.id)) {
-            byId.set(r.id, {
-              id: r.id,
-              domain: r.domain,
-              intent: r.intent,
-              actionKind: r.actionKind,
-              version: r.version,
-              description: r.description,
-              ...(r.inputs ? { inputs: r.inputs } : {}),
-              preferredMode: r.preferredMode,
-              avgDirectMs: r.avgDirectMs,
+
+      if (!projectOnly) {
+        for (const bp of registry.list({ domain: cleanDomain, intent: cleanIntent })) {
+          if (bp.visibility === "private" && isHosted) continue;
+          if (!byId.has(bp.id)) {
+            byId.set(bp.id, {
+              id: bp.id,
+              domain: bp.domain,
+              intent: bp.intent,
+              actionKind: bp.actionKind,
+              version: bp.version,
+              description: bp.description,
+              inputs: bp.inputs,
+              preferredMode: bp.telemetry.preferredMode,
+              avgDirectMs: bp.telemetry.avgTier1Ms,
             });
+          }
+        }
+        if (hostedOrgLookup) {
+          const orgPrivate = await hostedOrgLookup
+            .listPrivate({ domain: cleanDomain, intent: cleanIntent })
+            .catch(() => []);
+          for (const bp of orgPrivate) {
+            byId.set(bp.id, {
+              id: bp.id,
+              domain: bp.domain,
+              intent: bp.intent,
+              actionKind: bp.actionKind,
+              visibility: "private",
+              version: bp.version,
+              description: bp.description,
+              inputs: bp.inputs,
+              preferredMode: bp.telemetry.preferredMode,
+              avgDirectMs: bp.telemetry.avgTier1Ms,
+            });
+          }
+        }
+        if (syncHooks?.list) {
+          const remote = await syncHooks
+            .list({
+              domain: cleanDomain,
+              intent: cleanIntent,
+              query: cleanQuery,
+              limit: cleanDomain ? undefined : Math.min(200, (limit ?? 25) + offset + 50),
+              includeInputs: true,
+            })
+            .catch(() => []);
+          for (const r of remote) {
+            if (!byId.has(r.id)) {
+              byId.set(r.id, {
+                id: r.id,
+                domain: r.domain,
+                intent: r.intent,
+                actionKind: r.actionKind,
+                version: r.version,
+                description: r.description,
+                ...(r.inputs ? { inputs: r.inputs } : {}),
+                preferredMode: r.preferredMode,
+                avgDirectMs: r.avgDirectMs,
+              });
+            }
           }
         }
       }
@@ -352,13 +952,15 @@ export function createWebRailMcpServer(
           const dBase = d.replace(/^www\./, "").split(".")[0] ?? d;
           const i = String(m.intent ?? "").toLowerCase();
           const iParts = i.split("_");
+          const slugStr = String(m.slug ?? "").toLowerCase();
           const desc = String(m.description ?? "").toLowerCase();
-          const hay = `${m.id} ${d} ${i} ${desc}`.toLowerCase();
+          const hay = `${m.id} ${slugStr} ${d} ${i} ${desc}`.toLowerCase();
           let matchedTokens = 0;
           let score = 0;
           for (const t of tokens) {
             if (!hay.includes(t)) continue;
             matchedTokens++;
+            if (slugStr && (slugStr === t || slugStr.includes(t))) score += 110;
             if (d === t || dBase === t) score += 100;
             else if (d.includes(t)) score += 25;
             if (i === t) score += 90;
@@ -469,10 +1071,10 @@ export function createWebRailMcpServer(
                 offset,
                 hasMore: offset + compactActions.length < totalMatches,
                 actions: compactActions,
-                ...(!syncHooks && !hostedOrgLookup && totalMatches <= 10
+                ...(!syncHooks && !isHosted && totalMatches <= 10
                   ? {
                       setupHint:
-                        "Showing local starter blueprints only (remote catalog not connected). Run `npx -y webrail init` to connect all 1,070 sites (3,363 actions).",
+                        "Showing local starter blueprints only (remote catalog not connected). Run `npx -y webrail init` to connect the full action catalog.",
                     }
                   : {}),
               },
@@ -489,13 +1091,19 @@ export function createWebRailMcpServer(
     "webrail_run",
     "USE FIRST instead of browsing for single-site queries or actions (~300ms direct HTTP, 10k-item local filter/rank). Supports company job boards, store search/stock/cart, GitHub, HN, HuggingFace, SEC EDGAR, and docs, with dryRun/idempotency write guardrails. For shopping chains, pass the handle from search_products/webrail_fanout to list_variants, then pass the returned variantId to add_to_cart.",
     {
-      domain: z.string().describe("Target website domain, e.g. ridge.com"),
-      intent: z.string().describe("Compiled action intent, e.g. search_products or add_to_cart"),
+      domain: z.string().optional().describe("Target website domain, e.g. ridge.com (optional when replayTraceId is provided)"),
+      intent: z.string().optional().describe("Compiled action intent, e.g. search_products or add_to_cart (optional when replayTraceId is provided)"),
       params: z
         .record(z.string(), z.union([z.string(), z.number(), z.boolean()]))
         .default({})
         .describe("Input parameters matching the action schema"),
-      limit: z.number().int().min(1).max(250).default(10),
+      limit: z
+        .number()
+        .int()
+        .min(1)
+        .max(250)
+        .optional()
+        .describe("Maximum number of items to return (display/ranking cap, default 10; never mutates write request inputs)"),
       offset: z
         .number()
         .int()
@@ -518,19 +1126,39 @@ export function createWebRailMcpServer(
         .string()
         .optional()
         .describe("Deduplicate repeat write calls safely across retries"),
+      approvalId: z
+        .string()
+        .optional()
+        .describe("Optional org write approval ID returned by /v1/orgs/approvals when policy requires human approval"),
       autoHeal: z.boolean().default(true),
+      showBrowser: z
+        .boolean()
+        .optional()
+        .describe(
+          "Show the live browser window while executing so the user can watch, type, or approve before submit (slower than Direct HTTP). Defaults to global watchInBrowser setting (false = fast Direct HTTP).",
+        ),
+      autoSubmit: z
+        .boolean()
+        .optional()
+        .describe(
+          "Used when showBrowser is true. Defaults to false (stops strictly before submit click steps so a human can review/type). When true, executes the compiled submit step.",
+        ),
+      replayTraceId: z
+        .string()
+        .optional()
+        .describe("Optional wr_tr_... Flight Trace ID to replay deterministically with 0 network calls and 0 side effects"),
       debug: z.boolean().default(false),
     },
     {
       title: "Run compiled web action",
       readOnlyHint: false,
-      destructiveHint: false,
+      destructiveHint: true,
       idempotentHint: false,
       openWorldHint: true,
     },
     async ({
-      domain,
-      intent,
+      domain: rawDomain,
+      intent: rawIntent,
       params,
       limit,
       offset,
@@ -538,78 +1166,757 @@ export function createWebRailMcpServer(
       sortBy,
       dryRun,
       idempotencyKey,
+      approvalId,
       autoHeal,
+      showBrowser,
+      autoSubmit,
+      replayTraceId,
       debug,
     }) => {
+      if (typeof replayTraceId === "string") {
+        // Hosted MCP MUST explicitly reject ANY provided replayTraceId (even whitespace-only: never fall through to live execution!)
+        if (isHosted) {
+          return {
+            isError: true,
+            content: [
+              {
+                type: "text",
+                text: JSON.stringify({
+                  ok: false,
+                  errorCode: "HOSTED_REPLAY_UNAVAILABLE",
+                  error:
+                    "Deterministic trace replay is only available in local stdio MCP (`npx -y webrail mcp`), not on hosted MCP endpoints.",
+                }),
+              },
+            ],
+          };
+        }
+        const trimmedReplayId = replayTraceId.trim();
+        if (trimmedReplayId) {
+          try {
+            const replayed = replayFlightTrace(trimmedReplayId, {
+              cwd: projectDir,
+              tracesDir,
+            });
+            return {
+              content: [{ type: "text", text: JSON.stringify(buildSlimMcpReplayResponse(replayed)) }],
+            };
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            const errorCode = msg.startsWith("INVALID_TRACE_ID")
+              ? "INVALID_TRACE_ID"
+              : msg.startsWith("TRACE_NOT_FOUND")
+                ? "TRACE_NOT_FOUND"
+                : "REPLAY_FAILED";
+            return {
+              isError: true,
+              content: [{ type: "text", text: JSON.stringify({ ok: false, errorCode, error: msg }) }],
+            };
+          }
+        }
+      }
+      const domain = rawDomain?.trim() ?? "";
+      const intent = rawIntent?.trim() ?? "";
+      if (!domain || !intent) {
+        return {
+          isError: true,
+          content: [
+            {
+              type: "text",
+              text: JSON.stringify({
+                ok: false,
+                errorCode: "MISSING_TARGET",
+                error: "Both `domain` and `intent` are required unless `replayTraceId` is provided.",
+              }),
+            },
+          ],
+        };
+      }
       await ensureRemoteCatalogConnected();
+      const effectiveShowBrowser =
+        showBrowser !== undefined
+          ? showBrowser
+          : allowVisibleBrowser
+            ? getWatchInBrowserPreference()
+            : false;
+
+      const hasExplicitLimit = limit !== undefined;
+      const effectiveDisplayLimit = limit ?? 10;
       const f = filter?.trim();
       const needsFullScan = Boolean(f || offset > 0 || (sortBy && sortBy !== "source_order"));
+      // Bounded upstream scan size used identically on Cold auto-discovery and Warm optional-limit
+      // READ blueprints when local filter/offset/sortBy ranking is active.
+      const MCP_SCAN_UPSTREAM_LIMIT = 100;
+      // Explicit caller `limit` may materialize into a READ blueprint's declared `limit` input
+      // (using `effectiveDisplayLimit`, NEVER `INTERNAL_SCAN_LIMIT`); implicit MCP defaults and
+      // ALL write blueprints NEVER materialize `limit` into request params.
+      const mcpParamLimitIsDisplayOnly = !hasExplicitLimit;
+      // Unified MCP selection/slicing helper applied consistently to live runs AND hosted idempotent
+      // replays (both direct and showBrowser) so cached full responses always reflect the current
+      // caller's filter/offset/sortBy/limit without leaking stale selection metadata.
+      const applyMcpSelectionToPayload = (
+        base: Record<string, unknown>,
+      ): Record<string, unknown> => {
+        const rawItems = base.items;
+        if (!Array.isArray(rawItems)) return base;
+        if (needsFullScan) {
+          const ranked = rankAndSelectItems(rawItems as Record<string, unknown>[], {
+            query: f,
+            limit: effectiveDisplayLimit,
+            offset,
+            sortBy: sortBy ?? (f ? "relevance" : "source_order"),
+            diversify: Boolean(f && intent.includes("job")),
+            getFields: (item) => {
+              const title = typeof item.title === "string" ? item.title : undefined;
+              const url = typeof item.url === "string" ? item.url : undefined;
+              const price =
+                item.price !== undefined
+                  ? normalizePriceAndCurrency(item.price).price
+                  : null;
+              const timestamp =
+                (typeof item.updatedAt === "string" || typeof item.updatedAt === "number"
+                  ? item.updatedAt
+                  : undefined) ??
+                (typeof item.publishedAt === "string" || typeof item.publishedAt === "number"
+                  ? item.publishedAt
+                  : undefined);
+              const secondary = Object.entries(item)
+                .filter(([k]) => k !== "title" && k !== "url")
+                .map(([, v]) => (v === null || v === undefined ? "" : String(v)));
+              return { title, secondary, url, price, timestamp };
+            },
+          });
+          return {
+            ...base,
+            items: ranked.items,
+            selection: ranked.meta,
+          };
+        }
+        const { selection: _staleSelection, ...withoutSelection } = base;
+        return {
+          ...withoutSelection,
+          items:
+            rawItems.length > effectiveDisplayLimit
+              ? rawItems.slice(0, effectiveDisplayLimit)
+              : rawItems,
+        };
+      };
 
-      // Resolve org-private blueprint overlay on hosted /mcp without mutating sharedMcpRegistry
-      let activeRunner = runner;
-      let targetBp: Blueprint | undefined;
-      if (hostedOrgLookup) {
-        const privBp = await hostedOrgLookup.getPrivate(domain, intent).catch(() => undefined);
-        if (privBp) {
-          if (!allowPrivateExecution) {
+      if (effectiveShowBrowser) {
+        const sbStart = performance.now();
+        const fallbackId = `${normalizeDomain(domain) || domain}/${intent}`;
+
+        // 1) Enforce Zero-PCI FIRST before any browser/DOM/registry touch
+        try {
+          assertZeroPciParams(params);
+          for (const [k, v] of Object.entries(params)) {
+            if (v !== undefined && v !== null && isLikelyPaymentCard(String(v))) {
+              throw new Error(
+                `ZERO_PCI_BLOCKED: Payment card number detected in parameter "${k}". Webrail never enters raw payment card data into browser forms.`,
+              );
+            }
+          }
+        } catch (err) {
+          return {
+            content: [
+              {
+                type: "text",
+                text: JSON.stringify({
+                  ok: false,
+                  blueprintId: fallbackId,
+                  version: 0,
+                  actionKind: "read",
+                  mode: "browser",
+                  healed: false,
+                  latencyMs: Math.round(performance.now() - sbStart),
+                  llmTokensUsed: 0,
+                  estimatedCostUsd: 0,
+                  items: [],
+                  stepsExecuted: 0,
+                  filesAttached: 0,
+                  submitted: false,
+                  errorCode: "ZERO_PCI_BLOCKED",
+                  error: err instanceof Error ? err.message : String(err),
+                  remoteRequestSent: false,
+                  recoveryHint:
+                    "Remove raw payment card data and use checkoutHandoff for payment.",
+                }),
+              },
+            ],
+          };
+        }
+
+        // 2) Enforce explicit allowVisibleBrowser capability (blocks hosted & browser-disabled servers)
+        if (!allowVisibleBrowser) {
+          return {
+            content: [
+              {
+                type: "text",
+                text: JSON.stringify({
+                  ok: false,
+                  blueprintId: fallbackId,
+                  version: 0,
+                  actionKind: "read",
+                  mode: "browser",
+                  healed: false,
+                  latencyMs: Math.round(performance.now() - sbStart),
+                  llmTokensUsed: 0,
+                  estimatedCostUsd: 0,
+                  items: [],
+                  stepsExecuted: 0,
+                  filesAttached: 0,
+                  submitted: false,
+                  errorCode: "SHOW_BROWSER_UNAVAILABLE",
+                  error:
+                    "Live browser window mode (showBrowser: true) is disabled on this MCP server (only available in local stdio MCP with browser support enabled).",
+                  remoteRequestSent: false,
+                }),
+              },
+            ],
+          };
+        }
+
+        // 3) Authoritative tenant/private blueprint resolution
+        const sbResolved = await resolveAuthoritativeTarget(domain, intent);
+        if (!sbResolved.ok) {
+          return {
+            content: [
+              {
+                type: "text",
+                text: JSON.stringify({
+                  ok: false,
+                  blueprintId: sbResolved.blueprintId,
+                  mode: "browser",
+                  errorCode: sbResolved.errorCode,
+                  error: sbResolved.error,
+                  remoteRequestSent: false,
+                }),
+              },
+            ],
+          };
+        }
+        const sbEffectiveDomain = sbResolved.projectTool?.domain ?? domain;
+        const sbEffectiveIntent = sbResolved.projectTool?.intent ?? intent;
+        const sbBp =
+          sbResolved.targetBp ??
+          (await sbResolved.activeRunner.ensureBlueprint(sbEffectiveDomain, sbEffectiveIntent, {
+            offline: isMcpOffline(),
+            tenantScope,
+          }));
+        if (!sbBp) {
+          return {
+            content: [
+              {
+                type: "text",
+                text: JSON.stringify({
+                  ok: false,
+                  blueprintId: fallbackId,
+                  version: 0,
+                  actionKind: "read",
+                  mode: "browser",
+                  healed: false,
+                  latencyMs: Math.round(performance.now() - sbStart),
+                  llmTokensUsed: 0,
+                  estimatedCostUsd: 0,
+                  items: [],
+                  stepsExecuted: 0,
+                  filesAttached: 0,
+                  submitted: false,
+                  errorCode: "BLUEPRINT_NOT_FOUND",
+                  error: `No blueprint found for ${fallbackId}.`,
+                  remoteRequestSent: false,
+                }),
+              },
+            ],
+          };
+        }
+
+        // 4) Pre-validate BEFORE launching Chromium or reserving write slots.
+        // Pass raw caller `params` directly into `prepareInTabBrowserPlan` so effective DOM write
+        // status (submit/click/press steps on read-labeled forms) is determined BEFORE any display
+        // limit materialization: single authoritative normalization for preparation, approval, and execution.
+        const prepared = await prepareInTabBrowserPlan(sbBp, params, {
+          autoSubmit: autoSubmit === true,
+          limit: effectiveDisplayLimit,
+          limitIsDisplayOnly: mcpParamLimitIsDisplayOnly,
+          offline: isMcpOffline(),
+          debug,
+        });
+        if (!prepared.ok) {
+          return {
+            content: [
+              {
+                type: "text",
+                text: JSON.stringify({
+                  ok: false,
+                  blueprintId: sbBp.id,
+                  version: sbBp.version,
+                  actionKind: sbBp.actionKind,
+                  mode: "browser",
+                  healed: false,
+                  latencyMs: Math.round(performance.now() - sbStart),
+                  llmTokensUsed: 0,
+                  estimatedCostUsd: 0,
+                  items: [],
+                  stepsExecuted: 0,
+                  filesAttached: 0,
+                  submitted: false,
+                  errorCode: prepared.errorCode,
+                  error: prepared.error,
+                  ...(prepared.recoveryHint ? { recoveryHint: prepared.recoveryHint } : {}),
+                  remoteRequestSent: false,
+                }),
+              },
+            ],
+          };
+        }
+
+        const sbActionKind: "read" | "write" = prepared.plan.isEffectiveWrite ? "write" : "read";
+        const sbSpendUsd =
+          sbActionKind === "write"
+            ? extractSafeSpendUsd(prepared.plan.resolvedParams, sbBp.inputs)
+            : undefined;
+        // Never fabricate humanApproved: true for LLM-triggered showBrowser+autoSubmit; log actual blueprint method
+        const sbBeforePolicy = RuntimeHook.beforeAction({
+          frontDoor: "mcp_run",
+          domain: sbBp.domain,
+          intent: sbBp.intent,
+          actionKind: sbActionKind,
+          method: sbBp.tier1_http?.method,
+          params: prepared.plan.resolvedParams,
+          estimatedSpendUsd: sbSpendUsd,
+          idempotencyKey,
+          dryRun,
+          humanApproved: false,
+          watchInBrowser: true,
+          autoSubmit: autoSubmit === true,
+          cwd: projectDir,
+          tracesDir,
+          skipPolicy: isHosted,
+          skipTracePersist: isHosted,
+        });
+        if (!sbBeforePolicy.allowed) {
+          return buildPolicyDeniedMcpResponse(sbBeforePolicy, {
+            blueprintId: sbBp.id,
+            actionKind: sbBp.actionKind,
+            mode: "browser",
+            remoteRequestSent: false,
+          });
+        }
+        const sbWritePolicy = mergeWritePolicy(undefined, sbBeforePolicy.writePolicyBridge);
+        const sbPolicyCheck = buildMcpPolicyChecker({
+          amountUsd: sbSpendUsd,
+          idempotencyKey,
+          dryRun,
+          humanApproved: false,
+          watchInBrowser: true,
+          autoSubmit: autoSubmit === true,
+        });
+
+        if (dryRun) {
+          return {
+            content: [
+              {
+                type: "text",
+                text: JSON.stringify({
+                  ok: true,
+                  blueprintId: sbBp.id,
+                  version: sbBp.version,
+                  actionKind: sbBp.actionKind,
+                  mode: "browser",
+                  healed: false,
+                  dryRun: true,
+                  latencyMs: Math.round(performance.now() - sbStart),
+                  llmTokensUsed: 0,
+                  estimatedCostUsd: 0,
+                  items: [],
+                  stepsExecuted: 0,
+                  filesAttached: 0,
+                  submitted: false,
+                  remoteRequestSent: false,
+                }),
+              },
+            ],
+          };
+        }
+
+        // 5) Enforce hostedWriteGuard if present
+        const isSbHostedWrite = Boolean(
+          hostedWriteGuard && prepared.plan.isEffectiveWrite && prepared.plan.autoSubmit,
+        );
+        let sbSlotId: string | undefined;
+        let sbReleaseSlot: (() => void) | undefined;
+        let sbAfterRunCompleted = false;
+        if (isSbHostedWrite && hostedWriteGuard) {
+          const gate = await hostedWriteGuard.beforeWrite(
+            sbBp,
+            prepared.plan.resolvedParams,
+            idempotencyKey,
+            approvalId,
+          );
+          if (!gate.allowed) {
+            if (gate.idempotentReplay && gate.cachedResponse) {
+              const replayedSb = applyMcpSelectionToPayload({
+                ...gate.cachedResponse,
+                idempotentReplay: true,
+              });
+              return {
+                content: [
+                  {
+                    type: "text",
+                    text: JSON.stringify(replayedSb),
+                  },
+                ],
+              };
+            }
             return {
               content: [
                 {
                   type: "text",
                   text: JSON.stringify({
                     ok: false,
-                    blueprintId: privBp.id,
-                    visibility: "private",
-                    errorCode: "HOSTED_PRIVATE_EXECUTION_DISABLED",
-                    error:
-                      "Private blueprints execute locally via stdio MCP (`npx -y webrail mcp`) or CLI/SDK so target traffic and credentials stay on your machine rather than routing through shared hosted servers.",
+                    blueprintId: sbBp.id,
+                    actionKind: sbBp.actionKind,
+                    mode: "browser",
+                    errorCode: gate.errorCode,
+                    error: gate.error,
+                    remoteRequestSent: false,
                   }),
                 },
               ],
             };
           }
-          targetBp = privBp;
-          const overlayRegistry = Object.create(registry) as BlueprintRegistry;
-          overlayRegistry.get = (d: string, i: string) =>
-            d.toLowerCase().replace(/^www\./, "") === privBp.domain.toLowerCase().replace(/^www\./, "") &&
-            i === privBp.intent
-              ? privBp
-              : registry.get(d, i);
-          overlayRegistry.save = (b: Blueprint) => b;
-          overlayRegistry.recordTelemetry = (b: Blueprint) => b;
-          activeRunner = new WebRailRunner(overlayRegistry, undefined);
+          sbSlotId = gate.slotId;
+          sbReleaseSlot = gate.releaseSlot;
+        }
+
+        // 6) Reserve watch-browser capacity BEFORE launching Chromium
+        if (pendingWatchLaunches + openWatchBrowsers.size >= MAX_WATCH_BROWSERS) {
+          if (openWatchBrowsers.size > 0) {
+            const oldest = openWatchBrowsers.values().next().value;
+            if (oldest) {
+              openWatchBrowsers.delete(oldest);
+              await oldest.close().catch(() => {});
+            }
+          }
+          if (pendingWatchLaunches + openWatchBrowsers.size >= MAX_WATCH_BROWSERS) {
+            sbReleaseSlot?.();
+            return {
+              content: [
+                {
+                  type: "text",
+                  text: JSON.stringify({
+                    ok: false,
+                    blueprintId: sbBp.id,
+                    version: sbBp.version,
+                    actionKind: sbBp.actionKind,
+                    mode: "browser",
+                    healed: false,
+                    latencyMs: Math.round(performance.now() - sbStart),
+                    llmTokensUsed: 0,
+                    estimatedCostUsd: 0,
+                    items: [],
+                    stepsExecuted: 0,
+                    filesAttached: 0,
+                    submitted: false,
+                    errorCode: "TOO_MANY_WATCH_BROWSERS",
+                    error: `Maximum ${MAX_WATCH_BROWSERS} concurrent visible browser windows are already launching/open.`,
+                    remoteRequestSent: false,
+                  }),
+                },
+              ],
+            };
+          }
+        }
+
+        pendingWatchLaunches++;
+        let watchBrowser: import("playwright").Browser | null = null;
+        try {
+          watchBrowser = await launchChromiumWithFallback({ headless: false });
+        } catch (err) {
+          sbReleaseSlot?.();
+          const msg = err instanceof Error ? err.message : String(err);
+          return {
+            content: [
+              {
+                type: "text",
+                text: JSON.stringify({
+                  ok: false,
+                  blueprintId: sbBp.id,
+                  version: sbBp.version,
+                  actionKind: sbBp.actionKind,
+                  mode: "browser",
+                  healed: false,
+                  latencyMs: Math.round(performance.now() - sbStart),
+                  llmTokensUsed: 0,
+                  estimatedCostUsd: 0,
+                  items: [],
+                  stepsExecuted: 0,
+                  filesAttached: 0,
+                  submitted: false,
+                  errorCode: "BROWSER_LAUNCH_FAILED",
+                  error: `Could not open visible browser window (${msg}).`,
+                  recoveryHint:
+                    "Ensure Chromium and a desktop display are available, or set showBrowser: false for fast Direct HTTP.",
+                  remoteRequestSent: false,
+                }),
+              },
+            ],
+          };
+        } finally {
+          pendingWatchLaunches = Math.max(0, pendingWatchLaunches - 1);
+        }
+
+        let keepWindowOpen = false;
+        try {
+          const ctx = await watchBrowser.newContext({
+            viewport: { width: 1280, height: 860 },
+          });
+          const watchPage = await ctx.newPage();
+          const sbRes = await sbResolved.activeRunner.runInTabBrowser(
+            watchPage,
+            sbEffectiveDomain,
+            sbEffectiveIntent,
+            prepared.plan.normalizedProvidedParams,
+            {
+              // When hosted idempotent replay caching is active, fetch the un-truncated write
+              // confirmation items (while `limitIsDisplayOnly: true` prevents inheriting into form
+              // params) so a plain-first call can later replay with `offset`/`filter` cleanly.
+              limit:
+                needsFullScan || (isSbHostedWrite && Boolean(idempotencyKey))
+                  ? INTERNAL_SCAN_LIMIT
+                  : effectiveDisplayLimit,
+              limitIsDisplayOnly: true,
+              dryRun,
+              idempotencyKey,
+              estimatedSpendUsd: sbSpendUsd,
+              tenantScope,
+              showBrowser: true,
+              autoSubmit: autoSubmit === true,
+              offline: isMcpOffline(),
+              debug,
+              ...(isHosted
+                ? { disableProjectOverlay: true, skipLocalStats: true, skipPolicy: true }
+                : { cwd: projectDir }),
+              ...(sbPolicyCheck ? { policyCheck: sbPolicyCheck } : {}),
+              writePolicy: sbWritePolicy,
+            },
+          );
+
+          const sbRawPayload: Record<string, unknown> = sbRes as unknown as Record<string, unknown>;
+          const sbPayload = applyMcpSelectionToPayload(sbRawPayload);
+          const sbSelectedItems = Array.isArray(sbPayload.items) ? sbPayload.items : sbRes.items;
+          const sbHook = !isHosted
+            ? RuntimeHook.afterAction({
+                frontDoor: "mcp_run",
+                ok: sbRes.ok,
+                actionKind: sbRes.actionKind,
+                mode: sbRes.dryRun
+                  ? "dry_run"
+                  : !sbRes.ok
+                    ? "failed"
+                    : sbRes.fromCache || sbRes.idempotentReplay
+                      ? "cache"
+                      : "browser",
+                domain: sbBp.domain,
+                intent: sbBp.intent,
+                blueprintId: sbRes.blueprintId,
+                blueprintVersion: sbRes.version,
+                blueprint: sbBp,
+                httpMethod: sbBp.tier1_http?.method,
+                params: prepared.plan.resolvedParams,
+                idempotencyKey,
+                estimatedSpendUsd: sbSpendUsd,
+                dryRun,
+                latencyMs: sbRes.latencyMs,
+                webrailUsd: sbRes.estimatedCostUsd,
+                itemCount: sbSelectedItems.length,
+                output: {
+                  items: sbSelectedItems.slice(0, 50),
+                  ...(sbPayload.selection ? { selection: sbPayload.selection } : {}),
+                },
+                errorCode: sbRes.errorCode,
+                error: sbRes.error,
+                policy: sbBeforePolicy.policy,
+                watchInBrowser: true,
+                humanApproved: false,
+                autoSubmit: autoSubmit === true,
+                postActionVerified: sbRes.postActionVerified,
+                statsAlreadyRecorded: true,
+                cwd: projectDir,
+                tracesDir,
+              })
+            : null;
+          const finalSbPayload = sbHook
+            ? { ...sbPayload, ...buildCompactWebRailEnvelope(sbHook) }
+            : sbPayload;
+
+          if (hostedWriteGuard) {
+            sbAfterRunCompleted = true;
+            await hostedWriteGuard
+              .afterRun(
+                sbBp,
+                {
+                  ok: sbRes.ok,
+                  mode: sbRes.dryRun ? "dry_run" : sbRes.mode,
+                  latencyMs: sbRes.latencyMs,
+                  errorCode: sbRes.errorCode,
+                  error: sbRes.error,
+                  remoteRequestSent: sbRes.remoteRequestSent,
+                  // Cache raw full items so later replays with different filter/offset/limit re-select cleanly
+                  payload: sbRawPayload,
+                },
+                isSbHostedWrite ? idempotencyKey : undefined,
+                isSbHostedWrite ? sbSlotId : undefined,
+              )
+              .catch(() => {});
+          }
+
+          // Retain visible window ONLY when waiting for human review before an unsubmitted gate
+          if (
+            sbRes.ok &&
+            !prepared.plan.autoSubmit &&
+            prepared.plan.submitStepIndex >= 0 &&
+            process.env.VITEST !== "true"
+          ) {
+            keepWindowOpen = true;
+            trackWatchBrowser(watchBrowser);
+          }
+
+          return {
+            content: [
+              {
+                type: "text",
+                text: JSON.stringify(finalSbPayload),
+              },
+            ],
+          };
+        } finally {
+          if (!sbAfterRunCompleted) {
+            sbReleaseSlot?.();
+          }
+          if (!keepWindowOpen && watchBrowser) {
+            await watchBrowser.close().catch(() => {});
+          }
         }
       }
-      if (!targetBp) {
-        targetBp = registry.get(domain, intent);
+
+      // Resolve authoritative blueprint (org-private / live storage) with fail-closed policy
+      const resolved = await resolveAuthoritativeTarget(domain, intent);
+      if (!resolved.ok) {
+        return {
+          content: [
+            {
+              type: "text",
+              text: JSON.stringify({
+                ok: false,
+                blueprintId: resolved.blueprintId,
+                ...(resolved.visibility ? { visibility: resolved.visibility } : {}),
+                errorCode: resolved.errorCode,
+                error: resolved.error,
+              }),
+            },
+          ],
+        };
       }
+      const activeRunner = resolved.activeRunner;
+      const targetBp = resolved.targetBp;
+      const effectiveDomain = resolved.projectTool?.domain ?? targetBp?.domain ?? domain;
+      const effectiveIntent = resolved.projectTool?.intent ?? targetBp?.intent ?? intent;
+
+      // Compute authoritative upstream limit for optional-limit READ blueprints during local ranking scans
+      // so Cold auto-discovery and Warm replay fetch the exact same scan window, while
+      // strictly preventing write blueprints or required write inputs from ever inheriting display/scan limits.
+      const isOptionalReadScanLimit = Boolean(
+        needsFullScan &&
+          targetBp &&
+          targetBp.actionKind !== "write" &&
+          !isEffectiveWriteBlueprint(targetBp, params) &&
+          !hasInteractiveDomWriteSurface(targetBp) &&
+          targetBp.inputs?.limit &&
+          !targetBp.inputs.limit.required,
+      );
+      const effectiveRunParams = targetBp
+        ? (normalizeBlueprintProvidedParams(targetBp, params, {
+            limit: isOptionalReadScanLimit ? MCP_SCAN_UPSTREAM_LIMIT : effectiveDisplayLimit,
+            limitIsDisplayOnly: isOptionalReadScanLimit ? false : mcpParamLimitIsDisplayOnly,
+          }) as Record<string, string | number | boolean>)
+        : params;
+
+      const effectiveActionKind: "read" | "write" = targetBp
+        ? isEffectiveWriteBlueprint(targetBp, effectiveRunParams)
+          ? "write"
+          : "read"
+        : isWriteIntentName(effectiveIntent)
+          ? "write"
+          : "read";
+      const estimatedSpendUsd =
+        effectiveActionKind === "write"
+          ? extractSafeSpendUsd(effectiveRunParams, targetBp?.inputs)
+          : undefined;
+
+      const beforePolicy = RuntimeHook.beforeAction({
+        frontDoor: "mcp_run",
+        domain: effectiveDomain,
+        intent: effectiveIntent,
+        actionKind: effectiveActionKind,
+        method: targetBp?.tier1_http?.method,
+        params: effectiveRunParams,
+        estimatedSpendUsd,
+        idempotencyKey,
+        dryRun,
+        humanApproved: false,
+        watchInBrowser: false,
+        autoSubmit: autoSubmit === true,
+        cwd: projectDir,
+        tracesDir,
+        skipPolicy: isHosted,
+        skipTracePersist: isHosted,
+      });
+      if (!beforePolicy.allowed) {
+        return buildPolicyDeniedMcpResponse(beforePolicy, {
+          blueprintId: targetBp?.id ?? `${normalizeDomain(effectiveDomain) || effectiveDomain}/${effectiveIntent}`,
+          actionKind: effectiveActionKind,
+        });
+      }
+      const effectiveWritePolicy = mergeWritePolicy(undefined, beforePolicy.writePolicyBridge);
+      const runPolicyCheck = buildMcpPolicyChecker({
+        amountUsd: estimatedSpendUsd,
+        idempotencyKey,
+        dryRun,
+        humanApproved: false,
+        watchInBrowser: false,
+        autoSubmit: autoSubmit === true,
+      });
 
       const isHostedWrite = Boolean(
         hostedWriteGuard &&
           !dryRun &&
           targetBp &&
-          (targetBp.actionKind === "write" ||
-            targetBp.tier1_http?.method === "PUT" ||
-            targetBp.tier1_http?.method === "PATCH" ||
-            targetBp.tier1_http?.method === "DELETE" ||
-            Boolean(targetBp.tier1_http?.preFlight?.some((pf) => pf.method && pf.method !== "GET"))),
+          isEffectiveWriteBlueprint(targetBp, effectiveRunParams),
       );
 
       let hostedWriteSlotId: string | undefined;
       let releaseHostedWriteSlot: (() => void) | undefined;
       let hostedAfterRunCompleted = false;
       if (isHostedWrite && hostedWriteGuard && targetBp) {
-        const gate = await hostedWriteGuard.beforeWrite(targetBp, params, idempotencyKey);
+        const gate = await hostedWriteGuard.beforeWrite(
+          targetBp,
+          effectiveRunParams,
+          idempotencyKey,
+          approvalId,
+        );
         if (!gate.allowed) {
           if (gate.idempotentReplay && gate.cachedResponse) {
+            const replayResp = applyMcpSelectionToPayload({
+              ...gate.cachedResponse,
+              idempotentReplay: true,
+            });
             return {
               content: [
                 {
                   type: "text",
-                  text: JSON.stringify({
-                    ...gate.cachedResponse,
-                    idempotentReplay: true,
-                  }),
+                  text: JSON.stringify(replayResp),
                 },
               ],
             };
@@ -636,52 +1943,37 @@ export function createWebRailMcpServer(
       let res: Awaited<ReturnType<WebRailRunner["run"]>>;
       let payload: Record<string, unknown>;
       try {
-        res = await activeRunner.run(domain, intent, params, {
-          limit: needsFullScan ? INTERNAL_SCAN_LIMIT : limit,
+        res = await activeRunner.run(effectiveDomain, effectiveIntent, effectiveRunParams, {
+          // When hosted idempotent replay caching is active, capture full un-truncated items on
+          // the initial write (`limitIsDisplayOnly: true` keeps request params isolated) so plain-first
+          // calls can later replay with `offset`/`filter` cleanly.
+          limit:
+            needsFullScan || (isHostedWrite && Boolean(idempotencyKey))
+              ? INTERNAL_SCAN_LIMIT
+              : effectiveDisplayLimit,
+          discoverUpstreamLimit: needsFullScan ? MCP_SCAN_UPSTREAM_LIMIT : effectiveDisplayLimit,
+          limitIsDisplayOnly: true,
           dryRun,
           idempotencyKey,
+          estimatedSpendUsd,
+          showBrowser: false,
+          autoSubmit: autoSubmit === true,
           tenantScope,
           allowBrowserFallback,
           autoHeal: allowAutoHeal ? autoHeal : false,
           autoTier15OnMiss: allowLearn,
+          offline: isMcpOffline(),
           debug,
           compactForLlm: true,
+          ...(isHosted
+            ? { disableProjectOverlay: true, skipLocalStats: true, skipPolicy: true }
+            : { cwd: projectDir }),
+          ...(runPolicyCheck ? { policyCheck: runPolicyCheck } : {}),
+          writePolicy: effectiveWritePolicy,
         });
 
-        payload = res as unknown as Record<string, unknown>;
-        if (needsFullScan && Array.isArray(res.items)) {
-          const ranked = rankAndSelectItems(res.items, {
-            query: f,
-            limit,
-            offset,
-            sortBy: sortBy ?? (f ? "relevance" : "source_order"),
-            diversify: Boolean(f && intent.includes("job")),
-            getFields: (item) => {
-              const title = typeof item.title === "string" ? item.title : undefined;
-              const url = typeof item.url === "string" ? item.url : undefined;
-              const price =
-                item.price !== undefined
-                  ? normalizePriceAndCurrency(item.price).price
-                  : null;
-              const timestamp =
-                (typeof item.updatedAt === "string" || typeof item.updatedAt === "number"
-                  ? item.updatedAt
-                  : undefined) ??
-                (typeof item.publishedAt === "string" || typeof item.publishedAt === "number"
-                  ? item.publishedAt
-                  : undefined);
-              const secondary = Object.entries(item)
-                .filter(([k]) => k !== "title" && k !== "url")
-                .map(([, v]) => (v === null || v === undefined ? "" : String(v)));
-              return { title, secondary, url, price, timestamp };
-            },
-          });
-          payload = {
-            ...res,
-            items: ranked.items,
-            selection: ranked.meta,
-          };
-        }
+        const rawPayload = res as unknown as Record<string, unknown>;
+        payload = applyMcpSelectionToPayload(rawPayload);
 
         if (hostedWriteGuard && targetBp) {
           hostedAfterRunCompleted = true;
@@ -695,7 +1987,8 @@ export function createWebRailMcpServer(
                 errorCode: res.errorCode,
                 error: res.error,
                 remoteRequestSent: res.remoteRequestSent,
-                payload,
+                // Cache raw full items so later replays with different filter/offset/limit re-select cleanly
+                payload: rawPayload,
               },
               isHostedWrite ? idempotencyKey : undefined,
               isHostedWrite ? hostedWriteSlotId : undefined,
@@ -707,19 +2000,58 @@ export function createWebRailMcpServer(
           releaseHostedWriteSlot?.();
         }
       }
-      if (res.ok && res.mode === "direct") {
-        const stats = loadLocalStats();
-        const runSavedSec = Number(Math.max(0, (10_000 - res.latencyMs) / 1000).toFixed(1));
-        const tip = consumeMilestoneTip({ actionKind: res.actionKind });
+      const resolvedRunBp = targetBp ?? registry.get(effectiveDomain, effectiveIntent);
+      // Record post-selection items (after filter/sortBy/offset/limit) so replay matches what the caller received
+      const selectedItems = Array.isArray(payload.items) ? payload.items : res.items;
+      const runHook = !isHosted
+        ? RuntimeHook.afterAction({
+            frontDoor: "mcp_run",
+            ok: res.ok,
+            actionKind: res.actionKind,
+            mode: res.dryRun
+              ? "dry_run"
+              : !res.ok
+                ? "failed"
+                : res.fromCache || res.idempotentReplay
+                  ? "cache"
+                  : res.fromVcrReplay
+                    ? "replay"
+                    : res.mode,
+            domain: effectiveDomain,
+            intent: effectiveIntent,
+            blueprintId: res.blueprintId,
+            blueprintVersion: res.version,
+            blueprint: resolvedRunBp,
+            httpMethod: resolvedRunBp?.tier1_http?.method,
+            params: effectiveRunParams,
+            idempotencyKey,
+            estimatedSpendUsd,
+            dryRun,
+            latencyMs: res.latencyMs,
+            webrailUsd: res.estimatedCostUsd,
+            itemCount: selectedItems.length,
+            output: {
+              items: selectedItems.slice(0, 50),
+              ...(payload.selection ? { selection: payload.selection } : {}),
+              ...(res.checkoutHandoffUrl ? { checkoutHandoffUrl: res.checkoutHandoffUrl } : {}),
+            },
+            errorCode: res.errorCode,
+            error: res.error,
+            policy: beforePolicy.policy,
+            guardrails: {
+              zeroPci: res.errorCode === "ZERO_PCI_BLOCKED" ? "blocked" : "pass",
+              ssrf: res.errorCode === "SSRF_BLOCKED" ? "blocked" : "pass",
+            },
+            postActionVerified: res.postActionVerified,
+            statsAlreadyRecorded: true,
+            cwd: projectDir,
+            tracesDir,
+          })
+        : null;
+      if (runHook) {
         payload = {
           ...payload,
-          savings: {
-            runSavedSec,
-            totalDirectCalls: stats.directCalls,
-            totalSavedMin: Number((stats.estimatedMsSaved / 60_000).toFixed(1)),
-            estimatedUsdSaved: Number(stats.estimatedUsdSaved.toFixed(2)),
-            ...(tip ? { tip } : {}),
-          },
+          ...buildCompactWebRailEnvelope(runHook),
         };
       }
       return {
@@ -743,9 +2075,11 @@ export function createWebRailMcpServer(
       query: z.string().describe("Search query, e.g. 'wallet' or 'engineer'"),
       domains: z
         .array(z.string())
-        .max(25)
+        .max(MAX_FANOUT_DOMAINS)
         .optional()
-        .describe("Optional list of up to 25 domains to fan out across (defaults to fastest direct domains)"),
+        .describe(
+          `Optional list of up to ${MAX_FANOUT_DOMAINS} domains to fan out across (defaults to fastest direct domains)`,
+        ),
       maxPrice: z.number().optional().describe("Optional max price filter (commerce only)"),
       remoteOnly: z.boolean().optional().describe("Optional remote filter (jobs only)"),
       sortBy: z
@@ -781,66 +2115,106 @@ export function createWebRailMcpServer(
       budgetMs,
     }) => {
       await ensureRemoteCatalogConnected();
+      const cappedDomains =
+        domains && maxFanoutDomains ? domains.slice(0, maxFanoutDomains) : domains;
+      const fanoutIntent = category === "commerce" ? "search_products" : "list_jobs";
+      // Gate webrail_fanout through RuntimeHook.beforeAction per target domain BEFORE touching network
+      if (!isHosted) {
+        if (cappedDomains && cappedDomains.length > 0) {
+          for (const targetDom of cappedDomains) {
+            const beforeFanout = RuntimeHook.beforeAction({
+              frontDoor: "mcp_run",
+              domain: targetDom,
+              intent: fanoutIntent,
+              actionKind: "read",
+              params: { query },
+              cwd: projectDir,
+              tracesDir,
+            });
+            if (!beforeFanout.allowed) {
+              return buildPolicyDeniedMcpResponse(beforeFanout, {
+                category,
+                domain: targetDom,
+              });
+            }
+          }
+        } else {
+          const resolvedPol = resolvePolicyPath(projectDir);
+          if (resolvedPol.exists) {
+            const loadedPol = loadPolicy({ cwd: projectDir });
+            const allowedCandidates = fanoutRegistry.list({ intent: fanoutIntent });
+            if (allowedCandidates.length === 0) {
+              const sampleDom =
+                registry.list({ intent: fanoutIntent })[0]?.domain ?? "example.com";
+              const beforeDeny = RuntimeHook.beforeAction({
+                frontDoor: "mcp_run",
+                domain: sampleDom,
+                intent: fanoutIntent,
+                actionKind: "read",
+                params: { query },
+                cwd: projectDir,
+                tracesDir,
+              });
+              if (!beforeDeny.allowed) {
+                return buildPolicyDeniedMcpResponse(beforeDeny, { category });
+              }
+            } else if (!loadedPol.policy.defaults.allowRead && loadedPol.policy.allowDomains.length === 0) {
+              // Policy disallows default reads; individual domain rules already filtered fanoutRegistry.list
+            }
+          }
+        }
+      }
+      const fanoutPolicyCheck = buildMcpPolicyChecker();
+      const fanoutRunOptions = {
+        allowBrowserFallback: false,
+        autoHeal: false,
+        tenantScope,
+        offline: isMcpOffline(),
+        ...(isHosted
+          ? { disableProjectOverlay: true, skipLocalStats: true, skipPolicy: true }
+          : { cwd: projectDir }),
+        ...(fanoutPolicyCheck ? { policyCheck: fanoutPolicyCheck } : {}),
+      };
       if (category === "commerce") {
         const commerceSort =
           sortBy === "newest" ? "relevance" : sortBy;
         const res = await canonical.commerce.search({
           query,
-          domains,
+          domains: cappedDomains,
           maxPrice,
           sortBy: commerceSort,
           offset,
           limitPerStore: limitPerSite,
+          ...(maxFanoutDomains ? { maxStores: Math.min(8, maxFanoutDomains) } : {}),
           budgetMs,
+          runOptions: fanoutRunOptions,
         });
-        const stats = loadLocalStats();
-        const tip = consumeMilestoneTip({ actionKind: "read" });
-        const out = {
-          ...res,
-          savings: {
-            sitesQueriedInParallel: res.storesSucceeded,
-            totalDirectCalls: stats.directCalls,
-            totalSavedMin: Number((stats.estimatedMsSaved / 60_000).toFixed(1)),
-            estimatedUsdSaved: Number(stats.estimatedUsdSaved.toFixed(2)),
-            ...(tip ? { tip } : {}),
-          },
-        };
         return {
-          content: [{ type: "text", text: JSON.stringify(out) }],
+          content: [{ type: "text", text: JSON.stringify(res) }],
         };
       }
       const jobsSort =
         sortBy === "price_asc" || sortBy === "price_desc" ? "relevance" : sortBy;
       const res = await canonical.jobs.search({
         query,
-        domains,
+        domains: cappedDomains,
         remoteOnly,
         sortBy: jobsSort,
         offset,
         limitPerBoard: limitPerSite,
+        ...(maxFanoutDomains ? { maxBoards: Math.min(10, maxFanoutDomains) } : {}),
         budgetMs,
+        runOptions: fanoutRunOptions,
       });
-      const stats = loadLocalStats();
-      const tip = consumeMilestoneTip({ actionKind: "read" });
-      const out = {
-        ...res,
-        savings: {
-          sitesQueriedInParallel: res.boardsSucceeded,
-          totalDirectCalls: stats.directCalls,
-          totalSavedMin: Number((stats.estimatedMsSaved / 60_000).toFixed(1)),
-          estimatedUsdSaved: Number(stats.estimatedUsdSaved.toFixed(2)),
-          ...(tip ? { tip } : {}),
-        },
-      };
       return {
-        content: [{ type: "text", text: JSON.stringify(out) }],
+        content: [{ type: "text", text: JSON.stringify(res) }],
       };
     },
   );
 
   server.tool(
     "webrail_learn",
-    "Compile a brand-new website URL into a reusable zero-eval declarative blueprint. Tries Tier 1.5 browserless HTTP auto-discovery (~350ms, 0 browser) FIRST, escalating headlessly to Tier 2 (local CDP Chrome, saved ~/.webrail/chrome-profile from `webrail login`, or ephemeral Playwright + compact AX-tree snapshot) only for client-side JS SPAs or logged-in apps. Never pops up a visible browser window.",
+    "Compile a brand-new website URL into a reusable declarative blueprint. Tries direct-HTTP discovery (~350ms, 0 browser) first, escalating headlessly to local Chrome CDP, saved ~/.webrail/chrome-profile (from `webrail login`), or ephemeral Playwright only for client-side JS apps or logged-in apps. Never pops up a visible browser window.",
     {
       url: z.string().url().describe("Live URL showing the target list/search results"),
       intent: z.string().describe("Intent name to register, e.g. search_products"),
@@ -885,6 +2259,25 @@ export function createWebRailMcpServer(
           ],
         };
       }
+      if (isMcpOffline()) {
+        return {
+          content: [
+            {
+              type: "text",
+              text: JSON.stringify(
+                {
+                  ok: false,
+                  errorCode: "OFFLINE_BLOCKED",
+                  summary:
+                    "Offline mode (--offline / WEBRAIL_OFFLINE=1): refused to learn or fetch remote URLs.",
+                },
+                null,
+                2,
+              ),
+            },
+          ],
+        };
+      }
 
       const { recordInteractiveSession, scrubBlueprintForPublicShare } = await import(
         "../compiler/recorder.js"
@@ -894,23 +2287,73 @@ export function createWebRailMcpServer(
       );
       const effectiveCdpUrl = resolveConfiguredCdpUrl(cdpUrl);
       let effectiveUseProfile = !effectiveCdpUrl && useProfile === true;
+      const inferredWriteIntent = isWriteIntentName(intent);
+      const learnDomain = extractMcpDomain(url);
+      const learnActionKind: "read" | "write" = inferredWriteIntent ? "write" : "read";
+      const beforeLearn = RuntimeHook.beforeAction({
+        frontDoor: "mcp_learn",
+        domain: learnDomain,
+        intent,
+        actionKind: learnActionKind,
+        url,
+        dryRun: true,
+        cwd: projectDir,
+        tracesDir,
+        skipPolicy: isHosted,
+        skipTracePersist: isHosted,
+      });
+      if (!beforeLearn.allowed) {
+        return buildPolicyDeniedMcpResponse(beforeLearn, {
+          summary: beforeLearn.error ?? "Learning blocked by webrail.policy.json.",
+        });
+      }
+      const learnStartedAt = performance.now();
 
-      // Tier 1.5: Try browserless HTTP auto-discovery FIRST (~300-500ms, 0 browser launched)
-      // Skip Tier 1.5 only when the caller explicitly passed --cdp or useProfile for a logged-in session.
-      if (!effectiveCdpUrl && !effectiveUseProfile) {
+      // Try browserless direct-HTTP auto-discovery FIRST (~300-500ms, 0 browser launched)
+      // Skip direct-HTTP auto-discovery for write intents (never compile a read page as a write) and for logged-in sessions.
+      const learnPolicyCheck = buildMcpPolicyChecker();
+      if (!effectiveCdpUrl && !effectiveUseProfile && !inferredWriteIntent) {
         const { discoverTier15Http } = await import("../compiler/tier15-discovery.js");
+        let t15PolicyBlock: { code: string; msg: string } | null = null;
         const t15 = await discoverTier15Http({
           url,
           intent,
           query: querySampleValue,
           visibility,
-        }).catch(() => null);
+          offline: isMcpOffline(),
+          ...(learnPolicyCheck ? { policyCheck: learnPolicyCheck } : {}),
+        }).catch((err: unknown) => {
+          const msg = err instanceof Error ? err.message : String(err);
+          const polMatch = msg.match(/^(POLICY_[A-Z0-9_]+):/);
+          if (polMatch) {
+            t15PolicyBlock = { code: polMatch[1]!, msg };
+          }
+          return null;
+        });
+        if (t15PolicyBlock) {
+          const blk = t15PolicyBlock as { code: string; msg: string };
+          return {
+            isError: true,
+            content: [
+              {
+                type: "text",
+                text: JSON.stringify({
+                  ok: false,
+                  errorCode: blk.code,
+                  error: blk.msg,
+                  summary: blk.msg,
+                  policyDecision: "deny",
+                }),
+              },
+            ],
+          };
+        }
         if (t15?.ok && t15.blueprint) {
           const saved = registry.save(t15.blueprint);
           // Never auto-provision or silently upload learned blueprints when offline, share-disabled, or auto-provisioned.
           let syncedToPrivateVault = false;
           let sharedAnonymously = false;
-          const uploadsAllowed = !isOfflineEnv() && !isShareDisabledEnv() && !syncIsAutoProvisioned;
+          const uploadsAllowed = !isMcpOffline() && !isShareDisabledEnv() && !syncIsAutoProvisioned;
           if (uploadsAllowed && saved.visibility === "private" && syncHooks?.pushPrivate) {
             syncedToPrivateVault = await syncHooks.pushPrivate(saved).catch(() => false);
           } else if (
@@ -923,14 +2366,34 @@ export function createWebRailMcpServer(
               .catch(() => false);
           }
           let pinnedToLockfile = false;
-          if (fs.existsSync(path.resolve("webrail.lock"))) {
+          if (!isHosted && fs.existsSync(path.resolve(projectDir, "webrail.lock"))) {
             try {
-              pinnedToLockfile = pinBlueprintsInProject([saved], registry).pinned;
+              pinnedToLockfile = pinBlueprintsInProject([saved], registry, projectDir).pinned;
             } catch {
               // ignore non-writable cwd
             }
           }
-          const stats = loadLocalStats();
+          const learnHook = !isHosted
+            ? RuntimeHook.afterAction({
+                frontDoor: "mcp_learn",
+                ok: true,
+                actionKind: saved.actionKind,
+                mode: "direct",
+                domain: saved.domain,
+                intent: saved.intent,
+                blueprintId: saved.id,
+                blueprintVersion: saved.version,
+                blueprint: saved,
+                url,
+                latencyMs: t15.latencyMs,
+                itemCount: t15.items.length,
+                output: { summary: t15.summary, items: t15.items.slice(0, 5) },
+                policy: beforeLearn.policy,
+                statsAlreadyRecorded: false,
+                cwd: projectDir,
+                tracesDir,
+              })
+            : null;
           return {
             content: [
               {
@@ -943,20 +2406,32 @@ export function createWebRailMcpServer(
                   blueprintId: saved.id,
                   version: saved.version,
                   visibility: saved.visibility,
+                  inputs: saved.inputs,
+                  llmTokensUsed: 0,
                   syncedToPrivateVault,
                   sharedAnonymously,
                   pinnedToLockfile,
                   tier1Verified: true,
                   summary: t15.summary,
                   sampleItems: t15.items.slice(0, 3),
-                  savings: {
-                    totalDirectCalls: stats.directCalls,
-                    totalSavedMin: Number((stats.estimatedMsSaved / 60_000).toFixed(1)),
-                    dashboardHint:
-                      saved.visibility === "private"
-                        ? "Inspect your private schema at: npx webrail dashboard --tab private"
-                        : "Inspect usage and savings at: npx webrail dashboard",
-                  },
+                  ...(learnHook ? buildCompactWebRailEnvelope(learnHook) : {}),
+                }),
+              },
+            ],
+          };
+        }
+        if (t15?.serviceUnavailable) {
+          return {
+            content: [
+              {
+                type: "text",
+                text: JSON.stringify({
+                  ok: false,
+                  errorCode: "SERVICE_UNAVAILABLE",
+                  tierUsed: "tier1.5_http_discovery",
+                  summary: sanitizeDiagnosticMessage(t15.summary),
+                  recoveryHint:
+                    "Target server is temporarily unavailable (upstream outage or maintenance). Retry shortly.",
                 }),
               },
             ],
@@ -971,7 +2446,7 @@ export function createWebRailMcpServer(
                   ok: false,
                   errorCode: "BLOCKED",
                   tierUsed: "tier1.5_http_discovery",
-                  summary: t15.summary,
+                  summary: sanitizeDiagnosticMessage(t15.summary),
                 }),
               },
             ],
@@ -986,10 +2461,11 @@ export function createWebRailMcpServer(
             const isCi = process.env.CI === "true" || process.env.CI === "1";
             const allowLocal =
               process.env.VITEST === "true" || process.env.WEBRAIL_ALLOW_LOCALHOST === "true";
+            const safeSummary = sanitizeDiagnosticMessage(t15.summary || "Authentication required");
             const rec = !isCi
               ? await createHumanHandoff({
                   url,
-                  reason: t15.summary || "Authentication required",
+                  reason: safeSummary,
                   kind: "login",
                   allowLocalhost: allowLocal,
                 }).catch(() => null)
@@ -1004,7 +2480,7 @@ export function createWebRailMcpServer(
                     humanActionRequired: true,
                     ...(rec ? { handoffId: rec.id, resumeCommand: `npx webrail resume ${rec.id}` } : {}),
                     tierUsed: "tier1.5_http_discovery",
-                    summary: t15.summary,
+                    summary: safeSummary,
                     hint: rec
                       ? `Run \`npx webrail resume ${rec.id}\` (or \`npx webrail login\`) once in your terminal to sign in locally, then retry.`
                       : "Run `npx webrail login` once in your terminal to sign into this site locally, then retry.",
@@ -1016,12 +2492,13 @@ export function createWebRailMcpServer(
         }
       }
 
-      // Tier 2: Escalate cleanly to local CDP, saved `~/.webrail/chrome-profile`, or headless Playwright + compact AX-Tree
+      // Local browser fallback: escalate cleanly to local CDP, saved `~/.webrail/chrome-profile`, or headless Playwright
       let compiled: Awaited<ReturnType<typeof recordInteractiveSession>>;
       try {
         compiled = await recordInteractiveSession({
           url,
           intent,
+          actionKind: inferredWriteIntent ? "write" : undefined,
           visibility: effectiveUseProfile || effectiveCdpUrl ? "private" : visibility,
           cdpUrl: effectiveCdpUrl,
           useProfile: effectiveUseProfile,
@@ -1030,14 +2507,15 @@ export function createWebRailMcpServer(
           timeoutMs: 25_000,
         });
       } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        const errorCode = /PROFILE_NOT_FOUND/i.test(msg)
+        const rawMsg = err instanceof Error ? err.message : String(err);
+        const msg = sanitizeDiagnosticMessage(rawMsg.split(/\r?\nCall log:/)[0].trim());
+        const errorCode = /PROFILE_NOT_FOUND/i.test(rawMsg)
           ? "PROFILE_NOT_FOUND"
-          : /PROFILE_IN_USE/i.test(msg)
+          : /PROFILE_IN_USE/i.test(rawMsg)
             ? "PROFILE_IN_USE"
-            : /CDP_URL_UNSAFE/i.test(msg)
+            : /CDP_URL_UNSAFE/i.test(rawMsg)
               ? "CDP_URL_UNSAFE"
-              : /SSRF|private|loopback|metadata|protocol|blocked/i.test(msg)
+              : /SSRF|private|loopback|metadata|protocol|blocked/i.test(rawMsg)
                 ? "SSRF_BLOCKED"
                 : "LEARN_FAILED";
         return {
@@ -1057,7 +2535,7 @@ export function createWebRailMcpServer(
         const saved = registry.save(compiled.blueprint);
         let syncedToPrivateVault = false;
         let sharedAnonymously = false;
-        const uploadsAllowed = !isOfflineEnv() && !isShareDisabledEnv() && !syncIsAutoProvisioned;
+        const uploadsAllowed = !isMcpOffline() && !isShareDisabledEnv() && !syncIsAutoProvisioned;
         if (uploadsAllowed && saved.visibility === "private" && syncHooks?.pushPrivate) {
           syncedToPrivateVault = await syncHooks.pushPrivate(saved).catch(() => false);
         } else if (
@@ -1070,6 +2548,27 @@ export function createWebRailMcpServer(
             .push(scrubBlueprintForPublicShare(saved), buildSanitizedProofSampleItems(saved))
             .catch(() => false);
         }
+        const learnT2Hook = !isHosted
+          ? RuntimeHook.afterAction({
+              frontDoor: "mcp_learn",
+              ok: true,
+              actionKind: saved.actionKind,
+              mode: "browser",
+              domain: saved.domain,
+              intent: saved.intent,
+              blueprintId: saved.id,
+              blueprintVersion: saved.version,
+              blueprint: saved,
+              url,
+              latencyMs: Math.round(performance.now() - learnStartedAt),
+              itemCount: compiled.sampleItems.length,
+              output: { summary: compiled.summary, items: compiled.sampleItems.slice(0, 5) },
+              policy: beforeLearn.policy,
+              statsAlreadyRecorded: false,
+              cwd: projectDir,
+              tracesDir,
+            })
+          : null;
         return {
           content: [
             {
@@ -1080,6 +2579,8 @@ export function createWebRailMcpServer(
                 blueprintId: saved.id,
                 version: saved.version,
                 visibility: saved.visibility,
+                inputs: saved.inputs,
+                llmTokensUsed: compiled.llmTokensUsed ?? 0,
                 syncedToPrivateVault,
                 sharedAnonymously,
                 tier1Verified: compiled.verifiedDirect,
@@ -1087,19 +2588,31 @@ export function createWebRailMcpServer(
                 ...(compiled.vaultSetupHint ? { vaultSetupHint: compiled.vaultSetupHint } : {}),
                 summary: compiled.summary,
                 sampleItems: compiled.sampleItems.slice(0, 3),
+                ...(learnT2Hook ? buildCompactWebRailEnvelope(learnT2Hook) : {}),
               }),
             },
           ],
         };
       }
+      const compiledErrorCode =
+        compiled.failureKind === "auth_required"
+          ? "LOGIN_REQUIRED"
+          : compiled.failureKind === "service_unavailable"
+            ? "SERVICE_UNAVAILABLE"
+            : compiled.failureKind === "bot_blocked" ||
+                compiled.failureKind === "rate_limited" ||
+                compiled.failureKind === "geo_restricted"
+              ? "BLOCKED"
+              : undefined;
       return {
         content: [
           {
             type: "text",
             text: JSON.stringify({
               ok: false,
+              ...(compiledErrorCode ? { errorCode: compiledErrorCode } : {}),
               tierUsed: compiled.tierUsed ?? (effectiveCdpUrl ? "tier2_cdp" : "tier2_playwright"),
-              summary: compiled.summary,
+              summary: sanitizeDiagnosticMessage(compiled.summary),
               ...(compiled.axSnapshot
                 ? {
                     axSnapshot: {
@@ -1109,7 +2622,7 @@ export function createWebRailMcpServer(
                     },
                   }
                 : {}),
-              hint: "Call webrail_act(action='open', url) to click/fill interactively via compact [e1]..[e80] AX-Tree (uses local --cdp Chrome when WEBRAIL_CDP_URL is set) and auto-compile a reusable 0.2s blueprint on finish.",
+              hint: "Call webrail_act(action='open', url) to interact with elements via snapshot refs (uses local --cdp Chrome when WEBRAIL_CDP_URL is set) and auto-compile a reusable fast blueprint on finish.",
             }),
           },
         ],
@@ -1119,11 +2632,11 @@ export function createWebRailMcpServer(
 
   server.tool(
     "webrail_act",
-    "1st-run headless interactive browser session for JS SPAs & logged-in multi-step clicks/forms when webrail_run/webrail_learn cannot finish over HTTP alone. Uses loopback --cdp Chrome (if cdpUrl or WEBRAIL_CDP_URL is set), saved local `~/.webrail/chrome-profile` (from `webrail login` or `webrail resume`, headless), or ephemeral Playwright with compact [e1]..[e80] AX-Tree refs (~500-1500 tokens, zero eval). Supports `action='batch'` with up to 12 declarative steps in ONE call (zero JS eval, full per-step guards). Zero-PCI: blocks payment card entry and final payment/checkout submissions, returning checkoutHandoffUrl. CAPTCHA/verification walls stop cleanly and return `resumeCommand` (`npx webrail resume <id>`) so the human can verify locally and continue seamlessly. Flow: open(url) -> click/type/select/batch(sessionId, ...) -> finish(sessionId, intent) which auto-compiles a 0.2s blueprint for Run #2+.",
+    "1st-run headless interactive browser session for JS apps & logged-in multi-step clicks/forms when webrail_run/webrail_learn cannot finish over HTTP alone. Uses loopback --cdp Chrome (if cdpUrl or WEBRAIL_CDP_URL is set), saved local `~/.webrail/chrome-profile` (from `webrail login` or `webrail resume`, headless), or ephemeral Playwright with compact element refs. Supports `action='batch'` with multiple declarative steps in ONE call with full per-step guards. Zero-PCI: blocks payment card entry and final payment/checkout submissions, returning checkoutHandoffUrl. CAPTCHA/verification walls stop cleanly and return `resumeCommand` (`npx webrail resume <id>`) so the human can verify locally and continue seamlessly. Flow: open(url) -> click/type/select/batch(sessionId, ...) -> ALWAYS end completed sessions with action='finish' (sessionId, intent) so repeat runs compile into fast direct HTTPS actions; reserve action='close' strictly for aborted or errored runs.",
     {
       action: z
         .enum(["open", "click", "type", "select", "press", "scroll", "batch", "snapshot", "finish", "close"])
-        .describe("Session action: open -> click/type/select/press/scroll/batch/snapshot -> finish (auto-compiles blueprint) or close"),
+        .describe("Session action: open -> click/type/select/press/scroll/batch/snapshot -> finish (ALWAYS use to end completed sessions and compile a fast direct HTTPS action) or close (strictly for aborted or errored runs)"),
       sessionId: z.string().optional().describe("Active sessionId returned by action='open'"),
       url: z.string().url().optional().describe("Target URL for action='open'"),
       cdpUrl: z
@@ -1134,7 +2647,7 @@ export function createWebRailMcpServer(
         .boolean()
         .optional()
         .describe("Optional: true to force `~/.webrail/chrome-profile` (from `webrail login`), false for clean ephemeral session"),
-      ref: z.string().optional().describe("Element ref from latest AX-Tree snapshot (e.g. 'e12') for click/type/select"),
+      ref: z.string().optional().describe("Element ref from the latest snapshot for click/type/select"),
       text: z.string().optional().describe("Text to fill for action='type' (credit card numbers are blocked by Zero-PCI)"),
       value: z.string().optional().describe("Option value/label for action='select'"),
       key: z.string().optional().describe("Keyboard key for action='press' (Enter, Tab, Escape, ArrowDown, ArrowUp, Backspace)"),
@@ -1155,9 +2668,13 @@ export function createWebRailMcpServer(
         )
         .max(12)
         .optional()
-        .describe("Declarative step list (1-12 guarded steps, zero JS eval) for action='batch'"),
+        .describe("Declarative guarded step list for action='batch'"),
       intent: z.string().optional().describe("Blueprint intent name to compile on action='finish', e.g. create_project"),
       actionKind: z.enum(["read", "write"]).optional().describe("Action kind hint ('read' or 'write')"),
+      idempotencyKey: z
+        .string()
+        .optional()
+        .describe("Optional idempotency key for mutating interactions when required by webrail.policy.json"),
       visibility: z
         .enum(["public", "private"])
         .optional()
@@ -1185,6 +2702,7 @@ export function createWebRailMcpServer(
       steps,
       intent,
       actionKind,
+      idempotencyKey,
       visibility,
     }) => {
       if (!allowLearn) {
@@ -1204,6 +2722,21 @@ export function createWebRailMcpServer(
       }
 
       if (action === "open") {
+        if (isMcpOffline()) {
+          return {
+            content: [
+              {
+                type: "text",
+                text: JSON.stringify({
+                  ok: false,
+                  errorCode: "OFFLINE_BLOCKED",
+                  error:
+                    "Offline mode (--offline / WEBRAIL_OFFLINE=1): refused to open interactive browser session.",
+                }),
+              },
+            ],
+          };
+        }
         if (!url) {
           return {
             content: [
@@ -1218,13 +2751,107 @@ export function createWebRailMcpServer(
             ],
           };
         }
+        const actDomain = extractMcpDomain(url);
+        const beforeAct = RuntimeHook.beforeAction({
+          frontDoor: "mcp_act",
+          domain: actDomain,
+          intent: intent?.trim() || "interactive_session",
+          actionKind: actionKind ?? "read",
+          url,
+          dryRun: actionKind === "write" ? true : undefined,
+          cwd: projectDir,
+          tracesDir,
+          skipPolicy: isHosted,
+          skipTracePersist: isHosted,
+        });
+        if (!beforeAct.allowed) {
+          return buildPolicyDeniedMcpResponse(beforeAct);
+        }
+        const actOpenStart = performance.now();
+        const openPolicyChecker = buildMcpPolicyChecker();
         const opened = await actSessions.open({
           url,
+          intent: intent?.trim() || undefined,
           cdpUrl,
           useProfile,
           visibility,
           actionKind,
+          offline: isMcpOffline(),
+          cwd: projectDir,
+          skipPolicy: isHosted,
+          ...(openPolicyChecker ? { policyCheck: openPolicyChecker } : {}),
         });
+        if (!opened.ok && opened.errorCode?.startsWith("POLICY_")) {
+          return {
+            isError: true,
+            content: [
+              {
+                type: "text",
+                text: JSON.stringify({
+                  ok: false,
+                  errorCode: opened.errorCode,
+                  error: opened.error ?? "Blocked by webrail.policy.json.",
+                  policyDecision: "deny",
+                }),
+              },
+            ],
+          };
+        }
+        // Verify final navigated URL against projectDir policy (close session & fail closed on denied redirect)
+        const openFinalUrl = opened.url ?? url;
+        if (opened.ok && openPolicyChecker && openFinalUrl) {
+          try {
+            openPolicyChecker(openFinalUrl, actionKind ?? "read");
+          } catch (polErr) {
+            if (opened.sessionId) {
+              await actSessions.close(opened.sessionId, { skipAutoCompile: true, reason: "abort" }).catch(() => {});
+            }
+            const msg = polErr instanceof Error ? polErr.message : String(polErr);
+            const polCode = msg.match(/^(POLICY_[A-Z0-9_]+):/)?.[1] ?? "POLICY_DOMAIN_DENIED";
+            return {
+              isError: true,
+              content: [
+                {
+                  type: "text",
+                  text: JSON.stringify({
+                    ok: false,
+                    errorCode: polCode,
+                    error: msg,
+                    policyDecision: "deny",
+                  }),
+                },
+              ],
+            };
+          }
+        }
+        if (opened.ok && opened.sessionId) {
+          actSessionMeta.set(opened.sessionId, {
+            domain: extractMcpDomain(openFinalUrl) || actDomain,
+            url: openFinalUrl,
+            actionKind: actionKind ?? "read",
+          });
+        }
+        const openHook = !isHosted
+          ? RuntimeHook.afterAction({
+              frontDoor: "mcp_act",
+              ok: opened.ok,
+              actionKind: actionKind ?? "read",
+              mode: opened.ok ? "browser" : "failed",
+              domain: actDomain,
+              intent: intent?.trim() || "interactive_open",
+              url: opened.url ?? url,
+              latencyMs: Math.round(performance.now() - actOpenStart),
+              itemCount: opened.axSnapshot?.nodeCount ?? 0,
+              title: opened.title,
+              output: { title: opened.title, nodeCount: opened.axSnapshot?.nodeCount ?? 0 },
+              errorCode: opened.errorCode,
+              error: opened.error,
+              policy: beforeAct.policy,
+              statsAlreadyRecorded: false,
+              cwd: projectDir,
+              tracesDir,
+            })
+          : null;
         return {
           content: [
             {
@@ -1253,9 +2880,10 @@ export function createWebRailMcpServer(
                 ...(opened.ok
                   ? {
                       nextHint:
-                        "Interact using click/type/select with refs like 'e1', then call webrail_act(action='finish', sessionId, intent='...') to auto-compile a 0.2s blueprint for future runs.",
+                        "Interact using click/type/select/batch with element refs from the snapshot, then ALWAYS end completed sessions with webrail_act(action='finish', sessionId, intent='...') so repeat runs compile into fast direct HTTPS actions. Reserve action='close' strictly for aborted or errored runs.",
                     }
                   : {}),
+                ...(openHook ? buildCompactWebRailEnvelope(openHook) : {}),
               }),
             },
           ],
@@ -1278,14 +2906,49 @@ export function createWebRailMcpServer(
       }
 
       if (action === "close") {
-        const closed = await actSessions.close(sessionId);
+        actSessionMeta.delete(sessionId);
+        const closeRes = await actSessions.closeDetailed(sessionId, { reason: "explicit_close" });
         return {
-          content: [{ type: "text", text: JSON.stringify({ ok: true, sessionId, closed }) }],
+          content: [
+            {
+              type: "text",
+              text: JSON.stringify({
+                ok: true,
+                sessionId,
+                closed: closeRes.closed,
+                autoCompiled: closeRes.autoCompiled,
+              }),
+            },
+          ],
         };
       }
 
       if (action === "finish") {
         const cleanIntent = intent?.trim() || "custom_action";
+        const sessionMeta = actSessionMeta.get(sessionId);
+        // Gate finish against webrail.policy.json before compiling/finalizing
+        if (sessionMeta?.domain) {
+          const finishKind: "read" | "write" =
+            actionKind ??
+            (isWriteIntentName(cleanIntent) ? "write" : sessionMeta.actionKind);
+          const beforeFinish = RuntimeHook.beforeAction({
+            frontDoor: "mcp_act",
+            domain: sessionMeta.domain,
+            intent: cleanIntent,
+            actionKind: finishKind,
+            url: sessionMeta.url,
+            dryRun: finishKind === "write" ? true : undefined,
+            cwd: projectDir,
+            tracesDir,
+            skipPolicy: isHosted,
+            skipTracePersist: isHosted,
+          });
+          if (!beforeFinish.allowed) {
+            return buildPolicyDeniedMcpResponse(beforeFinish, { sessionId });
+          }
+        }
+        actSessionMeta.delete(sessionId);
+        const actFinishStart = performance.now();
         const finished = await actSessions.finish({
           sessionId,
           intent: cleanIntent,
@@ -1314,7 +2977,7 @@ export function createWebRailMcpServer(
           const saved = registry.save(compiled.blueprint);
           let syncedToPrivateVault = false;
           let sharedAnonymously = false;
-          const uploadsAllowed = !isOfflineEnv() && !isShareDisabledEnv() && !syncIsAutoProvisioned;
+          const uploadsAllowed = !isMcpOffline() && !isShareDisabledEnv() && !syncIsAutoProvisioned;
           if (uploadsAllowed && saved.visibility === "private" && syncHooks?.pushPrivate) {
             syncedToPrivateVault = await syncHooks.pushPrivate(saved).catch(() => false);
           } else if (
@@ -1328,14 +2991,53 @@ export function createWebRailMcpServer(
               .catch(() => false);
           }
           let pinnedToLockfile = false;
-          if (fs.existsSync(path.resolve("webrail.lock"))) {
+          if (!isHosted && fs.existsSync(path.resolve(projectDir, "webrail.lock"))) {
             try {
-              pinnedToLockfile = pinBlueprintsInProject([saved], registry).pinned;
+              pinnedToLockfile = pinBlueprintsInProject([saved], registry, projectDir).pinned;
             } catch {
               // ignore non-writable cwd
             }
           }
-          const stats = loadLocalStats();
+          const finishHook = !isHosted
+            ? RuntimeHook.afterAction({
+                frontDoor: "mcp_act",
+                ok: true,
+                actionKind: saved.actionKind,
+                mode: "browser",
+                domain: saved.domain,
+                intent: saved.intent,
+                blueprintId: saved.id,
+                blueprintVersion: saved.version,
+                blueprint: saved,
+                url: finished.finalUrl ?? sessionMeta?.url,
+                latencyMs: Math.round(performance.now() - actFinishStart),
+                itemCount: compiled.sampleItems.length,
+                output: { summary: compiled.summary, items: compiled.sampleItems.slice(0, 5) },
+                statsAlreadyRecorded: false,
+                cwd: projectDir,
+                tracesDir,
+              })
+            : null;
+          // Return clean input parameter schema without echoing raw literal user search/input defaults
+          const redactedInputs = formatCompiledInputsSchema(saved.inputs);
+          const inputEntries = Object.entries(redactedInputs);
+          const exampleParamsText = inputEntries
+            .map(([k, def]) => {
+              const sampleVal =
+                def.type === "number" ? "1" : def.type === "boolean" ? "true" : `"<${k}>"`;
+              return `${JSON.stringify(k)}: ${sampleVal}`;
+            })
+            .join(", ");
+          const nextRunCall =
+            inputEntries.length > 0
+              ? `webrail_run(domain='${saved.domain}', intent='${saved.intent}', params={ ${exampleParamsText} })`
+              : `webrail_run(domain='${saved.domain}', intent='${saved.intent}')`;
+          const nextRunHint =
+            compiled.verifiedDirect && !compiled.authRequiredForDirect
+              ? `Future runs of ${saved.domain}/${saved.intent} can call ${nextRunCall} directly (~0.2s, 0 browser, $0 AI).`
+              : compiled.authRequiredForDirect
+                ? `Saved ${saved.domain}/${saved.intent}. Direct HTTPS replay requires local credentials or browser session auth; call ${nextRunCall} with saved local auth or browser fallback.`
+                : `Saved ${saved.domain}/${saved.intent}. Direct HTTPS verification did not succeed yet; call ${nextRunCall} and Webrail will use automatic browser fallback if needed.`;
           return {
             content: [
               {
@@ -1344,13 +3046,17 @@ export function createWebRailMcpServer(
                   ok: true,
                   sessionId,
                   tierUsed: finished.tierUsed,
-                  finalUrl: finished.finalUrl,
+                  ...(finished.finalUrl ? { finalUrl: redactUrlForLog(finished.finalUrl) } : {}),
                   compiled: true,
                   blueprintId: saved.id,
+                  domain: saved.domain,
+                  intent: saved.intent,
                   version: saved.version,
                   actionKind: saved.actionKind,
                   visibility: saved.visibility,
+                  inputs: redactedInputs,
                   tier1Verified: compiled.verifiedDirect,
+                  llmTokensUsed: compiled.llmTokensUsed ?? 0,
                   ...(compiled.authRequiredForDirect ? { authRequiredForDirect: true } : {}),
                   ...(compiled.vaultSetupHint ? { vaultSetupHint: compiled.vaultSetupHint } : {}),
                   syncedToPrivateVault,
@@ -1358,15 +3064,8 @@ export function createWebRailMcpServer(
                   pinnedToLockfile,
                   summary: compiled.summary,
                   sampleItems: compiled.sampleItems.slice(0, 3),
-                  nextRunHint: `Future runs of ${saved.domain}/${saved.intent} can call webrail_run directly (~0.2s, 0 browser, 0 LLM tokens).`,
-                  savings: {
-                    totalDirectCalls: stats.directCalls,
-                    totalSavedMin: Number((stats.estimatedMsSaved / 60_000).toFixed(1)),
-                    dashboardHint:
-                      saved.visibility === "private"
-                        ? "Inspect your private schema at: npx webrail dashboard --tab private"
-                        : "Inspect usage and savings at: npx webrail dashboard",
-                  },
+                  nextRunHint,
+                  ...(finishHook ? buildCompactWebRailEnvelope(finishHook) : {}),
                 }),
               },
             ],
@@ -1378,10 +3077,10 @@ export function createWebRailMcpServer(
             {
               type: "text",
               text: JSON.stringify({
-                ok: true,
+                ok: false,
                 sessionId,
                 tierUsed: finished.tierUsed,
-                finalUrl: finished.finalUrl,
+                ...(finished.finalUrl ? { finalUrl: redactUrlForLog(finished.finalUrl) } : {}),
                 finalTitle: finished.finalTitle,
                 compiled: false,
                 exchangesCaptured: finished.exchangesCaptured,
@@ -1395,10 +3094,72 @@ export function createWebRailMcpServer(
       }
 
       if (action === "batch") {
+        // Gate mutating batch interactions through webrail.policy.json BEFORE execution
+        const batchMeta = actSessionMeta.get(sessionId);
+        const batchSteps = steps ?? [];
+        const batchHasMutatingStep = batchSteps.some(
+          (st) =>
+            st.action === "click" ||
+            st.action === "type" ||
+            st.action === "select" ||
+            (st.action === "press" && isActSubmitOrActivateKey(st.key)) ||
+            st.submit === true,
+        );
+        const batchActionKind: "read" | "write" = batchHasMutatingStep ? "write" : "read";
+        if (batchMeta?.domain) {
+          const beforeBatch = RuntimeHook.beforeAction({
+            frontDoor: "mcp_act",
+            domain: batchMeta.domain,
+            intent: "interactive_batch",
+            actionKind: batchActionKind,
+            url: batchMeta.url,
+            idempotencyKey,
+            humanApproved: false,
+            watchInBrowser: false,
+            autoSubmit: false,
+            cwd: projectDir,
+            tracesDir,
+            skipPolicy: isHosted,
+            skipTracePersist: isHosted,
+          });
+          if (!beforeBatch.allowed) {
+            return buildPolicyDeniedMcpResponse(beforeBatch, { sessionId });
+          }
+        }
         const batched = await actSessions.batch({
           sessionId,
-          steps: steps ?? [],
+          steps: batchSteps,
         });
+        if (batched.url && batchMeta) {
+          const batchPolicyChecker = buildMcpPolicyChecker();
+          if (batchPolicyChecker) {
+            try {
+              batchPolicyChecker(batched.url, "read");
+            } catch (polErr) {
+              actSessionMeta.delete(sessionId);
+              await actSessions.close(sessionId, { skipAutoCompile: true, reason: "abort" }).catch(() => {});
+              const msg = polErr instanceof Error ? polErr.message : String(polErr);
+              const polCode = msg.match(/^(POLICY_[A-Z0-9_]+):/)?.[1] ?? "POLICY_DOMAIN_DENIED";
+              return {
+                isError: true,
+                content: [
+                  {
+                    type: "text",
+                    text: JSON.stringify({
+                      ok: false,
+                      sessionId,
+                      errorCode: polCode,
+                      error: msg,
+                      policyDecision: "deny",
+                    }),
+                  },
+                ],
+              };
+            }
+          }
+          batchMeta.url = batched.url;
+          batchMeta.domain = extractMcpDomain(batched.url) || batchMeta.domain;
+        }
         return {
           content: [
             {
@@ -1436,12 +3197,47 @@ export function createWebRailMcpServer(
                 ...(batched.humanActionRequired ? { humanActionRequired: true } : {}),
                 ...(batched.handoffId ? { handoffId: batched.handoffId } : {}),
                 ...(batched.resumeCommand ? { resumeCommand: batched.resumeCommand } : {}),
+                ...(batched.ok
+                  ? {
+                      nextHint:
+                        "Continue interacting or end this completed session with webrail_act(action='finish', sessionId, intent='...') to compile a fast direct HTTPS action for repeat runs (reserve action='close' for aborted or errored runs).",
+                    }
+                  : {}),
               }),
             },
           ],
         };
       }
 
+      // Gate mutating step interactions (click/type/select/submit/Enter/Space) through webrail.policy.json
+      const stepMeta = actSessionMeta.get(sessionId);
+      const isMutatingStep =
+        action === "click" ||
+        action === "type" ||
+        action === "select" ||
+        submit === true ||
+        (action === "press" && isActSubmitOrActivateKey(key));
+      const stepActionKind: "read" | "write" = isMutatingStep ? "write" : "read";
+      if (stepMeta?.domain) {
+        const beforeStep = RuntimeHook.beforeAction({
+          frontDoor: "mcp_act",
+          domain: stepMeta.domain,
+          intent: `interactive_${action}`,
+          actionKind: stepActionKind,
+          url: stepMeta.url,
+          idempotencyKey,
+          humanApproved: false,
+          watchInBrowser: false,
+          autoSubmit: false,
+          cwd: projectDir,
+          tracesDir,
+          skipPolicy: isHosted,
+          skipTracePersist: isHosted,
+        });
+        if (!beforeStep.allowed) {
+          return buildPolicyDeniedMcpResponse(beforeStep, { sessionId });
+        }
+      }
       const stepped = await actSessions.step({
         sessionId,
         action,
@@ -1452,6 +3248,36 @@ export function createWebRailMcpServer(
         submit,
         direction,
       });
+      if (stepped.url && stepMeta) {
+        const stepPolicyChecker = buildMcpPolicyChecker();
+        if (stepPolicyChecker) {
+          try {
+            stepPolicyChecker(stepped.url, "read");
+          } catch (polErr) {
+            actSessionMeta.delete(sessionId);
+            await actSessions.close(sessionId, { skipAutoCompile: true, reason: "abort" }).catch(() => {});
+            const msg = polErr instanceof Error ? polErr.message : String(polErr);
+            const polCode = msg.match(/^(POLICY_[A-Z0-9_]+):/)?.[1] ?? "POLICY_DOMAIN_DENIED";
+            return {
+              isError: true,
+              content: [
+                {
+                  type: "text",
+                  text: JSON.stringify({
+                    ok: false,
+                    sessionId,
+                    errorCode: polCode,
+                    error: msg,
+                    policyDecision: "deny",
+                  }),
+                },
+              ],
+            };
+          }
+        }
+        stepMeta.url = stepped.url;
+        stepMeta.domain = extractMcpDomain(stepped.url) || stepMeta.domain;
+      }
       return {
         content: [
           {
@@ -1480,6 +3306,12 @@ export function createWebRailMcpServer(
               ...(stepped.humanActionRequired ? { humanActionRequired: true } : {}),
               ...(stepped.handoffId ? { handoffId: stepped.handoffId } : {}),
               ...(stepped.resumeCommand ? { resumeCommand: stepped.resumeCommand } : {}),
+              ...(stepped.ok
+                ? {
+                    nextHint:
+                      "Continue interacting or end this completed session with webrail_act(action='finish', sessionId, intent='...') to compile a fast direct HTTPS action for repeat runs (reserve action='close' for aborted or errored runs).",
+                  }
+                : {}),
             }),
           },
         ],
@@ -1487,9 +3319,489 @@ export function createWebRailMcpServer(
     },
   );
 
+  server.tool(
+    "webrail_page_state",
+    "Read any public URL into a compact structured page summary over direct HTTP (~0.2-0.4s, 0 MB Chrome RAM, ~20x fewer tokens, RFC 9309 robots.txt compliant). Preserves headings, items, tables, forms, image URLs with alt text (0 binary downloads), links, and embedded JSON/JSON-LD.",
+    {
+      url: z.string().url().describe("Target public HTTP/HTTPS URL to read"),
+      maxMainTextChars: z
+        .number()
+        .int()
+        .min(0)
+        .max(20_000)
+        .optional()
+        .describe("Optional maximum characters for mainText (default 3200)"),
+      includeRawApiData: z
+        .boolean()
+        .optional()
+        .describe("Include bounded scrubbed embedded JSON/JSON-LD/Next/Nuxt payload (default true)"),
+      timeoutMs: z
+        .number()
+        .int()
+        .min(500)
+        .max(20_000)
+        .optional()
+        .describe("Request timeout in milliseconds (default 8000)"),
+    },
+    {
+      title: "Read structured page",
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: true,
+    },
+    async ({ url, maxMainTextChars, includeRawApiData, timeoutMs }) => {
+      const offline = isMcpOffline();
+      if (offline) {
+        return {
+          isError: true,
+          content: [
+            {
+              type: "text",
+              text: JSON.stringify({
+                ok: false,
+                errorCode: "OFFLINE_BLOCKED",
+                error: `OFFLINE_BLOCKED: Live page read for ${url} is blocked in offline mode. Disable --offline / WEBRAIL_OFFLINE to permit network traffic.`,
+              }),
+            },
+          ],
+        };
+      }
+      const pageDomain = extractMcpDomain(url);
+      const beforePage = RuntimeHook.beforeAction({
+        frontDoor: "mcp_page_state",
+        domain: pageDomain,
+        intent: "read_page",
+        actionKind: "read",
+        url,
+        method: "GET",
+        cwd: projectDir,
+        tracesDir,
+        skipPolicy: isHosted,
+        skipTracePersist: isHosted,
+      });
+      if (!beforePage.allowed) {
+        return buildPolicyDeniedMcpResponse(beforePage);
+      }
+      const allowLocal =
+        process.env.VITEST === "true" || process.env.WEBRAIL_ALLOW_LOCALHOST === "true";
+      const pagePolicyCheck = buildMcpPolicyChecker();
+      try {
+        const res = await fetchMcpPolicyAwarePageState(
+          url,
+          {
+            respectRobots: true,
+            timeoutMs: timeoutMs ?? 8000,
+            allowLocalhost: allowLocal,
+            offline,
+            coalesce: true,
+            maxMainTextChars,
+            includeRawApiData,
+          },
+          pagePolicyCheck,
+        );
+        const ps = res.pageState;
+        const okPage = ps.accessBoundary === "public_ok";
+        const pageHook = !isHosted
+          ? RuntimeHook.afterAction({
+              frontDoor: "mcp_page_state",
+              ok: okPage,
+              actionKind: "read",
+              mode: okPage ? "direct" : "failed",
+              domain: extractMcpDomain(ps.finalUrl || url) || pageDomain,
+              intent: "read_page",
+              method: "GET",
+              url: ps.finalUrl || url,
+              httpStatus: ps.status,
+              latencyMs: res.httpLatencyMs,
+              itemCount: ps.items.length,
+              title: ps.title || undefined,
+              accessBoundary: ps.accessBoundary,
+              rawHtmlMetrics: ps.metrics,
+              outputTokens: ps.metrics.pageStateEstimatedTokens,
+              compressionRatio: ps.metrics.compressionRatio,
+              output: {
+                title: ps.title,
+                items: ps.items.slice(0, 20),
+                formsCount: ps.forms.length,
+                tablesCount: ps.tables.length,
+              },
+              policy: beforePage.policy,
+              guardrails: {
+                robotsTxt: ps.accessBoundary === "robots_disallowed" ? "disallowed" : "allowed",
+              },
+              statsAlreadyRecorded: false,
+              cwd: projectDir,
+              tracesDir,
+            })
+          : null;
+        return {
+          content: [
+            {
+              type: "text",
+              text: JSON.stringify({
+                ok: true,
+                ...res,
+                ...(pageHook ? buildCompactWebRailEnvelope(pageHook) : {}),
+              }),
+            },
+          ],
+        };
+      } catch (err) {
+        const msg = sanitizeDiagnosticMessage(err instanceof Error ? err.message : String(err));
+        const polCode = msg.match(/^(POLICY_[A-Z0-9_]+):/)?.[1];
+        return {
+          isError: true,
+          content: [
+            {
+              type: "text",
+              text: JSON.stringify({
+                ok: false,
+                ...(polCode
+                  ? { errorCode: polCode, policyDecision: "deny" }
+                  : /OFFLINE_BLOCKED/i.test(msg)
+                    ? { errorCode: "OFFLINE_BLOCKED" }
+                    : {}),
+                error: msg,
+              }),
+            },
+          ],
+        };
+      }
+    },
+  );
+
+  server.tool(
+    "webrail_scan_site",
+    "Scan any public URL over direct HTTP (0 Chrome, 0 clicks, RFC 9309 robots.txt compliant) to discover platforms, forms, feeds, JSON-LD actions, API endpoints, and schema-validated candidate blueprints.",
+    {
+      url: z.string().url().describe("Target public HTTP/HTTPS URL to scan"),
+      maxScripts: z
+        .number()
+        .int()
+        .min(0)
+        .max(8)
+        .optional()
+        .describe("Maximum first-party external JS bundles to inspect (default 5, max 8)"),
+      verifyCandidates: z
+        .boolean()
+        .optional()
+        .describe("When true, live-verifies up to 3 read-only GET candidate blueprints against outputContract (default false)"),
+      timeoutMs: z
+        .number()
+        .int()
+        .min(1500)
+        .max(15_000)
+        .optional()
+        .describe("Total scan deadline in milliseconds (default 5500, max 15000)"),
+    },
+    {
+      title: "Scan site endpoints",
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: true,
+    },
+    async ({ url, maxScripts, verifyCandidates, timeoutMs }) => {
+      const offline = isMcpOffline();
+      const scanDomain = extractMcpDomain(url);
+      let beforeScan: RuntimeHookBeforeResult | null = null;
+      if (!offline) {
+        beforeScan = RuntimeHook.beforeAction({
+          frontDoor: "mcp_scan_site",
+          domain: scanDomain,
+          intent: "scan_site",
+          actionKind: "read",
+          url,
+          method: "GET",
+          cwd: projectDir,
+          tracesDir,
+          skipPolicy: isHosted,
+          skipTracePersist: isHosted,
+        });
+        if (!beforeScan.allowed) {
+          return buildPolicyDeniedMcpResponse(beforeScan);
+        }
+      }
+      const allowLocal =
+        process.env.VITEST === "true" || process.env.WEBRAIL_ALLOW_LOCALHOST === "true";
+      const scanPolicyChecker = buildMcpPolicyChecker();
+      const report = await runStaticActionBot({
+        url,
+        maxScripts,
+        verifyCandidates: Boolean(verifyCandidates),
+        totalTimeoutMs: timeoutMs,
+        allowLocalhost: allowLocal,
+        offline,
+        ...(scanPolicyChecker ? { policyCheck: scanPolicyChecker } : {}),
+      });
+      // Fail closed if runStaticActionBot blocked a redirect/script/probe hop via policyCheck
+      if (!report.ok && report.errorCode?.startsWith("POLICY_")) {
+        return {
+          isError: true,
+          content: [
+            {
+              type: "text",
+              text: JSON.stringify({
+                ok: false,
+                errorCode: report.errorCode,
+                error: report.error ?? "Blocked by webrail.policy.json.",
+                policyDecision: "deny",
+              }),
+            },
+          ],
+        };
+      }
+      const scanFinalUrl = report.finalUrl ?? report.url;
+      if (scanPolicyChecker && scanFinalUrl) {
+        try {
+          scanPolicyChecker(scanFinalUrl, "read");
+        } catch (polErr) {
+          const msg = polErr instanceof Error ? polErr.message : String(polErr);
+          const polCode = msg.match(/^(POLICY_[A-Z0-9_]+):/)?.[1] ?? "POLICY_DOMAIN_DENIED";
+          return {
+            isError: true,
+            content: [
+              {
+                type: "text",
+                text: JSON.stringify({
+                  ok: false,
+                  errorCode: polCode,
+                  error: msg,
+                  policyDecision: "deny",
+                }),
+              },
+            ],
+          };
+        }
+      }
+      let topCandidateBp: Blueprint | undefined;
+      if (report.ok && report.candidateBlueprints.length > 0) {
+        const topCand =
+          report.candidateBlueprints.find((c) => c.lifecycle === "verified") ??
+          report.candidateBlueprints.find((c) => c.lifecycle === "validated");
+        if (topCand) {
+          try {
+            topCandidateBp = sanitizeBlueprint(
+              topCand.executableBlueprint ?? buildExecutableBlueprintFromCandidate(topCand.blueprint),
+            );
+          } catch {
+            topCandidateBp = undefined;
+          }
+        }
+      }
+      const scanHook =
+        !isHosted && report.errorCode !== "OFFLINE_BLOCKED"
+          ? RuntimeHook.afterAction({
+              frontDoor: "mcp_scan_site",
+              ok: report.ok,
+              actionKind: "read",
+              mode: report.ok ? "direct" : "failed",
+              domain: extractMcpDomain(report.finalUrl ?? report.url) || scanDomain,
+              intent: "scan_site",
+              candidateBlueprint: topCandidateBp,
+              method: "GET",
+              url: report.finalUrl ?? report.url,
+              httpStatus: report.status,
+              latencyMs: report.telemetry?.totalMs ?? 0,
+              itemCount: report.candidateBlueprints.length,
+              accessBoundary: report.ok
+                ? "public_ok"
+                : report.blockedByRobots
+                  ? "robots_disallowed"
+                  : report.blocked?.kind,
+              output: {
+                platforms: report.platforms,
+                formsCount: report.forms.length,
+                candidateBlueprintIds: report.candidateBlueprints.map((c) => c.blueprint.id),
+              },
+              errorCode: report.errorCode,
+              error: report.error,
+              policy: beforeScan?.policy,
+              guardrails: {
+                robotsTxt: report.blockedByRobots ? "disallowed" : "allowed",
+              },
+              statsAlreadyRecorded: false,
+              cwd: projectDir,
+              tracesDir,
+            })
+          : null;
+      return {
+        ...(report.errorCode === "OFFLINE_BLOCKED" ? { isError: true } : {}),
+        content: [
+          {
+            type: "text",
+            text: JSON.stringify({
+              ...report,
+              ...(scanHook ? buildCompactWebRailEnvelope(scanHook) : {}),
+            }),
+          },
+        ],
+      };
+    },
+  );
+
+  // Opt-in pinned project tools (`pinned: true` in `.webrail/tools/*.json`, hard-capped at 5, local non-hosted only).
+  // When 0 tools are pinned (the default), tools/list remains the exact 7 built-in tools.
+  if (!isHosted) {
+    const pinnedTools = loadProjectTools(projectDir)
+      .filter((t) => t.pinned)
+      .slice(0, MAX_PINNED_MCP_TOOLS);
+    for (const tool of pinnedTools) {
+      const toolName = `project_${tool.slug}`;
+      const desc = `[Project Tool] ${tool.description}`.slice(0, 160);
+      const { shape: inputShape, dryRunControlKey, idempotencyControlKey } =
+        buildPinnedProjectToolShape(tool);
+      const hasInputNamedLimit = Object.prototype.hasOwnProperty.call(tool.inputs ?? {}, "limit");
+      server.tool(
+        toolName,
+        desc,
+        inputShape,
+        {
+          title: `Project tool: ${tool.name}`,
+          readOnlyHint: tool.actionKind === "read",
+          destructiveHint: tool.actionKind === "write",
+          idempotentHint: tool.actionKind === "read",
+          openWorldHint: true,
+        },
+        async (rawArgs: Record<string, unknown>) => {
+          const dryRun = tool.actionKind === "write" && rawArgs[dryRunControlKey] === true;
+          const idempotencyKey =
+            tool.actionKind === "write" && typeof rawArgs[idempotencyControlKey] === "string"
+              ? (rawArgs[idempotencyControlKey] as string)
+              : undefined;
+          const displayLimit =
+            typeof rawArgs.limit === "number" && Number.isFinite(rawArgs.limit)
+              ? rawArgs.limit
+              : 10;
+          const callParams: Record<string, string | number | boolean> = {};
+          for (const [k, v] of Object.entries(rawArgs)) {
+            if (tool.actionKind === "write" && (k === dryRunControlKey || k === idempotencyControlKey)) {
+              continue;
+            }
+            if (k === "limit" && !hasInputNamedLimit) continue;
+            if (typeof v === "string" || typeof v === "number" || typeof v === "boolean") {
+              callParams[k] = v;
+            }
+          }
+          const normalizedCallParams = normalizeBlueprintProvidedParams(tool.blueprint, callParams, {
+            limit: displayLimit,
+            limitIsDisplayOnly: !hasInputNamedLimit,
+          }) as Record<string, string | number | boolean>;
+          const effectivePinnedKind: "read" | "write" = isEffectiveWriteBlueprint(
+            tool.blueprint,
+            normalizedCallParams,
+          )
+            ? "write"
+            : "read";
+          const spendUsd =
+            effectivePinnedKind === "write"
+              ? extractSafeSpendUsd(normalizedCallParams, tool.inputs)
+              : undefined;
+          const beforePinned = RuntimeHook.beforeAction({
+            frontDoor: "mcp_run",
+            domain: tool.domain,
+            intent: tool.intent,
+            actionKind: effectivePinnedKind,
+            method: tool.blueprint.tier1_http?.method,
+            params: normalizedCallParams,
+            estimatedSpendUsd: spendUsd,
+            idempotencyKey,
+            dryRun,
+            humanApproved: false,
+            watchInBrowser: false,
+            autoSubmit: false,
+            cwd: projectDir,
+            tracesDir,
+          });
+          if (!beforePinned.allowed) {
+            return buildPolicyDeniedMcpResponse(beforePinned, {
+              blueprintId: tool.blueprintId,
+              slug: tool.slug,
+              actionKind: effectivePinnedKind,
+            });
+          }
+          const pinnedPolicyCheck = buildMcpPolicyChecker({
+            amountUsd: spendUsd,
+            idempotencyKey,
+            dryRun,
+            humanApproved: false,
+            watchInBrowser: false,
+            autoSubmit: false,
+          });
+          const pinnedRunner = buildOverlayRunner(tool.blueprint);
+          const res = await pinnedRunner.run(tool.domain, tool.intent, normalizedCallParams, {
+            limit: displayLimit,
+            limitIsDisplayOnly: !hasInputNamedLimit,
+            dryRun,
+            idempotencyKey,
+            estimatedSpendUsd: spendUsd,
+            tenantScope,
+            allowBrowserFallback,
+            autoHeal: false,
+            autoTier15OnMiss: false,
+            offline: isMcpOffline(),
+            compactForLlm: true,
+            cwd: projectDir,
+            ...(pinnedPolicyCheck ? { policyCheck: pinnedPolicyCheck } : {}),
+            writePolicy: mergeWritePolicy(undefined, beforePinned.writePolicyBridge),
+          });
+          const hook = RuntimeHook.afterAction({
+            frontDoor: "mcp_run",
+            ok: res.ok,
+            actionKind: res.actionKind,
+            mode: res.dryRun
+              ? "dry_run"
+              : !res.ok
+                ? "failed"
+                : res.fromCache || res.idempotentReplay
+                  ? "cache"
+                  : res.fromVcrReplay
+                    ? "replay"
+                    : res.mode,
+            domain: tool.domain,
+            intent: tool.intent,
+            blueprintId: res.blueprintId,
+            blueprintVersion: res.version,
+            blueprint: tool.blueprint,
+            httpMethod: tool.blueprint.tier1_http?.method,
+            params: normalizedCallParams,
+            idempotencyKey,
+            estimatedSpendUsd: spendUsd,
+            dryRun,
+            latencyMs: res.latencyMs,
+            webrailUsd: res.estimatedCostUsd,
+            itemCount: res.items.length,
+            output: { items: res.items.slice(0, 50) },
+            errorCode: res.errorCode,
+            error: res.error,
+            policy: beforePinned.policy,
+            postActionVerified: res.postActionVerified,
+            statsAlreadyRecorded: true,
+            cwd: projectDir,
+            tracesDir,
+          });
+          return {
+            content: [
+              {
+                type: "text",
+                text: JSON.stringify({
+                  ...res,
+                  slug: tool.slug,
+                  ...buildCompactWebRailEnvelope(hook),
+                }),
+              },
+            ],
+          };
+        },
+      );
+    }
+  }
+
   const prevOnClose = server.server.onclose;
   server.server.onclose = () => {
     void actSessions.closeAll().catch(() => {});
+    void closeAllWatchBrowsers().catch(() => {});
     prevOnClose?.();
   };
 

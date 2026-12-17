@@ -6,6 +6,14 @@ import { chromium, type Browser, type BrowserContext, type CDPSession, type Page
 import { assertSafePublicUrl } from "./net-guard.js";
 import { redactUrlForLog } from "./handoff-store.js";
 import {
+  createPolicyUrlChecker,
+  evaluatePolicy,
+  getLoadedPolicyFromChecker,
+  loadPolicy,
+  resolvePolicyPath,
+  type LoadedPolicy,
+} from "../policy/policy-engine.js";
+import {
   isSensitiveSecretValue,
 } from "../schema/blueprint.js";
 
@@ -42,7 +50,9 @@ export interface LocalCdpConnection {
   context: BrowserContext;
   page: Page;
   cdpUrl: string;
-  /** Closes ONLY the tab opened by webrail and disconnects cleanly without killing user's Chrome. */
+  /** True when webrail opened a dedicated new tab; false when reusing an existing tab (`reuseExistingPage: true`). */
+  createdPage: boolean;
+  /** Closes ONLY a tab opened by webrail (never closes a reused existing tab) and disconnects cleanly without killing user's Chrome. */
   release: () => Promise<void>;
 }
 
@@ -56,6 +66,7 @@ export interface PersistentProfileConnection {
 
 const PROFILE_CHANNEL_FILE = ".webrail-channel";
 const PROFILE_LOCK_FILE = ".webrail-profile.lock";
+const PROFILE_MARKER_FILE = ".webrail-profile-marker";
 type SupportedBrowserChannel = "chromium" | "chrome" | "msedge";
 
 function isPidAlive(pid: number): boolean {
@@ -114,7 +125,7 @@ function acquireProfileLock(profileDir: string): () => void {
         `PROFILE_IN_USE: The webrail browser profile (${profileDir}) is already open${holderPid > 0 ? ` (pid ${holderPid})` : ""}. Close the active session or 'webrail login' window and retry.`,
       );
     }
-    // Stale lock from a dead process — re-verify unchanged before removing and retrying once
+    // Stale lock from a dead process; re-verify unchanged before removing and retrying once
     try {
       const currentText = fs.readFileSync(lockPath, "utf-8");
       if (currentText === rawText) {
@@ -167,6 +178,13 @@ export function hasSavedChromeProfile(profileDir?: string): boolean {
   ) {
     return false;
   }
+  if (
+    process.env.VITEST === "true" &&
+    !profileDir &&
+    !process.env.WEBRAIL_CHROME_PROFILE_DIR?.trim()
+  ) {
+    return false;
+  }
   const dir = profileDir ? path.resolve(profileDir) : getDefaultChromeProfileDir();
   try {
     if (!fs.existsSync(dir)) return false;
@@ -184,8 +202,35 @@ export function wipeSavedChromeProfile(profileDir?: string): { wiped: boolean; p
   if (!fs.existsSync(dir)) {
     return { wiped: false, profileDir: dir };
   }
-  fs.rmSync(dir, { recursive: true, force: true });
-  return { wiped: true, profileDir: dir };
+  const home = path.resolve(os.homedir());
+  const root = path.parse(dir).root;
+  const cwd = path.resolve(process.cwd());
+  if (
+    dir === root ||
+    dir === home ||
+    dir === cwd ||
+    cwd.startsWith(`${dir}${path.sep}`) ||
+    home.startsWith(`${dir}${path.sep}`)
+  ) {
+    throw new Error(
+      `UNSAFE_PROFILE_WIPE: Refused to delete unsafe directory "${dir}".`,
+    );
+  }
+  // Require the explicit webrail ownership marker unconditionally on ALL directories (including defaultDir!)
+  const hasMarker = fs.existsSync(path.join(dir, PROFILE_MARKER_FILE));
+  if (!hasMarker) {
+    throw new Error(
+      `UNSAFE_PROFILE_WIPE: Refused to delete "${dir}" because it does not contain a webrail profile ownership marker (${PROFILE_MARKER_FILE}).`,
+    );
+  }
+  // Ensure profile is not actively locked by a running browser session before removing it
+  const releaseLock = acquireProfileLock(dir);
+  try {
+    fs.rmSync(dir, { recursive: true, force: true });
+    return { wiped: true, profileDir: dir };
+  } finally {
+    releaseLock();
+  }
 }
 
 /**
@@ -207,6 +252,13 @@ export async function launchPersistentProfilePage(opts: {
       `PROFILE_NOT_FOUND: No saved webrail browser profile found at ${profileDir}. Run \`npx webrail login [url]\` once in your terminal to sign in first.`,
     );
   }
+  // Track whether the directory was absent or empty BEFORE launching so we NEVER auto-stamp
+  // `.webrail-profile-marker` onto a pre-existing unrelated user folder.
+  const existedBefore = fs.existsSync(profileDir);
+  const existingEntries = existedBefore
+    ? fs.readdirSync(profileDir).filter((n) => n !== PROFILE_LOCK_FILE && n !== ".DS_Store")
+    : [];
+  const wasEmptyOrNew = !existedBefore || existingEntries.length === 0;
   fs.mkdirSync(profileDir, { recursive: true, mode: 0o700 });
   try {
     fs.chmodSync(profileDir, 0o700);
@@ -215,6 +267,20 @@ export async function launchPersistentProfilePage(opts: {
   }
 
   const releaseLock = acquireProfileLock(profileDir);
+  if (wasEmptyOrNew) {
+    try {
+      const markerPath = path.join(profileDir, PROFILE_MARKER_FILE);
+      if (!fs.existsSync(markerPath)) {
+        fs.writeFileSync(
+          markerPath,
+          JSON.stringify({ owner: "webrail", createdAt: new Date().toISOString() }) + "\n",
+          { encoding: "utf-8", mode: 0o600 },
+        );
+      }
+    } catch {
+      // non-fatal marker write
+    }
+  }
   const inContainer = fs.existsSync("/.dockerenv");
   const disableSandbox = inContainer || process.env.WEBRAIL_CHROMIUM_NO_SANDBOX === "true";
   const args = ["--disable-blink-features=AutomationControlled"];
@@ -247,6 +313,7 @@ export async function launchPersistentProfilePage(opts: {
   let context: BrowserContext | null = null;
   let usedChannel: SupportedBrowserChannel | null = null;
   let lastErr: unknown = null;
+  let page: Page;
   try {
     for (const channel of candidateChannels) {
       try {
@@ -275,24 +342,44 @@ export async function launchPersistentProfilePage(opts: {
         `No Chromium/Chrome browser found on this machine (${msg}). Install Google Chrome or run: npx playwright install chromium`,
       );
     }
-    if (usedChannel && usedChannel !== pinnedChannel) {
+    const isOwnedDir =
+      wasEmptyOrNew || fs.existsSync(path.join(profileDir, PROFILE_MARKER_FILE));
+    if (usedChannel && usedChannel !== pinnedChannel && isOwnedDir) {
       try {
         fs.writeFileSync(channelFile, `${usedChannel}\n`, { encoding: "utf-8", mode: 0o600 });
       } catch {
         // non-fatal
       }
     }
+    page = context.pages()[0] ?? (await context.newPage());
   } catch (err) {
+    if (context) {
+      await context.close().catch(() => {});
+    }
     releaseLock();
     throw err;
   }
 
-  const page = context.pages()[0] ?? (await context.newPage());
   let released = false;
   const release = async () => {
     if (released) return;
     released = true;
     try {
+      // Force a bounded cookie-store roundtrip while the context is still alive
+      // (important on macOS when the last window closes while Chromium stays alive in the Dock),
+      // then close the context cleanly so Chromium flushes SQLite Cookies/LocalStorage to disk.
+      let flushTimer: NodeJS.Timeout | undefined;
+      try {
+        await Promise.race([
+          context!.cookies().catch(() => {}),
+          new Promise<void>((r) => {
+            flushTimer = setTimeout(r, 1500);
+            if (typeof flushTimer.unref === "function") flushTimer.unref();
+          }),
+        ]);
+      } finally {
+        if (flushTimer) clearTimeout(flushTimer);
+      }
       await context!.close().catch(() => {});
     } finally {
       releaseLock();
@@ -300,6 +387,245 @@ export async function launchPersistentProfilePage(opts: {
   };
 
   return { context, page, profileDir, release };
+}
+
+export type InteractiveProfileCloseReason =
+  | "all_pages_closed"
+  | "context_closed"
+  | "browser_disconnected"
+  | "enter"
+  | "sigint"
+  | "sigterm";
+
+export interface InteractiveClosePageLike {
+  isClosed(): boolean;
+  once(event: "close", listener: () => void): unknown;
+  off(event: "close", listener: () => void): unknown;
+}
+
+export interface InteractiveCloseBrowserLike {
+  once(event: "disconnected", listener: () => void): unknown;
+  off(event: "disconnected", listener: () => void): unknown;
+}
+
+export interface InteractiveCloseContextLike {
+  pages(): InteractiveClosePageLike[];
+  on(event: "page", listener: (page: InteractiveClosePageLike) => void): unknown;
+  off(event: "page", listener: (page: InteractiveClosePageLike) => void): unknown;
+  once(event: "close", listener: () => void): unknown;
+  off(event: "close", listener: () => void): unknown;
+  browser?: () => InteractiveCloseBrowserLike | null;
+}
+
+export interface InteractiveStdinLike {
+  isTTY?: boolean;
+  on(event: "data", listener: (chunk: Buffer | string) => void): unknown;
+  off(event: "data", listener: (chunk: Buffer | string) => void): unknown;
+  resume?: () => unknown;
+  pause?: () => unknown;
+}
+
+export interface InteractiveProfileCloseWatcher {
+  /** Resolves once the user closes the last page/window, quits Chrome, or finishes manually in the terminal. */
+  promise: Promise<InteractiveProfileCloseReason>;
+  /** Synchronously true once any close/exit trigger has settled. */
+  isClosed: () => boolean;
+  /** Removes all browser, signal, timer, and stdin listeners so Node can exit promptly. */
+  dispose: () => void;
+}
+
+/**
+ * Watches an interactive persistent browser session (`webrail login` / `webrail resume`) until the
+ * user finishes. On macOS, closing the last Chrome/Chromium window leaves the app process alive in
+ * the Dock so `BrowserContext`'s `"close"` event never fires on its own; this watcher tracks all
+ * open pages (including newly opened tabs & OAuth popups) and cleanly triggers exit once zero open
+ * pages remain (after a short grace window to avoid tab-swap races), while also supporting full
+ * browser quit/disconnect, Ctrl+C (SIGINT/SIGTERM), and pressing Enter in an interactive terminal.
+ */
+export function watchInteractiveProfileClose(
+  context: InteractiveCloseContextLike,
+  opts: {
+    allPagesClosedGraceMs?: number;
+    pollIntervalMs?: number;
+    stdin?: InteractiveStdinLike;
+    listenStdin?: boolean;
+    listenSignals?: boolean;
+  } = {},
+): InteractiveProfileCloseWatcher {
+  const graceMs = Math.max(0, opts.allPagesClosedGraceMs ?? 250);
+  const pollMs = Math.max(50, opts.pollIntervalMs ?? 500);
+  const listenSignals = opts.listenSignals ?? true;
+
+  let closed = false;
+  let sawAnyPage = false;
+  let graceTimer: NodeJS.Timeout | null = null;
+  let pollTimer: NodeJS.Timeout | null = null;
+  let attachedStdin = false;
+  const trackedPages = new Set<InteractiveClosePageLike>();
+  const pageCloseHandlers = new Map<InteractiveClosePageLike, () => void>();
+
+  let resolvePromise!: (reason: InteractiveProfileCloseReason) => void;
+  const promise = new Promise<InteractiveProfileCloseReason>((resolve) => {
+    resolvePromise = resolve;
+  });
+
+  const countOpenPages = (): number => {
+    try {
+      return context.pages().filter((p) => {
+        try {
+          return !p.isClosed();
+        } catch {
+          return false;
+        }
+      }).length;
+    } catch {
+      return 0;
+    }
+  };
+
+  const clearGraceTimer = () => {
+    if (graceTimer) {
+      clearTimeout(graceTimer);
+      graceTimer = null;
+    }
+  };
+
+  const stdinStream: InteractiveStdinLike | undefined = opts.stdin ?? process.stdin;
+  const shouldListenStdin =
+    opts.listenStdin === true || (opts.listenStdin !== false && Boolean(stdinStream?.isTTY));
+  const browser = typeof context.browser === "function" ? context.browser() : null;
+
+  const onContextClose = () => finish("context_closed");
+  const onBrowserDisconnected = () => finish("browser_disconnected");
+  const onSigInt = () => finish("sigint");
+  const onSigTerm = () => finish("sigterm");
+  const onStdinData = (chunk: Buffer | string) => {
+    const text = typeof chunk === "string" ? chunk : chunk.toString("utf8");
+    if (text.includes("\n") || text.includes("\r")) {
+      finish("enter");
+    } else if (text.includes("\x03")) {
+      finish("sigint");
+    }
+  };
+
+  const scheduleAllPagesClosedCheck = () => {
+    if (closed || !sawAnyPage) return;
+    if (countOpenPages() > 0) {
+      clearGraceTimer();
+      return;
+    }
+    if (graceTimer) return;
+    if (graceMs === 0) {
+      if (countOpenPages() === 0) {
+        finish("all_pages_closed");
+      }
+      return;
+    }
+    graceTimer = setTimeout(() => {
+      graceTimer = null;
+      if (!closed && sawAnyPage && countOpenPages() === 0) {
+        finish("all_pages_closed");
+      }
+    }, graceMs);
+  };
+
+  const trackPage = (p: InteractiveClosePageLike) => {
+    if (closed || trackedPages.has(p)) return;
+    sawAnyPage = true;
+    clearGraceTimer();
+    trackedPages.add(p);
+    const onPageClose = () => {
+      trackedPages.delete(p);
+      pageCloseHandlers.delete(p);
+      scheduleAllPagesClosedCheck();
+    };
+    pageCloseHandlers.set(p, onPageClose);
+    p.once("close", onPageClose);
+    try {
+      if (p.isClosed()) {
+        onPageClose();
+      }
+    } catch {
+      onPageClose();
+    }
+  };
+
+  const dispose = () => {
+    clearGraceTimer();
+    if (pollTimer) {
+      clearInterval(pollTimer);
+      pollTimer = null;
+    }
+    context.off("page", trackPage);
+    context.off("close", onContextClose);
+    if (browser) {
+      browser.off("disconnected", onBrowserDisconnected);
+    }
+    for (const [p, handler] of pageCloseHandlers) {
+      p.off("close", handler);
+    }
+    pageCloseHandlers.clear();
+    trackedPages.clear();
+    if (listenSignals) {
+      process.off("SIGINT", onSigInt);
+      process.off("SIGTERM", onSigTerm);
+    }
+    if (attachedStdin && stdinStream) {
+      attachedStdin = false;
+      stdinStream.off("data", onStdinData);
+      if (typeof stdinStream.pause === "function") {
+        stdinStream.pause();
+      }
+    }
+  };
+
+  const finish = (reason: InteractiveProfileCloseReason) => {
+    if (closed) return;
+    closed = true;
+    dispose();
+    resolvePromise(reason);
+  };
+
+  context.once("close", onContextClose);
+  context.on("page", trackPage);
+  if (browser) {
+    browser.once("disconnected", onBrowserDisconnected);
+  }
+  for (const existingPage of context.pages()) {
+    trackPage(existingPage);
+  }
+
+  if (listenSignals) {
+    process.on("SIGINT", onSigInt);
+    process.on("SIGTERM", onSigTerm);
+  }
+  if (shouldListenStdin && stdinStream) {
+    attachedStdin = true;
+    stdinStream.on("data", onStdinData);
+    if (typeof stdinStream.resume === "function") {
+      stdinStream.resume();
+    }
+  }
+
+  pollTimer = setInterval(() => {
+    if (closed) return;
+    const openCount = countOpenPages();
+    if (openCount > 0) {
+      sawAnyPage = true;
+      clearGraceTimer();
+    } else if (sawAnyPage) {
+      scheduleAllPagesClosedCheck();
+    }
+  }, pollMs);
+  if (typeof pollTimer.unref === "function") {
+    pollTimer.unref();
+  }
+
+  return {
+    promise,
+    isClosed: () => closed,
+    dispose,
+  };
 }
 
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
@@ -349,22 +675,55 @@ export function resolveConfiguredCdpUrl(explicit?: string): string | undefined {
   return assertSafeLocalCdpUrl(raw);
 }
 
+export interface ConnectLocalCdpOptions {
+  timeoutMs?: number;
+  /**
+   * When true and the attached Chrome context already has open pages (`context.pages().length > 0`),
+   * reuses the existing page (`context.pages()[0]`) instead of calling `context.newPage()`,
+   * and NEVER closes that tab on `release()`.
+   */
+  reuseExistingPage?: boolean;
+}
+
 /**
  * Attaches to the user's already-running local Chrome over CDP (e.g. `http://127.0.0.1:9222`),
- * reusing their logged-in browser context in a fresh dedicated tab.
+ * reusing their logged-in browser context in a fresh dedicated tab (or reusing the existing tab
+ * when `opts.reuseExistingPage` is true).
  * Validates `/json/version`'s `webSocketDebuggerUrl` against `assertSafeLocalCdpUrl` so a
  * local HTTP endpoint can never redirect CDP to a non-loopback host.
- * Calling `release()` closes ONLY the tab opened by webrail and never kills the user's Chrome.
+ * Calling `release()` closes ONLY a tab opened by webrail and never kills the user's Chrome.
  */
+const activeCdpTargetLeases = new Map<string, string>(); // `${cdpOrigin}::${targetId}` -> leaseId
+const ownedCdpCreatedTargets = new Set<string>(); // `${cdpOrigin}::${targetId}` created by webrail
+
+async function resolveCdpPageTargetId(page: Page): Promise<string | null> {
+  try {
+    const ctx = page.context();
+    if (typeof ctx.newCDPSession !== "function") return null;
+    const cdp = await ctx.newCDPSession(page);
+    try {
+      const info = (await cdp.send("Target.getTargetInfo")) as {
+        targetInfo?: { targetId?: string };
+      };
+      return info?.targetInfo?.targetId ?? null;
+    } finally {
+      await cdp.detach().catch(() => {});
+    }
+  } catch {
+    return null;
+  }
+}
+
 export async function connectToLocalCdp(
   rawCdpUrl: string,
-  opts: { timeoutMs?: number } = {},
+  opts: ConnectLocalCdpOptions = {},
 ): Promise<LocalCdpConnection> {
   const safeUrl = assertSafeLocalCdpUrl(rawCdpUrl);
   const timeoutMs = opts.timeoutMs ?? 8000;
   let connectEndpoint = safeUrl;
 
   const parsed = new URL(safeUrl);
+  const cdpScopeKey = parsed.origin.toLowerCase();
   if (parsed.protocol === "http:") {
     const versionUrl = new URL("/json/version", parsed.origin).toString();
     const res = await fetch(versionUrl, {
@@ -392,21 +751,81 @@ export async function connectToLocalCdp(
   const browser = await chromium.connectOverCDP(connectEndpoint, {
     timeout: timeoutMs,
   });
-  const contexts = browser.contexts();
-  const context = contexts[0] ?? (await browser.newContext({ viewport: { width: 1280, height: 860 } }));
-  const page = await context.newPage();
+  let context: BrowserContext;
+  let page: Page;
+  let createdPage = false;
+  const leaseId = crypto.randomBytes(8).toString("hex");
+  let leaseKey: string | null = null;
+  try {
+    const contexts = browser.contexts();
+    context = contexts[0] ?? (await browser.newContext({ viewport: { width: 1280, height: 860 } }));
+    const openPages = context.pages().filter((p) => !p.isClosed());
+    if (opts.reuseExistingPage && openPages.length > 0) {
+      let chosen: Page | null = null;
+      let chosenKey: string | null = null;
+      for (let i = 0; i < openPages.length; i++) {
+        const candidate = openPages[i]!;
+        const tid = (await resolveCdpPageTargetId(candidate)) ?? `idx:${i}`;
+        const key = `${cdpScopeKey}::${tid}`;
+        if (activeCdpTargetLeases.has(key) || ownedCdpCreatedTargets.has(key)) {
+          continue;
+        }
+        chosen = candidate;
+        chosenKey = key;
+        break;
+      }
+      if (!chosen || !chosenKey) {
+        throw new Error(
+          "CDP_TAB_IN_USE: All existing browser tabs are already leased by active webrail sessions. Retry after the active session releases or omit --reuse-tab.",
+        );
+      }
+      page = chosen;
+      createdPage = false;
+      leaseKey = chosenKey;
+      activeCdpTargetLeases.set(leaseKey, leaseId);
+    } else {
+      page = await context.newPage();
+      createdPage = true;
+      const tid = (await resolveCdpPageTargetId(page)) ?? `created:${leaseId}`;
+      leaseKey = `${cdpScopeKey}::${tid}`;
+      activeCdpTargetLeases.set(leaseKey, leaseId);
+      ownedCdpCreatedTargets.add(leaseKey);
+    }
+  } catch (err) {
+    if (leaseKey && activeCdpTargetLeases.get(leaseKey) === leaseId) {
+      activeCdpTargetLeases.delete(leaseKey);
+      if (createdPage) ownedCdpCreatedTargets.delete(leaseKey);
+    }
+    if (createdPage && page!) {
+      await page.close().catch(() => {});
+    }
+    await browser.close().catch(() => {});
+    throw err;
+  }
 
   let released = false;
   const release = async () => {
     if (released) return;
     released = true;
-    await page.close().catch(() => {});
-    // On connectOverCDP, Playwright's browser.close() disconnects the CDP session cleanly
-    // without terminating the externally launched Chrome process.
-    await browser.close().catch(() => {});
+    const stillOwner = Boolean(leaseKey && activeCdpTargetLeases.get(leaseKey) === leaseId);
+    try {
+      if (createdPage && stillOwner) {
+        await page.close().catch(() => {});
+      }
+      // On connectOverCDP, Playwright's browser.close() disconnects the CDP session cleanly
+      // without terminating the externally launched Chrome process.
+      await browser.close().catch(() => {});
+    } finally {
+      if (leaseKey && activeCdpTargetLeases.get(leaseKey) === leaseId) {
+        activeCdpTargetLeases.delete(leaseKey);
+      }
+      if (createdPage && leaseKey) {
+        ownedCdpCreatedTargets.delete(leaseKey);
+      }
+    }
   };
 
-  return { browser, context, page, cdpUrl: safeUrl, release };
+  return { browser, context, page, cdpUrl: safeUrl, createdPage, release };
 }
 
 /**
@@ -487,10 +906,10 @@ export async function captureCompactAxTree(
         if (!explicitRole) {
           if (tag === "a") role = "link";
           else if (tag === "input") {
-            const t = (el.getAttribute("type") || "text").toLowerCase();
+            const t = (el.getAttribute("type") || "text").trim().toLowerCase();
             if (t === "hidden") continue;
             inputType = t;
-            if (t === "submit" || t === "button") role = "button";
+            if (t === "submit" || t === "button" || t === "reset" || t === "image") role = "button";
             else if (t === "search") role = "searchbox";
             else if (t === "checkbox") role = "checkbox";
             else if (t === "radio") role = "radio";
@@ -499,7 +918,7 @@ export async function captureCompactAxTree(
           else if (tag === "select") role = "combobox";
           else if (/^h[1-3]$/.test(tag)) role = "heading";
         } else if (tag === "input") {
-          inputType = (el.getAttribute("type") || "text").toLowerCase();
+          inputType = (el.getAttribute("type") || "text").trim().toLowerCase();
         }
 
         const elId = el.getAttribute("id");
@@ -511,7 +930,24 @@ export async function captureCompactAxTree(
         const ariaLabel = el.getAttribute("aria-label") || "";
         const placeholder = el.getAttribute("placeholder") || "";
         const inner = (el.innerText || el.textContent || "").replace(/\s+/g, " ").trim();
-        const name = (ariaLabel || labelText || inner || placeholder || el.getAttribute("title") || el.getAttribute("name") || "")
+        const inputValueLabel =
+          tag === "input" &&
+          (inputType === "submit" ||
+            inputType === "button" ||
+            inputType === "reset" ||
+            inputType === "image")
+            ? (el.getAttribute("value") || el.getAttribute("alt") || "").replace(/\s+/g, " ").trim()
+            : "";
+        const name = (
+          ariaLabel ||
+          labelText ||
+          inner ||
+          inputValueLabel ||
+          placeholder ||
+          el.getAttribute("title") ||
+          el.getAttribute("name") ||
+          ""
+        )
           .replace(/\s+/g, " ")
           .trim()
           .slice(0, 100);
@@ -673,10 +1109,92 @@ export async function installPageSsrfGuards(
     isolatedContext?: boolean;
     /** True ONLY for human-interactive `webrail resume` so OAuth popups can open safely while still SSRF-guarded. */
     allowSafePopups?: boolean;
+    /** When true (e.g. borrowed reused user tab), avoid non-configurable page global overrides (`window.open`). */
+    preservePageGlobals?: boolean;
+    /** Optional policy hook enforced on browser navigations, redirect hops, and mutating/denied requests. */
+    policyCheck?: (url: string, actionKind: "read" | "write") => void;
+    /** Optional project directory for automatic `webrail.policy.json` loading when `policyCheck` is omitted. */
+    cwd?: string;
+    /** Optional explicit policy file path override. */
+    policyPath?: string;
+    /** Skip automatic policy file loading inside browser guards. */
+    skipPolicy?: boolean;
+    /** Default actionKind for navigation policy checks ("read" | "write"). */
+    actionKind?: "read" | "write";
   },
 ): Promise<{ dispose: () => void }> {
   const allowLocal = opts.allowLocalhost;
   const allowSafePopups = opts.allowSafePopups === true;
+  let loadedBrowserPolicy: LoadedPolicy | null = getLoadedPolicyFromChecker(opts.policyCheck);
+  let effectivePolicyCheck = opts.policyCheck;
+  if (!loadedBrowserPolicy && !opts.skipPolicy) {
+    const policyCwd = opts.cwd ?? process.cwd();
+    const resolvedPol = resolvePolicyPath(policyCwd, opts.policyPath);
+    if (resolvedPol.exists) {
+      loadedBrowserPolicy = loadPolicy({ cwd: policyCwd, policyPath: opts.policyPath });
+      if (!effectivePolicyCheck) {
+        effectivePolicyCheck = createPolicyUrlChecker(loadedBrowserPolicy);
+      }
+    }
+  }
+  const enforceBrowserPolicy = (
+    reqUrl: string,
+    method: string | undefined,
+    isNav: boolean,
+    resourceType?: string,
+  ): void => {
+    if (!effectivePolicyCheck && !loadedBrowserPolicy) return;
+    const upper = String(method ?? "GET").toUpperCase();
+    const isMutating =
+      upper === "POST" || upper === "PUT" || upper === "PATCH" || upper === "DELETE";
+    const kind: "read" | "write" = isMutating ? "write" : (opts.actionKind ?? "read");
+    if (isNav || isMutating) {
+      if (effectivePolicyCheck) {
+        effectivePolicyCheck(reqUrl, kind);
+      } else if (loadedBrowserPolicy) {
+        createPolicyUrlChecker(loadedBrowserPolicy)(reqUrl, kind);
+      }
+      return;
+    }
+    // For GET subresources (fetch/XHR/scripts/etc.), ALWAYS enforce denyDomains,
+    // denyReadDomains, and per-domain allowRead:false, even when an explicit opts.policyCheck
+    // was supplied, without breaking legitimate CDN assets under allowDomains.
+    if (loadedBrowserPolicy) {
+      const hasSubresourceDeny =
+        loadedBrowserPolicy.policy.denyDomains.length > 0 ||
+        (loadedBrowserPolicy.policy.denyReadDomains?.length ?? 0) > 0 ||
+        Object.values(loadedBrowserPolicy.policy.domains).some((r) => r.allowRead === false);
+      if (hasSubresourceDeny) {
+        const subEval = evaluatePolicy(
+          {
+            ...loadedBrowserPolicy,
+            policy: {
+              ...loadedBrowserPolicy.policy,
+              defaults: {
+                ...loadedBrowserPolicy.policy.defaults,
+                allowRead: true,
+              },
+              allowDomains: [],
+              allowReadDomains: undefined,
+            },
+          },
+          { domain: reqUrl, actionKind: "read" },
+        );
+        if (!subEval.allowed) {
+          throw new Error(
+            `${subEval.code ?? "POLICY_DOMAIN_DENIED"}: ${subEval.reason ?? "Blocked by webrail.policy.json."}`,
+          );
+        }
+      }
+      return;
+    }
+    // If a custom inline opts.policyCheck was provided without a LoadedPolicy object,
+    // enforce it on GET fetch/XHR data requests too so denied domains cannot be fetched over XHR/fetch.
+    const normResType = String(resourceType ?? "").toLowerCase();
+    if (effectivePolicyCheck && (normResType === "fetch" || normResType === "xhr")) {
+      effectivePolicyCheck(reqUrl, "read");
+    }
+  };
   const context = page.context();
   activeGuardedPages.add(page);
   const exemptUserPages = new Set<Page>(
@@ -708,6 +1226,12 @@ export async function installPageSsrfGuards(
   const resumePopupWaiters: Array<(p: Page) => void> = [];
   let browserCdp: CDPSession | null = null;
   let pageTargetId: string | null = null;
+  let ownedTargetGuardEntry: {
+    allowSafePopups: boolean;
+    allowLocal: boolean;
+    onNavigationBlock?: (reason: string) => void;
+    browserCdp: CDPSession | null;
+  } | null = null;
   let disposed = false;
 
   const attachCdpFetchGuard = async (targetPage: Page): Promise<boolean> => {
@@ -724,12 +1248,13 @@ export async function installPageSsrfGuards(
           pageTargetId = info?.targetInfo?.targetId ?? null;
           if (pageTargetId) {
             pageToTargetId.set(page, pageTargetId);
-            activeGuardedTargets.set(pageTargetId, {
+            ownedTargetGuardEntry = {
               allowSafePopups,
               allowLocal,
               onNavigationBlock: opts.onNavigationBlock,
               browserCdp,
-            });
+            };
+            activeGuardedTargets.set(pageTargetId, ownedTargetGuardEntry);
           }
         } catch {
           // ignore if Target.getTargetInfo unavailable
@@ -753,6 +1278,12 @@ export async function installPageSsrfGuards(
         }
         try {
           await assertSafePublicUrl(reqUrl, { allowLocalhost: allowLocal });
+          enforceBrowserPolicy(
+            reqUrl,
+            ev.request?.method,
+            ev.resourceType === "Document",
+            ev.resourceType,
+          );
           await cdp.send("Fetch.continueRequest", { requestId: ev.requestId }).catch(() => {});
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
@@ -787,7 +1318,7 @@ export async function installPageSsrfGuards(
   // `window.open(url)` races on the agent's own `page` (NEVER user tabs) by forcing the call
   // to open `about:blank` (0 network packets) so `page.on("popup")` synchronously records POPUP_BLOCKED
   // and closes the blank popup before any packet can ever leave Chrome.
-  if (!allowSafePopups) {
+  if (!allowSafePopups && !opts.preservePageGlobals) {
     const neutralizeWindowOpen = () => {
       try {
         const origOpen = window.open;
@@ -1003,7 +1534,7 @@ export async function installPageSsrfGuards(
 
   // Context-level route intercepts popup FIRST requests before any packet leaves Chrome.
   // In shared --cdp mode (`isolatedContext=false`), ONLY guarded agent pages, their same-origin SWs,
-  // and popups strictly owned by an active guarded page (`openerId` in `activeGuardedTargets`) are filtered —
+  // and popups strictly owned by an active guarded page (`openerId` in `activeGuardedTargets`) are filtered,
   // user tabs, pre-existing user Service Workers, user-opened links, and concurrent webrail sessions
   // are never broken and NO URL is ever included in POPUP_BLOCKED.
   const ctxRouteHandler = async (route: import("playwright").Route) => {
@@ -1027,6 +1558,7 @@ export async function installPageSsrfGuards(
       }
       try {
         await assertSafePublicUrl(reqUrl, { allowLocalhost: allowLocal });
+        enforceBrowserPolicy(reqUrl, req.method(), req.isNavigationRequest(), req.resourceType());
         await route.continue().catch(() => {});
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
@@ -1101,6 +1633,7 @@ export async function installPageSsrfGuards(
       // so OAuth loads cleanly AND 302 redirects to loopback/metadata are blocked inside Chrome.
       try {
         await assertSafePublicUrl(reqUrl, { allowLocalhost: effectiveAllowLocal });
+        enforceBrowserPolicy(reqUrl, req.method(), req.isNavigationRequest(), req.resourceType());
         await attachResumePopupGuardBeforeContinue(reqPage);
         await route.continue().catch(() => {});
       } catch (err) {
@@ -1128,9 +1661,10 @@ export async function installPageSsrfGuards(
         return;
       }
 
-      // First check direct destination SSRF safety
+      // First check direct destination SSRF + policy safety
       try {
         await assertSafePublicUrl(reqUrl, { allowLocalhost: allowLocal });
+        enforceBrowserPolicy(reqUrl, req.method(), false, req.resourceType());
       } catch {
         await route.abort("blockedbyclient").catch(() => {});
         return;
@@ -1154,6 +1688,7 @@ export async function installPageSsrfGuards(
           if (st >= 300 && st < 400 && loc) {
             const nextUrl = new URL(loc, currentUrl).toString();
             await assertSafePublicUrl(nextUrl, { allowLocalhost: allowLocal });
+            enforceBrowserPolicy(nextUrl, "GET", true);
             currentUrl = nextUrl;
             currentResp = await route.fetch({ url: nextUrl, maxRedirects: 0 });
             continue;
@@ -1221,6 +1756,7 @@ export async function installPageSsrfGuards(
     // attach CDP Fetch guard to the popup target BEFORE continuing so 302 redirects to loopback/metadata are blocked.
     try {
       await assertSafePublicUrl(reqUrl, { allowLocalhost: allowLocal });
+      enforceBrowserPolicy(reqUrl, req.method(), req.isNavigationRequest(), req.resourceType());
       await attachResumePopupGuardBeforeContinue(null);
       await route.continue().catch(() => {});
     } catch (err) {
@@ -1231,11 +1767,31 @@ export async function installPageSsrfGuards(
       await route.abort("blockedbyclient").catch(() => {});
     }
   };
-  await context.route("**/*", ctxRouteHandler).catch(async () => {
-    if (!cdpAttached) {
-      await page.route("**/*", ctxRouteHandler).catch(() => {});
+  let routeAttached = false;
+  let routeAttachedOn: "context" | "page" | null = null;
+  try {
+    await context.route("**/*", ctxRouteHandler);
+    routeAttached = true;
+    routeAttachedOn = "context";
+  } catch {
+    try {
+      await page.route("**/*", ctxRouteHandler);
+      routeAttached = true;
+      routeAttachedOn = "page";
+    } catch {
+      routeAttached = false;
     }
-  });
+  }
+  if (!cdpAttached && !routeAttached) {
+    activeGuardedPages.delete(page);
+    if (pageTargetId && ownedTargetGuardEntry && activeGuardedTargets.get(pageTargetId) === ownedTargetGuardEntry) {
+      activeGuardedTargets.delete(pageTargetId);
+    }
+    page.off("framenavigated", frameNavHandler);
+    throw new Error(
+      "SSRF_GUARD_INSTALL_FAILED: Could not install CDP Fetch or Playwright route SSRF guards on browser page.",
+    );
+  }
 
   const attachWsGuard = async (target: Page | BrowserContext) => {
     if (typeof target.routeWebSocket === "function") {
@@ -1314,7 +1870,11 @@ export async function installPageSsrfGuards(
     dispose: () => {
       disposed = true;
       activeGuardedPages.delete(page);
-      if (pageTargetId) {
+      if (
+        pageTargetId &&
+        ownedTargetGuardEntry &&
+        activeGuardedTargets.get(pageTargetId) === ownedTargetGuardEntry
+      ) {
         activeGuardedTargets.delete(pageTargetId);
       }
       page.off("popup", popupHandler);
@@ -1322,7 +1882,11 @@ export async function installPageSsrfGuards(
       if (allowSafePopups) {
         context.off("page", contextPageHandler);
       }
-      void context.unroute("**/*", ctxRouteHandler).catch(() => {});
+      if (routeAttachedOn === "context") {
+        void context.unroute("**/*", ctxRouteHandler).catch(() => {});
+      } else if (routeAttachedOn === "page") {
+        void page.unroute("**/*", ctxRouteHandler).catch(() => {});
+      }
       for (const cdp of cdpSessions) {
         void cdp.send("Fetch.disable").catch(() => {});
         void cdp.detach().catch(() => {});
@@ -1333,5 +1897,71 @@ export async function installPageSsrfGuards(
         browserCdp = null;
       }
     },
+  };
+}
+
+export interface BinaryResourceBlockerOptions {
+  /** Block images, media, and fonts (default all true). Never blocks scripts, XHR/fetch, or stylesheets needed for visibility. */
+  blockImages?: boolean;
+  blockMedia?: boolean;
+  blockFonts?: boolean;
+}
+
+export interface BinaryResourceBlockerHandle {
+  dispose: () => Promise<void>;
+  stats: () => {
+    blockedCount: number;
+    blockedByType: Record<string, number>;
+  };
+}
+
+/**
+ * Opt-in / headless-read binary transfer blocker for Playwright fallback pages.
+ * Aborts heavy image, media, and font binary transfers while preserving DOM `img[src]`/`alt`
+ * attributes, scripts, stylesheets (needed for visibility checks), XHR/fetch, and write requests.
+ * Calls `route.fallback()` for all non-blocked requests so SSRF route guards always remain active.
+ */
+export async function installBinaryResourceBlocker(
+  target: Page | BrowserContext,
+  opts: BinaryResourceBlockerOptions = {},
+): Promise<BinaryResourceBlockerHandle> {
+  const blockedTypes = new Set<string>();
+  if (opts.blockImages !== false) blockedTypes.add("image");
+  if (opts.blockMedia !== false) blockedTypes.add("media");
+  if (opts.blockFonts !== false) blockedTypes.add("font");
+
+  let blockedCount = 0;
+  const blockedByType: Record<string, number> = {};
+  let disposed = false;
+
+  const handler = async (route: import("playwright").Route) => {
+    if (disposed) {
+      await route.fallback().catch(() => {});
+      return;
+    }
+    const req = route.request();
+    const method = req.method().toUpperCase();
+    const type = req.resourceType();
+    if ((method === "GET" || method === "HEAD") && blockedTypes.has(type)) {
+      blockedCount++;
+      blockedByType[type] = (blockedByType[type] ?? 0) + 1;
+      await route.abort("blockedbyclient").catch(() => {});
+      return;
+    }
+    await route.fallback().catch(() => {});
+  };
+
+  await target.route("**/*", handler);
+
+  return {
+    dispose: async () => {
+      if (disposed) return;
+      disposed = true;
+      await target.unroute("**/*", handler).catch(() => {});
+    },
+    stats: () => ({
+      blockedCount,
+      blockedByType: { ...blockedByType },
+    }),
   };
 }

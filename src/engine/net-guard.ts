@@ -44,9 +44,12 @@ export function isPrivateOrReservedIp(ip: string): boolean {
     if (a === 169 && b === 254) return true; // Cloud metadata & link-local
     if (a === 168 && b === 63 && c === 129 && d === 16) return true; // Azure WireServer metadata
     if (a === 172 && b >= 16 && b <= 31) return true;
-    if (a === 192 && b === 0 && c === 0) return true; // IETF Protocol Assignments 192.0.0.0/24
+    if (a === 192 && b === 0 && (c === 0 || c === 2)) return true; // IETF Protocol Assignments & TEST-NET-1
+    if (a === 192 && b === 88 && c === 99) return true; // 6to4 Relay Anycast
     if (a === 192 && b === 168) return true;
     if (a === 198 && (b === 18 || b === 19)) return true; // Benchmarking 198.18.0.0/15
+    if (a === 198 && b === 51 && c === 100) return true; // TEST-NET-2
+    if (a === 203 && b === 0 && c === 113) return true; // TEST-NET-3
     if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT / Tailscale
     if (a >= 224) return true; // Multicast / reserved
     return false;
@@ -109,15 +112,31 @@ function isAlwaysBlockedHost(host: string): boolean {
   );
 }
 
+/**
+ * Detects any userinfo prefix (`@` inside the URL authority), including empty userinfo
+ * such as `https://@example.com` or `https://:@example.com` that WHATWG URL parsers strip.
+ */
+export const RAW_URL_USERINFO_RE = /^[a-z][a-z0-9+.-]*:\/\/[^/?#]*@/i;
+
+export function hasRawUrlUserinfo(rawUrl: string): boolean {
+  return RAW_URL_USERINFO_RE.test(rawUrl.trim());
+}
+
 export function assertSafePublicUrlSync(
   rawUrl: string,
   opts?: { allowLocalhost?: boolean },
 ): URL {
   // Replace template placeholders like {{query}} before URL parsing
   const sanitized = rawUrl.replace(/\{\{[^}]+\}\}/g, "placeholder");
+  if (hasRawUrlUserinfo(sanitized)) {
+    throw new Error("SSRF_BLOCKED: embedded credentials in URL are not allowed");
+  }
   const urlObj = new URL(sanitized);
   if (urlObj.protocol !== "https:" && urlObj.protocol !== "http:") {
     throw new Error(`Blocked unsafe URL protocol: ${urlObj.protocol}`);
+  }
+  if (urlObj.username || urlObj.password) {
+    throw new Error("SSRF_BLOCKED: embedded credentials in URL are not allowed");
   }
   const host = urlObj.hostname.toLowerCase().replace(/^\[|\]$/g, "");
   const allowLocal =
@@ -144,33 +163,106 @@ export function assertSafePublicUrlSync(
   return urlObj;
 }
 
-export async function assertSafePublicUrl(
+export interface VerifiedPublicUrl {
+  url: URL;
+  resolvedIps: Array<{ address: string; family: 4 | 6 }>;
+}
+
+function makeAbortError(signal: AbortSignal): Error {
+  const r = signal.reason;
+  if (r instanceof Error) return r;
+  const err = new Error(typeof r === "string" && r ? r : "Request aborted");
+  err.name = "AbortError";
+  return err;
+}
+
+async function lookupWithAbort(
+  host: string,
+  signal?: AbortSignal,
+): Promise<Array<{ address: string; family: number }>> {
+  if (signal?.aborted) {
+    throw makeAbortError(signal);
+  }
+  if (!signal) {
+    return dns.lookup(host, { all: true }).catch(() => []);
+  }
+  let onAbort: (() => void) | null = null;
+  const abortPromise = new Promise<never>((_, reject) => {
+    onAbort = () => reject(makeAbortError(signal));
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+  try {
+    return await Promise.race([
+      dns.lookup(host, { all: true }).catch(() => []),
+      abortPromise,
+    ]);
+  } finally {
+    if (onAbort) {
+      signal.removeEventListener("abort", onAbort);
+    }
+  }
+}
+
+export async function assertSafePublicUrlWithIps(
   rawUrl: string,
-  opts?: { allowLocalhost?: boolean },
-): Promise<URL> {
+  opts?: { allowLocalhost?: boolean; signal?: AbortSignal },
+): Promise<VerifiedPublicUrl> {
+  if (opts?.signal?.aborted) {
+    throw makeAbortError(opts.signal);
+  }
   const urlObj = assertSafePublicUrlSync(rawUrl, opts);
   const host = urlObj.hostname.toLowerCase().replace(/^\[|\]$/g, "");
   const allowLocal =
     opts?.allowLocalhost ?? (process.env.VITEST === "true");
 
-  if (allowLocal && isLoopbackHost(host)) {
-    return urlObj;
-  }
   if (net.isIP(host)) {
-    return urlObj;
+    const family = net.isIPv6(host) ? 6 : 4;
+    return { url: urlObj, resolvedIps: [{ address: host, family }] };
   }
 
-  const addrs = await dns.lookup(host, { all: true }).catch(() => []);
+  if (allowLocal && isLoopbackHost(host)) {
+    return {
+      url: urlObj,
+      resolvedIps: [
+        { address: "127.0.0.1", family: 4 },
+        { address: "::1", family: 6 },
+      ],
+    };
+  }
+
+  const addrs = await lookupWithAbort(host, opts?.signal);
+  if (opts?.signal?.aborted) {
+    throw makeAbortError(opts.signal);
+  }
   if (addrs.length === 0) {
     throw new Error(`Could not resolve hostname: ${host}`);
   }
+  const verified: Array<{ address: string; family: 4 | 6 }> = [];
   for (const addr of addrs) {
     if (isPrivateOrReservedIp(addr.address)) {
-      if (allowLocal && isLoopbackHost(addr.address)) continue;
+      if (allowLocal && isLoopbackHost(addr.address)) {
+        verified.push({
+          address: addr.address,
+          family: addr.family === 6 ? 6 : 4,
+        });
+        continue;
+      }
       throw new Error(
         `Blocked hostname "${host}" resolving to private/reserved IP ${addr.address}`,
       );
     }
+    verified.push({
+      address: addr.address,
+      family: addr.family === 6 ? 6 : 4,
+    });
   }
-  return urlObj;
+  return { url: urlObj, resolvedIps: verified };
+}
+
+export async function assertSafePublicUrl(
+  rawUrl: string,
+  opts?: { allowLocalhost?: boolean; signal?: AbortSignal },
+): Promise<URL> {
+  const { url } = await assertSafePublicUrlWithIps(rawUrl, opts);
+  return url;
 }

@@ -1,13 +1,13 @@
-import { sanitizeBlueprint, type Blueprint } from "../schema/blueprint.js";
+import { DEFAULT_BLOCK_INDICATORS, sanitizeBlueprint, type Blueprint } from "../schema/blueprint.js";
 import { normalizeDomain } from "../registry/store.js";
 
 /**
  * Generates a verified zero-eval Shopify storefront search blueprint for any standard Shopify domain.
- * Unlocks millions of Shopify storefronts with a single deterministic Tier 1 JSON wire pattern.
+ * Unlocks millions of Shopify storefronts with a single deterministic direct-HTTPS JSON wire pattern.
  */
-export function createShopifySearchBlueprint(rawDomain: string): Blueprint {
+export function createShopifySearchBlueprint(rawDomain: string, baseOrigin?: string): Blueprint {
   const domain = normalizeDomain(rawDomain);
-  const origin = `https://${domain}`;
+  const origin = baseOrigin ? baseOrigin.replace(/\/+$/, "") : `https://${domain}`;
   return sanitizeBlueprint({
     id: `${domain}/search_products`,
     domain,
@@ -26,7 +26,7 @@ export function createShopifySearchBlueprint(rawDomain: string): Blueprint {
       limit: {
         type: "number",
         required: false,
-        default: 5,
+        default: 10,
       },
     },
     tier1_http: {
@@ -35,14 +35,16 @@ export function createShopifySearchBlueprint(rawDomain: string): Blueprint {
       queryParams: {
         q: "{{query}}",
         "resources[type]": "product",
-        "resources[limit]": "{{limit}}",
+        // Shopify Predictive Search API enforces 1 <= resources[limit] <= 10 (HTTP 422 above 10);
+        // request the API maximum of 10 and let extractor slice to smaller caller limits.
+        "resources[limit]": "10",
       },
       headers: {
         accept: "application/json",
       },
       impersonate: "chrome",
       responseType: "json",
-      blockIndicators: ["Access Denied", "Just a moment..."],
+      blockIndicators: [...DEFAULT_BLOCK_INDICATORS],
       itemsPath: "resources.results.products",
       fields: {
         title: { path: "title", transform: "trim", regexGroup: 1 },
@@ -86,7 +88,7 @@ export function createShopifySearchBlueprint(rawDomain: string): Blueprint {
       },
     },
     outputContract: {
-      minItems: 2,
+      minItems: 1,
       requiredFields: ["title", "url"],
       minFieldCoverage: 0.7,
     },

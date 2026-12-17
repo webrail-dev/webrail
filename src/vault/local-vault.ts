@@ -21,10 +21,97 @@ interface EncryptedVaultFile {
       ciphertextHex: string;
       updatedAt: string;
       byteLength: number;
-      /** Optional host allowlist (e.g. ["portal.acme.com"]) so secrets cannot be exfiltrated to untrusted hosts. */
+      /** Optional host/origin allowlist (e.g. ["https://portal.acme.com", "api.acme.com", "*.acme.com"]) so secrets cannot be exfiltrated to untrusted hosts. */
       allowedHosts?: string[];
+      /** Version 2 binds `ref` and canonical `allowedHosts` into AES-256-GCM AAD. */
+      aadVersion?: 2;
     }
   >;
+}
+
+function buildVaultAad(ref: string, allowedHosts?: string[]): Buffer {
+  const canonicalHosts = [...(allowedHosts ?? [])]
+    .map((h) => h.toLowerCase().trim())
+    .filter(Boolean)
+    .sort();
+  return Buffer.from(`webrail-vault:v2:${ref}:${canonicalHosts.join(",")}`, "utf-8");
+}
+
+function isLoopbackHostname(host: string): boolean {
+  const clean = host.toLowerCase().replace(/^\[|\]$/g, "");
+  return clean === "localhost" || clean === "127.0.0.1" || clean === "::1";
+}
+
+function normalizeAllowedEntry(raw: string): string {
+  const trimmed = raw.trim().toLowerCase();
+  if (!trimmed) return "";
+  if (trimmed.startsWith("https://") || trimmed.startsWith("http://")) {
+    try {
+      const u = new URL(trimmed);
+      return u.origin.toLowerCase();
+    } catch {
+      return trimmed.replace(/\/+$/, "");
+    }
+  }
+  return trimmed.replace(/^www\./, "").replace(/\/+$/, "");
+}
+
+function matchesAllowedOriginOrHost(
+  allowedEntry: string,
+  targetHostOrUrl: string,
+): boolean {
+  const rawTarget = targetHostOrUrl.trim().toLowerCase();
+  if (!rawTarget) return false;
+
+  let targetOrigin: string | null = null;
+  let targetProtocol: string | null = null;
+  let targetHost: string;
+  let targetPort = "";
+
+  if (rawTarget.startsWith("https://") || rawTarget.startsWith("http://")) {
+    try {
+      const u = new URL(rawTarget);
+      targetOrigin = u.origin.toLowerCase();
+      targetProtocol = u.protocol.toLowerCase();
+      targetHost = u.hostname.toLowerCase().replace(/^www\./, "");
+      targetPort = u.port;
+    } catch {
+      return false;
+    }
+  } else {
+    targetHost = rawTarget.replace(/^www\./, "").split("/")[0] ?? "";
+  }
+
+  // Enforce HTTPS for non-loopback full URL targets (never transmit Vault credentials over plaintext HTTP)
+  if (targetProtocol === "http:" && !isLoopbackHostname(targetHost)) {
+    return false;
+  }
+
+  const allowed = normalizeAllowedEntry(allowedEntry);
+  if (!allowed) return false;
+
+  // 1) Exact origin match when allowed entry specifies scheme (e.g. "https://api.acme.com:8443")
+  if (allowed.startsWith("https://") || allowed.startsWith("http://")) {
+    if (targetOrigin) {
+      return targetOrigin === allowed;
+    }
+    try {
+      const au = new URL(allowed);
+      if (au.port && au.port !== targetPort) return false;
+      return targetHost === au.hostname.toLowerCase().replace(/^www\./, "");
+    } catch {
+      return false;
+    }
+  }
+
+  // 2) Explicit wildcard subdomain entry (e.g. "*.acme.com")
+  if (allowed.startsWith("*.")) {
+    const base = allowed.slice(2);
+    return Boolean(base) && (targetHost === base || targetHost.endsWith(`.${base}`));
+  }
+
+  // 3) Default: exact host match (do NOT implicitly trust arbitrary subdomains!)
+  return targetHost === allowed;
 }
 
 const ZERO_WIDTH_RE = /[\u200B-\u200F\u202A-\u202E\u2060\uFEFF\u00AD]/g;
@@ -57,17 +144,69 @@ function hasValidLuhnCard(digits: string): boolean {
  */
 export function isLikelyPaymentCard(value: string): boolean {
   const normalized = value.normalize("NFKC").replace(ZERO_WIDTH_RE, "");
-  // Match digit runs separated by whitespace, hyphens, dots, slashes, underscores, or single obfuscating letters
-  const candidates = normalized.match(/(?:\d(?:[\s.\-/_]|(?<=\d)[a-zA-Z](?=\d))?){13,19}/g);
+  // 1) Check clean contiguous digit runs first (so preceding `:4321/` ports never gobble a PAN!)
+  const contiguous = normalized.match(/\d{13,19}/g);
+  if (contiguous) {
+    for (const digits of contiguous) {
+      if (hasValidLuhnCard(digits)) return true;
+    }
+  }
+  // 2) Sliding-window digit-token scan so preceding numeric prefixes (e.g. "HTTP 400 4111 1111 1111 1111")
+  // NEVER gobble into the PAN and defeat Luhn checksum detection
+  const digitTokenRe = /\d+/g;
+  const tokens: Array<{ digits: string; start: number; end: number }> = [];
+  let tm: RegExpExecArray | null;
+  while ((tm = digitTokenRe.exec(normalized)) !== null) {
+    tokens.push({ digits: tm[0], start: tm.index, end: tm.index + tm[0].length });
+  }
+  for (let i = 0; i < tokens.length; i++) {
+    const tokI = tokens[i]!;
+    if (tokI.digits.length >= 13 && tokI.digits.length <= 19 && hasValidLuhnCard(tokI.digits)) {
+      return true;
+    }
+    // Check both full token i and adjoining-prefix suffixes (e.g. "74111 1111 1111 1111", "4004111 1111 1111 1111")
+    const minStartOff = tokI.digits.length > 6 ? tokI.digits.length - 6 : 0;
+    for (let startOff = minStartOff; startOff < tokI.digits.length; startOff++) {
+      const firstPart = tokI.digits.slice(startOff);
+      if (firstPart.length > 19) continue;
+      let acc = firstPart;
+      for (let j = i + 1; j < tokens.length; j++) {
+        const gap = normalized.slice(tokens[j - 1]!.end, tokens[j]!.start);
+        // Only bridge standard card separators (space/hyphen/dot/slash/underscore) so hex UUIDs never false-positive
+        if (!/^[\s.\-/_]{1,2}$/.test(gap)) break;
+        const tokJ = tokens[j]!;
+        if (acc.length + tokJ.digits.length <= 19) {
+          acc += tokJ.digits;
+          if (acc.length >= 13 && hasValidLuhnCard(acc)) return true;
+        } else {
+          // Check adjoining trailing-suffix prefix (e.g. "4111 1111 1111 11119")
+          const maxPre = Math.min(tokJ.digits.length, 19 - acc.length);
+          for (let preLen = 1; preLen <= maxPre; preLen++) {
+            const cand = acc + tokJ.digits.slice(0, preLen);
+            if (cand.length >= 13 && hasValidLuhnCard(cand)) return true;
+          }
+          break;
+        }
+      }
+    }
+  }
+  // 3) Check obfuscated digit runs separated by dots, slashes, underscores, or single letters
+  // Strip standard RFC-4122 hex UUIDs first so legitimate UUIDs (e.g. 222c8e21-72a2-4124-992f-0386c8a2b4f8)
+  // NEVER false-positive as obfuscated MasterCard/Visa PANs
+  const withoutUuids = normalized.replace(
+    /\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi,
+    " ",
+  );
+  const candidates = withoutUuids.match(/(?:\d(?:[\s.\-/_]|(?<=\d)[a-zA-Z](?=\d))?){13,19}/g);
   if (candidates) {
     for (const raw of candidates) {
       const digits = raw.replace(/\D/g, "");
       if (hasValidLuhnCard(digits)) return true;
     }
   }
-  // Fallback for short standalone input strings whose digits form a valid Luhn PAN
-  if (normalized.length <= 40) {
-    const allDigits = normalized.replace(/\D/g, "");
+  // 4) Fallback for short standalone input strings whose digits form a valid Luhn PAN
+  if (withoutUuids.trim().length > 0 && withoutUuids.length <= 40) {
+    const allDigits = withoutUuids.replace(/\D/g, "");
     if (allDigits.length >= 13 && allDigits.length <= 19 && hasValidLuhnCard(allDigits)) {
       return true;
     }
@@ -78,7 +217,7 @@ export function isLikelyPaymentCard(value: string): boolean {
 const DEFAULT_VAULT_DIR = path.join(os.homedir(), ".webrail");
 
 /**
- * Blind Local Vault (Zero-Knowledge at Rest & Zero-LLM Exposure):
+ * Local Encrypted Credential Vault (Zero-Knowledge at Rest & Zero-LLM Exposure):
  * - Secrets live strictly on the user's machine/VPC encrypted with AES-256-GCM.
  * - Blueprints reference secrets symbolically via `vaultBindings` (`vaultRef`).
  * - Secrets are injected into outbound HTTP requests in-memory only and scrubbed from all logs.
@@ -88,6 +227,7 @@ export class LocalBlindVault {
   private readonly vaultPath: string;
   private readonly keyPath: string;
   private readonly passphraseOverride?: string;
+  private derivedKeyCache: { cacheKey: string; derived: Buffer } | null = null;
 
   constructor(opts?: {
     vaultPath?: string;
@@ -141,7 +281,18 @@ export class LocalBlindVault {
 
   private deriveKey(saltHex: string): Buffer {
     const secret = this.ensureKeyMaterial();
-    return crypto.scryptSync(secret, Buffer.from(saltHex, "hex"), 32);
+    const materialHash = crypto
+      .createHash("sha256")
+      .update(secret)
+      .update(":")
+      .update(saltHex)
+      .digest("hex");
+    if (this.derivedKeyCache && this.derivedKeyCache.cacheKey === materialHash) {
+      return this.derivedKeyCache.derived;
+    }
+    const derived = crypto.scryptSync(secret, Buffer.from(saltHex, "hex"), 32);
+    this.derivedKeyCache = { cacheKey: materialHash, derived };
+    return derived;
   }
 
   set(
@@ -164,7 +315,11 @@ export class LocalBlindVault {
     const file = this.readFile();
     const key = this.deriveKey(file.saltHex);
     const iv = crypto.randomBytes(12);
+    const allowedHosts = opts?.allowedHosts
+      ?.map((h) => normalizeAllowedEntry(h))
+      .filter(Boolean);
     const cipher = crypto.createCipheriv("aes-256-gcm", key, iv);
+    cipher.setAAD(buildVaultAad(ref, allowedHosts));
     const encrypted = Buffer.concat([
       cipher.update(plaintextValue, "utf-8"),
       cipher.final(),
@@ -172,9 +327,6 @@ export class LocalBlindVault {
     const tag = cipher.getAuthTag();
     const updatedAt = new Date().toISOString();
     const byteLength = Buffer.byteLength(plaintextValue, "utf-8");
-    const allowedHosts = opts?.allowedHosts
-      ?.map((h) => h.toLowerCase().trim().replace(/^www\./, ""))
-      .filter(Boolean);
 
     file.entries[ref] = {
       ivHex: iv.toString("hex"),
@@ -182,28 +334,40 @@ export class LocalBlindVault {
       ciphertextHex: encrypted.toString("hex"),
       updatedAt,
       byteLength,
+      aadVersion: 2,
       ...(allowedHosts && allowedHosts.length > 0 ? { allowedHosts } : {}),
     };
     this.writeFile(file);
     return { ref, updatedAt, byteLength };
   }
 
-  get(ref: string): string | undefined {
-    const file = this.readFile();
-    const entry = file.entries[ref];
-    if (!entry) return undefined;
-    const key = this.deriveKey(file.saltHex);
+  private decryptEntry(
+    ref: string,
+    entry: EncryptedVaultFile["entries"][string],
+    saltHex: string,
+  ): string {
+    const key = this.deriveKey(saltHex);
     const decipher = crypto.createDecipheriv(
       "aes-256-gcm",
       key,
       Buffer.from(entry.ivHex, "hex"),
     );
+    if (entry.aadVersion === 2) {
+      decipher.setAAD(buildVaultAad(ref, entry.allowedHosts));
+    }
     decipher.setAuthTag(Buffer.from(entry.tagHex, "hex"));
     const decrypted = Buffer.concat([
       decipher.update(Buffer.from(entry.ciphertextHex, "hex")),
       decipher.final(),
     ]);
     return decrypted.toString("utf-8");
+  }
+
+  get(ref: string): string | undefined {
+    const file = this.readFile();
+    const entry = file.entries[ref];
+    if (!entry) return undefined;
+    return this.decryptEntry(ref, entry, file.saltHex);
   }
 
   list(): VaultEntryMeta[] {
@@ -232,7 +396,7 @@ export class LocalBlindVault {
    */
   resolveBindings(
     bindings: VaultBinding[],
-    targetHost?: string,
+    targetHostOrUrl?: string,
   ): {
     headers: Record<string, string>;
     queryParams: Record<string, string>;
@@ -246,24 +410,42 @@ export class LocalBlindVault {
     const redactionValues: string[] = [];
     const missingRefs: string[] = [];
     const blockedHostRefs: string[] = [];
-    const cleanTarget = targetHost?.toLowerCase().trim().replace(/^www\./, "");
+    const rawTarget = targetHostOrUrl?.trim();
 
     for (const b of bindings) {
       const entry = file.entries[b.vaultRef];
-      const value = this.get(b.vaultRef);
-      if (value === undefined || !entry) {
+      if (!entry) {
         missingRefs.push(b.vaultRef);
         continue;
       }
-      if (entry.allowedHosts && entry.allowedHosts.length > 0 && cleanTarget) {
-        const hostAllowed = entry.allowedHosts.some(
-          (allowed) => cleanTarget === allowed || cleanTarget.endsWith(`.${allowed}`),
+      // Enforce host/origin allowlist BEFORE decryption/release; fail-closed if target is missing
+      if (entry.allowedHosts && entry.allowedHosts.length > 0) {
+        if (!rawTarget) {
+          blockedHostRefs.push(b.vaultRef);
+          continue;
+        }
+        const hostAllowed = entry.allowedHosts.some((allowed) =>
+          matchesAllowedOriginOrHost(allowed, rawTarget),
         );
         if (!hostAllowed) {
           blockedHostRefs.push(b.vaultRef);
           continue;
         }
+      } else if (rawTarget && rawTarget.toLowerCase().startsWith("http://")) {
+        // Even without explicit allowedHosts, refuse plaintext HTTP to non-loopback targets
+        try {
+          const u = new URL(rawTarget);
+          if (!isLoopbackHostname(u.hostname)) {
+            blockedHostRefs.push(b.vaultRef);
+            continue;
+          }
+        } catch {
+          blockedHostRefs.push(b.vaultRef);
+          continue;
+        }
       }
+
+      const value = this.decryptEntry(b.vaultRef, entry, file.saltHex);
       redactionValues.push(value);
       const formatted = `${b.prefix ?? ""}${value}`;
       if (b.header) {

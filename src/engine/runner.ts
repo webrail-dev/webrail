@@ -1,4 +1,7 @@
+import crypto from "node:crypto";
+import path from "node:path";
 import * as cheerio from "cheerio";
+import type { Page } from "playwright";
 import {
   buildSanitizedProofSampleItems,
   isSafeCssSelector,
@@ -15,6 +18,7 @@ import {
   isShareDisabledEnv,
   resolveDefaultBlueprintsDir,
   resolveRuntimeConnection,
+  withExclusiveFileLock,
 } from "../config/user-config.js";
 import {
   executeHttp,
@@ -22,11 +26,17 @@ import {
   type AgentPassportConfig,
   type TransientCookie,
 } from "./http-client.js";
-import { executeTier2Dom } from "./dom-runner.js";
+import { HttpTimeoutError, isTimeoutError, SingleflightGroup } from "./singleflight.js";
+import {
+  executeInTabBrowserPlan,
+  executeTier2Dom,
+  prepareInTabBrowserPlan,
+} from "./dom-runner.js";
 import { resolveConfiguredCdpUrl } from "./cdp-fallback.js";
 import {
   buildRequestUrl,
-  detectBlock,
+  classifyHttpResponseFailure,
+  detectNegativeWriteAck,
   extractFromHtml,
   extractFromJson,
   extractFromJsonLd,
@@ -40,18 +50,54 @@ import {
   type ParamsMap,
 } from "./extractor.js";
 import {
+  isLikelyPaymentCard,
   LocalBlindVault,
   redactSecrets,
 } from "../vault/local-vault.js";
+import { redactUrlForLog } from "./handoff-store.js";
 import { recordLocalExecutionStat } from "../config/local-stats.js";
+import {
+  composePolicyUrlCheckers,
+  createPolicyUrlChecker,
+  evaluatePolicy,
+  extractSafeSpendUsd,
+  getLoadedPolicyFromChecker,
+  getPolicyContextFromChecker,
+  loadPolicy,
+  mergeWritePolicy,
+  resolvePolicyPath,
+  type LoadedPolicy,
+} from "../policy/policy-engine.js";
+import { computeContractHash } from "../lockfile/lock-and-codegen.js";
+import { resolveProjectToolByDomainOrName } from "../lockfile/promoter.js";
+import {
+  assertZeroPciDomStep,
+  assertZeroPciParams,
+  assertZeroPciRenderedRequest,
+  isEffectiveWriteBlueprint,
+  isOfflineMode,
+  isReplaySafeHttpRequest,
+  isWriteIntentName,
+  MAX_EXTRACTION_LIMIT,
+  normalizeBlueprintProvidedParams,
+  parseStrictReadLimitParam,
+} from "./safety-policy.js";
 
-import type { HealResult } from "../compiler/learn-types.js";
+import type { HealOptions, HealResult } from "../compiler/learn-types.js";
+
+type RunnerHealOptions = HealOptions & {
+  policyCheck?: (url: string, actionKind: "read" | "write") => void;
+  cwd?: string;
+  policyPath?: string;
+  skipPolicy?: boolean;
+};
 
 async function loadHealer(): Promise<
   | ((
       broken: Blueprint,
       params: Record<string, string | number | boolean>,
       limit?: number,
+      healOpts?: RunnerHealOptions,
     ) => Promise<HealResult>)
   | null
 > {
@@ -62,11 +108,16 @@ async function loadHealer(): Promise<
         broken: Blueprint,
         params: Record<string, string | number | boolean>,
         limit?: number,
+        healOpts?: RunnerHealOptions,
       ) => Promise<HealResult>;
     };
     return mod.healBlueprint ?? null;
-  } catch {
-    return null;
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code === "ERR_MODULE_NOT_FOUND" || code === "MODULE_NOT_FOUND") {
+      return null;
+    }
+    throw err;
   }
 }
 import {
@@ -75,6 +126,7 @@ import {
   type VcrMode,
 } from "./vcr.js";
 import {
+  computeWriteRequestFingerprint,
   ExecutionLedger,
   globalExecutionLedger,
   type WritePolicyConfig,
@@ -82,6 +134,7 @@ import {
 
 const DIRECT_REPROBE_INTERVAL_MS = 6 * 60 * 60 * 1000; // 6 hours
 const DEFAULT_READ_CACHE_TTL_MS = 30_000; // 30s SWR read cache
+const MAX_READ_CACHE_ENTRIES = 500;
 const SAFE_VAULT_HOST_RE = /^[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?$/i;
 const SAFE_VAULT_REF_RE = /^[a-zA-Z0-9._-]{1,64}$/;
 
@@ -97,6 +150,75 @@ function formatSafeVaultSetCommand(
   return "npx webrail vault set <ref> --host <domain> <secret>";
 }
 
+function canonicalizeCacheValue(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(canonicalizeCacheValue);
+  if (value && typeof value === "object") {
+    const out: Record<string, unknown> = {};
+    for (const k of Object.keys(value as Record<string, unknown>).sort()) {
+      const v = (value as Record<string, unknown>)[k];
+      if (v !== undefined) out[k] = canonicalizeCacheValue(v);
+    }
+    return out;
+  }
+  return value;
+}
+
+function buildBlueprintWriteSpecForFingerprint(bp?: Blueprint | null): {
+  tier1Extraction?: {
+    responseType?: string;
+    itemSelector?: string;
+    itemsPath?: string;
+    fields?: unknown;
+    postActionVerify?: unknown;
+  };
+  tier2Dom?: {
+    steps?: unknown;
+    itemSelector?: string;
+    fields?: unknown;
+  };
+} {
+  if (!bp) return {};
+  return {
+    ...(bp.tier1_http
+      ? {
+          tier1Extraction: {
+            responseType: bp.tier1_http.responseType,
+            itemSelector: bp.tier1_http.itemSelector,
+            itemsPath: bp.tier1_http.itemsPath,
+            fields: bp.tier1_http.fields,
+            postActionVerify: bp.tier1_http.postActionVerify,
+          },
+        }
+      : {}),
+    ...(bp.tier2_dom
+      ? {
+          tier2Dom: {
+            steps: bp.tier2_dom.steps,
+            itemSelector: bp.tier2_dom.itemSelector,
+            fields: bp.tier2_dom.fields,
+          },
+        }
+      : {}),
+  };
+}
+
+function buildWriteScopePrefix(
+  effectiveTenant: string | undefined,
+  fromProjectOverlay: boolean,
+  overlayCwd: string | undefined,
+): { overlayScope: string; scopePrefix: string } {
+  const overlayScope =
+    fromProjectOverlay && overlayCwd ? `project:${overlayCwd}` : "registry";
+  const parts = [
+    effectiveTenant || "",
+    overlayScope !== "registry" ? overlayScope : "",
+  ].filter(Boolean);
+  return {
+    overlayScope,
+    scopePrefix: parts.length > 0 ? `${parts.join("::")}::` : "",
+  };
+}
+
 export type ExecutionMode = "direct" | "browser" | "healed";
 
 export interface RemoteActionSummary {
@@ -104,6 +226,8 @@ export interface RemoteActionSummary {
   domain: string;
   intent: string;
   actionKind: "read" | "write";
+  visibility?: "public" | "private";
+  orgId?: string;
   version: number;
   description: string;
   inputs?: Record<string, InputParam>;
@@ -135,12 +259,53 @@ export interface RemoteSyncHooks {
   reportMiss?: (domain: string, intent: string, reason?: string) => Promise<void>;
 }
 
-export interface RunOptions {
+export interface BrowserFileAttachment {
+  selector: string;
+  filePath: string;
+}
+
+export interface BrowserTargetFrame {
+  locator: (selector: string) => any;
+}
+
+export interface ShowBrowserRunOptions {
+  /**
+   * When true on `accelerate(page)`, executes `tier2_dom.steps` live inside the caller's existing
+   * single Playwright tab (0 new tabs, 0 LLM tokens, 0 outbound screenshots).
+   * Defaults to false (Direct HTTP Mode B unchanged).
+   */
+  showBrowser?: boolean;
+  /**
+   * Used when `showBrowser: true`. Defaults to false (stops strictly before any submit click/press
+   * so a human can review/type before submitting). When true, executes the compiled submit step
+   * end-to-end inside that same tab.
+   */
+  autoSubmit?: boolean;
+  /** Optional CSS selectors to intentionally skip filling when `showBrowser: true`. */
+  skipSelectors?: string[];
+  /** Optional CSS selector to click/focus after filling when `showBrowser: true` and `autoSubmit: false`. */
+  focusSelector?: string;
+  /** Optional local file attachments executed via Playwright `locator.setInputFiles(filePath)` before submit. */
+  fileAttachments?: BrowserFileAttachment[];
+  /** Optional explicit directory allowlist constraining where `fileAttachments` may be read from. */
+  allowedAttachmentRoots?: string[];
+  /** Optional Playwright Frame / FrameLocator target when the form lives inside an embedded iframe in the host tab. */
+  targetFrame?: BrowserTargetFrame;
+}
+
+export interface RunOptions extends ShowBrowserRunOptions {
   autoHeal?: boolean;
   /** When direct fails and browser succeeds, run non-blocking background self-heal. */
   shadowHeal?: boolean;
   allowBrowserFallback?: boolean;
   limit?: number;
+  /**
+   * When true, `limit` is strictly a local display/extraction/ranking cap (e.g. implicit CLI/MCP default
+   * or MCP `INTERNAL_SCAN_LIMIT`) and must NEVER be materialized into a blueprint request parameter.
+   */
+  limitIsDisplayOnly?: boolean;
+  /** Optional explicit upstream `?limit=`/`?per_page=` size for paginated direct-HTTP auto-discovery (separate from local extraction `limit`). */
+  discoverUpstreamLimit?: number;
   timeoutMs?: number;
   debug?: boolean;
   forceDirect?: boolean;
@@ -149,6 +314,8 @@ export interface RunOptions {
   cacheTtlMs?: number;
   /** Deterministic VCR mode ("off" | "record" | "replay"). Defaults to WEBRAIL_MODE env. */
   vcrMode?: VcrMode;
+  /** Optional ownership tag written onto newly recorded VCR fixtures (e.g. "promote"). */
+  vcrManagedBy?: "promote" | "snapshot";
   fixturesDir?: string;
   /** Preview write action without mutating remote state. */
   dryRun?: boolean;
@@ -159,7 +326,7 @@ export interface RunOptions {
   writePolicy?: WritePolicyConfig;
   /** Trim verbose string fields to reduce LLM/MCP token footprint. */
   compactForLlm?: boolean;
-  /** Optional custom Blind Local Vault instance. */
+  /** Optional custom local encrypted credential vault instance. */
   vault?: LocalBlindVault;
   /** Optional Webrail-Agent-Passport signing config. */
   passport?: AgentPassportConfig;
@@ -167,12 +334,36 @@ export interface RunOptions {
   tenantScope?: string;
   /** Optional cap on upstream HTTP response bytes (e.g., 2MB for sandbox canary). */
   maxResponseBytes?: number;
-  /** Optional loopback-only Chrome DevTools Protocol URL (e.g. http://127.0.0.1:9222) for Tier 2 browser fallback. */
+  /** Optional loopback-only Chrome DevTools Protocol URL (e.g. http://127.0.0.1:9222) for local browser fallback. */
   cdpUrl?: string;
+  /** When true with `cdpUrl`, reuse an already-open tab (`context.pages()[0]`) instead of calling `context.newPage()`, and never close it on release. */
+  reuseExistingPage?: boolean;
   /** Opt-in to reuse the local `~/.webrail/chrome-profile` created by `webrail login` (headless). */
   useProfile?: boolean;
-  /** When true (local CLI / local stdio MCP), automatically try Tier 1.5 browserless HTTP discovery on blueprint misses for read intents. */
+  /** When true (local CLI / local stdio MCP), automatically try browserless direct-HTTP discovery on blueprint misses for read intents. */
   autoTier15OnMiss?: boolean;
+  /** Opt-in: allow verified LLM Blueprint Synthesizer fallback during auto-heal (0 tokens on runtime direct hits). */
+  allowLlmAssist?: boolean;
+  /** Explicit offline mode override (defaults to WEBRAIL_OFFLINE env). Blocks ALL outbound network calls. */
+  offline?: boolean;
+  /** Explicit authorization required before running mutating DOM steps inside a logged-in --cdp/--profile session. */
+  allowAuthenticatedDomMutation?: boolean;
+  /** Optional project directory for `.webrail/tools` overlay and `webrail.policy.json` loading. */
+  cwd?: string;
+  /** Optional explicit `webrail.policy.json` file path override. */
+  policyPath?: string;
+  /** Optional URL-level policy checker evaluated on every resolved URL and HTTP 3xx redirect hop. */
+  policyCheck?: (url: string, actionKind: "read" | "write") => void;
+  /** Skip automatic `webrail.policy.json` evaluation inside WebRailRunner. */
+  skipPolicy?: boolean;
+  /** Skip recording into cumulative local usage stats (used for internal compiler verification probes & hosted mode). */
+  skipLocalStats?: boolean;
+  /** Disable project-local `.webrail/tools/*.json` overlay resolution (used by hosted mode and isolated compiler verification). */
+  disableProjectOverlay?: boolean;
+  /** Explicit human approval for high-value writes above `requireWatchInBrowserAboveUsd`. */
+  humanApproved?: boolean;
+  /** Interactive watch-in-browser context for policy evaluation. */
+  watchInBrowser?: boolean;
 }
 
 export interface SuggestedNextCall {
@@ -198,6 +389,8 @@ export interface RunResult {
   postActionVerified?: boolean;
   checkoutHandoffUrl?: string;
   fromCache?: boolean;
+  /** True when this live result was coalesced with an identical concurrent in-flight public read (0ms staleness). */
+  coalesced?: boolean;
   fromVcrReplay?: boolean;
   idempotentReplay?: boolean;
   dryRun?: boolean;
@@ -213,6 +406,12 @@ export interface RunResult {
   recoveryHint?: string;
   /** False when execution failed locally before any remote HTTP/browser request was transmitted. */
   remoteRequestSent?: boolean;
+  /** Number of compiled tier2_dom steps executed during in-tab `showBrowser: true` mode. */
+  stepsExecuted?: number;
+  /** Number of local files attached via `setInputFiles` during in-tab `showBrowser: true` mode. */
+  filesAttached?: number;
+  /** True when in-tab `showBrowser: true` mode executed the compiled submit step (`autoSubmit: true`). */
+  submitted?: boolean;
   suggestedNextCall?: SuggestedNextCall;
   diagnostics?: string[];
 }
@@ -297,18 +496,36 @@ function computeConfidence(
   return postActionVerified ? Math.min(0.99, base + 0.02) : base;
 }
 
+const activeInTabPageLeases = new WeakMap<Page, boolean>();
+
 export class WebRailRunner {
   private readonly registry: BlueprintRegistry;
   private sync?: RemoteSyncHooks;
   private readonly readCache = new Map<string, CacheEntry>();
-  private readonly inFlightWrites = new Map<string, Promise<RunResult>>();
+  private readonly readSingleflight = new SingleflightGroup<Awaited<ReturnType<WebRailRunner["tryDirect"]>>>();
+  private readonly inFlightWrites = new Map<
+    string,
+    { fingerprint: string; promise: Promise<RunResult> }
+  >();
+  private readonly inFlightHeals = new Map<string, Promise<HealResult>>();
   readonly ledger: ExecutionLedger;
   private readonly defaultVault: LocalBlindVault;
+  private readonly projectDir?: string;
+  private readonly disableProjectOverlay: boolean;
+  private readonly skipLocalStats: boolean;
+  private readonly skipPolicy: boolean;
 
   constructor(
     registry?: BlueprintRegistry,
     sync?: RemoteSyncHooks,
-    opts?: { ledger?: ExecutionLedger; vault?: LocalBlindVault },
+    opts?: {
+      ledger?: ExecutionLedger;
+      vault?: LocalBlindVault;
+      cwd?: string;
+      disableProjectOverlay?: boolean;
+      skipLocalStats?: boolean;
+      skipPolicy?: boolean;
+    },
   ) {
     if (registry) {
       this.registry = registry;
@@ -330,6 +547,46 @@ export class WebRailRunner {
     }
     this.ledger = opts?.ledger ?? globalExecutionLedger;
     this.defaultVault = opts?.vault ?? new LocalBlindVault();
+    this.projectDir = opts?.cwd;
+    this.disableProjectOverlay = opts?.disableProjectOverlay === true;
+    this.skipLocalStats = opts?.skipLocalStats === true;
+    this.skipPolicy = opts?.skipPolicy === true;
+  }
+
+  /**
+   * Resolves a blueprint with project-local `.webrail/tools/*.json` overlay (non-hosted only)
+   * while reporting whether it came from the project overlay so telemetry never mutates shared registries.
+   */
+  private resolveBlueprintWithProjectOverlay(
+    domain: string,
+    intent: string,
+    opts?: { orgId?: string; cwd?: string; disableProjectOverlay?: boolean },
+  ): { blueprint: Blueprint | null; fromProjectOverlay: boolean; overlayCwd?: string } {
+    const effectiveTenant = opts?.orgId ?? this.registry.getScopeOrgId();
+    const skipOverlay = opts?.disableProjectOverlay ?? this.disableProjectOverlay;
+    if (!effectiveTenant && !skipOverlay) {
+      const lookupCwd = path.resolve(opts?.cwd ?? this.projectDir ?? process.cwd());
+      const projTool = resolveProjectToolByDomainOrName(domain, intent, lookupCwd);
+      if (projTool?.blueprint) {
+        return {
+          blueprint: projTool.blueprint,
+          fromProjectOverlay: true,
+          overlayCwd: lookupCwd,
+        };
+      }
+    }
+    return {
+      blueprint: this.registry.get(domain, intent, { orgId: effectiveTenant }) ?? null,
+      fromProjectOverlay: false,
+    };
+  }
+
+  private getBlueprintWithProjectOverlay(
+    domain: string,
+    intent: string,
+    opts?: { orgId?: string; cwd?: string; disableProjectOverlay?: boolean },
+  ): Blueprint | null {
+    return this.resolveBlueprintWithProjectOverlay(domain, intent, opts).blueprint;
   }
 
   /** Attaches or refreshes remote catalog sync hooks after lazy free-key auto-provisioning. */
@@ -337,9 +594,13 @@ export class WebRailRunner {
     this.sync = hooks;
   }
 
-  private getFollowUps(domain: string, currentIntent: string): FollowUpHint[] {
+  private getFollowUps(
+    domain: string,
+    currentIntent: string,
+    orgId?: string,
+  ): FollowUpHint[] {
     return this.registry
-      .list({ domain })
+      .list({ domain, orgId })
       .filter((bp) => bp.intent !== currentIntent)
       .slice(0, 5)
       .map((bp) => ({
@@ -357,9 +618,29 @@ export class WebRailRunner {
     version: number,
     params: ParamsMap,
     limit: number,
+    overlayKey: string,
+    requestTemplateKey: string,
   ): string {
     const keys = Object.keys(params).sort();
-    return JSON.stringify([domain, intent, version, limit, keys.map((k) => [k, params[k]])]);
+    return JSON.stringify([
+      overlayKey,
+      requestTemplateKey,
+      domain,
+      intent,
+      version,
+      limit,
+      keys.map((k) => [k, params[k]]),
+    ]);
+  }
+
+  private setReadCache(key: string, entry: CacheEntry): void {
+    if (this.readCache.size >= MAX_READ_CACHE_ENTRIES) {
+      const oldestKey = this.readCache.keys().next().value;
+      if (oldestKey !== undefined) {
+        this.readCache.delete(oldestKey);
+      }
+    }
+    this.readCache.set(key, entry);
   }
 
   async run(
@@ -368,24 +649,169 @@ export class WebRailRunner {
     providedParams: ParamsMap = {},
     opts: RunOptions = {},
   ): Promise<RunResult> {
+    // Validate execution mode BEFORE any shared in-flight idempotency lookup
+    if (opts.showBrowser) {
+      return {
+        ok: false,
+        blueprintId: `${normalizeDomain(domain) || domain}/${intent}`,
+        version: 0,
+        actionKind: "read",
+        mode: "browser",
+        healed: false,
+        latencyMs: 0,
+        llmTokensUsed: 0,
+        estimatedCostUsd: 0,
+        items: [],
+        stepsExecuted: 0,
+        filesAttached: 0,
+        submitted: false,
+        errorCode: "SHOW_BROWSER_REQUIRES_PAGE",
+        error:
+          "showBrowser: true requires an active Playwright Page via accelerate(page).run(...).",
+        remoteRequestSent: false,
+        recoveryHint:
+          "Wrap your Playwright page with `const rail = accelerate(page)` and call `rail.run(domain, intent, params, { showBrowser: true })`.",
+      };
+    }
+
+    const effectiveTenant = opts.tenantScope ?? this.registry.getScopeOrgId();
     if (opts.idempotencyKey && !opts.dryRun) {
-      const scopePrefix = opts.tenantScope ? `${opts.tenantScope}::` : "";
-      const inflightKey = `${scopePrefix}${domain.toLowerCase().replace(/^www\./, "")}/${intent}::${opts.idempotencyKey}`;
+      const normalizedDom = normalizeDomain(domain);
+      const bpId = `${normalizedDom}/${intent}`;
+      const preResolved = this.resolveBlueprintWithProjectOverlay(domain, intent, {
+        orgId: effectiveTenant,
+        cwd: opts.cwd,
+        disableProjectOverlay: opts.disableProjectOverlay,
+      });
+      let preBp = preResolved.blueprint;
+      const preFromProjectOverlay = preResolved.fromProjectOverlay;
+      const preOverlayCwd = preResolved.overlayCwd;
+      const offlinePre = isOfflineMode(opts.offline);
+      // Resolve remote blueprint BEFORE computing the concurrent in-flight write fingerprint so
+      // concurrent callers starting from an empty local registry agree on version, template, and
+      // normalized params/defaults.
+      if (!preBp && !offlinePre && this.sync?.pull) {
+        try {
+          const remote = await this.sync.pull(domain, intent);
+          if (
+            remote &&
+            normalizeDomain(remote.domain) === normalizedDom &&
+            remote.intent === intent
+          ) {
+            const remoteOrgMismatch =
+              remote.visibility === "private" &&
+              (!effectiveTenant || !remote.orgId || remote.orgId !== effectiveTenant);
+            if (!remoteOrgMismatch) {
+              preBp = this.registry.save(remote);
+            }
+          }
+        } catch {
+          // executeRun will report authoritative REGISTRY_UNREACHABLE if pull failed
+        }
+      }
+      const effectiveParamsForFp = (() => {
+        if (!preBp) {
+          // Even when unresolved, keep caller params cleanly separated from display limits
+          return { ...providedParams };
+        }
+        const normalized = normalizeBlueprintProvidedParams(preBp, providedParams, {
+          limit: opts.limit,
+          limitIsDisplayOnly: opts.limitIsDisplayOnly,
+        });
+        const isPreWrite =
+          preBp.actionKind === "write" || isEffectiveWriteBlueprint(preBp, normalized);
+        // Resolve types & defaults identically to executeRun (`resolveParams`) so concurrent
+        // in-flight fingerprints match sequential ledger fingerprints for numeric strings ("7" vs 7)
+        // and normalized query aliases (`q` vs `query`).
+        try {
+          return resolveParams(preBp.inputs ?? {}, normalized, {
+            disallowDefaultsForRequired: isPreWrite,
+          });
+        } catch {
+          const merged: Record<string, unknown> = { ...normalized };
+          for (const [k, def] of Object.entries(preBp.inputs ?? {})) {
+            if (
+              (merged[k] === undefined || merged[k] === "") &&
+              def.default !== undefined &&
+              !(isPreWrite && def.required)
+            ) {
+              merged[k] = def.default;
+            }
+          }
+          return merged;
+        }
+      })();
+      const { overlayScope: preOverlayScope, scopePrefix } = buildWriteScopePrefix(
+        effectiveTenant,
+        preFromProjectOverlay,
+        preOverlayCwd,
+      );
+      const inflightKey = `${scopePrefix}${bpId}::${opts.idempotencyKey}`;
+      const fingerprint = computeWriteRequestFingerprint({
+        tenantScope: effectiveTenant,
+        actorScope: opts.passport?.agentId,
+        projectOverlayScope: preOverlayScope,
+        blueprintId: bpId,
+        blueprintVersion: preBp?.version ?? 0,
+        params: effectiveParamsForFp,
+        method: preBp ? (preBp.tier1_http?.method ?? "DOM") : undefined,
+        urlTemplate: preBp?.tier1_http?.urlTemplate ?? "",
+        queryParams: preBp?.tier1_http?.queryParams,
+        headers: preBp?.tier1_http?.headers,
+        vaultBindings: preBp?.tier1_http?.vaultBindings,
+        bodyTemplate: preBp?.tier1_http?.bodyTemplate,
+        preFlight: preBp?.tier1_http?.preFlight,
+        ...buildBlueprintWriteSpecForFingerprint(preBp),
+      });
       const existing = this.inFlightWrites.get(inflightKey);
       if (existing) {
+        if (existing.fingerprint !== fingerprint) {
+          return {
+            ok: false,
+            blueprintId: bpId,
+            version: 0,
+            actionKind: "write",
+            mode: "direct",
+            healed: false,
+            latencyMs: 0,
+            llmTokensUsed: 0,
+            estimatedCostUsd: 0,
+            items: [],
+            errorCode: "IDEMPOTENCY_CONFLICT",
+            error: `Idempotency key "${opts.idempotencyKey}" is already in-flight with different request parameters.`,
+            remoteRequestSent: false,
+            recoveryHint: "Use a unique idempotencyKey for distinct request payloads.",
+          };
+        }
         const t0 = performance.now();
-        const shared = await existing;
+        const shared = await existing.promise;
+        const sharedItems =
+          opts.limit !== undefined && opts.limit > 0 && Array.isArray(shared.items)
+            ? shared.items.slice(0, opts.limit)
+            : shared.items;
         return {
           ...shared,
+          items: sharedItems,
+          fromCache: shared.ok ? true : shared.fromCache,
           idempotentReplay: shared.ok ? true : shared.idempotentReplay,
+          fromVcrReplay: shared.ok ? undefined : shared.fromVcrReplay,
           latencyMs: Math.round(performance.now() - t0),
         };
       }
       const p = this.executeRun(domain, intent, providedParams, opts);
-      this.inFlightWrites.set(inflightKey, p);
+      this.inFlightWrites.set(inflightKey, { fingerprint, promise: p });
       try {
         const res = await p;
-        if (!opts.tenantScope && res.ok) {
+        // Skip local stats on hosted runs, internal probes, failed runs, dry runs, cache hits, and idempotent replays
+        const effectiveSkipLocalStats = opts.skipLocalStats ?? this.skipLocalStats;
+        if (
+          !opts.tenantScope &&
+          !effectiveSkipLocalStats &&
+          res.ok &&
+          !res.dryRun &&
+          !res.fromCache &&
+          !res.idempotentReplay
+        ) {
           recordLocalExecutionStat({
             domain,
             mode: res.mode,
@@ -400,7 +826,15 @@ export class WebRailRunner {
       }
     }
     const res = await this.executeRun(domain, intent, providedParams, opts);
-    if (!opts.tenantScope && res.ok) {
+    const effectiveSkipLocalStats = opts.skipLocalStats ?? this.skipLocalStats;
+    if (
+      !opts.tenantScope &&
+      !effectiveSkipLocalStats &&
+      res.ok &&
+      !res.dryRun &&
+      !res.fromCache &&
+      !res.idempotentReplay
+    ) {
       recordLocalExecutionStat({
         domain,
         mode: res.mode,
@@ -412,10 +846,19 @@ export class WebRailRunner {
     return res;
   }
 
-  async ensureBlueprint(domain: string, intent: string): Promise<Blueprint | null> {
-    const existing = this.registry.get(domain, intent);
+  async ensureBlueprint(
+    domain: string,
+    intent: string,
+    opts?: { offline?: boolean; tenantScope?: string; cwd?: string; disableProjectOverlay?: boolean },
+  ): Promise<Blueprint | null> {
+    const effectiveTenant = opts?.tenantScope ?? this.registry.getScopeOrgId();
+    const existing = this.getBlueprintWithProjectOverlay(domain, intent, {
+      orgId: effectiveTenant,
+      cwd: opts?.cwd,
+      disableProjectOverlay: opts?.disableProjectOverlay,
+    });
     if (existing) return existing;
-    if (!this.sync?.pull) return null;
+    if (isOfflineMode(opts?.offline) || !this.sync?.pull) return null;
     try {
       const remote = await this.sync.pull(domain, intent);
       if (
@@ -423,11 +866,628 @@ export class WebRailRunner {
         normalizeDomain(remote.domain) === normalizeDomain(domain) &&
         remote.intent === intent
       ) {
+        // Reject private remote blueprints unless owned by the active tenant org
+        if (
+          remote.visibility === "private" &&
+          (!effectiveTenant || !remote.orgId || remote.orgId !== effectiveTenant)
+        ) {
+          return null;
+        }
         return this.registry.save(remote);
       }
       return null;
     } catch {
       return null;
+    }
+  }
+
+  /**
+   * Unified, write-guarded, idempotent, single-tab in-browser execution shared across
+   * `accelerate(page)`, CLI (`webrail run --show-browser`), and MCP (`webrail_run showBrowser: true`).
+   */
+  async runInTabBrowser(
+    page: Page,
+    domain: string,
+    intent: string,
+    providedParams: ParamsMap = {},
+    opts: RunOptions = {},
+  ): Promise<RunResult> {
+    const start = performance.now();
+    const cleanDomain = normalizeDomain(domain) || domain;
+    const fallbackBpId = `${cleanDomain}/${intent}`;
+
+    // 1) Zero-PCI check FIRST before touching page lease, registry, or DOM
+    try {
+      assertZeroPciParams(providedParams);
+      for (const [k, v] of Object.entries(providedParams)) {
+        if (v !== undefined && v !== null && isLikelyPaymentCard(String(v))) {
+          throw new Error(
+            `ZERO_PCI_BLOCKED: Payment card number detected in parameter "${k}". Webrail never enters raw payment card data into browser forms.`,
+          );
+        }
+      }
+    } catch (err) {
+      return {
+        ok: false,
+        blueprintId: fallbackBpId,
+        version: 0,
+        actionKind: "read",
+        mode: "browser",
+        healed: false,
+        latencyMs: Math.round(performance.now() - start),
+        llmTokensUsed: 0,
+        estimatedCostUsd: 0,
+        items: [],
+        stepsExecuted: 0,
+        filesAttached: 0,
+        submitted: false,
+        errorCode: "ZERO_PCI_BLOCKED",
+        error: err instanceof Error ? err.message : String(err),
+        remoteRequestSent: false,
+        recoveryHint: "Remove raw payment card data and use checkoutHandoff for payment.",
+      };
+    }
+
+    if (!/^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,79}$/.test(intent)) {
+      return {
+        ok: false,
+        blueprintId: fallbackBpId,
+        version: 0,
+        actionKind: "read",
+        mode: "browser",
+        healed: false,
+        latencyMs: Math.round(performance.now() - start),
+        llmTokensUsed: 0,
+        estimatedCostUsd: 0,
+        items: [],
+        stepsExecuted: 0,
+        filesAttached: 0,
+        submitted: false,
+        errorCode: "INVALID_PARAMS",
+        error: `Invalid intent "${intent}".`,
+        remoteRequestSent: false,
+      };
+    }
+
+    // 2) Exclusive per-Page lease shared across ALL accelerate(page) wrappers (prevents concurrent state corruption)
+    if (activeInTabPageLeases.get(page)) {
+      return {
+        ok: false,
+        blueprintId: fallbackBpId,
+        version: 0,
+        actionKind: "read",
+        mode: "browser",
+        healed: false,
+        latencyMs: Math.round(performance.now() - start),
+        llmTokensUsed: 0,
+        estimatedCostUsd: 0,
+        items: [],
+        stepsExecuted: 0,
+        filesAttached: 0,
+        submitted: false,
+        errorCode: "PAGE_BUSY",
+        error: "Another showBrowser execution is already active on this Playwright Page.",
+        remoteRequestSent: false,
+        recoveryHint: "Await the in-flight showBrowser run on this page before starting another.",
+      };
+    }
+    activeInTabPageLeases.set(page, true);
+
+    try {
+      const effectiveTenant = opts.tenantScope ?? this.registry.getScopeOrgId();
+      const offline = isOfflineMode(opts.offline);
+      const vcrMode = resolveVcrMode(opts.vcrMode);
+
+      const initialResolved = this.resolveBlueprintWithProjectOverlay(domain, intent, {
+        orgId: effectiveTenant,
+        cwd: opts.cwd,
+        disableProjectOverlay: opts.disableProjectOverlay,
+      });
+      const bp =
+        initialResolved.blueprint ??
+        (await this.ensureBlueprint(domain, intent, {
+          offline,
+          tenantScope: effectiveTenant,
+          cwd: opts.cwd,
+          disableProjectOverlay: opts.disableProjectOverlay,
+        }));
+      const inTabFromProjectOverlay = initialResolved.fromProjectOverlay;
+      const inTabOverlayCwd = initialResolved.overlayCwd;
+      if (!bp) {
+        return {
+          ok: false,
+          blueprintId: fallbackBpId,
+          version: 0,
+          actionKind: "read",
+          mode: "browser",
+          healed: false,
+          latencyMs: Math.round(performance.now() - start),
+          llmTokensUsed: 0,
+          estimatedCostUsd: 0,
+          items: [],
+          stepsExecuted: 0,
+          filesAttached: 0,
+          submitted: false,
+          errorCode: "BLUEPRINT_NOT_FOUND",
+          error: `No blueprint found for ${fallbackBpId}.`,
+          remoteRequestSent: false,
+        };
+      }
+
+      const isCustomFrame = Boolean(opts.targetFrame && opts.targetFrame !== (page as unknown));
+      const prepared = await prepareInTabBrowserPlan(bp, providedParams, {
+        autoSubmit: opts.autoSubmit,
+        skipSelectors: opts.skipSelectors,
+        focusSelector: opts.focusSelector,
+        fileAttachments: opts.fileAttachments,
+        allowedAttachmentRoots: opts.allowedAttachmentRoots,
+        targetFrame: opts.targetFrame,
+        limit: opts.limit,
+        limitIsDisplayOnly: opts.limitIsDisplayOnly,
+        timeoutMs: opts.timeoutMs,
+        offline,
+        vcrMode,
+        debug: opts.debug,
+        isCustomFrame,
+      });
+      if (!prepared.ok) {
+        return {
+          ok: false,
+          blueprintId: bp.id,
+          version: bp.version,
+          actionKind: bp.actionKind,
+          mode: "browser",
+          healed: false,
+          latencyMs: Math.round(performance.now() - start),
+          llmTokensUsed: 0,
+          estimatedCostUsd: 0,
+          items: [],
+          stepsExecuted: 0,
+          filesAttached: 0,
+          submitted: false,
+          errorCode: prepared.errorCode,
+          error: prepared.error,
+          ...(prepared.recoveryHint ? { recoveryHint: prepared.recoveryHint } : {}),
+          remoteRequestSent: false,
+        };
+      }
+
+      const plan = prepared.plan;
+      // Always evaluate active policy & writePolicyBridge AFTER resolveParams (plan.resolvedParams)
+      const inTabSkipPolicy = opts.skipPolicy ?? this.skipPolicy;
+      const inTabCallerCtx = getPolicyContextFromChecker(opts.policyCheck);
+      const inTabResolvedSpend = extractSafeSpendUsd(
+        plan.resolvedParams,
+        bp.inputs,
+        opts.estimatedSpendUsd,
+      );
+      const inTabEffectiveSpend = Number.isFinite(inTabResolvedSpend)
+        ? inTabResolvedSpend
+        : opts.estimatedSpendUsd;
+      let inTabWritePolicyBridge: WritePolicyConfig | undefined;
+      try {
+        let inTabPolicyCheck = opts.policyCheck;
+        if (!inTabSkipPolicy && !effectiveTenant) {
+          const policyCwd = opts.cwd ?? this.projectDir ?? process.cwd();
+          const resolvedPol = resolvePolicyPath(policyCwd, opts.policyPath);
+          const loadedPol: LoadedPolicy | null = resolvedPol.exists
+            ? loadPolicy({ cwd: policyCwd, policyPath: opts.policyPath })
+            : getLoadedPolicyFromChecker(opts.policyCheck);
+          if (loadedPol) {
+            const navKind: "read" | "write" = plan.isEffectiveWrite ? "write" : "read";
+            const polEval = evaluatePolicy(loadedPol, {
+              domain: bp.domain,
+              actionKind: navKind,
+              amountUsd: plan.isEffectiveWrite ? inTabResolvedSpend : undefined,
+              idempotencyKey: opts.idempotencyKey,
+              dryRun: opts.dryRun,
+              humanApproved: opts.humanApproved ?? inTabCallerCtx?.humanApproved,
+              watchInBrowser: opts.watchInBrowser ?? true,
+              autoSubmit: opts.autoSubmit,
+            });
+            if (!polEval.allowed) {
+              throw new Error(
+                `${polEval.code ?? "POLICY_DENIED"}: ${polEval.reason ?? `Action ${bp.id} blocked by webrail.policy.json.`}`,
+              );
+            }
+            inTabWritePolicyBridge = polEval.writePolicyBridge;
+            const postResolveTabChecker = createPolicyUrlChecker(loadedPol, {
+              amountUsd: plan.isEffectiveWrite ? inTabResolvedSpend : undefined,
+              idempotencyKey: opts.idempotencyKey,
+              dryRun: opts.dryRun,
+              humanApproved: opts.humanApproved ?? inTabCallerCtx?.humanApproved,
+              watchInBrowser: opts.watchInBrowser ?? true,
+              autoSubmit: opts.autoSubmit,
+            });
+            inTabPolicyCheck = inTabPolicyCheck
+              ? composePolicyUrlCheckers(inTabPolicyCheck, postResolveTabChecker, loadedPol)
+              : postResolveTabChecker;
+          }
+        }
+        if (inTabPolicyCheck) {
+          const navKind: "read" | "write" = plan.isEffectiveWrite ? "write" : "read";
+          for (const renderedGotoUrl of plan.renderedGotoUrls.values()) {
+            inTabPolicyCheck(renderedGotoUrl, navKind);
+          }
+        }
+      } catch (polErr) {
+        const msg = polErr instanceof Error ? polErr.message : String(polErr);
+        const polCode = msg.match(/^(POLICY_[A-Z0-9_]+):/)?.[1] ?? "POLICY_DENIED";
+        return {
+          ok: false,
+          blueprintId: bp.id,
+          version: bp.version,
+          actionKind: bp.actionKind,
+          mode: "browser",
+          healed: false,
+          latencyMs: Math.round(performance.now() - start),
+          llmTokensUsed: 0,
+          estimatedCostUsd: 0,
+          items: [],
+          stepsExecuted: 0,
+          filesAttached: 0,
+          submitted: false,
+          errorCode: polCode,
+          error: msg,
+          remoteRequestSent: false,
+        };
+      }
+      if (opts.dryRun) {
+        return {
+          ok: true,
+          blueprintId: bp.id,
+          version: bp.version,
+          actionKind: bp.actionKind,
+          mode: "browser",
+          healed: false,
+          dryRun: true,
+          latencyMs: Math.round(performance.now() - start),
+          llmTokensUsed: 0,
+          estimatedCostUsd: 0,
+          items: [],
+          stepsExecuted: 0,
+          filesAttached: 0,
+          submitted: false,
+          remoteRequestSent: false,
+        };
+      }
+
+      const { overlayScope: inTabOverlayScope, scopePrefix: inTabScopePrefix } =
+        buildWriteScopePrefix(effectiveTenant, inTabFromProjectOverlay, inTabOverlayCwd);
+      const scopedIdempotencyKey = opts.idempotencyKey
+        ? `${inTabScopePrefix}${opts.idempotencyKey}`
+        : undefined;
+
+      const writeFingerprint = computeWriteRequestFingerprint({
+        tenantScope: effectiveTenant,
+        actorScope: opts.passport?.agentId,
+        projectOverlayScope: inTabOverlayScope,
+        blueprintId: bp.id,
+        blueprintVersion: bp.version,
+        method: "BROWSER_DOM",
+        urlTemplate: JSON.stringify({
+          autoSubmit: plan.autoSubmit,
+          skipSelectors: Array.from(plan.skipSet).sort(),
+          steps: plan.tier2.steps,
+          attachments: plan.validatedAttachments.map((a) => ({
+            selector: a.selector,
+            fileName: a.fileName,
+            sha256: a.sha256,
+          })),
+        }),
+        tier2Dom: {
+          steps: plan.tier2.steps,
+          itemSelector: plan.tier2.itemSelector,
+          fields: plan.tier2.fields,
+        },
+        params: plan.resolvedParams,
+      });
+
+      const willExecuteWrite = plan.isEffectiveWrite && plan.autoSubmit;
+      let idempotencyStorageKey: string | undefined;
+      let idempotencyWireSent = false;
+      let releasePolicyReservation: (() => void) | undefined;
+
+      if (willExecuteWrite) {
+        // Persistent idempotency reservation BEFORE policy or DOM execution
+        if (scopedIdempotencyKey) {
+          let reserve: ReturnType<ExecutionLedger["reserveIdempotency"]>;
+          try {
+            reserve = this.ledger.reserveIdempotency({
+              key: scopedIdempotencyKey,
+              blueprintId: bp.id,
+              requestFingerprint: writeFingerprint,
+            });
+          } catch (err) {
+            return {
+              ok: false,
+              blueprintId: bp.id,
+              version: bp.version,
+              actionKind: bp.actionKind,
+              mode: "browser",
+              healed: false,
+              latencyMs: Math.round(performance.now() - start),
+              llmTokensUsed: 0,
+              estimatedCostUsd: 0,
+              items: [],
+              stepsExecuted: 0,
+              filesAttached: 0,
+              submitted: false,
+              errorCode: "LEDGER_PERSIST_FAILED",
+              error: err instanceof Error ? err.message : String(err),
+              remoteRequestSent: false,
+            };
+          }
+
+          if (reserve.action === "replay") {
+            const replayedTabItems =
+              opts.limit !== undefined && opts.limit > 0
+                ? reserve.record.items.slice(0, opts.limit)
+                : reserve.record.items;
+            return {
+              ok: true,
+              blueprintId: bp.id,
+              version: bp.version,
+              actionKind: bp.actionKind,
+              mode: "browser",
+              healed: false,
+              fromCache: true,
+              idempotentReplay: true,
+              latencyMs: Math.round(performance.now() - start),
+              llmTokensUsed: 0,
+              estimatedCostUsd: 0,
+              items: replayedTabItems,
+              stepsExecuted: 0,
+              filesAttached: 0,
+              submitted: true,
+              remoteRequestSent: false,
+            };
+          }
+          if (reserve.action === "conflict") {
+            return {
+              ok: false,
+              blueprintId: bp.id,
+              version: bp.version,
+              actionKind: bp.actionKind,
+              mode: "browser",
+              healed: false,
+              latencyMs: Math.round(performance.now() - start),
+              llmTokensUsed: 0,
+              estimatedCostUsd: 0,
+              items: [],
+              stepsExecuted: 0,
+              filesAttached: 0,
+              submitted: false,
+              errorCode: "IDEMPOTENCY_CONFLICT",
+              error: `Idempotency key "${opts.idempotencyKey}" was already used with different request parameters.`,
+              remoteRequestSent: false,
+              recoveryHint: "Use a unique idempotencyKey for distinct request payloads.",
+            };
+          }
+          if (reserve.action === "blocked_uncertain") {
+            return {
+              ok: false,
+              blueprintId: bp.id,
+              version: bp.version,
+              actionKind: bp.actionKind,
+              mode: "browser",
+              healed: false,
+              latencyMs: Math.round(performance.now() - start),
+              llmTokensUsed: 0,
+              estimatedCostUsd: 0,
+              items: [],
+              stepsExecuted: 0,
+              filesAttached: 0,
+              submitted: false,
+              errorCode: "WRITE_OUTCOME_UNCERTAIN",
+              error: `Previous write attempt for idempotencyKey "${opts.idempotencyKey}" has an uncertain remote outcome. Refusing automatic replay.`,
+              remoteRequestSent: false,
+              recoveryHint: "Verify remote state before issuing a new write with a fresh idempotencyKey.",
+            };
+          }
+          idempotencyStorageKey = reserve.storageKey;
+        }
+
+        // Always validate ledger integrity & evaluate writePolicy on effective browser writes.
+        // Enclose policy evaluation in strict pre-send cleanup so a throwing approval callback
+        // NEVER abandons a RESERVED idempotency record.
+        const effectiveTabWritePolicy = mergeWritePolicy(
+          opts.writePolicy,
+          inTabWritePolicyBridge,
+        );
+        let policyRes: Awaited<ReturnType<ExecutionLedger["evaluateWritePolicy"]>>;
+        try {
+          policyRes = await this.ledger.evaluateWritePolicy(
+            {
+              blueprintId: bp.id,
+              domain: bp.domain,
+              intent: bp.intent,
+              params: plan.resolvedParams,
+              estimatedSpendUsd: inTabEffectiveSpend,
+              idempotencyKey: opts.idempotencyKey,
+            },
+            effectiveTabWritePolicy,
+          );
+        } catch (policyErr) {
+          if (idempotencyStorageKey && !idempotencyWireSent) {
+            this.ledger.abortIdempotencyBeforeSend(idempotencyStorageKey, true);
+            idempotencyStorageKey = undefined;
+          }
+          throw policyErr;
+        }
+        if (!policyRes.allowed) {
+          if (idempotencyStorageKey) {
+            try {
+              this.ledger.abortIdempotencyBeforeSend(idempotencyStorageKey, true);
+            } catch (rbErr) {
+              return {
+                ok: false,
+                blueprintId: bp.id,
+                version: bp.version,
+                actionKind: bp.actionKind,
+                mode: "browser",
+                healed: false,
+                latencyMs: Math.round(performance.now() - start),
+                llmTokensUsed: 0,
+                estimatedCostUsd: 0,
+                items: [],
+                stepsExecuted: 0,
+                filesAttached: 0,
+                submitted: false,
+                errorCode: "LEDGER_PERSIST_FAILED",
+                error: rbErr instanceof Error ? rbErr.message : String(rbErr),
+                remoteRequestSent: false,
+              };
+            }
+            idempotencyStorageKey = undefined;
+          }
+          return {
+            ok: false,
+            blueprintId: bp.id,
+            version: bp.version,
+            actionKind: bp.actionKind,
+            mode: "browser",
+            healed: false,
+            latencyMs: Math.round(performance.now() - start),
+            llmTokensUsed: 0,
+            estimatedCostUsd: 0,
+            items: [],
+            stepsExecuted: 0,
+            filesAttached: 0,
+            submitted: false,
+            errorCode: policyRes.code ?? "POLICY_BLOCKED",
+            error: policyRes.reason ?? "Write action blocked by writePolicy.",
+            remoteRequestSent: false,
+          };
+        }
+        releasePolicyReservation = policyRes.releaseReservation;
+      }
+
+      try {
+        const result = await executeInTabBrowserPlan(page, plan, {
+          targetFrame: opts.targetFrame,
+          limit: opts.limit,
+          timeoutMs: opts.timeoutMs,
+          debug: opts.debug,
+          onBeforeTransmit: () => {
+            if (willExecuteWrite && idempotencyStorageKey && !idempotencyWireSent) {
+              this.ledger.markIdempotencySent(idempotencyStorageKey);
+              idempotencyWireSent = true;
+            }
+          },
+        });
+
+        if (willExecuteWrite) {
+          if (result.ok && result.submitted) {
+            this.ledger.recordWriteCommit(inTabEffectiveSpend ?? 0);
+            if (scopedIdempotencyKey) {
+              this.ledger.recordIdempotency(
+                scopedIdempotencyKey,
+                bp.id,
+                result.items,
+                true,
+                undefined,
+                writeFingerprint,
+              );
+            }
+          } else if (idempotencyStorageKey) {
+            if (idempotencyWireSent || result.errorCode === "WRITE_OUTCOME_UNCERTAIN") {
+              this.ledger.markIdempotencyUncertain(idempotencyStorageKey, result.error);
+            } else {
+              try {
+                this.ledger.abortIdempotencyBeforeSend(idempotencyStorageKey, true);
+              } catch (rbErr) {
+                return {
+                  ok: false,
+                  blueprintId: bp.id,
+                  version: bp.version,
+                  actionKind: bp.actionKind,
+                  mode: "browser",
+                  healed: false,
+                  latencyMs: Math.round(performance.now() - start),
+                  llmTokensUsed: 0,
+                  estimatedCostUsd: 0,
+                  items: [],
+                  stepsExecuted: result.stepsExecuted,
+                  filesAttached: result.filesAttached,
+                  submitted: false,
+                  remoteRequestSent: false,
+                  errorCode: "LEDGER_PERSIST_FAILED",
+                  error: rbErr instanceof Error ? rbErr.message : String(rbErr),
+                  ...(opts.debug && result.diagnostics ? { diagnostics: result.diagnostics } : {}),
+                };
+              }
+            }
+          }
+        }
+
+        this.ledger.recordTrace({
+          blueprintId: bp.id,
+          domain: bp.domain,
+          intent: bp.intent,
+          actionKind: bp.actionKind,
+          mode: "browser",
+          ok: result.ok,
+          healed: false,
+          ...(opts.idempotencyKey ? { idempotencyKey: opts.idempotencyKey } : {}),
+          latencyMs: result.latencyMs,
+          itemCount: result.items.length,
+          ...(result.errorCode ? { errorCode: result.errorCode } : {}),
+          ...(result.error ? { error: result.error } : {}),
+        });
+        if (result.ok && !opts.tenantScope && !opts.skipLocalStats && !result.dryRun) {
+          recordLocalExecutionStat({
+            domain: bp.domain,
+            mode: "browser",
+            latencyMs: result.latencyMs,
+          });
+        }
+        return result;
+      } catch (err) {
+        const errMsg = err instanceof Error ? err.message : String(err);
+        let cleanupErrorMsg: string | null = null;
+        if (idempotencyStorageKey) {
+          if (idempotencyWireSent) {
+            this.ledger.markIdempotencyUncertain(idempotencyStorageKey, errMsg);
+          } else {
+            try {
+              this.ledger.abortIdempotencyBeforeSend(idempotencyStorageKey, true);
+            } catch (rbErr) {
+              cleanupErrorMsg = rbErr instanceof Error ? rbErr.message : String(rbErr);
+            }
+          }
+        }
+        const isLedgerErr =
+          Boolean(cleanupErrorMsg) || errMsg.startsWith("LEDGER_PERSIST_FAILED:");
+        return {
+          ok: false,
+          blueprintId: bp.id,
+          version: bp.version,
+          actionKind: bp.actionKind,
+          mode: "browser",
+          healed: false,
+          latencyMs: Math.round(performance.now() - start),
+          llmTokensUsed: 0,
+          estimatedCostUsd: 0,
+          items: [],
+          stepsExecuted: 0,
+          filesAttached: 0,
+          submitted: false,
+          remoteRequestSent: idempotencyWireSent,
+          errorCode: idempotencyWireSent
+            ? "WRITE_OUTCOME_UNCERTAIN"
+            : isLedgerErr
+              ? "LEDGER_PERSIST_FAILED"
+              : "DOM_STEP_FAILED",
+          error: idempotencyWireSent
+            ? "Browser write execution failed after transmission; remote outcome is uncertain."
+            : cleanupErrorMsg ?? (isLedgerErr ? errMsg : "Browser execution failed cleanly before transmission."),
+        };
+      } finally {
+        releasePolicyReservation?.();
+      }
+    } finally {
+      activeInTabPageLeases.delete(page);
     }
   }
 
@@ -438,27 +1498,165 @@ export class WebRailRunner {
     opts: RunOptions = {},
   ): Promise<RunResult> {
     const start = performance.now();
-    const autoHeal = opts.autoHeal ?? true;
-    const allowBrowser = opts.allowBrowserFallback ?? true;
+    const offline = isOfflineMode(opts.offline);
+    const autoHeal = offline ? false : (opts.autoHeal ?? true);
+    const allowBrowser = offline ? false : (opts.allowBrowserFallback ?? true);
     const debug = opts.debug ?? false;
     const vcrMode = resolveVcrMode(opts.vcrMode);
     const vcrStore = vcrMode !== "off" ? new VcrFixtureStore(opts.fixturesDir) : null;
     const diagnostics: string[] = [];
 
-    let bp = this.registry.get(domain, intent);
-    let registryPullError: string | null = null;
-    if (!bp && this.sync?.pull) {
+    if (
+      opts.timeoutMs !== undefined &&
+      (!Number.isFinite(opts.timeoutMs) || opts.timeoutMs <= 0)
+    ) {
+      return {
+        ok: false,
+        blueprintId: `${normalizeDomain(domain) || domain}/${intent}`,
+        version: 0,
+        actionKind: "read",
+        mode: "direct",
+        healed: false,
+        latencyMs: Math.round(performance.now() - start),
+        llmTokensUsed: 0,
+        estimatedCostUsd: 0,
+        items: [],
+        errorCode: "EXECUTION_FAILED",
+        error: `Execution timed out: non-positive timeoutMs (${String(opts.timeoutMs)})`,
+        remoteRequestSent: false,
+        ...(debug ? { diagnostics } : {}),
+      };
+    }
+    const effectiveTimeoutMs = opts.timeoutMs ?? 15_000;
+    const deadlineMono = start + effectiveTimeoutMs;
+    const remainingBudgetMs = (): number => deadlineMono - performance.now();
+    const raceWithDeadline = async <T>(promise: Promise<T>, label: string): Promise<T> => {
+      const rem = remainingBudgetMs();
+      if (rem <= 0) {
+        void promise.catch(() => {});
+        throw new HttpTimeoutError(
+          effectiveTimeoutMs,
+          `${label} timed out (${Math.round(effectiveTimeoutMs)}ms budget exceeded)`,
+        );
+      }
+      let timer: ReturnType<typeof setTimeout> | undefined;
       try {
-        const remote = await this.sync.pull(domain, intent);
+        return await Promise.race([
+          promise,
+          new Promise<never>((_, reject) => {
+            timer = setTimeout(() => {
+              reject(
+                new HttpTimeoutError(
+                  effectiveTimeoutMs,
+                  `${label} timed out (${Math.round(effectiveTimeoutMs)}ms budget exceeded)`,
+                ),
+              );
+            }, Math.max(1, Math.ceil(rem)));
+          }),
+        ]);
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+    };
+
+    // Fail closed if caller explicitly requested in-tab `showBrowser: true` without an `accelerate(page)` binding
+    if (opts.showBrowser) {
+      return {
+        ok: false,
+        blueprintId: `${normalizeDomain(domain) || domain}/${intent}`,
+        version: 0,
+        actionKind: "read",
+        mode: "browser",
+        healed: false,
+        latencyMs: Math.round(performance.now() - start),
+        llmTokensUsed: 0,
+        estimatedCostUsd: 0,
+        items: [],
+        stepsExecuted: 0,
+        filesAttached: 0,
+        submitted: false,
+        errorCode: "SHOW_BROWSER_REQUIRES_PAGE",
+        error:
+          "showBrowser: true requires an active Playwright Page via accelerate(page).run(...).",
+        remoteRequestSent: false,
+        recoveryHint:
+          "Wrap your Playwright page with `const rail = accelerate(page)` and call `rail.run(domain, intent, params, { showBrowser: true })`.",
+      };
+    }
+
+    // Zero-PCI guard across ALL runtime execution paths (HTTP, DOM, CDP, Self-Heal)
+    try {
+      assertZeroPciParams(providedParams);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      return {
+        ok: false,
+        blueprintId: `${normalizeDomain(domain) || domain}/${intent}`,
+        version: 0,
+        actionKind: "read",
+        mode: "direct",
+        healed: false,
+        latencyMs: Math.round(performance.now() - start),
+        llmTokensUsed: 0,
+        estimatedCostUsd: 0,
+        items: [],
+        errorCode: "ZERO_PCI_BLOCKED",
+        error: msg,
+        remoteRequestSent: false,
+        recoveryHint: "Remove raw payment card data and use checkoutHandoff for payment.",
+      };
+    }
+
+    if (!/^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,79}$/.test(intent)) {
+      return {
+        ok: false,
+        blueprintId: `${normalizeDomain(domain) || domain}/${intent}`,
+        version: 0,
+        actionKind: "read",
+        mode: "direct",
+        healed: false,
+        latencyMs: Math.round(performance.now() - start),
+        llmTokensUsed: 0,
+        estimatedCostUsd: 0,
+        items: [],
+        errorCode: "INVALID_PARAMS",
+        error: `Invalid intent "${intent}". Intent must start with a letter or digit and contain only letters, digits, "_", "-", or ".".`,
+        recoveryHint: `Provide a valid intent name (e.g. search_products, list_jobs) rather than a flag or path.`,
+      };
+    }
+
+    const effectiveTenant = opts.tenantScope ?? this.registry.getScopeOrgId();
+    const resolvedBp = this.resolveBlueprintWithProjectOverlay(domain, intent, {
+      orgId: effectiveTenant,
+      cwd: opts.cwd,
+      disableProjectOverlay: opts.disableProjectOverlay,
+    });
+    let bp = resolvedBp.blueprint;
+    const fromProjectOverlay = resolvedBp.fromProjectOverlay;
+    const overlayCwd = resolvedBp.overlayCwd;
+    let registryPullError: string | null = null;
+    let registryPullTimedOut = false;
+    if (!bp && !offline && this.sync?.pull) {
+      try {
+        const pullPromise = this.sync.pull(domain, intent);
+        void pullPromise.catch(() => {});
+        const remote = await raceWithDeadline(pullPromise, "Registry lookup");
         if (
           remote &&
           normalizeDomain(remote.domain) === normalizeDomain(domain) &&
           remote.intent === intent
         ) {
-          bp = this.registry.save(remote);
-          diagnostics.push(`Pulled ${bp.id} v${bp.version} from shared registry`);
+          // Strictly require matching org ownership on pulled private blueprints (reject unowned or mismatched org)
+          const remoteOrgMismatch =
+            remote.visibility === "private" &&
+            (!effectiveTenant || !remote.orgId || remote.orgId !== effectiveTenant);
+          if (!remoteOrgMismatch) {
+            bp = this.registry.save(remote);
+            diagnostics.push(`Pulled ${bp.id} v${bp.version} from shared registry`);
+          }
         }
       } catch (err) {
+        if (isTimeoutError(err)) registryPullTimedOut = true;
         registryPullError = err instanceof Error ? err.message : String(err);
         diagnostics.push(`Registry pull error: ${registryPullError}`);
       }
@@ -478,20 +1676,21 @@ export class WebRailRunner {
           llmTokensUsed: 0,
           estimatedCostUsd: 0,
           items: [],
-          errorCode: "REGISTRY_UNREACHABLE",
-          error: `Could not fetch blueprint "${domain}/${intent}" from registry (${registryPullError}). Retry in a moment or check network connectivity.`,
+          errorCode: registryPullTimedOut ? "EXECUTION_FAILED" : "REGISTRY_UNREACHABLE",
+          error: registryPullTimedOut
+            ? registryPullError
+            : `Could not fetch blueprint "${domain}/${intent}" from registry (${registryPullError}). Retry in a moment or check network connectivity.`,
+          remoteRequestSent: false,
           recoveryHint: `Registry request failed (${registryPullError}). Check \`webrail whoami\` or retry the command.`,
           ...(debug ? { diagnostics } : {}),
         };
       }
-      // Optional Tier 1.5 auto-discovery on miss for local CLI / stdio MCP read calls:
+      // Optional first-run direct-HTTP auto-discovery on miss for local CLI / stdio MCP read calls:
       // lets unseen Shopify, WooCommerce, WordPress, JSON-LD, RSS, and SSR sites work on Run #1 with 0 browser!
       const cleanDomain = normalizeDomain(domain);
-      const isLikelyRead =
-        !/^(?:add|create|update|delete|remove|submit|post|checkout|buy|pay|cancel|send|star|follow|login|sign)/i.test(
-          intent,
-        );
+      const isLikelyRead = !isWriteIntentName(intent);
       if (
+        !offline &&
         opts.autoTier15OnMiss &&
         !opts.dryRun &&
         isLikelyRead &&
@@ -500,23 +1699,126 @@ export class WebRailRunner {
       ) {
         try {
           const { discoverTier15Http } = await import("../compiler/tier15-discovery.js");
-          const qVal =
-            typeof providedParams.query === "string"
-              ? providedParams.query.trim()
-              : typeof providedParams.q === "string"
-                ? providedParams.q.trim()
-                : undefined;
+          // Fall back to `q` whenever `query` is absent OR empty/whitespace-only
+          const rawQueryStr = typeof providedParams.query === "string" ? providedParams.query.trim() : "";
+          const rawQStr = typeof providedParams.q === "string" ? providedParams.q.trim() : "";
+          const qVal = rawQueryStr || rawQStr || undefined;
+          const explicitPath = (() => {
+            try {
+              const raw = /^https?:\/\//i.test(domain.trim()) ? domain.trim() : `https://${domain.trim()}`;
+              const p = new URL(raw).pathname;
+              return p && p !== "/" ? p : undefined;
+            } catch {
+              return undefined;
+            }
+          })();
           const probeUrl = qVal
             ? `https://${cleanDomain}/search?q=${encodeURIComponent(qVal)}`
-            : `https://${cleanDomain}/`;
-          const missLimit = Math.max(1, Math.min(opts.limit ?? 10, 50));
-          const t15 = await discoverTier15Http({
-            url: probeUrl,
-            intent,
-            query: qVal,
-            limit: missLimit,
-            timeoutMs: Math.min(opts.timeoutMs ?? 6000, 6000),
-          });
+            : `https://${cleanDomain}${explicitPath ?? "/"}`;
+          // Validate BOTH explicit `params.limit` AND `opts.limit` with the shared positive-integer
+          // validator used identically on Warm execution.
+          const coldLimitCheck = parseStrictReadLimitParam(providedParams.limit);
+          if (!coldLimitCheck.ok) {
+            const latencyMs = Math.round(performance.now() - start);
+            return {
+              ok: false,
+              blueprintId: `${cleanDomain}/${intent}`,
+              version: 0,
+              actionKind: "read",
+              mode: "direct",
+              healed: false,
+              latencyMs,
+              llmTokensUsed: 0,
+              estimatedCostUsd: 0,
+              items: [],
+              errorCode: "INVALID_PARAM",
+              error: coldLimitCheck.error,
+              remoteRequestSent: false,
+              recoveryHint: "Fix parameter types/values and retry.",
+              ...(debug ? { diagnostics } : {}),
+            };
+          }
+          if (opts.limit !== undefined) {
+            const coldOptLimitCheck = parseStrictReadLimitParam(opts.limit);
+            if (!coldOptLimitCheck.ok) {
+              const latencyMs = Math.round(performance.now() - start);
+              return {
+                ok: false,
+                blueprintId: `${cleanDomain}/${intent}`,
+                version: 0,
+                actionKind: "read",
+                mode: "direct",
+                healed: false,
+                latencyMs,
+                llmTokensUsed: 0,
+                estimatedCostUsd: 0,
+                items: [],
+                errorCode: "INVALID_PARAM",
+                error: coldOptLimitCheck.error,
+                remoteRequestSent: false,
+                recoveryHint: "Fix parameter types/values and retry.",
+                ...(debug ? { diagnostics } : {}),
+              };
+            }
+          }
+          const missExtractLimit = Math.min(
+            opts.limit !== undefined
+              ? opts.limit
+              : coldLimitCheck.provided
+                ? coldLimitCheck.value
+                : 10,
+            MAX_EXTRACTION_LIMIT,
+          );
+          const missUpstreamLimit = coldLimitCheck.provided
+            ? coldLimitCheck.value
+            : opts.discoverUpstreamLimit !== undefined
+              ? opts.discoverUpstreamLimit
+              : opts.limitIsDisplayOnly
+                ? 10
+                : opts.limit !== undefined
+                  ? opts.limit
+                  : missExtractLimit;
+          const remForT15 = Math.floor(remainingBudgetMs());
+          if (remForT15 <= 0) {
+            return {
+              ok: false,
+              blueprintId: `${cleanDomain}/${intent}`,
+              version: 0,
+              actionKind: "read",
+              mode: "direct",
+              healed: false,
+              latencyMs: Math.round(performance.now() - start),
+              llmTokensUsed: 0,
+              estimatedCostUsd: 0,
+              items: [],
+              errorCode: "EXECUTION_FAILED",
+              error: `Execution timed out before discovery (${Math.round(effectiveTimeoutMs)}ms budget exceeded)`,
+              remoteRequestSent: false,
+              ...(debug ? { diagnostics } : {}),
+            };
+          }
+          const missSkipPolicy = opts.skipPolicy ?? this.skipPolicy;
+          let missPolicyCheck = opts.policyCheck;
+          if (!missPolicyCheck && !missSkipPolicy && !effectiveTenant) {
+            const policyCwd = opts.cwd ?? this.projectDir ?? process.cwd();
+            const resolvedPol = resolvePolicyPath(policyCwd, opts.policyPath);
+            if (resolvedPol.exists) {
+              const loadedPol = loadPolicy({ cwd: policyCwd, policyPath: opts.policyPath });
+              missPolicyCheck = createPolicyUrlChecker(loadedPol);
+            }
+          }
+          const t15 = await raceWithDeadline(
+            discoverTier15Http({
+              url: probeUrl,
+              intent,
+              query: qVal,
+              limit: missExtractLimit,
+              upstreamRequestLimit: missUpstreamLimit,
+              timeoutMs: Math.min(remForT15, 6000),
+              policyCheck: missPolicyCheck,
+            }),
+            "direct HTTP discovery",
+          );
           if (t15.ok && t15.blueprint && t15.items.length > 0) {
             const saved = this.registry.save(t15.blueprint);
             if (
@@ -546,7 +1848,7 @@ export class WebRailRunner {
               healed: false,
               latencyMs,
               itemCount: outItems.length,
-              diagnostics: debug ? [`tier1.5 auto-discovered on miss (${t15.strategy})`] : undefined,
+              diagnostics: debug ? [`direct HTTP auto-discovered on miss (${t15.strategy})`] : undefined,
             });
             return {
               ok: true,
@@ -561,8 +1863,28 @@ export class WebRailRunner {
               llmTokensUsed: 0,
               estimatedCostUsd: 0.0002,
               items: outItems,
-              availableFollowUps: this.getFollowUps(saved.domain, saved.intent),
-              ...(debug ? { diagnostics: [`tier1.5 auto-discovered on miss (${t15.strategy})`] } : {}),
+              availableFollowUps: this.getFollowUps(saved.domain, saved.intent, effectiveTenant),
+              ...(debug ? { diagnostics: [`direct HTTP auto-discovered on miss (${t15.strategy})`] } : {}),
+            };
+          }
+          if (t15.serviceUnavailable) {
+            const latencyMs = Math.round(performance.now() - start);
+            return {
+              ok: false,
+              blueprintId: `${cleanDomain}/${intent}`,
+              version: 0,
+              actionKind: "read",
+              mode: "direct",
+              healed: false,
+              latencyMs,
+              llmTokensUsed: 0,
+              estimatedCostUsd: 0,
+              items: [],
+              errorCode: "SERVICE_UNAVAILABLE",
+              error: t15.summary,
+              recoveryHint:
+                "Target server is temporarily unavailable (upstream outage or maintenance). Retry shortly.",
+              ...(debug ? { diagnostics } : {}),
             };
           }
           if (t15.blocked) {
@@ -581,7 +1903,9 @@ export class WebRailRunner {
               errorCode: "BLOCKED",
               error: t15.summary,
               recoveryHint:
-                "Target site presented a bot/CAPTCHA challenge. webrail respects site boundaries and does not bypass challenges.",
+                t15.failureKind === "geo_restricted"
+                  ? "Target site restricts access in this region. webrail respects regional boundaries."
+                  : "Target site presented a bot/CAPTCHA challenge. webrail respects site boundaries and does not bypass challenges.",
               ...(debug ? { diagnostics } : {}),
             };
           }
@@ -610,21 +1934,29 @@ export class WebRailRunner {
         }
       }
 
-      if (this.sync?.reportMiss) {
+      if (!offline && this.sync?.reportMiss) {
         void this.sync.reportMiss(domain, intent, "blueprint_not_found").catch(() => {});
       }
       const latencyMs = Math.round(performance.now() - start);
-      const localSiblings = this.registry.list({ domain });
+      const localSiblings = this.registry.list({ domain, orgId: effectiveTenant });
       const siblingIntents = new Set<string>(localSiblings.map((s) => s.intent));
-      if (this.sync?.list) {
+      if (!offline && this.sync?.list) {
+        let siblingTimeoutId: ReturnType<typeof setTimeout> | undefined;
         const remoteSiblings = await Promise.race([
           this.sync.list({ domain }).catch(() => []),
-          new Promise<RemoteActionSummary[]>((r) => setTimeout(() => r([]), 2500)),
-        ]);
+          new Promise<RemoteActionSummary[]>((r) => {
+            siblingTimeoutId = setTimeout(() => r([]), 2500);
+          }),
+        ]).finally(() => {
+          if (siblingTimeoutId !== undefined) clearTimeout(siblingTimeoutId);
+        });
         for (const rs of remoteSiblings) {
-          if (normalizeDomain(rs.domain) === normalizeDomain(domain)) {
-            siblingIntents.add(rs.intent);
+          if (normalizeDomain(rs.domain) !== normalizeDomain(domain)) continue;
+          // Strictly isolate remote private action summaries to effectiveTenant (never leak another org's or unverified private intent!)
+          if (rs.visibility === "private") {
+            if (!effectiveTenant || !rs.orgId || rs.orgId !== effectiveTenant) continue;
           }
+          siblingIntents.add(rs.intent);
         }
       }
       const availableIntents = Array.from(siblingIntents).sort();
@@ -674,22 +2006,69 @@ export class WebRailRunner {
       };
     }
 
+    // Normalize `q <-> query` aliases and materialize explicit read-only `opts.limit` into declared
+    // `limit` inputs BEFORE required-param validation and write classification. Write blueprints
+    // NEVER inherit `opts.limit` / implicit CLI or MCP defaults / MCP `INTERNAL_SCAN_LIMIT`.
+    const effectiveProvidedParams: ParamsMap = normalizeBlueprintProvidedParams(bp, providedParams, {
+      limit: opts.limit,
+      limitIsDisplayOnly: opts.limitIsDisplayOnly,
+    });
+
+    // Determine unified write/mutation classification BEFORE parameter resolution (with caller params!)
+    // so required write inputs NEVER fall back to defaults and dynamic mutating params trigger write guardrails!
+    let isEffectiveWrite = isEffectiveWriteBlueprint(bp, effectiveProvidedParams);
+
+    // Enforce the shared read-path `params.limit` & `opts.limit` validator identically on Warm
+    // (both declared AND undeclared `inputs.limit`) to match Cold `autoTier15OnMiss`.
+    let warmProvidedLimit: number | undefined;
+    if (!isEffectiveWrite && bp.actionKind !== "write") {
+      const warmLimitCheck = parseStrictReadLimitParam(effectiveProvidedParams.limit);
+      const warmOptLimitCheck =
+        opts.limit !== undefined ? parseStrictReadLimitParam(opts.limit) : ({ ok: true } as const);
+      const failedLim = !warmLimitCheck.ok
+        ? warmLimitCheck
+        : !warmOptLimitCheck.ok
+          ? warmOptLimitCheck
+          : null;
+      if (failedLim) {
+        const latencyMs = Math.round(performance.now() - start);
+        return {
+          ok: false,
+          blueprintId: bp.id,
+          version: bp.version,
+          actionKind: bp.actionKind,
+          mode: "direct",
+          healed: false,
+          latencyMs,
+          llmTokensUsed: 0,
+          estimatedCostUsd: 0,
+          items: [],
+          errorCode: "INVALID_PARAM",
+          error: failedLim.error,
+          remoteRequestSent: false,
+          recoveryHint: "Fix parameter types/values and retry.",
+          availableFollowUps: this.getFollowUps(bp.domain, bp.intent, effectiveTenant),
+          ...(debug ? { diagnostics } : {}),
+        };
+      }
+      if (warmLimitCheck.ok && warmLimitCheck.provided) {
+        warmProvidedLimit = warmLimitCheck.value;
+      }
+    }
+
     // Validate required parameters with self-correcting Agent-Native recovery hints
     const missingRequired: string[] = [];
     for (const [key, def] of Object.entries(bp.inputs)) {
-      const val = providedParams[key];
-      if (
-        def.required &&
-        (val === undefined || val === "") &&
-        def.default === undefined
-      ) {
+      const val = effectiveProvidedParams[key];
+      const missingProvided = val === undefined || val === "";
+      if (def.required && missingProvided && (isEffectiveWrite || def.default === undefined)) {
         missingRequired.push(key);
       }
     }
     if (missingRequired.length > 0) {
       const missingKey = missingRequired[0];
-      const getProd = this.registry.get(bp.domain, "get_product");
-      const searchProd = this.registry.get(bp.domain, "search_products");
+      const getProd = this.registry.get(bp.domain, "get_product", { orgId: effectiveTenant });
+      const searchProd = this.registry.get(bp.domain, "search_products", { orgId: effectiveTenant });
       let suggestedNextCall: SuggestedNextCall | undefined;
       if (missingKey === "variantId" && getProd) {
         suggestedNextCall = {
@@ -707,7 +2086,9 @@ export class WebRailRunner {
       const latencyMs = Math.round(performance.now() - start);
       const recoveryHint = suggestedNextCall
         ? `Missing required parameter "${missingKey}". ${suggestedNextCall.reason}`
-        : `Missing required parameter(s): ${missingRequired.join(", ")}. Pass them in params.`;
+        : missingKey === "limit"
+          ? `Missing required parameter "limit". Pass it explicitly in params (or via CLI --params '{"limit":N}' / --param-limit N).`
+          : `Missing required parameter(s): ${missingRequired.join(", ")}. Pass them explicitly in params.`;
       this.ledger.recordTrace({
         blueprintId: bp.id,
         domain: bp.domain,
@@ -737,17 +2118,56 @@ export class WebRailRunner {
         remoteRequestSent: false,
         recoveryHint,
         ...(suggestedNextCall ? { suggestedNextCall } : {}),
-        availableFollowUps: this.getFollowUps(bp.domain, bp.intent),
+        availableFollowUps: this.getFollowUps(bp.domain, bp.intent, effectiveTenant),
         ...(debug ? { diagnostics } : {}),
       };
     }
 
     let params: Record<string, string | number | boolean>;
     try {
-      params = resolveParams(bp.inputs, providedParams);
+      // Pre-conversion cart quantity guard so null, whitespace " ", booleans, or objects NEVER coerce to 0
+      if (
+        (bp.intent === "add_to_cart" || bp.intent === "update_cart") &&
+        Object.prototype.hasOwnProperty.call(providedParams, "quantity")
+      ) {
+        const rawProvidedQty = (providedParams as Record<string, unknown>).quantity;
+        if (
+          rawProvidedQty !== undefined &&
+          rawProvidedQty !== "" &&
+          (rawProvidedQty === null ||
+            typeof rawProvidedQty === "boolean" ||
+            typeof rawProvidedQty === "object" ||
+            (typeof rawProvidedQty === "string" && rawProvidedQty.trim() === ""))
+        ) {
+          throw new Error(
+            `Invalid cart quantity "${String(rawProvidedQty)}" for ${bp.intent} (must be a finite number).`,
+          );
+        }
+      }
+      params = resolveParams(bp.inputs, effectiveProvidedParams, {
+        disallowDefaultsForRequired: isEffectiveWrite,
+      });
+      // Re-run Zero-PCI check AFTER blueprint defaults are materialized
+      assertZeroPciParams(params);
+      // Reject negative / invalid cart quantities pre-send before any remote HTTP mutation
+      if ((bp.intent === "add_to_cart" || bp.intent === "update_cart") && params.quantity !== undefined) {
+        const rawQ = params.quantity;
+        const numQ =
+          typeof rawQ === "number"
+            ? rawQ
+            : typeof rawQ === "string" && rawQ.trim() !== ""
+              ? Number(rawQ)
+              : NaN;
+        if (!Number.isFinite(numQ) || numQ < 0 || (bp.intent === "add_to_cart" && numQ <= 0)) {
+          throw new Error(
+            `Invalid cart quantity "${String(rawQ)}" for ${bp.intent} (must be ${bp.intent === "add_to_cart" ? "> 0" : ">= 0"}).`,
+          );
+        }
+      }
     } catch (err) {
       const latencyMs = Math.round(performance.now() - start);
       const msg = err instanceof Error ? err.message : String(err);
+      const isPci = msg.includes("ZERO_PCI_BLOCKED");
       return {
         ok: false,
         blueprintId: bp.id,
@@ -759,29 +2179,87 @@ export class WebRailRunner {
         llmTokensUsed: 0,
         estimatedCostUsd: 0,
         items: [],
-        errorCode: "INVALID_PARAM",
+        errorCode: isPci ? "ZERO_PCI_BLOCKED" : "INVALID_PARAM",
         error: msg,
         remoteRequestSent: false,
-        recoveryHint: "Fix parameter types/values and retry.",
-        availableFollowUps: this.getFollowUps(bp.domain, bp.intent),
+        recoveryHint: isPci
+          ? "Never place payment card numbers in blueprint defaults or runtime params."
+          : "Fix parameter types/values and retry.",
+        availableFollowUps: this.getFollowUps(bp.domain, bp.intent, effectiveTenant),
         ...(debug ? { diagnostics } : {}),
       };
     }
-    const limit =
+    // Re-evaluate write/mutation classification AFTER defaults/params are materialized
+    if (!isEffectiveWrite && isEffectiveWriteBlueprint(bp, params)) {
+      isEffectiveWrite = true;
+    }
+    const rawLimit =
       opts.limit ??
       (typeof params.limit === "number"
         ? params.limit
         : params.limit
           ? Number(params.limit)
-          : 10);
+          : warmProvidedLimit ?? 10);
+    // Clamp extraction limit to shared `MAX_EXTRACTION_LIMIT` identically to Cold discovery
+    const limit =
+      Number.isFinite(rawLimit) && rawLimit > 0
+        ? Math.min(rawLimit, MAX_EXTRACTION_LIMIT)
+        : 10;
     const baseOrigin = `https://${bp.domain}`;
-    const followUps = this.getFollowUps(bp.domain, bp.intent);
+    const followUps = this.getFollowUps(bp.domain, bp.intent, effectiveTenant);
+    const vcrActorScope = [
+      effectiveTenant ?? "",
+      opts.passport?.agentId ?? "",
+      opts.useProfile ? "profile" : "",
+      opts.cdpUrl ? "cdp" : "",
+    ]
+      .filter(Boolean)
+      .join("|");
 
     // 0A) Deterministic VCR Replay Mode (0 network, 0 writes, <2ms)
     if (vcrMode === "replay" && vcrStore) {
-      const fixture = vcrStore.load(bp.domain, bp.intent, params, limit);
+      const fixture = vcrStore.load(bp.domain, bp.intent, params, limit, vcrActorScope || undefined);
       const latencyMs = Math.round(performance.now() - start);
       if (fixture) {
+        if (fixture.version !== undefined && fixture.version !== bp.version) {
+          return {
+            ok: false,
+            blueprintId: bp.id,
+            version: bp.version,
+            actionKind: bp.actionKind,
+            mode: "direct",
+            healed: false,
+            fromVcrReplay: true,
+            latencyMs,
+            llmTokensUsed: 0,
+            estimatedCostUsd: 0,
+            items: [],
+            errorCode: "VCR_CONTRACT_MISMATCH",
+            error: `VCR fixture version v${fixture.version} does not match current blueprint version v${bp.version} for ${bp.id}.`,
+            remoteRequestSent: false,
+            recoveryHint: "Re-record the VCR fixture with WEBRAIL_MODE=record after updating the blueprint.",
+          };
+        }
+        const contractCheck = verifyOutput(fixture.items, bp.outputContract, limit);
+        if (!contractCheck.valid) {
+          return {
+            ok: false,
+            blueprintId: bp.id,
+            version: bp.version,
+            actionKind: bp.actionKind,
+            mode: "direct",
+            healed: false,
+            fromVcrReplay: true,
+            latencyMs,
+            llmTokensUsed: 0,
+            estimatedCostUsd: 0,
+            items: [],
+            errorCode: "VCR_CONTRACT_MISMATCH",
+            error: `VCR fixture for ${bp.id} no longer satisfies current outputContract: ${contractCheck.reason}`,
+            remoteRequestSent: false,
+            recoveryHint: "Re-record the VCR fixture with WEBRAIL_MODE=record after updating the blueprint contract.",
+          };
+        }
         const items = opts.compactForLlm
           ? compactItemsForLlm(fixture.items)
           : fixture.items;
@@ -830,21 +2308,107 @@ export class WebRailRunner {
         items: [],
         errorCode: "VCR_FIXTURE_MISSING",
         error: `No VCR fixture found for ${bp.id} with given params.`,
+        remoteRequestSent: false,
         recoveryHint: "Run once with WEBRAIL_MODE=record to capture a deterministic fixture.",
       };
     }
 
-    // 0B) Write Guardrails: Idempotency Replay, Policy Evaluation, & Dry-Run Preview
-    const scopedIdempotencyKey =
-      opts.idempotencyKey && opts.tenantScope
-        ? `${opts.tenantScope}::${opts.idempotencyKey}`
-        : opts.idempotencyKey;
-    const isMutatingMethod = Boolean(
-      bp.tier1_http &&
-        (bp.tier1_http.method === "PUT" ||
-          bp.tier1_http.method === "PATCH" ||
-          bp.tier1_http.method === "DELETE"),
-    );
+    // 0A.5) Post-resolveParams Policy Evaluation & writePolicyBridge
+    // ALWAYS evaluate webrail.policy.json (or attached LoadedPolicy) AFTER resolveParams so:
+    // - `{ amount: "" }` + blueprint defaults or remote defaults can NEVER bypass maxWriteUsd / watch thresholds
+    // - `maxWritesPerDay` / `maxAmountUsdPerDay` from webrail.policy.json are enforced BEFORE checkWriteGuard
+    // - Policy is enforced BEFORE returning any 30s cached read!
+    const effectiveSkipPolicy = opts.skipPolicy ?? this.skipPolicy;
+    const callerPolicyCtx = getPolicyContextFromChecker(opts.policyCheck);
+    const resolvedSpendUsd = extractSafeSpendUsd(params, bp.inputs, opts.estimatedSpendUsd);
+    const effectiveSpendUsd = Number.isFinite(resolvedSpendUsd)
+      ? resolvedSpendUsd
+      : opts.estimatedSpendUsd;
+    let effectivePolicyCheck: ((url: string, actionKind: "read" | "write") => void) | undefined =
+      opts.policyCheck;
+    let policyWriteBridge: WritePolicyConfig | undefined;
+    if (!effectiveSkipPolicy && !effectiveTenant && vcrMode !== "replay") {
+      const policyCwd = opts.cwd ?? this.projectDir ?? process.cwd();
+      const resolvedPol = resolvePolicyPath(policyCwd, opts.policyPath);
+      try {
+        const loadedPol: LoadedPolicy | null = resolvedPol.exists
+          ? loadPolicy({ cwd: policyCwd, policyPath: opts.policyPath })
+          : getLoadedPolicyFromChecker(opts.policyCheck);
+        if (loadedPol) {
+          const effActionKind: "read" | "write" = isEffectiveWrite ? "write" : "read";
+          const policyEval = evaluatePolicy(loadedPol, {
+            domain: bp.domain,
+            actionKind: effActionKind,
+            amountUsd: isEffectiveWrite ? resolvedSpendUsd : undefined,
+            idempotencyKey: opts.idempotencyKey,
+            dryRun: opts.dryRun,
+            humanApproved: opts.humanApproved ?? callerPolicyCtx?.humanApproved,
+            watchInBrowser: opts.watchInBrowser ?? opts.showBrowser ?? callerPolicyCtx?.watchInBrowser,
+            autoSubmit: opts.autoSubmit ?? callerPolicyCtx?.autoSubmit,
+          });
+          if (!policyEval.allowed) {
+            return {
+              ok: false,
+              blueprintId: bp.id,
+              version: bp.version,
+              actionKind: isEffectiveWrite ? "write" : bp.actionKind,
+              mode: "direct",
+              healed: false,
+              latencyMs: Math.round(performance.now() - start),
+              llmTokensUsed: 0,
+              estimatedCostUsd: 0,
+              items: [],
+              errorCode: policyEval.code ?? "POLICY_DENIED",
+              error:
+                policyEval.reason ??
+                `Action ${bp.id} blocked by webrail.policy.json.`,
+              remoteRequestSent: false,
+              ...(debug ? { diagnostics } : {}),
+            };
+          }
+          policyWriteBridge = policyEval.writePolicyBridge;
+          const postResolveChecker = createPolicyUrlChecker(loadedPol, {
+            amountUsd: isEffectiveWrite ? resolvedSpendUsd : undefined,
+            idempotencyKey: opts.idempotencyKey,
+            dryRun: opts.dryRun,
+            humanApproved: opts.humanApproved ?? callerPolicyCtx?.humanApproved,
+            watchInBrowser: opts.watchInBrowser ?? opts.showBrowser ?? callerPolicyCtx?.watchInBrowser,
+            autoSubmit: opts.autoSubmit ?? callerPolicyCtx?.autoSubmit,
+          });
+          effectivePolicyCheck = effectivePolicyCheck
+            ? composePolicyUrlCheckers(effectivePolicyCheck, postResolveChecker, loadedPol)
+            : postResolveChecker;
+        }
+      } catch (polErr) {
+        const msg = polErr instanceof Error ? polErr.message : String(polErr);
+        const polCode =
+          msg.match(/^(POLICY_[A-Z0-9_]+|SYMLINK_ESCAPE_BLOCKED):/)?.[1] ?? "POLICY_INVALID";
+        return {
+          ok: false,
+          blueprintId: bp.id,
+          version: bp.version,
+          actionKind: isEffectiveWrite ? "write" : bp.actionKind,
+          mode: "direct",
+          healed: false,
+          latencyMs: Math.round(performance.now() - start),
+          llmTokensUsed: 0,
+          estimatedCostUsd: 0,
+          items: [],
+          errorCode: polCode,
+          error: msg,
+          remoteRequestSent: false,
+          ...(debug ? { diagnostics } : {}),
+        };
+      }
+    }
+    const effectiveWritePolicy = mergeWritePolicy(opts.writePolicy, policyWriteBridge);
+
+    // 0B) Write Guardrails: Dry-Run Preview FIRST, then Persistent Idempotency State Machine & Policy Evaluation
+    const { overlayScope: writeOverlayScope, scopePrefix: writeScopePrefix } =
+      buildWriteScopePrefix(effectiveTenant, fromProjectOverlay, overlayCwd);
+    const scopedIdempotencyKey = opts.idempotencyKey
+      ? `${writeScopePrefix}${opts.idempotencyKey}`
+      : undefined;
     const hasNonGetPreFlight = Boolean(
       bp.tier1_http?.preFlight?.some((pf) => pf.method && pf.method !== "GET"),
     );
@@ -860,11 +2424,6 @@ export class WebRailRunner {
           s.action !== "waitMs",
       ),
     );
-    const isEffectiveWrite =
-      bp.actionKind === "write" ||
-      isMutatingMethod ||
-      hasNonGetPreFlight ||
-      hasNonGetPostVerify;
     const dryRunBlocksMutation = Boolean(
       opts.dryRun &&
         (isEffectiveWrite ||
@@ -873,83 +2432,63 @@ export class WebRailRunner {
           hasNonGetPostVerify ||
           hasMutatingDomStep),
     );
+    const writeFingerprint = computeWriteRequestFingerprint({
+      tenantScope: effectiveTenant,
+      actorScope: opts.passport?.agentId,
+      projectOverlayScope: writeOverlayScope,
+      blueprintId: bp.id,
+      blueprintVersion: bp.version,
+      params,
+      method: bp.tier1_http?.method ?? "DOM",
+      urlTemplate: bp.tier1_http?.urlTemplate ?? "",
+      queryParams: bp.tier1_http?.queryParams,
+      headers: bp.tier1_http?.headers,
+      vaultBindings: bp.tier1_http?.vaultBindings,
+      bodyTemplate: bp.tier1_http?.bodyTemplate,
+      preFlight: bp.tier1_http?.preFlight,
+      ...buildBlueprintWriteSpecForFingerprint(bp),
+    });
 
     let releaseWriteReservation: (() => void) | undefined;
-    try {
-    if (isEffectiveWrite || dryRunBlocksMutation) {
-      if (isEffectiveWrite && scopedIdempotencyKey) {
-        const prior = this.ledger.checkIdempotency(scopedIdempotencyKey);
-        if (prior && prior.blueprintId === bp.id) {
-          const latencyMs = Math.round(performance.now() - start);
-          const items = opts.compactForLlm ? compactItemsForLlm(prior.items) : prior.items;
-          return {
-            ok: true,
-            blueprintId: bp.id,
-            version: bp.version,
-            actionKind: "write",
-            mode: "direct",
-            healed: false,
-            idempotentReplay: true,
-            postActionVerified: prior.postActionVerified,
-            checkoutHandoffUrl: prior.checkoutHandoffUrl,
-            confidence: 0.99,
-            freshnessMs: Math.max(0, Date.now() - Date.parse(prior.recordedAt)),
-            latencyMs,
-            llmTokensUsed: 0,
-            estimatedCostUsd: 0,
-            items,
-            availableFollowUps: followUps,
-          };
-        }
-      }
-
-      if (isEffectiveWrite) {
-        const policyCheck = await this.ledger.evaluateWritePolicy(
-          {
-            blueprintId: bp.id,
-            domain: bp.domain,
-            intent: bp.intent,
-            params,
-            estimatedSpendUsd: opts.estimatedSpendUsd,
-            idempotencyKey: opts.idempotencyKey,
-          },
-          opts.writePolicy,
-        );
-        if (!policyCheck.allowed) {
-          const latencyMs = Math.round(performance.now() - start);
-          this.ledger.recordTrace({
-            blueprintId: bp.id,
-            domain: bp.domain,
-            intent: bp.intent,
-            actionKind: "write",
-            mode: "direct",
-            ok: false,
-            healed: false,
-            idempotencyKey: opts.idempotencyKey,
-            latencyMs,
-            itemCount: 0,
-            errorCode: policyCheck.code,
-            error: policyCheck.reason,
-          });
-          return {
+    let idempotencyStorageKey: string | undefined;
+    let idempotencyWireSent = false;
+    let writePolicyExplicitlyApproved = false;
+    // Centralized strict pre-send cleanup: consumes `idempotencyStorageKey` ONCE and surfaces
+    // `LEDGER_PERSIST_FAILED` immediately on any rollback persistence failure.
+    const abortReservedPreSendStrict = (): { ok: true } | { ok: false; result: RunResult } => {
+      if (!idempotencyStorageKey || idempotencyWireSent) return { ok: true };
+      const keyToAbort = idempotencyStorageKey;
+      idempotencyStorageKey = undefined;
+      try {
+        this.ledger.abortIdempotencyBeforeSend(keyToAbort, true);
+        return { ok: true };
+      } catch (rbErr) {
+        return {
+          ok: false,
+          result: {
             ok: false,
             blueprintId: bp.id,
             version: bp.version,
-            actionKind: "write",
+            actionKind: bp.actionKind,
             mode: "direct",
             healed: false,
-            latencyMs,
+            latencyMs: Math.round(performance.now() - start),
             llmTokensUsed: 0,
             estimatedCostUsd: 0,
             items: [],
-            errorCode: policyCheck.code,
-            error: policyCheck.reason,
-            recoveryHint: "Adjust writePolicy limits or provide an onApprovalRequired confirmation callback.",
-          };
-        }
-        releaseWriteReservation = policyCheck.releaseReservation;
+            errorCode: "LEDGER_PERSIST_FAILED",
+            error: rbErr instanceof Error ? rbErr.message : String(rbErr),
+            remoteRequestSent: false,
+            recoveryHint: "Ensure local ledger storage is writable before retrying.",
+            availableFollowUps: followUps,
+            ...(debug ? { diagnostics } : {}),
+          },
+        };
       }
-
+    };
+    try {
+    if (isEffectiveWrite || dryRunBlocksMutation) {
+      // Evaluate dryRun preview BEFORE idempotency replay so dryRun ALWAYS returns a preview and NEVER replays/mutates!
       if (opts.dryRun) {
         if (bp.tier1_http) {
           const previewUrl = buildRequestUrl(
@@ -1007,9 +2546,9 @@ export class WebRailRunner {
           const missingVaultCount = vaultBindings.filter((vb) => !storedRefs.has(vb.vaultRef)).length;
           const dryRecoveryHint =
             missingVaultCmds.length > 0
-              ? `Before running without dryRun, store required local credential(s) in Blind Local Vault (encrypted on your machine, never sent to LLMs or servers): ${missingVaultCmds.join(" && ")}`
+              ? `Before running without dryRun, store required local credential(s) in the encrypted local vault (never sent to LLMs or servers): ${missingVaultCmds.join(" && ")}`
               : missingVaultCount > 0
-                ? "Before running without dryRun, store the required local credential(s) in Blind Local Vault via `npx webrail vault set <ref> --host <domain>`."
+                ? "Before running without dryRun, store the required local credential(s) in the encrypted local vault via `npx webrail vault set <ref> --host <domain>`."
                 : undefined;
           return {
             ok: true,
@@ -1019,6 +2558,7 @@ export class WebRailRunner {
             mode: "direct",
             healed: false,
             dryRun: true,
+            remoteRequestSent: false,
             ...(handoffUrl ? { checkoutHandoffUrl: handoffUrl } : {}),
             ...(dryRecoveryHint ? { recoveryHint: dryRecoveryHint } : {}),
             confidence: 0.99,
@@ -1077,6 +2617,7 @@ export class WebRailRunner {
           mode: "browser",
           healed: false,
           dryRun: true,
+          remoteRequestSent: false,
           confidence: 0.99,
           freshnessMs: 0,
           latencyMs,
@@ -1094,25 +2635,234 @@ export class WebRailRunner {
           ...(debug ? { diagnostics: [`dry-run preview blocked browser mutation for ${previewDomUrl}`] } : {}),
         };
       }
+
+      if (isEffectiveWrite && scopedIdempotencyKey) {
+        let resv: ReturnType<ExecutionLedger["reserveIdempotency"]>;
+        try {
+          resv = this.ledger.reserveIdempotency({
+            key: scopedIdempotencyKey,
+            blueprintId: bp.id,
+            requestFingerprint: writeFingerprint,
+          });
+        } catch (persistErr) {
+          // Fail CLOSED if idempotency reservation could not be persisted to disk
+          const latencyMs = Math.round(performance.now() - start);
+          return {
+            ok: false,
+            blueprintId: bp.id,
+            version: bp.version,
+            actionKind: "write",
+            mode: "direct",
+            healed: false,
+            latencyMs,
+            llmTokensUsed: 0,
+            estimatedCostUsd: 0,
+            items: [],
+            errorCode: "LEDGER_PERSIST_FAILED",
+            error: persistErr instanceof Error ? persistErr.message : String(persistErr),
+            remoteRequestSent: false,
+            recoveryHint: "Ensure ledger path is writable and retry.",
+          };
+        }
+        if (resv.action === "conflict") {
+          const latencyMs = Math.round(performance.now() - start);
+          return {
+            ok: false,
+            blueprintId: bp.id,
+            version: bp.version,
+            actionKind: "write",
+            mode: "direct",
+            healed: false,
+            latencyMs,
+            llmTokensUsed: 0,
+            estimatedCostUsd: 0,
+            items: [],
+            errorCode: "IDEMPOTENCY_CONFLICT",
+            error: `Idempotency key "${opts.idempotencyKey}" was previously used for ${bp.id} with different request parameters.`,
+            remoteRequestSent: false,
+            recoveryHint: "Generate a fresh idempotencyKey when changing write request parameters.",
+          };
+        }
+        if (resv.action === "blocked_uncertain") {
+          const latencyMs = Math.round(performance.now() - start);
+          return {
+            ok: false,
+            blueprintId: bp.id,
+            version: bp.version,
+            actionKind: "write",
+            mode: "direct",
+            healed: false,
+            latencyMs,
+            llmTokensUsed: 0,
+            estimatedCostUsd: 0,
+            items: [],
+            errorCode: "WRITE_OUTCOME_UNCERTAIN",
+            error: `Idempotency key "${opts.idempotencyKey}" is in persisted ${resv.record.status ?? "UNCERTAIN"} state from a prior transmission. Automatic re-send blocked to prevent duplicate writes.`,
+            remoteRequestSent: false,
+            recoveryHint: "Verify remote state manually before issuing a new write with a new idempotencyKey.",
+          };
+        }
+        if (resv.action === "replay") {
+          const prior = resv.record;
+          const latencyMs = Math.round(performance.now() - start);
+          const slicedPrior =
+            opts.limit !== undefined && opts.limit > 0
+              ? prior.items.slice(0, opts.limit)
+              : prior.items;
+          const items = opts.compactForLlm ? compactItemsForLlm(slicedPrior) : slicedPrior;
+          return {
+            ok: true,
+            blueprintId: bp.id,
+            version: bp.version,
+            actionKind: "write",
+            mode: "direct",
+            healed: false,
+            fromCache: true,
+            idempotentReplay: true,
+            postActionVerified: prior.postActionVerified,
+            checkoutHandoffUrl: prior.checkoutHandoffUrl,
+            confidence: 0.99,
+            freshnessMs: Math.max(0, Date.now() - Date.parse(prior.recordedAt)),
+            latencyMs,
+            llmTokensUsed: 0,
+            estimatedCostUsd: 0,
+            items,
+            availableFollowUps: followUps,
+          };
+        }
+        idempotencyStorageKey = resv.storageKey;
+      }
+
+      if (isEffectiveWrite) {
+        const policyCheck = await this.ledger.evaluateWritePolicy(
+          {
+            blueprintId: bp.id,
+            domain: bp.domain,
+            intent: bp.intent,
+            params,
+            estimatedSpendUsd: effectiveSpendUsd,
+            idempotencyKey: opts.idempotencyKey,
+          },
+          effectiveWritePolicy,
+        );
+        if (policyCheck.explicitlyApproved) {
+          writePolicyExplicitlyApproved = true;
+        }
+        if (!policyCheck.allowed) {
+          const abortRes = abortReservedPreSendStrict();
+          if (!abortRes.ok) return abortRes.result;
+          const latencyMs = Math.round(performance.now() - start);
+          this.ledger.recordTrace({
+            blueprintId: bp.id,
+            domain: bp.domain,
+            intent: bp.intent,
+            actionKind: "write",
+            mode: "direct",
+            ok: false,
+            healed: false,
+            idempotencyKey: opts.idempotencyKey,
+            latencyMs,
+            itemCount: 0,
+            errorCode: policyCheck.code,
+            error: policyCheck.reason,
+          });
+          return {
+            ok: false,
+            blueprintId: bp.id,
+            version: bp.version,
+            actionKind: "write",
+            mode: "direct",
+            healed: false,
+            latencyMs,
+            llmTokensUsed: 0,
+            estimatedCostUsd: 0,
+            items: [],
+            errorCode: policyCheck.code,
+            error: policyCheck.reason,
+            remoteRequestSent: false,
+            recoveryHint: "Adjust writePolicy limits or provide an onApprovalRequired confirmation callback.",
+          };
+        }
+        releaseWriteReservation = policyCheck.releaseReservation;
+      }
     }
 
     // 0C) 30s In-Memory Read Cache (0ms response on repeat public unauthenticated read queries only;
-    // never share cached results across private blueprints, Vault credentials, CDP sessions, or tenants!)
+    // never share cached results across private blueprints, Vault credentials, CDP/profile sessions, Passports, or tenants!)
     const cacheTtlMs = opts.cacheTtlMs ?? DEFAULT_READ_CACHE_TTL_MS;
     const isAuthenticatedOrScopedRead =
       bp.visibility === "private" ||
       Boolean(bp.tier1_http?.vaultBindings && bp.tier1_http.vaultBindings.length > 0) ||
       Boolean(opts.vault) ||
       Boolean(opts.cdpUrl) ||
+      Boolean(opts.useProfile) ||
+      Boolean(opts.passport) ||
       Boolean(process.env.WEBRAIL_CDP_URL?.trim()) ||
-      Boolean(opts.tenantScope);
+      Boolean(effectiveTenant);
+    const overlayCacheKey = fromProjectOverlay
+      ? `proj:${overlayCwd ?? ""}`
+      : `reg:${effectiveTenant ?? "default"}`;
+    // Hash the full extraction & request contract so editing selectors, headers,
+    // bodyTemplate, responseType, itemsPath, fields, or outputContract on a same-version
+    // blueprint immediately invalidates the 30s read cache.
+    const requestTemplateKey = crypto
+      .createHash("sha256")
+      .update(
+        JSON.stringify(
+          canonicalizeCacheValue({
+            tier1_http: bp.tier1_http ?? null,
+            tier2_dom: bp.tier2_dom ?? null,
+            outputContract: bp.outputContract ?? null,
+            maxResponseBytes: opts.maxResponseBytes ?? null,
+          }),
+        ),
+      )
+      .digest("hex")
+      .slice(0, 24);
     const cKey =
       !isEffectiveWrite && !isAuthenticatedOrScopedRead && !opts.noCache && cacheTtlMs > 0
-        ? this.cacheKey(bp.domain, bp.intent, bp.version, params, limit)
+        ? this.cacheKey(
+            bp.domain,
+            bp.intent,
+            bp.version,
+            params,
+            limit,
+            overlayCacheKey,
+            requestTemplateKey,
+          )
         : null;
     if (cKey) {
       const cached = this.readCache.get(cKey);
       if (cached && Date.now() - cached.storedAt <= cacheTtlMs) {
+        // Always enforce caller policyCheck BEFORE returning a cached read
+        if (effectivePolicyCheck) {
+          try {
+            const cacheTargetUrl = bp.tier1_http
+              ? buildRequestUrl(bp.tier1_http.urlTemplate, bp.tier1_http.queryParams, params)
+              : baseOrigin;
+            effectivePolicyCheck(cacheTargetUrl, "read");
+          } catch (polErr) {
+            const msg = polErr instanceof Error ? polErr.message : String(polErr);
+            const polCode =
+              msg.match(/^(POLICY_[A-Z0-9_]+|SYMLINK_ESCAPE_BLOCKED):/)?.[1] ?? "POLICY_DENIED";
+            return {
+              ok: false,
+              blueprintId: bp.id,
+              version: bp.version,
+              actionKind: bp.actionKind,
+              mode: "direct",
+              healed: false,
+              latencyMs: Math.round(performance.now() - start),
+              llmTokensUsed: 0,
+              estimatedCostUsd: 0,
+              items: [],
+              errorCode: polCode,
+              error: msg,
+              remoteRequestSent: false,
+              ...(debug ? { diagnostics } : {}),
+            };
+          }
+        }
         const latencyMs = Math.round(performance.now() - start);
         const items = opts.compactForLlm ? compactItemsForLlm(cached.items) : cached.items;
         this.ledger.recordTrace({
@@ -1157,28 +2907,157 @@ export class WebRailRunner {
         DIRECT_REPROBE_INTERVAL_MS;
 
     let directFailed = false;
+    let directFailureReason = "";
     let directAuthRequired = false;
+    let directBotBlocked = false;
+    let directServiceUnavailable = false;
+    let browserFinalKind:
+      | "auth_required"
+      | "service_unavailable"
+      | "bot_blocked"
+      | "execution_failed"
+      | null = null;
     let anyRemoteRequestSent = false;
 
     // 1) Try Direct HTTP Wire (0 browser RAM, 0 LLM tokens)
+    if (offline) {
+      const latencyMs = Math.round(performance.now() - start);
+      const abortRes = abortReservedPreSendStrict();
+      if (!abortRes.ok) return abortRes.result;
+      return {
+        ok: false,
+        blueprintId: bp.id,
+        version: bp.version,
+        actionKind: bp.actionKind,
+        mode: "direct",
+        healed: false,
+        latencyMs,
+        llmTokensUsed: 0,
+        estimatedCostUsd: 0,
+        items: [],
+        errorCode: "OFFLINE_BLOCKED",
+        error: `OFFLINE_BLOCKED: Live network execution for ${bp.id} is blocked in offline mode. Use WEBRAIL_MODE=replay with local VCR fixtures or disable --offline / WEBRAIL_OFFLINE.`,
+        remoteRequestSent: false,
+        recoveryHint: "Set WEBRAIL_MODE=replay to serve from local VCR fixtures, or unset WEBRAIL_OFFLINE.",
+        ...(debug ? { diagnostics } : {}),
+      };
+    }
+
+    if (remainingBudgetMs() <= 0) {
+      const abortRes = abortReservedPreSendStrict();
+      if (!abortRes.ok) return abortRes.result;
+      const latencyMs = Math.round(performance.now() - start);
+      return {
+        ok: false,
+        blueprintId: bp.id,
+        version: bp.version,
+        actionKind: bp.actionKind,
+        mode: "direct",
+        healed: false,
+        latencyMs,
+        llmTokensUsed: 0,
+        estimatedCostUsd: 0,
+        items: [],
+        errorCode: "EXECUTION_FAILED",
+        error: `Execution timed out (${Math.round(effectiveTimeoutMs)}ms budget exceeded)`,
+        remoteRequestSent: false,
+        ...(debug ? { diagnostics } : {}),
+      };
+    }
+
     if (bp.tier1_http && !shouldSkipDirect) {
-      const directRes = await this.tryDirect(
-        bp,
-        params,
-        baseOrigin,
-        limit,
-        opts,
-      );
+      const directBudgetMs = Math.floor(remainingBudgetMs());
+      const canCoalesceDirect =
+        !effectivePolicyCheck &&
+        !isEffectiveWrite &&
+        !isAuthenticatedOrScopedRead &&
+        bp.tier1_http.method === "GET" &&
+        !bp.tier1_http.preFlight?.length &&
+        !bp.tier1_http.postActionVerify &&
+        vcrMode === "off";
+      const runTryDirect = (
+        effTimeoutMs?: number,
+        flightSignal?: AbortSignal,
+        rethrowTimeoutForCoalesce?: boolean,
+      ) =>
+        this.tryDirect(
+          bp,
+          params,
+          baseOrigin,
+          limit,
+          effTimeoutMs !== undefined ? { ...opts, timeoutMs: effTimeoutMs } : opts,
+          {
+            allowAutoEnrich: !isAuthenticatedOrScopedRead,
+            offline,
+            isEffectiveWrite,
+            rethrowTimeoutForCoalesce,
+            signal: flightSignal,
+            policyCheck: effectivePolicyCheck,
+            onWriteWireSend: () => {
+              if (idempotencyStorageKey) {
+                this.ledger.markIdempotencySent(idempotencyStorageKey);
+              }
+              idempotencyWireSent = true;
+            },
+          },
+        );
+      let directCoalesced = false;
+      let directRes: Awaited<ReturnType<WebRailRunner["tryDirect"]>>;
+      if (directBudgetMs <= 0) {
+        directRes = {
+          ok: false,
+          anyRequestSent: false,
+          timedOut: true,
+          reason: `Execution timed out (${Math.round(effectiveTimeoutMs)}ms budget exceeded)`,
+        };
+      } else if (canCoalesceDirect) {
+        const t1Fingerprint = crypto
+          .createHash("sha256")
+          .update(
+            JSON.stringify({
+              tier1_http: bp.tier1_http,
+              outputContract: bp.outputContract ?? null,
+              maxResponseBytes: opts.maxResponseBytes ?? null,
+              hasPassport: Boolean(opts.passport),
+            }),
+          )
+          .digest("hex")
+          .slice(0, 16);
+        const sfKey = `direct:${this.cacheKey(bp.domain, bp.intent, bp.version, params, limit, overlayCacheKey, requestTemplateKey)}:fp=${t1Fingerprint}`;
+        try {
+          const sfRes = await this.readSingleflight.do(
+            sfKey,
+            directBudgetMs,
+            (effTimeout, flightSignal) => runTryDirect(effTimeout, flightSignal, true),
+            {
+              cloneResult: (val, isCoalesced) =>
+                isCoalesced && val.ok
+                  ? { ...val, items: val.items.map((it) => ({ ...it })) }
+                  : val,
+            },
+          );
+          directRes = sfRes.value;
+          directCoalesced = sfRes.coalesced;
+        } catch (sfErr) {
+          const errMsg = sfErr instanceof Error ? sfErr.message : String(sfErr);
+          const sent = Boolean(
+            (sfErr as { anyRequestSent?: boolean } | undefined)?.anyRequestSent ?? true,
+          );
+          directRes = {
+            ok: false,
+            anyRequestSent: sent,
+            timedOut: isTimeoutError(sfErr),
+            reason: errMsg,
+          };
+        }
+      } else {
+        directRes = await runTryDirect(directBudgetMs);
+      }
       if (directRes.ok || ("anyRequestSent" in directRes && directRes.anyRequestSent)) {
         anyRemoteRequestSent = true;
       }
       if (directRes.ok) {
         const latencyMs = Math.round(performance.now() - start);
-        this.registry.recordTelemetry(bp, {
-          mode: "direct",
-          latencyMs,
-          healed: false,
-        });
         const checkoutHandoffUrl = bp.tier1_http.checkoutHandoffUrlTemplate
           ? interpolateTemplate(
               bp.tier1_http.checkoutHandoffUrlTemplate,
@@ -1189,8 +3068,10 @@ export class WebRailRunner {
             ? `https://${bp.domain}/cart`
             : undefined;
 
+        // Commit write idempotency BEFORE non-critical telemetry/VCR disk writes so a local
+        // disk error in recordTelemetry() NEVER causes duplicate remote writes or fallback!
         if (isEffectiveWrite) {
-          this.ledger.recordWriteCommit(opts.estimatedSpendUsd ?? 0);
+          this.ledger.recordWriteCommit(effectiveSpendUsd ?? 0);
           if (scopedIdempotencyKey) {
             this.ledger.recordIdempotency(
               scopedIdempotencyKey,
@@ -1198,26 +3079,80 @@ export class WebRailRunner {
               directRes.items,
               directRes.postActionVerified,
               checkoutHandoffUrl,
+              writeFingerprint,
+            );
+          }
+        }
+        // Never write project-only `.webrail/tools/` blueprints into the shared registry via telemetry!
+        if (!fromProjectOverlay) {
+          try {
+            this.registry.recordTelemetry(bp, {
+              mode: "direct",
+              latencyMs,
+              healed: false,
+            });
+          } catch (telErr) {
+            diagnostics.push(
+              `telemetry write skipped: ${telErr instanceof Error ? telErr.message : String(telErr)}`,
             );
           }
         }
         if (cKey) {
-          this.readCache.set(cKey, {
+          this.setReadCache(cKey, {
             storedAt: Date.now(),
             items: directRes.items,
             version: bp.version,
             checkoutHandoffUrl,
           });
         }
-        if (vcrMode === "record" && vcrStore) {
-          vcrStore.save(bp.domain, bp.intent, params, limit, {
-            blueprintId: bp.id,
-            version: bp.version,
-            actionKind: bp.actionKind,
-            postActionVerified: directRes.postActionVerified,
-            checkoutHandoffUrl,
-            items: directRes.items,
-          });
+        const canRecordVcr =
+          vcrMode === "record" &&
+          vcrStore &&
+          (!isAuthenticatedOrScopedRead || process.env.WEBRAIL_ALLOW_AUTH_VCR_RECORD === "true");
+        if (canRecordVcr) {
+          try {
+            const writeVcrRecord = () => {
+              const savedVcrPath = vcrStore.save(
+                bp.domain,
+                bp.intent,
+                params,
+                limit,
+                {
+                  blueprintId: bp.id,
+                  version: bp.version,
+                  actionKind: bp.actionKind,
+                  ...(opts.vcrManagedBy ? { managedBy: opts.vcrManagedBy } : {}),
+                  postActionVerified: directRes.postActionVerified,
+                  checkoutHandoffUrl,
+                  items: directRes.items,
+                },
+                vcrActorScope || undefined,
+              );
+              if (opts.vcrManagedBy === "promote") {
+                vcrStore.removeManagedForAction(bp.domain, bp.intent, savedVcrPath);
+              }
+            };
+            if (opts.vcrManagedBy === "promote") {
+              const lockCwd = path.resolve(opts.cwd ?? this.projectDir ?? process.cwd());
+              const promoteLockPath = path.join(lockCwd, ".webrail", ".promote.lock");
+              withExclusiveFileLock(promoteLockPath, () => {
+                const curTool = resolveProjectToolByDomainOrName(bp.domain, bp.intent, lockCwd);
+                if (
+                  (fromProjectOverlay && !curTool) ||
+                  (curTool &&
+                    (curTool.blueprint.version !== bp.version ||
+                      computeContractHash(curTool.blueprint) !== computeContractHash(bp)))
+                ) {
+                  return;
+                }
+                writeVcrRecord();
+              });
+            } else {
+              writeVcrRecord();
+            }
+          } catch {
+            // non-fatal VCR save failure
+          }
         }
 
         const outItems = opts.compactForLlm
@@ -1250,6 +3185,7 @@ export class WebRailRunner {
           ...(directRes.postActionVerified !== undefined
             ? { postActionVerified: directRes.postActionVerified }
             : {}),
+          ...(directCoalesced ? { coalesced: true } : {}),
           ...(checkoutHandoffUrl ? { checkoutHandoffUrl } : {}),
           confidence: computeConfidence(
             outItems,
@@ -1266,11 +3202,85 @@ export class WebRailRunner {
         };
       }
       directFailed = true;
+      directFailureReason = directRes.reason;
       diagnostics.push(`direct skipped/failed: ${directRes.reason}`);
+      if (
+        !directRes.remoteWriteSent &&
+        (directRes.timedOut || remainingBudgetMs() <= 0)
+      ) {
+        const abortRes = abortReservedPreSendStrict();
+        if (!abortRes.ok) return abortRes.result;
+        const latencyMs = Math.round(performance.now() - start);
+        this.ledger.recordTrace({
+          blueprintId: bp.id,
+          domain: bp.domain,
+          intent: bp.intent,
+          actionKind: bp.actionKind,
+          mode: "direct",
+          ok: false,
+          healed: false,
+          idempotencyKey: opts.idempotencyKey,
+          latencyMs,
+          itemCount: 0,
+          errorCode: "EXECUTION_FAILED",
+          error: directRes.reason,
+          diagnostics: debug ? diagnostics : undefined,
+        });
+        return {
+          ok: false,
+          blueprintId: bp.id,
+          version: bp.version,
+          actionKind: bp.actionKind,
+          mode: "direct",
+          healed: false,
+          latencyMs,
+          llmTokensUsed: 0,
+          estimatedCostUsd: 0.0002,
+          items: [],
+          errorCode: "EXECUTION_FAILED",
+          error: directRes.reason,
+          remoteRequestSent: anyRemoteRequestSent,
+          ...(debug ? { diagnostics } : {}),
+        };
+      }
       if (directRes.code === "AUTH_REQUIRED") {
         directAuthRequired = true;
+      } else if (directRes.code === "BOT_BLOCKED") {
+        directBotBlocked = true;
+      } else if (directRes.code === "SERVICE_UNAVAILABLE") {
+        directServiceUnavailable = true;
+      }
+      if (
+        directRes.code === "LEDGER_PERSIST_FAILED" ||
+        directRes.code === "ZERO_PCI_BLOCKED" ||
+        directRes.code === "PREFLIGHT_PARAM_CONFLICT" ||
+        directRes.code === "POLICY_WRITE_BLOCKED" ||
+        directRes.code?.startsWith("POLICY_")
+      ) {
+        const abortRes = abortReservedPreSendStrict();
+        if (!abortRes.ok && directRes.code !== "LEDGER_PERSIST_FAILED") return abortRes.result;
+        const latencyMs = Math.round(performance.now() - start);
+        return {
+          ok: false,
+          blueprintId: bp.id,
+          version: bp.version,
+          actionKind: bp.actionKind,
+          mode: "direct",
+          healed: false,
+          latencyMs,
+          llmTokensUsed: 0,
+          estimatedCostUsd: 0,
+          items: [],
+          errorCode: directRes.code,
+          error: directRes.reason,
+          remoteRequestSent: anyRemoteRequestSent,
+          ...(debug ? { diagnostics } : {}),
+        };
       }
       if (directRes.remoteWriteSent || directRes.code === "WRITE_OUTCOME_UNCERTAIN") {
+        if (idempotencyStorageKey) {
+          this.ledger.markIdempotencyUncertain(idempotencyStorageKey, directRes.reason);
+        }
         const latencyMs = Math.round(performance.now() - start);
         this.ledger.recordTrace({
           blueprintId: bp.id,
@@ -1307,6 +3317,8 @@ export class WebRailRunner {
         };
       }
       if (directRes.code === "VAULT_SECRET_MISSING" || directRes.code === "VAULT_HOST_BLOCKED") {
+        const abortRes = abortReservedPreSendStrict();
+        if (!abortRes.ok) return abortRes.result;
         const latencyMs = Math.round(performance.now() - start);
         const firstRef = bp.tier1_http?.vaultBindings?.[0]?.vaultRef;
         let vaultHost = normalizeDomain(bp.domain);
@@ -1368,7 +3380,13 @@ export class WebRailRunner {
       directFailed &&
       ((isEffectiveWrite && directAuthRequired) ||
         (bp.tier1_http && bp.tier1_http.method !== "GET" && hasMutatingDomStep));
-    if (allowBrowser && bp.tier2_dom && !(opts.dryRun && isEffectiveWrite) && !blockBrowserAfterHttpMutation) {
+    if (
+      allowBrowser &&
+      bp.tier2_dom &&
+      !(opts.dryRun && isEffectiveWrite) &&
+      !blockBrowserAfterHttpMutation &&
+      remainingBudgetMs() > 0
+    ) {
       let effectiveCdpUrl: string | undefined;
       try {
         effectiveCdpUrl = resolveConfiguredCdpUrl(opts.cdpUrl);
@@ -1395,8 +3413,14 @@ export class WebRailRunner {
       }
       const useProfileSession = !effectiveCdpUrl && opts.useProfile === true;
       const isAuthBrowserSession = Boolean(effectiveCdpUrl || useProfileSession);
-      const cdpMutationAuthorized = Boolean(isEffectiveWrite && opts.writePolicy);
+      // Require explicit mutation authorization; NEVER infer consent merely from callback presence
+      const cdpMutationAuthorized = Boolean(
+        isEffectiveWrite &&
+          (opts.allowAuthenticatedDomMutation === true || writePolicyExplicitlyApproved),
+      );
       if (isAuthBrowserSession && hasMutatingDomStep && !cdpMutationAuthorized) {
+        const abortRes = abortReservedPreSendStrict();
+        if (!abortRes.ok) return abortRes.result;
         const latencyMs = Math.round(performance.now() - start);
         const msg =
           "CDP_MUTATION_BLOCKED: Refused to run mutating DOM steps (click/fill/press) inside a logged-in browser session without actionKind='write' and explicit writePolicy confirmation.";
@@ -1421,106 +3445,320 @@ export class WebRailRunner {
         };
       }
       try {
-        const domRes = await executeTier2Dom(
+        // Pre-validate every rendered browser DOM step against Zero-PCI and active policy BEFORE marking write SENT or launching Chromium
+        for (const step of bp.tier2_dom.steps) {
+          if (step.action === "goto") {
+            const renderedGotoUrl = interpolateTemplate(step.urlTemplate, params, true);
+            assertZeroPciRenderedRequest(renderedGotoUrl);
+            effectivePolicyCheck?.(renderedGotoUrl, isEffectiveWrite ? "write" : "read");
+          } else if (step.action === "fill" || step.action === "select") {
+            const renderedVal = interpolateTemplate(step.valueTemplate, params, false);
+            assertZeroPciDomStep(step, renderedVal);
+          } else if (step.action === "click" || step.action === "press") {
+            assertZeroPciDomStep(step);
+          }
+        }
+        const domExtractLimit = isEffectiveWrite
+          ? Math.max(limit, bp.outputContract.minItems)
+          : limit;
+        // Persist durable SENT marker inside `onBeforeSteps` (AFTER browser launch, context/page creation,
+        // SSRF guards, and CDP checks pass) and flip `idempotencyWireSent` + `anyRemoteRequestSent`
+        // inside `onBeforeTransmit` right before step 0 dispatches!
+        const domPromise = executeTier2Dom(
           bp.tier2_dom,
           params,
           baseOrigin,
-          limit,
+          domExtractLimit,
           {
             cdpUrl: effectiveCdpUrl,
+            reuseExistingPage: opts.reuseExistingPage,
             useProfile: useProfileSession,
             allowMutatingStepsInCdp: cdpMutationAuthorized,
+            offline,
+            policyCheck: effectivePolicyCheck,
+            cwd: opts.cwd ?? this.projectDir,
+            policyPath: opts.policyPath,
+            skipPolicy: effectiveSkipPolicy || Boolean(effectiveTenant),
+            actionKind: isEffectiveWrite ? "write" : "read",
+            onBeforeSteps: () => {
+              if (isEffectiveWrite && idempotencyStorageKey) {
+                this.ledger.markIdempotencySent(idempotencyStorageKey);
+              }
+            },
+            onRevertPreDispatch: () => {
+              if (isEffectiveWrite && idempotencyStorageKey && !idempotencyWireSent) {
+                this.ledger.revertPreDispatchIdempotency(idempotencyStorageKey);
+              }
+            },
+            onBeforeTransmit: () => {
+              if (isEffectiveWrite && idempotencyStorageKey) {
+                idempotencyWireSent = true;
+              }
+              anyRemoteRequestSent = true;
+            },
           },
         );
+        void domPromise.catch(() => {});
+        const domRes = await raceWithDeadline(domPromise, "Browser fallback");
         anyRemoteRequestSent = true;
-        const check = verifyOutput(domRes.items, bp.outputContract, limit);
-        if (check.valid) {
-          const latencyMs = Math.round(performance.now() - start);
-          this.registry.recordTelemetry(bp, {
-            mode: "browser",
-            latencyMs,
-            healed: false,
-            directFailed,
+        // Classify the final browser document with the shared failure classifier BEFORE accepting extracted items
+        const domHttpStatus = domRes.httpStatus ?? 200;
+        const domFailure = classifyHttpResponseFailure({
+          status: domHttpStatus,
+          body: domRes.html,
+          finalUrl: domRes.finalUrl,
+          contentType: "text/html",
+          blockIndicators: bp.tier1_http?.blockIndicators ?? [],
+          checkLoginAndGeo: true,
+        });
+        if (domFailure) {
+          directFailureReason = domFailure.reason;
+          directAuthRequired = domFailure.kind === "auth_required";
+          directServiceUnavailable = domFailure.kind === "service_unavailable";
+          directBotBlocked =
+            domFailure.kind !== "auth_required" && domFailure.kind !== "service_unavailable";
+          browserFinalKind =
+            domFailure.kind === "auth_required"
+              ? "auth_required"
+              : domFailure.kind === "service_unavailable"
+                ? "service_unavailable"
+                : "bot_blocked";
+          diagnostics.push(`browser mode rejected (${domFailure.kind}): ${domFailure.reason}`);
+        } else if (domHttpStatus >= 400) {
+          directFailureReason = `HTTP ${domHttpStatus} error`;
+          directAuthRequired = false;
+          directServiceUnavailable = false;
+          directBotBlocked = false;
+          browserFinalKind = "execution_failed";
+          diagnostics.push(`browser mode rejected: HTTP ${domHttpStatus} error`);
+        } else {
+          const check = verifyOutput(domRes.items, bp.outputContract, limit, {
+            preserveContractMinItems: isEffectiveWrite,
           });
-          // Zero-Downtime Shadow Self-Heal: return result immediately, repair blueprint in background
-          if (opts.shadowHeal && directFailed) {
-            const targetBp = bp;
-            void loadHealer()
-              .then((healer) => (healer ? healer(targetBp, params, limit) : null))
-              .then((h) => {
-                if (h && h.ok && h.repairedBlueprint) {
-                  const saved = this.registry.save(h.repairedBlueprint);
-                  if (this.sync?.push && saved.visibility !== "private") {
-                    void this.sync
-                      .push(
-                        scrubBlueprintForPublicShare(saved),
-                        buildSanitizedProofSampleItems(saved),
-                      )
-                      .catch(() => {});
-                  }
-                }
-              })
-              .catch(() => {});
-          }
-          if (isEffectiveWrite) {
-            this.ledger.recordWriteCommit(opts.estimatedSpendUsd ?? 0);
-            if (scopedIdempotencyKey) {
-              this.ledger.recordIdempotency(
-                scopedIdempotencyKey,
-                bp.id,
-                domRes.items,
-                undefined,
-                undefined,
-              );
+          const domNegWriteAck = isEffectiveWrite
+            ? detectNegativeWriteAck(domRes.items, domRes.html)
+            : null;
+          if (check.valid && !domNegWriteAck) {
+            const displayDomItems =
+              limit > 0 && domRes.items.length > limit
+                ? domRes.items.slice(0, limit)
+                : domRes.items;
+            const latencyMs = Math.round(performance.now() - start);
+            if (isEffectiveWrite) {
+              this.ledger.recordWriteCommit(effectiveSpendUsd ?? 0);
+              if (scopedIdempotencyKey) {
+                this.ledger.recordIdempotency(
+                  scopedIdempotencyKey,
+                  bp.id,
+                  domRes.items,
+                  undefined,
+                  undefined,
+                  writeFingerprint,
+                );
+              }
             }
-          }
-          if (vcrMode === "record" && vcrStore) {
-            vcrStore.save(bp.domain, bp.intent, params, limit, {
+            if (!fromProjectOverlay) {
+              try {
+                this.registry.recordTelemetry(bp, {
+                  mode: "browser",
+                  latencyMs,
+                  healed: false,
+                  directFailed,
+                });
+              } catch {
+                // non-fatal telemetry failure
+              }
+            }
+            // Zero-Downtime Shadow Self-Heal: return result immediately, repair blueprint in background
+            // Never mutate shared registry or push to sync when executing a project-only `.webrail/tools/` overlay!
+            if (opts.shadowHeal && !fromProjectOverlay && directFailed && !isEffectiveWrite && !offline) {
+              const targetBp = bp;
+              const shadowHealOpts: RunnerHealOptions = {
+                allowLlmAssist: opts.allowLlmAssist,
+                policyCheck: effectivePolicyCheck,
+                cwd: opts.cwd ?? this.projectDir,
+                policyPath: opts.policyPath,
+                skipPolicy: effectiveSkipPolicy || Boolean(effectiveTenant),
+              };
+              void loadHealer()
+                .then((healer) => (healer ? healer(targetBp, params, limit, shadowHealOpts) : null))
+                .then((h) => {
+                  if (h && h.ok && h.repairedBlueprint && !fromProjectOverlay) {
+                    const saved = this.registry.save(h.repairedBlueprint);
+                    if (this.sync?.push && saved.visibility !== "private") {
+                      void this.sync
+                        .push(
+                          scrubBlueprintForPublicShare(saved),
+                          buildSanitizedProofSampleItems(saved),
+                        )
+                        .catch(() => {});
+                    }
+                  }
+                })
+                .catch(() => {});
+            }
+            const canRecordVcr =
+              vcrMode === "record" &&
+              vcrStore &&
+              (!isAuthenticatedOrScopedRead || process.env.WEBRAIL_ALLOW_AUTH_VCR_RECORD === "true");
+            if (canRecordVcr) {
+              try {
+                const writeDomVcrRecord = () => {
+                  const savedVcrPath = vcrStore.save(
+                    bp.domain,
+                    bp.intent,
+                    params,
+                    limit,
+                    {
+                      blueprintId: bp.id,
+                      version: bp.version,
+                      actionKind: bp.actionKind,
+                      ...(opts.vcrManagedBy ? { managedBy: opts.vcrManagedBy } : {}),
+                      items: domRes.items,
+                    },
+                    vcrActorScope || undefined,
+                  );
+                  if (opts.vcrManagedBy === "promote") {
+                    vcrStore.removeManagedForAction(bp.domain, bp.intent, savedVcrPath);
+                  }
+                };
+                if (opts.vcrManagedBy === "promote") {
+                  const lockCwd = path.resolve(opts.cwd ?? this.projectDir ?? process.cwd());
+                  const promoteLockPath = path.join(lockCwd, ".webrail", ".promote.lock");
+                  withExclusiveFileLock(promoteLockPath, () => {
+                    const curTool = resolveProjectToolByDomainOrName(bp.domain, bp.intent, lockCwd);
+                    if (
+                      (fromProjectOverlay && !curTool) ||
+                      (curTool &&
+                        (curTool.blueprint.version !== bp.version ||
+                          computeContractHash(curTool.blueprint) !== computeContractHash(bp)))
+                    ) {
+                      return;
+                    }
+                    writeDomVcrRecord();
+                  });
+                } else {
+                  writeDomVcrRecord();
+                }
+              } catch {
+                // non-fatal VCR save failure
+              }
+            }
+            const outItems = opts.compactForLlm
+              ? compactItemsForLlm(displayDomItems)
+              : displayDomItems;
+            diagnostics.push(
+              `browser mode succeeded in ${domRes.latencyMs}ms -> ${outItems.length} verified items`,
+            );
+            this.ledger.recordTrace({
+              blueprintId: bp.id,
+              domain: bp.domain,
+              intent: bp.intent,
+              actionKind: bp.actionKind,
+              mode: "browser",
+              ok: true,
+              healed: false,
+              latencyMs,
+              itemCount: outItems.length,
+              diagnostics: debug ? diagnostics : undefined,
+            });
+            return {
+              ok: true,
               blueprintId: bp.id,
               version: bp.version,
               actionKind: bp.actionKind,
-              items: domRes.items,
-            });
+              mode: "browser",
+              healed: false,
+              confidence: computeConfidence(outItems, bp.outputContract.requiredFields),
+              freshnessMs: 0,
+              latencyMs,
+              llmTokensUsed: 0,
+              estimatedCostUsd: 0.002,
+              items: outItems,
+              availableFollowUps: followUps,
+              ...(debug ? { diagnostics } : {}),
+            };
           }
-          const outItems = opts.compactForLlm
-            ? compactItemsForLlm(domRes.items)
-            : domRes.items;
+          browserFinalKind = "execution_failed";
+          directAuthRequired = false;
+          directServiceUnavailable = false;
+          directBotBlocked = false;
+          directFailureReason = domNegWriteAck ?? check.reason ?? "Browser output failed verification";
           diagnostics.push(
-            `browser mode succeeded in ${domRes.latencyMs}ms -> ${outItems.length} verified items`,
+            domNegWriteAck
+              ? `browser mode write verification failed: ${domNegWriteAck}`
+              : `browser mode verification failed: ${check.reason}`,
           );
-          this.ledger.recordTrace({
-            blueprintId: bp.id,
-            domain: bp.domain,
-            intent: bp.intent,
-            actionKind: bp.actionKind,
-            mode: "browser",
-            ok: true,
-            healed: false,
-            latencyMs,
-            itemCount: outItems.length,
-            diagnostics: debug ? diagnostics : undefined,
-          });
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (msg.includes("ZERO_PCI_BLOCKED")) {
+          const abortRes = abortReservedPreSendStrict();
+          if (!abortRes.ok) return abortRes.result;
+          const latencyMs = Math.round(performance.now() - start);
           return {
-            ok: true,
+            ok: false,
             blueprintId: bp.id,
             version: bp.version,
             actionKind: bp.actionKind,
             mode: "browser",
             healed: false,
-            confidence: computeConfidence(outItems, bp.outputContract.requiredFields),
-            freshnessMs: 0,
             latencyMs,
             llmTokensUsed: 0,
-            estimatedCostUsd: 0.002,
-            items: outItems,
-            availableFollowUps: followUps,
+            estimatedCostUsd: 0,
+            items: [],
+            errorCode: "ZERO_PCI_BLOCKED",
+            error: msg,
+            remoteRequestSent: anyRemoteRequestSent,
+            recoveryHint: "Remove raw payment card/CVV data and use checkoutHandoff for payment.",
             ...(debug ? { diagnostics } : {}),
           };
         }
-        diagnostics.push(`browser mode verification failed: ${check.reason}`);
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
+        if (msg.startsWith("LEDGER_PERSIST_FAILED:")) {
+          const latencyMs = Math.round(performance.now() - start);
+          return {
+            ok: false,
+            blueprintId: bp.id,
+            version: bp.version,
+            actionKind: bp.actionKind,
+            mode: "browser",
+            healed: false,
+            latencyMs,
+            llmTokensUsed: 0,
+            estimatedCostUsd: 0,
+            items: [],
+            errorCode: "LEDGER_PERSIST_FAILED",
+            error: msg,
+            remoteRequestSent: anyRemoteRequestSent,
+            recoveryHint: "Ensure local ledger storage is writable and retry.",
+            ...(debug ? { diagnostics } : {}),
+          };
+        }
+        const domPolicyCode = msg.match(/^(POLICY_[A-Z0-9_]+):/)?.[1];
+        if (domPolicyCode) {
+          const abortRes = abortReservedPreSendStrict();
+          if (!abortRes.ok) return abortRes.result;
+          const latencyMs = Math.round(performance.now() - start);
+          return {
+            ok: false,
+            blueprintId: bp.id,
+            version: bp.version,
+            actionKind: bp.actionKind,
+            mode: "browser",
+            healed: false,
+            latencyMs,
+            llmTokensUsed: 0,
+            estimatedCostUsd: 0,
+            items: [],
+            errorCode: domPolicyCode,
+            error: msg,
+            remoteRequestSent: anyRemoteRequestSent,
+            ...(debug ? { diagnostics } : {}),
+          };
+        }
         if (/PROFILE_NOT_FOUND|PROFILE_IN_USE/i.test(msg)) {
+          const abortRes = abortReservedPreSendStrict();
+          if (!abortRes.ok) return abortRes.result;
           const latencyMs = Math.round(performance.now() - start);
           const errorCode = /PROFILE_NOT_FOUND/i.test(msg)
             ? "PROFILE_NOT_FOUND"
@@ -1546,41 +3784,157 @@ export class WebRailRunner {
             ...(debug ? { diagnostics } : {}),
           };
         }
-        if (!/CDP_MUTATION_BLOCKED|SSRF_BLOCKED/i.test(msg)) {
-          anyRemoteRequestSent = true;
-        }
+        // Do NOT assume transmission on local browser launch/preparation failures; `onBeforeTransmit`
+        // already flips `idempotencyWireSent` and `anyRemoteRequestSent` right before step 0 runs.
+        directFailureReason = msg;
         diagnostics.push(`browser mode threw: ${msg}`);
       }
     }
 
     // 3) Automatic Self-Healing (1 Playwright trace -> re-compile -> verify -> promote v+1)
-    // Never trigger unauthenticated browser self-heal on auth failures (401/403), write actions,
-    // or failed non-GET HTTP requests whose tier2_dom contains mutating click/fill/press steps.
-    if (autoHeal && !directAuthRequired && !blockBrowserAfterHttpMutation && bp.actionKind !== "write") {
+    // Never trigger browser self-heal on auth failures (401/403), write actions, offline mode,
+    // or non-replay-safe POST endpoints where a remote side effect may have occurred.
+    const isReadDriftSafeToHeal =
+      bp.actionKind === "read" &&
+      !isEffectiveWrite &&
+      bp.tier1_http?.method === "POST" &&
+      isReplaySafeHttpRequest({
+        method: bp.tier1_http.method,
+        actionKind: bp.actionKind,
+        urlTemplate: bp.tier1_http.urlTemplate,
+        bodyTemplate: bp.tier1_http.bodyTemplate,
+      }) &&
+      (/\bHTTP\s*(?:404|410)\b/i.test(directFailureReason) ||
+        (bp.tier1_http.responseType === "html" &&
+          directFailureReason.startsWith("Schema verification failed:")));
+    let failedHealTokensUsed = 0;
+    if (
+      autoHeal &&
+      !offline &&
+      remainingBudgetMs() > 0 &&
+      !directAuthRequired &&
+      !directBotBlocked &&
+      !directServiceUnavailable &&
+      !isEffectiveWrite &&
+      bp.actionKind !== "write" &&
+      (!blockBrowserAfterHttpMutation || isReadDriftSafeToHeal)
+    ) {
       diagnostics.push("triggering automatic self-healing compiler...");
       const healer = await loadHealer();
       if (!healer) {
-        diagnostics.push("auto-heal skipped; run `npx webrail compile <url> <intent>` to refresh this blueprint");
+        diagnostics.push("HEALER_UNAVAILABLE: auto-heal module not bundled; run `npx webrail compile <url> <intent>` to refresh this blueprint");
       } else {
         try {
-          const healed = await healer(bp, params, limit);
+          const healOpts: RunnerHealOptions = {
+            allowLlmAssist: opts.allowLlmAssist,
+            ...(bp.visibility === "private" && opts.cdpUrl ? { cdpUrl: opts.cdpUrl } : {}),
+            ...(bp.visibility === "private" && opts.cdpUrl && opts.reuseExistingPage
+              ? { reuseExistingPage: true }
+              : {}),
+            ...(bp.visibility === "private" && opts.useProfile ? { useProfile: true } : {}),
+            ...(opts.allowAuthenticatedDomMutation ? { allowAuthenticatedDomMutation: true } : {}),
+            offline,
+            policyCheck: effectivePolicyCheck,
+            cwd: opts.cwd ?? this.projectDir,
+            policyPath: opts.policyPath,
+            skipPolicy: effectiveSkipPolicy || Boolean(effectiveTenant),
+          };
+          // Single-flight coalescing per blueprint ID: concurrent 404s share ONE heal!
+          // Partition heal coalescing key for project-overlay blueprints so they never coalesce with shared registry heals.
+          const healKey = `${fromProjectOverlay ? `proj:${overlayCwd ?? ""}` : (effectiveTenant ?? "local")}::${bp.id}`;
+          let healPromise = this.inFlightHeals.get(healKey);
+          const isHealLeader = !healPromise;
+          if (!healPromise) {
+            healPromise = healer(bp, params, limit, healOpts);
+            this.inFlightHeals.set(healKey, healPromise);
+            const cleanupHeal = () => {
+              if (this.inFlightHeals.get(healKey) === healPromise) {
+                this.inFlightHeals.delete(healKey);
+              }
+            };
+            // Attach both fulfillment and rejection handlers so cleanup NEVER creates an unhandledRejection
+            void healPromise.then(cleanupHeal, cleanupHeal);
+          }
+          const healed = await raceWithDeadline(healPromise, "Auto-heal");
           if (healed.ok && healed.repairedBlueprint) {
-            const saved = this.registry.save(healed.repairedBlueprint);
+            // NEVER mutate the shared registry when auto-healing a project-only `.webrail/tools/` blueprint!
+            const saved = fromProjectOverlay
+              ? healed.repairedBlueprint
+              : isHealLeader
+                ? this.registry.save(healed.repairedBlueprint)
+                : (this.registry.get(bp.domain, bp.intent, { orgId: effectiveTenant }) ??
+                    this.registry.save(healed.repairedBlueprint));
+            // Strict Request Isolation:
+            // Coalesced followers share ONLY the repaired blueprint definition, NEVER the leader's items!
+            // If the follower's independent re-execution fails, fail cleanly instead of leaking leader data.
+            let finalItems = healed.items;
+            let followerFailed = false;
+            let followerFailReason: string | undefined;
+            if (!isHealLeader) {
+              if (!saved.tier1_http) {
+                followerFailed = true;
+                followerFailReason = "Coalesced heal produced no direct HTTP tier for independent re-execution";
+              } else {
+                const rerun = await this.tryDirect(saved, params, baseOrigin, limit, opts, {
+                  allowAutoEnrich: !isAuthenticatedOrScopedRead,
+                  offline,
+                  policyCheck: effectivePolicyCheck,
+                });
+                if (rerun.ok) {
+                  finalItems = rerun.items;
+                } else {
+                  followerFailed = true;
+                  followerFailReason = rerun.reason;
+                }
+              }
+            } else if (
+              saved.tier1_http &&
+              limit > finalItems.length &&
+              finalItems.length <= 3
+            ) {
+              const rerun = await this.tryDirect(saved, params, baseOrigin, limit, opts, {
+                allowAutoEnrich: !isAuthenticatedOrScopedRead,
+                offline,
+                policyCheck: effectivePolicyCheck,
+              });
+              if (rerun.ok) {
+                finalItems = rerun.items;
+              }
+            }
+            if (followerFailed) {
+              diagnostics.push(`coalesced follower re-execution failed: ${followerFailReason ?? "unknown"}`);
+            } else {
             const latencyMs = Math.round(performance.now() - start);
-            this.registry.recordTelemetry(saved, {
-              mode: "healed",
-              latencyMs,
-              healed: true,
-            });
-            if (this.sync?.push && saved.visibility !== "private") {
-              const pushed = await this.sync
-                .push(scrubBlueprintForPublicShare(saved), healed.items)
-                .catch(() => false);
-              diagnostics.push(`shared registry heal push: ${pushed ? "accepted" : "skipped"}`);
+            // learner.ts already incremented `repairedBlueprint.telemetry.heals` by +1;
+            // pass `healed: false` here so telemetry.heals is incremented ONCE, not +2!
+            // Never write telemetry or push shared sync for project-only `.webrail/tools/` overlays!
+            if (isHealLeader && !fromProjectOverlay) {
+              try {
+                this.registry.recordTelemetry(saved, {
+                  mode: "healed",
+                  latencyMs,
+                  healed: false,
+                });
+              } catch {
+                // non-fatal
+              }
+              if (this.sync?.push && saved.visibility !== "private" && !offline) {
+                const pushed = await this.sync
+                  .push(
+                    scrubBlueprintForPublicShare(saved),
+                    buildSanitizedProofSampleItems(saved),
+                  )
+                  .catch(() => false);
+                diagnostics.push(`shared registry heal push: ${pushed ? "accepted" : "skipped"}`);
+              }
             }
             const outItems = opts.compactForLlm
-              ? compactItemsForLlm(healed.items)
-              : healed.items;
+              ? compactItemsForLlm(finalItems)
+              : finalItems;
+            const estimatedHealCostUsd =
+              healed.llmTokensUsed > 0
+                ? Number((healed.llmTokensUsed * 0.0000015).toFixed(6))
+                : 0.002;
             diagnostics.push(`promoted v${saved.version}: ${healed.summary}`);
             this.ledger.recordTrace({
               blueprintId: saved.id,
@@ -1605,18 +3959,30 @@ export class WebRailRunner {
               freshnessMs: 0,
               latencyMs,
               llmTokensUsed: healed.llmTokensUsed,
-              estimatedCostUsd: 0.005,
+              estimatedCostUsd: estimatedHealCostUsd,
               items: outItems,
               availableFollowUps: followUps,
               ...(debug ? { diagnostics } : {}),
             };
+            }
           }
+          failedHealTokensUsed += healed.llmTokensUsed ?? 0;
           diagnostics.push(`self-heal failed: ${healed.summary}`);
         } catch (err) {
           diagnostics.push(
             `self-heal threw: ${err instanceof Error ? err.message : String(err)}`,
           );
         }
+      }
+    }
+
+    if (idempotencyStorageKey) {
+      if (idempotencyWireSent) {
+        this.ledger.markIdempotencyUncertain(idempotencyStorageKey, directFailureReason);
+        idempotencyStorageKey = undefined;
+      } else {
+        const abortRes = abortReservedPreSendStrict();
+        if (!abortRes.ok) return abortRes.result;
       }
     }
 
@@ -1640,18 +4006,70 @@ export class WebRailRunner {
     }
     const safeAuthHost = SAFE_VAULT_HOST_RE.test(authVaultHost) ? authVaultHost : null;
     const isAuthBlocked =
-      diagnostics.some((d) => /HTTP 401\b/i.test(d)) ||
-      (diagnostics.some((d) => /HTTP 403\b/i.test(d)) &&
-        !diagnostics.some((d) => /anti-bot|captcha|Just a moment/i.test(d)));
-    const finalCode = isAuthBlocked ? "AUTH_REQUIRED" : "EXECUTION_FAILED";
-    const finalError = isAuthBlocked
-      ? `Authentication required by ${bp.domain} (HTTP 401/403).`
-      : "Action failed verification across all execution modes.";
-    const finalHint = isAuthBlocked
-      ? safeAuthHost
-        ? `Bind your credential locally (encrypted on your machine, never sent to LLMs or webrail servers): npx webrail vault set ${authVaultRef} --host ${safeAuthHost}`
-        : "Bind your credential locally (encrypted on your machine, never sent to LLMs or webrail servers) via `npx webrail vault set <ref> --host <domain>`."
-      : "Re-run with debug: true to inspect transport/schema diagnostics, or re-compile via webrail_learn.";
+      browserFinalKind !== null
+        ? browserFinalKind === "auth_required"
+        : directAuthRequired ||
+          diagnostics.some((d) => /HTTP 401\b/i.test(d)) ||
+          (diagnostics.some((d) => /HTTP 403\b/i.test(d)) &&
+            !directBotBlocked &&
+            !directServiceUnavailable &&
+            !diagnostics.some((d) =>
+              /anti-bot|captcha|Just a moment|enable JS|datadome|Incapsula|Imperva/i.test(
+                d,
+              ),
+            ));
+    const isServiceUnavailable =
+      browserFinalKind !== null
+        ? browserFinalKind === "service_unavailable"
+        : !isAuthBlocked &&
+          !directBotBlocked &&
+          (directServiceUnavailable ||
+            diagnostics.some((d) =>
+              /service temporarily unavailable|upstream gateway error/i.test(d),
+            ));
+    const isBotBlocked =
+      browserFinalKind !== null
+        ? browserFinalKind === "bot_blocked"
+        : !isAuthBlocked &&
+          !isServiceUnavailable &&
+          (directBotBlocked ||
+            diagnostics.some((d) =>
+              /anti-bot|rate-limit block|Blocked by page indicator|Soft WAF\/challenge|Regional service restriction|Geo-restricted|captcha|Just a moment/i.test(
+                d,
+              ),
+            ));
+    const isUncertainWriteOutcome = Boolean(
+      isEffectiveWrite && (idempotencyWireSent || anyRemoteRequestSent) && !isAuthBlocked && !isBotBlocked,
+    );
+    const finalCode = isUncertainWriteOutcome
+      ? "WRITE_OUTCOME_UNCERTAIN"
+      : isAuthBlocked
+        ? "AUTH_REQUIRED"
+        : isServiceUnavailable
+          ? "SERVICE_UNAVAILABLE"
+          : isBotBlocked
+            ? "BOT_BLOCKED"
+            : "EXECUTION_FAILED";
+    const finalError = isUncertainWriteOutcome
+      ? `Write request was transmitted, but remote confirmation failed or remained uncertain (${directFailureReason || "unverified outcome"}). Do not blindly retry.`
+      : isAuthBlocked
+        ? `Authentication required by ${bp.domain} (${directFailureReason || "HTTP 401/403"}).`
+        : isServiceUnavailable
+          ? `Target ${bp.domain} is temporarily unavailable (${directFailureReason || "HTTP 502/503/504"}).`
+          : isBotBlocked
+            ? `Target ${bp.domain} returned an anti-bot, geo-restriction, or rate-limit block. webrail stops cleanly without bypassing protections.`
+            : "Action failed verification across all execution modes.";
+    const finalHint = isUncertainWriteOutcome
+      ? "Verify remote state manually before issuing a new write with a fresh idempotencyKey."
+      : isAuthBlocked
+        ? safeAuthHost
+          ? `Bind your credential locally (encrypted on your machine, never sent to LLMs or webrail servers): npx webrail vault set ${authVaultRef} --host ${safeAuthHost}`
+          : "Bind your credential locally (encrypted on your machine, never sent to LLMs or webrail servers) via `npx webrail vault set <ref> --host <domain>`."
+        : isServiceUnavailable
+          ? "Target server is undergoing maintenance or experiencing a transient gateway outage. Retry shortly."
+          : isBotBlocked
+            ? `Retry after a brief pause, or run with your own authorized browser session via \`npx webrail login https://${safeAuthHost ?? bp.domain}\` or \`--cdp\`.`
+            : "Re-run with debug: true to inspect transport/schema diagnostics, or re-compile via webrail_learn.";
 
     this.ledger.recordTrace({
       blueprintId: bp.id,
@@ -1676,8 +4094,11 @@ export class WebRailRunner {
       mode: "browser",
       healed: false,
       latencyMs,
-      llmTokensUsed: 0,
-      estimatedCostUsd: 0,
+      llmTokensUsed: failedHealTokensUsed,
+      estimatedCostUsd:
+        failedHealTokensUsed > 0
+          ? Number((failedHealTokensUsed * 0.0000015).toFixed(6))
+          : 0,
       items: [],
       errorCode: finalCode,
       error: finalError,
@@ -1687,7 +4108,16 @@ export class WebRailRunner {
       ...(debug ? { diagnostics } : {}),
     };
     } finally {
-      releaseWriteReservation?.();
+      // Nested finally guarantees `releaseWriteReservation` ALWAYS runs even if strict abort throws
+      try {
+        if (idempotencyStorageKey && !idempotencyWireSent) {
+          const keyToAbort = idempotencyStorageKey;
+          idempotencyStorageKey = undefined;
+          this.ledger.abortIdempotencyBeforeSend(keyToAbort, true);
+        }
+      } finally {
+        releaseWriteReservation?.();
+      }
     }
   }
 
@@ -1701,6 +4131,10 @@ export class WebRailRunner {
     vaultHeaderNames?: string[],
     assertVaultHost?: (renderedUrl: string) => void,
     onStepTransport?: (method: string) => void,
+    offline?: boolean,
+    protectedParamNames?: Set<string>,
+    readOnlyGuard?: { isWriteRequest: boolean; bpActionKind: "read" | "write" },
+    policyCheck?: (url: string, actionKind: "read" | "write") => void,
   ): Promise<{
     params: Record<string, string | number | boolean>;
     cookieJar: TransientCookie[];
@@ -1708,27 +4142,66 @@ export class WebRailRunner {
     const mergedParams = { ...params };
     const cookieJar: TransientCookie[] = [];
 
+    // Fail closed BEFORE any preFlight request if a write blueprint's preFlight targets an approved/input parameter
+    if (protectedParamNames && protectedParamNames.size > 0) {
+      for (const step of steps) {
+        for (const ext of step.extract) {
+          if (protectedParamNames.has(ext.asParam)) {
+            throw new Error(
+              `PREFLIGHT_PARAM_CONFLICT: preFlight extraction for "${ext.asParam}" cannot overwrite approved write input parameter.`,
+            );
+          }
+        }
+      }
+    }
+
     for (const step of steps) {
       const url = buildRequestUrl(step.urlTemplate, step.queryParams, mergedParams);
+      const stepActionKind: "read" | "write" =
+        step.method.toUpperCase() === "GET" ? "read" : "write";
+      policyCheck?.(url, stepActionKind);
       if (assertVaultHost) assertVaultHost(url);
+      const stepCt = step.headers?.["content-type"] ?? step.headers?.["Content-Type"];
       const body = step.bodyTemplate
-        ? interpolateBodyTemplate(step.bodyTemplate, mergedParams)
+        ? interpolateBodyTemplate(step.bodyTemplate, mergedParams, stepCt)
         : undefined;
       const interpolatedStepHeaders: Record<string, string> = {};
       for (const [k, v] of Object.entries(step.headers ?? {})) {
         interpolatedStepHeaders[k] = interpolateTemplate(v, mergedParams, false);
       }
+      const finalStepHeaders = { ...interpolatedStepHeaders, ...extraHeaders };
+      // Enforce Zero-PCI on rendered preFlight URL, query params, body, and ALL final merged headers including Vault headers
+      assertZeroPciRenderedRequest(url, body, finalStepHeaders);
+      // Defense-in-depth: re-verify EVERY rendered non-GET preFlight step so chained preFlight outputs cannot turn a read step into a mutating POST
+      if (
+        readOnlyGuard &&
+        !readOnlyGuard.isWriteRequest &&
+        step.method.toUpperCase() !== "GET" &&
+        !isReplaySafeHttpRequest({
+          method: step.method,
+          actionKind: readOnlyGuard.bpActionKind,
+          urlTemplate: url,
+          bodyTemplate: body,
+        })
+      ) {
+        throw new Error(
+          `POLICY_WRITE_BLOCKED: Rendered preFlight ${step.method.toUpperCase()} step resolved to a mutating operation without write policy approval.`,
+        );
+      }
       const stepCookies = selectTransientCookieHeader(cookieJar, url);
       const resp = await executeHttp({
         method: step.method,
         url,
-        headers: { ...interpolatedStepHeaders, ...extraHeaders },
+        headers: finalStepHeaders,
         body,
         impersonate,
         timeoutMs,
         maxResponseBytes,
         ephemeralCookieHeader: stepCookies,
         vaultHeaderNames,
+        offline,
+        policyCheck,
+        actionKind: stepActionKind,
         onBeforeTransport: () => onStepTransport?.(step.method),
       });
       if (resp.ephemeralCookies && resp.ephemeralCookies.length > 0) {
@@ -1738,11 +4211,19 @@ export class WebRailRunner {
         throw new Error(`Pre-flight HTTP ${resp.status} at ${url}`);
       }
       for (const ext of step.extract) {
-        let extracted: string | undefined;
+        let extracted: string | number | boolean | undefined;
         if (ext.source === "json") {
           const parsed = JSON.parse(resp.body) as unknown;
           const val = getByPath(parsed, ext.selectorOrPath);
-          if (val !== undefined && val !== null) extracted = String(val);
+          // Preserve primitive JSON scalar types (number/boolean) through preflight extraction so
+          // downstream JSON bodies send numeric IDs as numbers rather than strings.
+          if (typeof val === "number" && Number.isFinite(val)) {
+            extracted = val;
+          } else if (typeof val === "boolean") {
+            extracted = val;
+          } else if (val !== undefined && val !== null) {
+            extracted = String(val);
+          }
         } else if (ext.source === "html_meta") {
           if (!isSafeCssSelector(ext.selectorOrPath)) {
             throw new Error("Rejected unsafe CSS selector in preFlight html_meta");
@@ -1770,8 +4251,17 @@ export class WebRailRunner {
           const m = boundedBody.match(new RegExp(ext.selectorOrPath));
           extracted = m?.[ext.regexGroup]?.trim();
         }
-        if (extracted !== undefined) {
+        if (extracted !== undefined && extracted !== "") {
+          if (protectedParamNames?.has(ext.asParam)) {
+            throw new Error(
+              `PREFLIGHT_PARAM_CONFLICT: preFlight extraction for "${ext.asParam}" cannot overwrite approved write input parameter.`,
+            );
+          }
           mergedParams[ext.asParam] = extracted;
+        } else if (ext.asParam) {
+          throw new Error(
+            `PREFLIGHT_EXTRACT_MISSING: Required pre-flight dependency "${ext.asParam}" was not found via ${ext.source}(${ext.selectorOrPath}).`,
+          );
         }
       }
     }
@@ -1785,6 +4275,15 @@ export class WebRailRunner {
     baseOrigin: string,
     limit: number,
     opts: RunOptions,
+    internal?: {
+      allowAutoEnrich?: boolean;
+      offline?: boolean;
+      isEffectiveWrite?: boolean;
+      rethrowTimeoutForCoalesce?: boolean;
+      signal?: AbortSignal;
+      policyCheck?: (url: string, actionKind: "read" | "write") => void;
+      onWriteWireSend?: () => void;
+    },
   ): Promise<
     | {
         ok: true;
@@ -1793,20 +4292,25 @@ export class WebRailRunner {
         transport: string;
         postActionVerified?: boolean;
       }
-    | { ok: false; reason: string; code?: string; remoteWriteSent?: boolean; anyRequestSent?: boolean }
+    | {
+        ok: false;
+        reason: string;
+        code?: string;
+        remoteWriteSent?: boolean;
+        anyRequestSent?: boolean;
+        timedOut?: boolean;
+      }
   > {
     const t1 = bp.tier1_http!;
     const redactionValues: string[] = [];
-    const isWriteRequest =
-      bp.actionKind === "write" ||
-      t1.method === "PUT" ||
-      t1.method === "PATCH" ||
-      t1.method === "DELETE" ||
-      Boolean(t1.preFlight?.some((s) => s.method && s.method !== "GET"));
+    const isWriteRequest = internal?.isEffectiveWrite ?? isEffectiveWriteBlueprint(bp, baseParams);
+    const allowAutoEnrich = internal?.allowAutoEnrich ?? bp.visibility !== "private";
+    const offline = internal?.offline ?? isOfflineMode(opts.offline);
+    let preFlightWriteTransmitted = false;
     let writeTransmitted = false;
     let anyRequestSent = false;
     try {
-      // Blind Local Vault symbolic resolution (strictly in-memory)
+      // Local encrypted credential vault symbolic resolution (strictly in-memory)
       let vaultHeaders: Record<string, string> = {};
       let vaultQueryParams: Record<string, string> = {};
       if (t1.vaultBindings && t1.vaultBindings.length > 0) {
@@ -1820,13 +4324,15 @@ export class WebRailRunner {
         const bpCleanDomain = normalizeDomain(bp.domain).replace(/^www\./, "");
         let resolved: ReturnType<LocalBlindVault["resolveBindings"]> | null = null;
         for (const rawTarget of vaultTargetUrls) {
+          const normalizedTargetUrl = rawTarget.replace(/\{\{[^}]+\}\}/g, "placeholder");
           let targetHost = bpCleanDomain;
+          let targetForVault = normalizedTargetUrl;
           try {
-            targetHost = new URL(
-              rawTarget.replace(/\{\{[^}]+\}\}/g, "placeholder"),
-            ).hostname.toLowerCase().replace(/^www\./, "");
+            const parsedTarget = new URL(normalizedTargetUrl);
+            targetHost = parsedTarget.hostname.toLowerCase().replace(/^www\./, "");
+            targetForVault = parsedTarget.toString();
           } catch {
-            // fallback to bp.domain
+            targetForVault = `https://${bpCleanDomain}`;
           }
           // Default domain binding: even when a vault entry has no explicit allowedHosts,
           // refuse to send vault credentials to a host outside the blueprint's own domain.
@@ -1842,7 +4348,7 @@ export class WebRailRunner {
               reason: `Vault secret blocked: URL host "${targetHost}" does not match blueprint domain "${bpCleanDomain}"`,
             };
           }
-          resolved = vault.resolveBindings(t1.vaultBindings, targetHost);
+          resolved = vault.resolveBindings(t1.vaultBindings, targetForVault);
           if (resolved.blockedHostRefs.length > 0) {
             return {
               ok: false,
@@ -1883,7 +4389,7 @@ export class WebRailRunner {
           );
         }
         const vault = opts.vault ?? this.defaultVault;
-        const checkResolved = vault.resolveBindings(t1.vaultBindings, host);
+        const checkResolved = vault.resolveBindings(t1.vaultBindings, parsed.toString());
         if (checkResolved.blockedHostRefs.length > 0) {
           throw new Error(
             `VAULT_HOST_BLOCKED: Vault secret(s) blocked for rendered host "${host}": ${checkResolved.blockedHostRefs.join(", ")}`,
@@ -1895,6 +4401,12 @@ export class WebRailRunner {
       let effectiveParams = { ...baseParams };
       const cookieJar: TransientCookie[] = [];
       if (t1.preFlight && t1.preFlight.length > 0) {
+        const protectedWriteParams = isWriteRequest
+          ? new Set<string>([
+              ...Object.keys(bp.inputs ?? {}),
+              ...Object.keys(baseParams),
+            ])
+          : undefined;
         const pf = await this.runPreFlightSteps(
           t1.preFlight,
           effectiveParams,
@@ -1905,11 +4417,17 @@ export class WebRailRunner {
           vaultHeaderNames,
           assertRenderedVaultUrl,
           (stepMethod) => {
-            anyRequestSent = true;
             if (stepMethod && stepMethod !== "GET") {
+              internal?.onWriteWireSend?.();
+              preFlightWriteTransmitted = true;
               writeTransmitted = true;
             }
+            anyRequestSent = true;
           },
+          offline,
+          protectedWriteParams,
+          { isWriteRequest, bpActionKind: bp.actionKind },
+          internal?.policyCheck,
         );
         effectiveParams = pf.params;
         cookieJar.push(...pf.cookieJar);
@@ -1923,20 +4441,61 @@ export class WebRailRunner {
           ...(t1.queryParams ?? {}),
           ...vaultQueryParams,
         };
-        const url = buildRequestUrl(t1.urlTemplate, mergedQuery, pageParams);
+        let url = buildRequestUrl(t1.urlTemplate, mergedQuery, pageParams);
+        // Enforce Shopify Predictive Search API's documented 1..10 `resources[limit]` ceiling on the
+        // rendered URL so BOTH `queryParams` AND `urlTemplate`-embedded `resources[limit]={{limit}}`
+        // blueprints never hit HTTP 422 at `--limit > 10`.
+        if (/\/search\/suggest\.json(?:$|\?)/i.test(url)) {
+          try {
+            const parsedShopUrl = new URL(url);
+            const rawShopLim = parsedShopUrl.searchParams.get("resources[limit]");
+            if (rawShopLim !== null) {
+              const numShopLim = Number(rawShopLim);
+              if (Number.isFinite(numShopLim) && (numShopLim > 10 || numShopLim < 1)) {
+                parsedShopUrl.searchParams.set(
+                  "resources[limit]",
+                  String(Math.max(1, Math.min(10, Math.round(numShopLim)))),
+                );
+                url = parsedShopUrl.toString();
+              }
+            }
+          } catch {
+            // keep original url if unparseable
+          }
+        }
         assertRenderedVaultUrl(url);
+        internal?.policyCheck?.(url, isWriteRequest ? "write" : "read");
+        const primaryCt = t1.headers?.["content-type"] ?? t1.headers?.["Content-Type"];
         const body = t1.bodyTemplate
-          ? interpolateBodyTemplate(t1.bodyTemplate, pageParams)
+          ? interpolateBodyTemplate(t1.bodyTemplate, pageParams, primaryCt)
           : undefined;
         const interpolatedHeaders: Record<string, string> = {};
         for (const [k, v] of Object.entries(t1.headers ?? {})) {
           interpolatedHeaders[k] = interpolateTemplate(v, pageParams, false);
         }
+        const finalPrimaryHeaders = { ...interpolatedHeaders, ...vaultHeaders };
+        // Final rendered payload Zero-PCI check across URL, query params, JSON/form body, and ALL merged headers including Vault headers
+        assertZeroPciRenderedRequest(url, body, finalPrimaryHeaders);
+        // Defense-in-depth: if preFlight/params turned a read-classified non-GET request into a mutating operation, block BEFORE transport!
+        if (
+          !isWriteRequest &&
+          t1.method.toUpperCase() !== "GET" &&
+          !isReplaySafeHttpRequest({
+            method: t1.method,
+            actionKind: bp.actionKind,
+            urlTemplate: url,
+            bodyTemplate: body,
+          })
+        ) {
+          throw new Error(
+            `POLICY_WRITE_BLOCKED: Rendered ${t1.method.toUpperCase()} request resolved to a mutating operation without write policy approval.`,
+          );
+        }
         const scopedCookieHeader = selectTransientCookieHeader(cookieJar, url);
         const resp = await executeHttp({
           method: t1.method,
           url,
-          headers: { ...interpolatedHeaders, ...vaultHeaders },
+          headers: finalPrimaryHeaders,
           body,
           impersonate: t1.impersonate,
           timeoutMs: opts.timeoutMs,
@@ -1946,38 +4505,76 @@ export class WebRailRunner {
           retryOnThrottle: !isWriteRequest && t1.method === "GET",
           vaultHeaderNames,
           vaultQueryParamNames,
+          offline,
+          signal: internal?.signal,
+          policyCheck: internal?.policyCheck,
+          actionKind: isWriteRequest ? "write" : "read",
           onBeforeTransport: () => {
-            anyRequestSent = true;
             if (isWriteRequest) {
+              internal?.onWriteWireSend?.();
               writeTransmitted = true;
             }
+            anyRequestSent = true;
           },
         });
         if (resp.ephemeralCookies && resp.ephemeralCookies.length > 0) {
           cookieJar.push(...resp.ephemeralCookies);
         }
 
-        if (resp.status === 401) {
+        const effectiveBaseUrl = (() => {
+          if (resp.finalUrl) {
+            try {
+              const parsed = new URL(resp.finalUrl);
+              if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+                return parsed.toString();
+              }
+            } catch {
+              // fall through
+            }
+          }
+          try {
+            const parsed = new URL(url);
+            if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+              return parsed.toString();
+            }
+          } catch {
+            // fall through
+          }
+          return baseOrigin;
+        })();
+
+        // Unified typed HTTP & HTML response failure classification (identical to discovery!).
+        // Prevents Warm replay from accepting HTTP 200 soft-WAF/login interstitials as valid page overviews
+        // and distinguishes 401/403 auth, 503 maintenance/502/504 outages, and confirmed WAF blocks accurately.
+        const respContentType = String(resp.headers["content-type"] ?? "");
+        // Always classify based on the ACTUAL response content type (including HTML login/WAF/geo walls
+        // returned when a JSON endpoint redirected or gated the session); never skip login/geo on JSON blueprints.
+        const failure = classifyHttpResponseFailure({
+          status: resp.status,
+          body: resp.body,
+          finalUrl: effectiveBaseUrl,
+          contentType: respContentType,
+          blockIndicators: t1.blockIndicators,
+          checkLoginAndGeo: true,
+        });
+        if (failure) {
+          const code =
+            failure.kind === "auth_required"
+              ? ("AUTH_REQUIRED" as const)
+              : failure.kind === "service_unavailable"
+                ? ("SERVICE_UNAVAILABLE" as const)
+                : ("BOT_BLOCKED" as const);
           return {
             ok: false as const,
-            code: "AUTH_REQUIRED" as const,
-            reason: `HTTP 401 authentication required (${resp.latencyMs}ms)`,
+            code,
+            reason: `${failure.reason} (${resp.latencyMs}ms)`,
           };
         }
-
-        const blockReason = detectBlock(resp.status, resp.body, t1.blockIndicators);
-        if (blockReason) {
-          const isAuth =
-            resp.status === 403 &&
-            !/Just a moment|cf-challenge|captcha|Robot Check|Access Denied/i.test(
-              resp.body.slice(0, 8000),
-            );
+        if (resp.status >= 400) {
           return {
             ok: false as const,
-            code: isAuth ? ("AUTH_REQUIRED" as const) : undefined,
-            reason: isAuth
-              ? `HTTP ${resp.status} authentication required (${resp.latencyMs}ms)`
-              : `${blockReason} (${resp.latencyMs}ms)`,
+            code: undefined,
+            reason: `HTTP ${resp.status} error (${resp.latencyMs}ms)`,
           };
         }
 
@@ -1989,9 +4586,10 @@ export class WebRailRunner {
             resp.body,
             t1.itemsPath,
             t1.fields,
-            baseOrigin,
+            effectiveBaseUrl,
             pageLimit,
             t1.dedupeBy,
+            { allowAutoEnrich },
           );
         } else if (t1.responseType === "jsonld") {
           items = extractFromJsonLd(
@@ -1999,18 +4597,20 @@ export class WebRailRunner {
             t1.jsonLdType,
             t1.itemsPath,
             t1.fields,
-            baseOrigin,
+            effectiveBaseUrl,
             pageLimit,
             t1.dedupeBy,
+            { allowAutoEnrich },
           );
         } else if (t1.responseType === "nextdata") {
           items = extractFromNextData(
             resp.body,
             t1.itemsPath,
             t1.fields,
-            baseOrigin,
+            effectiveBaseUrl,
             pageLimit,
             t1.dedupeBy,
+            { allowAutoEnrich, embeddedSource: t1.embeddedSource },
           );
         } else {
           items = extractFromHtml(
@@ -2018,18 +4618,28 @@ export class WebRailRunner {
             t1.itemSelector ?? "",
             t1.fallbackItemSelectors,
             t1.fields,
-            baseOrigin,
+            effectiveBaseUrl,
             pageLimit,
             t1.dedupeBy,
+            { editorialFilter: t1.editorialFilter, pageUrl: effectiveBaseUrl },
           );
         }
 
         return { ok: true as const, items, resp };
       };
 
-      const firstPage = await fetchPage(effectiveParams, limit);
+      // Separate write confirmation floor (`minItems`) from display `limit` so a display limit of 1
+      // never weakens a write blueprint requiring `minItems: 2`.
+      const directExtractLimit = isWriteRequest
+        ? Math.max(limit, bp.outputContract.minItems)
+        : limit;
+      const firstPage = await fetchPage(effectiveParams, directExtractLimit);
       if (!firstPage.ok) {
-        const isUncertainWrite = writeTransmitted && firstPage.code !== "AUTH_REQUIRED";
+        // If a mutating preFlight step ALREADY transmitted before a primary 401 AUTH_REQUIRED,
+        // the remote side effect may already have occurred -> MUST report WRITE_OUTCOME_UNCERTAIN (2.4)!
+        const isUncertainWrite =
+          preFlightWriteTransmitted ||
+          (writeTransmitted && firstPage.code !== "AUTH_REQUIRED");
         return {
           ok: false,
           code: isUncertainWrite ? "WRITE_OUTCOME_UNCERTAIN" : firstPage.code,
@@ -2064,7 +4674,26 @@ export class WebRailRunner {
             { ...effectiveParams, [pg.paramName]: nextCursor },
             limit - allItems.length,
           );
-          if (!nextRes.ok || nextRes.items.length === 0) break;
+          if (!nextRes.ok) {
+            // Propagate typed access/outage failures instead of silently returning truncated partial results
+            if (
+              nextRes.code === "AUTH_REQUIRED" ||
+              nextRes.code === "BOT_BLOCKED" ||
+              nextRes.code === "SERVICE_UNAVAILABLE"
+            ) {
+              return {
+                ok: false,
+                code: nextRes.code,
+                anyRequestSent,
+                reason: redactSecrets(
+                  `Pagination page ${pageIdx + 1} failed: ${nextRes.reason}`,
+                  redactionValues,
+                ),
+              };
+            }
+            break;
+          }
+          if (nextRes.items.length === 0) break;
           totalHttpMs += nextRes.resp.latencyMs;
           let added = 0;
           for (const item of nextRes.items) {
@@ -2085,7 +4714,9 @@ export class WebRailRunner {
         }
       }
 
-      const check = verifyOutput(allItems, bp.outputContract, limit);
+      const check = verifyOutput(allItems, bp.outputContract, limit, {
+        preserveContractMinItems: isWriteRequest,
+      });
       if (!check.valid) {
         return {
           ok: false,
@@ -2096,34 +4727,88 @@ export class WebRailRunner {
           reason: `Schema verification failed: ${check.reason}`,
         };
       }
+      if (isWriteRequest) {
+        const negWriteAck = detectNegativeWriteAck(allItems, firstPage.resp.body);
+        if (negWriteAck) {
+          return {
+            ok: false,
+            ...(firstPage.resp.ok
+              ? { code: "WRITE_OUTCOME_UNCERTAIN", remoteWriteSent: true }
+              : {}),
+            anyRequestSent,
+            reason: `Write verification failed: ${negWriteAck}`,
+          };
+        }
+        if (limit > 0 && allItems.length > limit) {
+          allItems = allItems.slice(0, limit);
+        }
+      }
 
       // Optional Post-Action Verifier (e.g. GET /cart.js after POST /cart/add.js using origin-scoped transient cookie jar)
       let postActionVerified: boolean | undefined;
       if (t1.postActionVerify) {
         const pv = t1.postActionVerify;
-        const verifyUrl = buildRequestUrl(pv.urlTemplate, undefined, effectiveParams);
+        const verifyUrl = buildRequestUrl(
+          pv.urlTemplate,
+          Object.keys(vaultQueryParams).length > 0 ? vaultQueryParams : undefined,
+          effectiveParams,
+        );
         assertRenderedVaultUrl(verifyUrl);
+        internal?.policyCheck?.(verifyUrl, "read");
+        const finalVerifyHeaders = { ...(pv.headers ?? {}), ...vaultHeaders };
+        assertZeroPciRenderedRequest(verifyUrl, undefined, finalVerifyHeaders);
         const scopedVerifyCookie = selectTransientCookieHeader(cookieJar, verifyUrl);
         const pvResp = await executeHttp({
           method: "GET",
           url: verifyUrl,
-          headers: { ...(pv.headers ?? {}), ...vaultHeaders },
+          headers: finalVerifyHeaders,
           impersonate: t1.impersonate,
           timeoutMs: opts.timeoutMs,
+          maxResponseBytes: opts.maxResponseBytes,
           ephemeralCookieHeader: scopedVerifyCookie,
           passport: opts.passport,
           vaultHeaderNames,
+          vaultQueryParamNames,
+          offline,
+          policyCheck: internal?.policyCheck,
+          actionKind: "read",
         });
         if (!pvResp.ok) {
+          const safeVerifyUrl = redactSecrets(redactUrlForLog(verifyUrl), redactionValues);
           return {
             ok: false,
             ...(isWriteRequest ? { code: "WRITE_OUTCOME_UNCERTAIN", remoteWriteSent: true } : {}),
             anyRequestSent,
-            reason: `Post-action verification HTTP ${pvResp.status} at ${verifyUrl}`,
+            reason: `Post-action verification HTTP ${pvResp.status} at ${safeVerifyUrl}`,
           };
         }
-        const parsedPv = JSON.parse(pvResp.body) as unknown;
-        const actual = getByPath(parsedPv, pv.assertPath);
+        let parsedPv: unknown = undefined;
+        let actual: unknown = undefined;
+        if (pv.responseType === "html") {
+          if (!isSafeCssSelector(pv.assertPath)) {
+            return {
+              ok: false,
+              ...(isWriteRequest ? { code: "WRITE_OUTCOME_UNCERTAIN", remoteWriteSent: true } : {}),
+              anyRequestSent,
+              reason: `Post-action verify failed: unsafe HTML selector "${pv.assertPath}"`,
+            };
+          }
+          const $pv = cheerio.load(pvResp.body);
+          const el = $pv(pv.assertPath).first();
+          actual = el.length > 0 ? el.text().trim() : undefined;
+        } else {
+          parsedPv = JSON.parse(pvResp.body) as unknown;
+          actual = getByPath(parsedPv, pv.assertPath);
+        }
+        // Fail closed when asserted path is missing/null/empty (2.6)
+        if (actual === undefined || actual === null || String(actual).trim() === "") {
+          return {
+            ok: false,
+            ...(isWriteRequest ? { code: "WRITE_OUTCOME_UNCERTAIN", remoteWriteSent: true } : {}),
+            anyRequestSent,
+            reason: `Post-action verify failed: asserted path "${pv.assertPath}" missing or empty in response`,
+          };
+        }
         if (pv.minNumericValue !== undefined) {
           const num = Number(actual);
           if (!Number.isFinite(num) || num < pv.minNumericValue) {
@@ -2131,7 +4816,10 @@ export class WebRailRunner {
               ok: false,
               ...(isWriteRequest ? { code: "WRITE_OUTCOME_UNCERTAIN", remoteWriteSent: true } : {}),
               anyRequestSent,
-              reason: `Post-action verify failed: ${pv.assertPath}=${actual} < ${pv.minNumericValue}`,
+              reason: redactSecrets(
+                `Post-action verify failed: ${pv.assertPath} failed minNumericValue>=${pv.minNumericValue}`,
+                redactionValues,
+              ),
             };
           }
         }
@@ -2140,36 +4828,143 @@ export class WebRailRunner {
             ok: false,
             ...(isWriteRequest ? { code: "WRITE_OUTCOME_UNCERTAIN", remoteWriteSent: true } : {}),
             anyRequestSent,
-            reason: `Post-action verify failed: ${pv.assertPath}=${actual} !== ${pv.equalsValue}`,
+            reason: redactSecrets(
+              `Post-action verify failed: ${pv.assertPath} did not match expected value`,
+              redactionValues,
+            ),
           };
         }
-        // Strict cart item verification: when cart JSON returns `items[]` and a variantId was requested, confirm it is present
+        // Strict cart item verification:
+        // - Require `items[]` array to exist for add_to_cart / update_cart with variantId
+        // - Reject null / empty / NaN / negative item quantities (never coerce null -> 0!)
+        // - When update_cart requests quantity === 0, verify the variant is ACTUALLY absent or qty === 0!
+        const parseStrictQty = (raw: unknown): number | null => {
+          if (typeof raw === "number") return Number.isFinite(raw) ? raw : null;
+          if (typeof raw === "string" && raw.trim() !== "") {
+            const n = Number(raw);
+            return Number.isFinite(n) ? n : null;
+          }
+          return null;
+        };
         if (
           effectiveParams.variantId !== undefined &&
-          parsedPv &&
-          typeof parsedPv === "object" &&
-          Array.isArray((parsedPv as Record<string, unknown>).items)
+          (bp.intent === "add_to_cart" || bp.intent === "update_cart") &&
+          pv.responseType !== "html"
         ) {
-          const wantedVariant = String(effectiveParams.variantId);
-          const wantedQty = Number(effectiveParams.quantity ?? 1);
-          const cartItems = (parsedPv as Record<string, unknown>).items as Array<
-            Record<string, unknown>
-          >;
-          const matchedLine = cartItems.find(
-            (ci) =>
-              String(ci.variant_id ?? ci.id ?? "") === wantedVariant &&
-              Number(ci.quantity ?? 1) >= (Number.isFinite(wantedQty) ? wantedQty : 1),
-          );
-          if (!matchedLine) {
+          const cartItems =
+            parsedPv &&
+            typeof parsedPv === "object" &&
+            Array.isArray((parsedPv as Record<string, unknown>).items)
+              ? ((parsedPv as Record<string, unknown>).items as Array<Record<string, unknown>>)
+              : null;
+          if (!cartItems) {
             return {
               ok: false,
               ...(isWriteRequest ? { code: "WRITE_OUTCOME_UNCERTAIN", remoteWriteSent: true } : {}),
               anyRequestSent,
-              reason: `Post-action verify failed: variant ${wantedVariant} (qty>=${wantedQty}) not found in verified cart`,
+              reason: `Post-action verify failed: cart items array missing in verification response`,
             };
+          }
+          const wantedVariant = String(effectiveParams.variantId);
+          const wantedQty = Number(effectiveParams.quantity ?? 1);
+          const variantMatches = (ci: Record<string, unknown>) =>
+            String(ci.variant_id ?? ci.id ?? "") === wantedVariant;
+          if (bp.intent === "update_cart" && wantedQty === 0) {
+            const invalidOrPresent = cartItems.find((ci) => {
+              if (!variantMatches(ci)) return false;
+              const q = parseStrictQty(ci.quantity);
+              return q === null || q !== 0;
+            });
+            if (invalidOrPresent) {
+              return {
+                ok: false,
+                ...(isWriteRequest ? { code: "WRITE_OUTCOME_UNCERTAIN", remoteWriteSent: true } : {}),
+                anyRequestSent,
+                reason: `Post-action verify failed: variant ${wantedVariant} still present or invalid quantity in cart after qty=0 removal`,
+              };
+            }
+          } else {
+            const matchedLine = cartItems.find((ci) => {
+              if (!variantMatches(ci)) return false;
+              const actualQty = parseStrictQty(ci.quantity);
+              if (actualQty === null || actualQty <= 0) return false;
+              if (!Number.isFinite(wantedQty)) return true;
+              return bp.intent === "update_cart"
+                ? actualQty === wantedQty
+                : actualQty >= wantedQty;
+            });
+            if (!matchedLine) {
+              return {
+                ok: false,
+                ...(isWriteRequest ? { code: "WRITE_OUTCOME_UNCERTAIN", remoteWriteSent: true } : {}),
+                anyRequestSent,
+                reason: `Post-action verify failed: variant ${wantedVariant} (qty${bp.intent === "update_cart" ? "=" : ">="}${wantedQty}) not found in verified cart`,
+              };
+            }
           }
         }
         postActionVerified = true;
+      }
+
+      // ALWAYS validate primary update_cart JSON response independently (not `else if`), so conflicting primary
+      // responses (e.g. primary still contains qty=3 or null quantity while postActionVerify returns []) fail closed.
+      if (
+        effectiveParams.variantId !== undefined &&
+        bp.intent === "update_cart" &&
+        t1.responseType === "json" &&
+        firstPage.resp.body
+      ) {
+        const parseStrictQty = (raw: unknown): number | null => {
+          if (typeof raw === "number") return Number.isFinite(raw) ? raw : null;
+          if (typeof raw === "string" && raw.trim() !== "") {
+            const n = Number(raw);
+            return Number.isFinite(n) ? n : null;
+          }
+          return null;
+        };
+        try {
+          const parsedBody = JSON.parse(firstPage.resp.body) as Record<string, unknown>;
+          if (parsedBody && typeof parsedBody === "object" && Array.isArray(parsedBody.items)) {
+            const cartItems = parsedBody.items as Array<Record<string, unknown>>;
+            const wantedVariant = String(effectiveParams.variantId);
+            const wantedQty = Number(effectiveParams.quantity ?? 1);
+            const variantMatches = (ci: Record<string, unknown>) =>
+              String(ci.variant_id ?? ci.id ?? "") === wantedVariant;
+            if (wantedQty === 0) {
+              const stillThere = cartItems.find((ci) => {
+                if (!variantMatches(ci)) return false;
+                const q = parseStrictQty(ci.quantity);
+                return q === null || q !== 0;
+              });
+              if (stillThere) {
+                return {
+                  ok: false,
+                  code: "WRITE_OUTCOME_UNCERTAIN",
+                  remoteWriteSent: true,
+                  anyRequestSent,
+                  reason: `Cart update response still contains variant ${wantedVariant} (or invalid quantity) after qty=0 removal`,
+                };
+              }
+            } else if (Number.isFinite(wantedQty) && wantedQty > 0) {
+              const matchedLine = cartItems.find((ci) => {
+                if (!variantMatches(ci)) return false;
+                const q = parseStrictQty(ci.quantity);
+                return q !== null && q === wantedQty;
+              });
+              if (!matchedLine) {
+                return {
+                  ok: false,
+                  code: "WRITE_OUTCOME_UNCERTAIN",
+                  remoteWriteSent: true,
+                  anyRequestSent,
+                  reason: `Cart update response did not reflect expected quantity ${wantedQty} for variant ${wantedVariant}`,
+                };
+              }
+            }
+          }
+        } catch {
+          // ignore non-JSON body
+        }
       }
 
       return {
@@ -2181,17 +4976,52 @@ export class WebRailRunner {
       };
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
+      if (
+        internal?.rethrowTimeoutForCoalesce &&
+        !writeTransmitted &&
+        (isTimeoutError(err) || internal.signal?.aborted)
+      ) {
+        if (isTimeoutError(err)) {
+          const timeoutErr =
+            err instanceof HttpTimeoutError ||
+            Boolean((err as { isTimeout?: boolean } | undefined)?.isTimeout)
+              ? err
+              : new HttpTimeoutError(
+                  opts.timeoutMs ?? 12_000,
+                  redactSecrets(msg, redactionValues),
+                );
+          if (timeoutErr && typeof timeoutErr === "object") {
+            Object.assign(timeoutErr as object, { anyRequestSent });
+          }
+          throw timeoutErr;
+        }
+        throw err;
+      }
       const isHostBlocked = msg.startsWith("VAULT_HOST_BLOCKED:");
-      // If a write was ALREADY transmitted before a post-action error (e.g. postActionVerify VAULT_HOST_BLOCKED),
-      // writeTransmitted MUST take precedence so hosted quota and idempotency keys are NEVER refunded/released.
+      const isOfflineBlocked = msg.startsWith("OFFLINE_BLOCKED:");
+      const isLedgerFailed = msg.startsWith("LEDGER_PERSIST_FAILED:");
+      const isZeroPci = msg.startsWith("ZERO_PCI_BLOCKED:");
+      const isPreflightConflict = msg.startsWith("PREFLIGHT_PARAM_CONFLICT:");
+      const policyCodeMatch = msg.match(/^(POLICY_[A-Z0-9_]+):/)?.[1];
       return {
         ok: false,
         ...(writeTransmitted
           ? { code: "WRITE_OUTCOME_UNCERTAIN", remoteWriteSent: true }
-          : isHostBlocked
-            ? { code: "VAULT_HOST_BLOCKED" }
-            : {}),
+          : isZeroPci
+            ? { code: "ZERO_PCI_BLOCKED" }
+            : isPreflightConflict
+              ? { code: "PREFLIGHT_PARAM_CONFLICT" }
+              : policyCodeMatch
+                ? { code: policyCodeMatch }
+                : isLedgerFailed
+                  ? { code: "LEDGER_PERSIST_FAILED" }
+                  : isOfflineBlocked
+                    ? { code: "OFFLINE_BLOCKED" }
+                    : isHostBlocked
+                      ? { code: "VAULT_HOST_BLOCKED" }
+                      : {}),
         anyRequestSent,
+        ...(isTimeoutError(err) ? { timedOut: true } : {}),
         reason: redactSecrets(msg, redactionValues),
       };
     }

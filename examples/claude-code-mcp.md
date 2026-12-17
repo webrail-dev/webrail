@@ -1,11 +1,13 @@
 # Connecting `webrail` MCP to Claude Code, Cursor, or Codex
 
-`webrail` exposes **5 lean MCP tools** (`~2,200` schema tokens total, vs ~14,000 for full browser MCPs):
-- `webrail_discover`: inspect or search compiled direct-HTTP actions across 1,070 sites
-- `webrail_run`: execute an action (`mode: "direct" | "browser" | "healed"`, 0 LLM tokens, `dryRun` & `idempotencyKey` write guardrails)
-- `webrail_fanout`: query up to 25 stores or company job boards in parallel in one call
-- `webrail_learn`: compile a new live URL via Tier 1.5 browserless HTTP auto-discovery first (~350ms), escalating to Tier 2 only when needed (local stdio MCP)
-- `webrail_act`: 1st-run interactive browser session (`open` -> `click`/`type`/`select` via compact `[e1]..[e80]` AX-Tree refs -> `finish` auto-compiles a 0.2s blueprint for run 2+, local stdio MCP)
+`webrail` exposes **7 lean native MCP tools** (plus an 11-tool `@playwright/mcp` drop-in via `npx -y webrail playwright-mcp`):
+- `webrail_discover`: inspect or search catalog actions across 1,070 sites
+- `webrail_run`: execute an action (`mode: "direct" | "browser" | "healed"`, 0 execution AI tokens, `dryRun` & `idempotencyKey` write guardrails)
+- `webrail_fanout`: query up to 50 stores or company job boards in parallel in one call
+- `webrail_page_state`: read compact structured page JSON from any public URL over direct HTTPS
+- `webrail_scan_site`: discover forms, feeds, and candidate actions on any public URL without launching a browser
+- `webrail_learn`: compile a new live URL via automatic first-run HTTPS discovery first (~350ms), falling back to a local browser only when needed (local stdio MCP)
+- `webrail_act`: first-run interactive local browser session (`open` -> `click`/`type`/`select` on interactive browser elements -> `finish` compiles a reusable 0.2s HTTPS workflow for run 2+, local stdio MCP)
 
 ## 1. One-Command Setup
 
@@ -13,10 +15,14 @@
 npx -y webrail init
 ```
 
-Or connect directly to Claude Code / Codex:
+Or connect directly to Claude Code or Codex:
 
 ```bash
+# Claude Code (7 native tools, or pass `playwright-mcp` for the 11-tool drop-in)
 claude mcp add webrail -- npx -y webrail mcp
+
+# OpenAI Codex CLI
+codex mcp add webrail -- npx -y webrail mcp
 ```
 
 ## 2. Manual MCP JSON (Claude Desktop / Cursor / Windsurf)
@@ -34,7 +40,7 @@ claude mcp add webrail -- npx -y webrail mcp
 
 ## 3. Remote Streamable HTTP Endpoint
 
-Hosted endpoint (read/run/fanout/discover over direct HTTP):
+Hosted endpoint (read/run/fanout/discover over direct HTTPS):
 - **URL**: `https://api.webrail.dev/mcp`
 - **Transport**: `Streamable HTTP`
 - **Authentication**: `Bearer <your-api-key>` (provision via `npx -y webrail init`)

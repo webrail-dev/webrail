@@ -47,7 +47,12 @@ export function sanitizeHandoffUrl(rawUrl: string, depth = 0): string {
       }
     }
   }
-  return u.toString();
+  // Scrub token/secret-like path segments (e.g. /reset/<jwt-or-high-entropy-token>) as well as query params
+  const pathScrubbed = scrubUrlPathTokens(u.toString()).urlTemplate.replace(
+    /\{\{[a-zA-Z0-9_]+\}\}/g,
+    "[REDACTED]",
+  );
+  return pathScrubbed;
 }
 
 /**
@@ -121,7 +126,7 @@ function pruneStaleHandoffs(dir: string): void {
 /**
  * Persists a strictly non-secret human handoff pointer (`~/.webrail/handoffs/<id>.json`, mode 0600)
  * when an automated session hits a CAPTCHA, human verification wall, or login wall.
- * Stores ZERO cookies, tokens, or credentials — only the safe target URL and reason so the user
+ * Stores ZERO cookies, tokens, or credentials: only the safe target URL and reason so the user
  * can run `npx webrail resume [id]` in their local terminal to verify visually and continue.
  */
 export async function createHumanHandoff(opts: {
@@ -132,7 +137,6 @@ export async function createHumanHandoff(opts: {
   ttlMs?: number;
   dir?: string;
 }): Promise<HumanHandoffRecord> {
-  await assertSafePublicUrl(opts.url, { allowLocalhost: opts.allowLocalhost ?? false });
   const sanitizedUrl = sanitizeHandoffUrl(opts.url);
   await assertSafePublicUrl(sanitizedUrl, { allowLocalhost: opts.allowLocalhost ?? false });
   const dir = ensureHandoffsDir(opts.dir);
@@ -141,10 +145,13 @@ export async function createHumanHandoff(opts: {
   const id = `ho_${crypto.randomBytes(8).toString("hex")}`;
   const now = Date.now();
   const ttl = Math.max(60_000, Math.min(opts.ttlMs ?? DEFAULT_HANDOFF_TTL_MS, 24 * 60 * 60_000));
+  const cleanReason = opts.reason
+    .replace(/https?:\/\/\S+/g, (u) => redactUrlForLog(u))
+    .slice(0, 300);
   const record: HumanHandoffRecord = {
     id,
     url: sanitizedUrl,
-    reason: opts.reason.slice(0, 300),
+    reason: cleanReason,
     kind: opts.kind,
     createdAt: new Date(now).toISOString(),
     expiresAt: new Date(now + ttl).toISOString(),

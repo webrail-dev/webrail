@@ -1,88 +1,211 @@
 # webrail
 
-**Your AI agents finish web tasks in 0.3 seconds, not 15.**
+**Cut AI web agent costs by over 90%. Down to $0 on repeat runs.**
 
-`webrail` turns repeated website actions (reads, multi-site comparisons, and verified `POST` writes) into zero-eval declarative JSON blueprints that execute over direct HTTP (~300ms, 0 browser RAM, 0 LLM browsing tokens) and fall back cleanly to Playwright whenever a site needs a browser.
+Read pages, fill forms, and complete web actions up to 20x faster with $0 repeat cost, 0 AI tokens, and 0 MB browser memory. `webrail` uses a fast direct path by default and opens your local browser automatically whenever a page needs a login, security check, or visual review.
 
-Website: https://webrail.dev · Hosted API & Remote MCP: https://api.webrail.dev
+- Website: https://webrail.dev
+- Hosted API & Remote MCP: https://api.webrail.dev
+- License: MIT (Free forever on public sites, no signup required locally)
 
-## Quick Start (30 seconds)
+## Start in 10 seconds
+
+Run any of these non-blocking commands right away:
 
 ```bash
-# 1. Provision a free API key (5,000 monthly credits, stored 0600 in ~/.webrail/config.json)
-npx webrail init
+# 1. Drop-in replacement for @playwright/mcp in Claude Code
+claude mcp add webrail -- npx -y webrail playwright-mcp
 
-# 2. Discover 1,070 live websites (3,363 compiled multi-layer read & write actions)
-npx webrail discover
+# 2. Search a live store directly (~0.2s, 0 MB browser RAM, $0 execution AI cost)
+npx -y webrail run allbirds.com search_products --query "runner" --limit 5
 
-# 3. Run direct 0-browser HTTP actions (~200-400ms)
-npx webrail run github.com trending_repositories --limit 5
-npx webrail run ridge.com search_products --query "wallet" --limit 3
-npx webrail run anthropic.com list_jobs --limit 5
-
-# 4. Compile any new website (JSON/GraphQL, pure SSR HTML, or multi-step HTTP chains)
-npx webrail compile https://modrinth.com/mods search_mods --actionKind read
+# 3. Read structured data from any public URL
+npx -y webrail read https://en.wikipedia.org/wiki/HTTP
 ```
 
-## MCP Server (Claude Code, Codex, Cursor, Claude Desktop, Windsurf)
-
-Connect `webrail` with 5 slim tools (about 2,300 schema tokens):
-
-- `webrail_discover`: List compiled direct-HTTP actions across 1,070 sites (3,363 live-verified multi-layer actions; compact directory when unfiltered, full input schemas per domain)
-- `webrail_run`: Run a compiled read or verified write (`filter`, `offset`, `sortBy`, `dryRun`, `idempotencyKey`)
-- `webrail_fanout`: Query multiple stores or company job boards in parallel in one ~400ms call with relevance ranking
-- `webrail_learn`: Compile a public URL locally into a reusable zero-eval declarative blueprint
-- `webrail_act`: Interactive compact AX-Tree browser session (`open` -> `click`/`type`/`batch` -> `finish`) that compiles JS/logged-in workflows into 0.2s HTTP blueprints for repeat runs
+To watch an interactive local browser vs direct HTTPS form-fill race on `/demo/ap402`, launch Local Studio in its own terminal (`127.0.0.1:8788`, Ctrl+C to stop):
 
 ```bash
-# Local stdio MCP
-npx -y webrail mcp
+npx -y webrail studio
+```
 
-# Or connect directly to Remote Streamable HTTP MCP:
+## How it works
+
+1. **Run 1 learns the workflow once**: Your agent completes the task once. `webrail` records the clean path and verifies the result.
+2. **Repeat runs cost $0 ($0.00 execution AI cost)**: Subsequent runs finish in 1 ms locally or 145-1,130 ms across the live benchmark tasks below (227 ms median across 3,320 timed catalog entries) with 0 AI tokens and 0 MB browser memory across forms, reads, and writes.
+3. **Local browser when needed**: Need to log in, pass a security check, or review a form before submitting? `webrail` opens your local browser automatically. If a site changes, it re-learns the new path.
+
+Out of the box, `webrail` provides **3,363 catalog actions across 1,070 sites** (median recorded direct latency 227 ms across 3,320 timed entries; 4 starter blueprints bundled offline + 3,363 actions via the hosted public catalog; 259 write actions including 105 cart-add workflows: 62 with recorded timings, 43 without recorded timings), including GitHub, Hugging Face, SEC EDGAR, stores, and job boards.
+
+## Measured benchmarks
+
+Measured live on macOS arm64 (16 Dec 2026, same machine, same network). Lower is better.
+
+| Task | Tool | Time | Est. input tokens | Browser memory |
+|---|---|---:|---:|---:|
+| **Fill & submit a 6-field form** (`/demo/ap402`) | **webrail** (Run 2+) | **1 ms** *(Run 1: 138 ms; 1 ms local; 145-1,130 ms across live benchmark tasks)* | **0** *($0.00)* | **0 MB** |
+| | `@playwright/mcp` (5 turns) | 623 ms | 28,296 *($0.09)* | 670 MB |
+| | Playwright (raw HTML) | 121 ms | 1,072 | 296 MB |
+| **Search, check stock & add to cart** (`fellowproducts.com`, 3-step write) | **webrail** (3 steps) | **1,130 ms** *(21.1x faster)* | **0** *($0.00)* | **0 MB** |
+| | `@playwright/mcp` (5 turns) | 23,881 ms | 90,687 *($0.28)* | 2,165 MB |
+| | Playwright (raw HTML) | 8,647 ms | 1,283,809 | 1,467 MB |
+| **Submit a legacy SAFER web form (no API key)** (`safer.fmcsa.dot.gov`, USDOT 80806) | **webrail** | **145 ms** *(6.6x faster)* | **0** *($0.00)* | **0 MB** |
+| | `@playwright/mcp` (3 turns) | 958 ms | 28,297 *($0.09)* | 697 MB |
+| | Playwright (raw HTML) | 323 ms | 12,987 | 333 MB |
+| **Compare 3 live stores in parallel** (`allbirds` + `cotopaxi` + `fellow`) | **webrail** (`Promise.all`, concurrent) | **271 ms** *(38.2x faster)* | **0** *($0.00)* | **0 MB** |
+| | `@playwright/mcp` (3 tabs, sequential stdio) | 10,339 ms | 67,715 *($0.21)* | 3,545 MB |
+| | Playwright (raw HTML) | 3,141 ms | 1,962,246 | 2,124 MB |
+
+### 5 live lookup tasks on WebVoyager sites (He et al. ACL 2024)
+
+Head-to-head across 5 public, non-gated sites from WebVoyager's 15-site suite (16 Dec 2026, macOS arm64): 3 `webrail` runs per site checking returned extracted items versus 1 fresh isolated `@playwright/mcp` browser per site checking snapshot length (`> 5,000 chars` on 4 of 5 sites). Combined sum of 3-run site medians: **283 ms** (warm-only median: **272 ms**, cold first run: **705 ms**; **`21.1x`** / **`8.5x`** faster), **$0.00 repeat cost**, **0 AI tokens**, **0 MB RAM** vs `@playwright/mcp` **5,963 ms**, **91,938 est. input tokens ($0.29)**, **801 MB avg (861 MB peak) RAM**.
+
+| WebVoyager site | Task | `@playwright/mcp` | `webrail` (repeat) | Speedup |
+|---|---|---:|---:|---:|
+| **GitHub** | Trending repositories | 760 ms · 11,707 tok · 792 MB | **92 ms** · $0.00 · 0 MB | **8.3x** |
+| **Hugging Face** | Trending AI models | 979 ms · 16,304 tok · 807 MB | **51 ms** · $0.00 · 0 MB | **19.2x** |
+| **arXiv** | Search `"web agent"` papers | 1,625 ms · 34,752 tok · 775 MB | **23 ms** · $0.00 · 0 MB | **70.7x** |
+| **BBC News** | Latest technology headlines | 1,299 ms · 20,667 tok · 861 MB | **91 ms** · $0.00 · 0 MB | **14.3x** |
+| **Apple** | App Store search `"spotify"` | 1,300 ms · 8,508 tok · 768 MB | **26 ms** · $0.00 · 0 MB | **50.0x** |
+
+*WebVoyager sites behind personal logins, geo-locks, or anti-bot walls (e.g. Google Flights, Booking, Coursera) are excluded because webrail never bypasses CAPTCHAs or WAFs. WebVoyager ran 3 `webrail` runs per site checking returned extracted items vs 1 fresh isolated `@playwright/mcp` browser per site checking snapshot length (`> 5,000 chars` on 4 of 5 sites). `Est. input tokens` uses `Math.ceil(chars / 4)` on live captured MCP snapshots and schemas (not provider-billed tokenizer counts), priced at $3/$15 per 1M input/output tokens combining those single-pass input estimates with modeled `@playwright/mcp` output token assumptions: `/demo/ap402` 450 out ($0.0916 -> $0.09), `fellowproducts.com` 764 out ($0.2835 -> $0.28), `safer.fmcsa.dot.gov` 264 out ($0.0889 -> $0.09), 3-store comparison 351 out ($0.2084 -> $0.21), and WebVoyager 5-site total 760 out (GitHub 148, Hugging Face 152, arXiv 155, BBC News 151, Apple 154; $0.2872 -> $0.29). On the 3-store comparison, `webrail` queries all 3 stores concurrently via `Promise.all` while `@playwright/mcp` executes 3 tabs sequentially over stdio. Memory sums the full Chromium process tree RSS.*
+
+## Connect to your agent (MCP)
+
+### Option A: `@playwright/mcp` 1-line drop-in (`webrail playwright-mcp`, 11 tools)
+
+Exposes 8 compatible `browser_*` tools (`browser_navigate`, `browser_snapshot`, `browser_click`, `browser_type`, `browser_press_key`, `browser_select_option`, `browser_navigate_back`, `browser_close`) plus 3 native tools (`webrail_run`, `webrail_page_state`, `webrail_scan_site`). Direct HTTPS runs first; a local browser launches only when a page needs JavaScript or login.
+
+```bash
+# Claude Code
+claude mcp add webrail -- npx -y webrail playwright-mcp
+```
+
+### Option B: Native MCP (`webrail mcp`, 7 tools) & other clients
+
+```bash
+# Codex CLI
+codex mcp add webrail -- npx -y webrail mcp
+
+# Cursor (writes ~/.cursor/mcp.json)
+npx -y webrail init cursor
+
+# Discover built-in sites & actions locally
+npx -y webrail discover
+
+# Remote Streamable HTTP MCP (ChatGPT and remote hosts)
 # https://api.webrail.dev/mcp  (Authorization: Bearer <your-api-key>)
 ```
 
-See [docs/MCP_SETUP.md](./docs/MCP_SETUP.md) for copy-paste configs for Claude Code, Claude Desktop, Cursor, Codex, Windsurf, and remote MCP hosts.
+Native tools: `webrail_discover`, `webrail_run`, `webrail_fanout`, `webrail_page_state`, `webrail_scan_site`, `webrail_learn`, and `webrail_act`. See [docs/MCP_SETUP.md](./docs/MCP_SETUP.md) for full client configs.
 
-## 1-Line Playwright Accelerator
+## Playwright SDK (Keep your existing code)
+
+Wrap the Playwright `page` you already have with `accelerate(page)`. Supported sites answer directly over HTTPS; everything else continues running in your browser. If you have not installed Playwright's browser binary yet, run `npx playwright install chromium` once first.
 
 ```ts
+import { chromium } from "playwright";
 import { accelerate } from "webrail";
 
-const fast = accelerate(page);
+// First time only: npx playwright install chromium
+const browser = await chromium.launch();
+try {
+  const page = await browser.newPage();
+  const fast = accelerate(page);
 
-// Uses compiled direct-HTTP blueprints (~300ms, 0 DOM tokens);
-// unseen JSON sites auto-compile passively so run 2+ hits direct HTTP.
-const result = await fast.search("ridge.com", "wallet", { limit: 5 });
+  // Query multiple stores in parallel (~0.2s, runs over HTTPS without opening extra browser tabs, 0 execution AI tokens)
+  const [shoes, wallets, kettles] = await Promise.all([
+    fast.search("allbirds.com", "runner", { limit: 5 }),
+    fast.search("ridge.com", "wallet", { limit: 5 }),
+    fast.search("fellowproducts.com", "kettle", { limit: 5 }),
+  ]);
 
-// Never-Break Passthrough: falls back cleanly to your Playwright callback on any miss or block
-const safe = await fast.runOrFallback("example.com", "custom_action", {}, async (p) => {
-  await p.goto("https://example.com");
-  return p.title();
-});
+  // Passthrough fallback to your existing Playwright code on any miss
+  const safe = await fast.runOrFallback("example.com", "custom_action", {}, async (p) => {
+    await p.goto("https://example.com");
+    return p.title();
+  });
+
+  // Watch in browser: fill live inside your existing tab (pauses before submit unless autoSubmit: true)
+  const draft = await fast.run("example.com", "fill_form", { name: "Ada" }, {
+    showBrowser: true,
+    autoSubmit: false,
+  });
+} finally {
+  await browser.close();
+}
 ```
 
-## Logged-In Sites & Human Handoff
+## Local Studio, Flight Replay & Agent Report Card
 
 ```bash
-# Sign in once in a local browser (saved in ~/.webrail/chrome-profile, mode 0700)
-npx webrail login https://app.example.com
+# Local visual workbench (127.0.0.1:8788):
+# Interactive local browser vs direct HTTPS race on /demo/ap402, Any-URL Inspector, Catalog browser, and [Watch in browser] switch
+npx -y webrail studio
 
-# Or attach to an existing local Chrome over loopback CDP (closes only its own tab)
-npx webrail compile https://app.example.com list_items --private --cdp http://127.0.0.1:9222
+# Grade any public URL's agent-readiness (A+ to F) and export a shareable SVG report card
+npx -y webrail report https://github.com --svg ./report.svg
 
-# When an agent hits a CAPTCHA or login wall, complete it once in visible Chrome and let the agent resume
-npx webrail resume
+# Replay a recorded run offline (0 network calls) or export a privacy-scrubbed standalone HTML report
+npx -y webrail replay --last
+npx -y webrail replay --last --export-html ./replay.html
 ```
 
-## Security & Privacy
+## Git lockfiles, Policy-as-Code & offline CI
 
-- **Zero-Eval Blueprints**: Blueprints are pure declarative JSON schemas. No untrusted JavaScript is ever executed.
-- **Blind Local Vault**: Credentials stay AES-256-GCM encrypted on your machine (`~/.webrail/vault.enc.json`), support host-scoped bindings, and are stripped from every shared schema.
-- **Write Guardrails**: Supports `--dry-run`, `--idempotency-key` deduplication, spend/write limits, and post-action verification.
-- **Respects Bot Walls (No Bypass)**: Never uses CAPTCHA-solving farms or anti-bot bypasses. Verified non-bypassed boundaries include Amazon `/product-reviews` (login-gated), Best Buy `/product/*` (Akamai HTTP/2 block; search works cleanly), and Reddit search (human verification challenge).
-- **Data Policy & Offline Controls**: If you run `webrail discover`/`run` or local stdio MCP without running `npx webrail init` first, `webrail` lazily provisions a free **read-only** catalog key in `~/.webrail/config.json` (mode `0600`, notice printed to `stderr`) so the 1,070-site catalog works immediately. Auto-provisioned keys **never upload learned blueprints or miss telemetry**; run `npx webrail init` to opt into private cloud sync. Opt out anytime with `WEBRAIL_NO_AUTO_INIT=1`, stay 100% offline with `WEBRAIL_OFFLINE=1` or `--offline`, and disable schema sharing with `WEBRAIL_DISABLE_SHARE=1`. Authenticated, internal, and private sites stay strictly isolated to your org.
+Pin the workflows your team relies on in Git and verify them offline on every pull request without hitting live websites.
+
+```bash
+# Pin a verified workflow into webrail.lock, typed SDK definitions, and offline CI fixtures
+npx -y webrail promote ridge.com/search_products --with-ci
+
+# Verify locked contracts offline (0 live network calls)
+npx -y webrail check --offline
+
+# Scaffold a GitHub Actions PR verification workflow
+npx -y webrail init-ci
+
+# Initialize and test Policy-as-Code rules in webrail.policy.json
+npx -y webrail policy init
+npx -y webrail policy check example.com write --amount 50 --idempotency-key order-123
+```
+
+## Logged-in portals, human handoff & Python sidecar
+
+```bash
+# Sign in once in a local browser (stored locally in ~/.webrail/chrome-profile, mode 0700)
+npx -y webrail login https://app.example.com
+
+# Or attach to an already-open local Chrome session and reuse the active tab
+npx -y webrail run example.com fill_form --cdp http://127.0.0.1:9222 --reuse-tab
+
+# Resume cleanly after completing a login or human verification step in Chrome
+npx -y webrail resume
+
+# Local-only HTTP sidecar (127.0.0.1:8787) for Python Playwright or other languages
+npx -y webrail serve --port 8787 --token "$WEBRAIL_SIDECAR_TOKEN"
+```
+
+## Safe by default
+
+- **Zero-PCI (policy guardrail, not PCI DSS certification)**: Payment card fields and checkout flows are hard-blocked before any network call.
+- **Local only**: Cookies, sessions, credentials, and traces stay on your machine (`0 bytes uploaded` in local mode). Local config (`~/.webrail/config.json`), encrypted credentials (`~/.webrail/vault.enc.json`, AES-256-GCM), and optional browser profile state (`~/.webrail/chrome-profile`, mode 0700) are stored locally under `~/.webrail/`. Flight traces are stored locally in project-local `.webrail/traces/` when running inside a project (detected via `webrail.lock`, `webrail.policy.json`, `.webrail`, or `package.json`) and in `~/.webrail/traces/` outside a project (or overridden via `WEBRAIL_TRACES_DIR`).
+- **Write guardrails**: Supports `--dry-run`, `--idempotency-key` duplicate protection, per-run spend and write caps, and post-action receipt checks.
+- **Watch in browser**: Flip `--show-browser` (or the Studio toggle) anytime to watch or take over live in your own browser; stops before final submit unless `--auto-submit` is explicitly set.
+- **Zero-Eval & Strict SSRF Guard**: Saved workflows are declarative JSON only (no untrusted code execution). Private/LAN IPs, cloud metadata hosts (`169.254.169.254`, `metadata.google.internal`), and plaintext external `http://` navigations are blocked.
+- **Honest Identity & `robots.txt`**: Identifies honestly as `WebrailAgent/1.0 (+https://webrail.dev/bot)` on public page fetches/scans (`public-fetch.ts`) and `WebrailAgent/1.0 (+https://webrail.dev/site/<domain>)` (where `/site/*` 301-redirects to `/bot`) on direct endpoint discovery (`tier15-discovery.ts`) and compiled HTTP execution (`runner.ts`). Public page fetches and site scans (`public-fetch.ts`) enforce RFC 9309 `robots.txt` (`WebrailAgent` group precedence over `*`, 10-minute cache TTL) and re-check `robots.txt` on 3xx redirect hops when `respectRobotsOnRedirect` is active; direct endpoint discovery (`tier15-discovery.ts`) and compiled workflows (`runner.ts`) run via `http-client.ts` with SSRF and policy checks on redirects without `public-fetch.ts` `robots.txt` preflight checks. Standard IP-pinned native direct HTTP does not impersonate browser TLS/header fingerprints by default (optional browser-profile TLS applies only when unpinned transport is explicitly enabled). On HTTP 429/503 for idempotent `GET` requests: numeric `Retry-After <= 2s` is honored for one bounded retry; longer `Retry-After` values (`> 2s`) or HTTP-date headers stop immediately without retrying; responses omitting `Retry-After` perform at most one short jittered retry (350-600 ms) before stopping cleanly, and `webrail` never bypasses CAPTCHAs or anti-bot walls. Non-bypassed boundaries include Amazon `/product-reviews` (login-gated), Best Buy `/product/*` (WAF block; search works), and Reddit search (human verification challenge).
+- **Offline & Privacy Controls**: Set `WEBRAIL_NO_AUTO_INIT=1` to opt out of auto-init, `WEBRAIL_OFFLINE=1` or `--offline` to block outbound traffic, and `WEBRAIL_DISABLE_SHARE=1` to disable public schema sharing. Logged-in, internal, and private workflows stay strictly isolated locally.
+
+## Pricing
+
+| Plan | Price | Included |
+|---|---|---|
+| **Free** | **$0 / mo forever** | Unlimited local & self-hosted runs (MIT), public sites & hosted Remote MCP (5,000 hosted units/day fair-use cap per org and per IP; 120 catalog req/min and 30 hosted exec units/min per API key; multi-domain `webrail_fanout` is weighted by target domain count, e.g. 5-domain fan-out = 5 hosted units; 1 active owner key), Claude Code, Cursor, Playwright SDK, `webrail studio`, 1,070+ live sites, Git lockfiles & offline CI. |
+| **Pro** | **$29 / mo** | Managed cloud for teams: sync up to 100 private workflows across your team, 5 active team keys (including the owner key), higher hosted rate limits (600 catalog req/min, 300 hosted exec units/min, no daily hosted cap), 30-day write audit logs, and approval webhooks. |
+| **Enterprise** | **Custom** | Unlimited private workflows & custom team seats, self-hosted registry control plane (SSO, RBAC, full CSV/JSON audit exports), dedicated engineering support, and contractual SLA. Email hello@webrail.dev. |
+
+Want to test webrail on your company's portals? Email hello@webrail.dev.
 
 ## License
 
-MIT — see [LICENSE](./LICENSE).
+MIT. See [LICENSE](./LICENSE).

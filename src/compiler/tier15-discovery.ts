@@ -1,17 +1,29 @@
+import net from "node:net";
 import * as cheerio from "cheerio";
 import { executeHttp } from "../engine/http-client.js";
 import { assertSafePublicUrl } from "../engine/net-guard.js";
 import {
-  detectBlock,
+  isOfflineMode,
+  MAX_EXTRACTION_LIMIT,
+  parseStrictReadLimitParam,
+} from "../engine/safety-policy.js";
+import {
+  classifyHttpResponseFailure,
+  detectLoginWall,
+  encodeJsonKeySegment,
   extractFromHtml,
   extractFromJson,
   extractFromJsonLd,
   extractFromNextData,
+  formatSafeOriginUrl,
+  sanitizeDiagnosticMessage,
   verifyOutput,
   type ExtractedItem,
+  type PageFailureKind,
 } from "../engine/extractor.js";
 import { normalizeDomain } from "../registry/store.js";
 import {
+  DEFAULT_BLOCK_INDICATORS,
   isSensitiveParamKey,
   isSensitiveSecretValue,
   sanitizeBlueprint,
@@ -41,12 +53,19 @@ export interface Tier15DiscoveryOptions {
   url: string;
   intent: string;
   query?: string;
+  requiredFields?: string[];
   visibility?: "public" | "private";
   orgId?: string;
   limit?: number;
+  /** Optional explicit upstream `?limit=`/`?per_page=` size for paginated APIs (separate from local extraction `limit`). */
+  upstreamRequestLimit?: number;
   timeoutMs?: number;
   /** Override localhost SSRF policy explicitly (defaults to false in production, true in VITEST/WEBRAIL_ALLOW_LOCALHOST). */
   allowLocalhost?: boolean;
+  /** Explicit offline mode override (blocks all HTTP discovery egress). */
+  offline?: boolean;
+  /** Optional policy hook enforced BEFORE initial connect and EVERY discovery probe/redirect hop. */
+  policyCheck?: (url: string, actionKind: "read" | "write") => void;
 }
 
 export interface Tier15DiscoveryResult {
@@ -56,6 +75,8 @@ export interface Tier15DiscoveryResult {
   latencyMs: number;
   blocked?: boolean;
   loginRequired?: boolean;
+  serviceUnavailable?: boolean;
+  failureKind?: PageFailureKind;
   needsBrowser: boolean;
   blueprint?: Blueprint;
   items: ExtractedItem[];
@@ -66,35 +87,138 @@ function allowLocalhostInEnv(): boolean {
   return process.env.VITEST === "true" || process.env.WEBRAIL_ALLOW_LOCALHOST === "true";
 }
 
-function findPrimaryJsonArray(
+const BOILERPLATE_JSON_ARRAY_KEY_RE =
+  /(?:^(?:banners?|announcements?|promos?|promotions?|nav(?:igation)?|menus?|headers?|footers?|footerLinks?|breadcrumbs?|locales?|languages?|translations?|dictionar(?:y|ies)|currencies?|countries?|cookies?|consent|socials?|socialLinks?|testimonials?|logos?|partners?|sponsors?|faqs?|popups?|modals?|alerts?|toasts?|notifications?|scripts?|meta|seo|tracking|analytics|experiments?|featureFlags?|configs?|widgets?|logs?|themes?|fonts?|styles?|breakpoints?|routes?|adPaths?|adsTargeting|layoutContext|leftMenuLinks?)$|(?:AppConfig|ExternalConfig|FooterLinks|MenuLinks|LocaleDictionaries|AdsTargeting|CookieConsent|BannerConfig|WidgetConfig|ThemeConfig|FeatureFlag))/i;
+
+const QUERY_STOPWORDS = new Set([
+  "the", "and", "for", "with", "from", "that", "this", "best", "top", "new", "buy", "shop", "online",
+]);
+
+const CJK_SCRIPT_RE = /[\u3040-\u30FF\u4E00-\u9FFF\uAC00-\uD7AF]/;
+
+function itemsMatchSearchQuery(items: ExtractedItem[], query: string): boolean {
+  // Unicode-aware tokenization so CJK / accented queries are validated instead of collapsing to [] (4.7)
+  const tokens = query
+    .toLowerCase()
+    .split(/[^\p{L}\p{N}]+/u)
+    .filter((t) => {
+      if (!t || QUERY_STOPWORDS.has(t)) return false;
+      return CJK_SCRIPT_RE.test(t) ? t.length >= 1 : t.length >= 2;
+    });
+  if (tokens.length === 0) return true;
+  return items.some((item) => {
+    const hay = Object.values(item)
+      .filter((v) => typeof v === "string" || typeof v === "number")
+      .join(" ")
+      .toLowerCase();
+    return tokens.some((t) => hay.includes(t));
+  });
+}
+
+const RESULT_ENVELOPE_ARRAY_KEY_RE =
+  /^(?:results?|items?|data|hits|records?|entries|products?|articles?|posts?|stories|listings?|docs?|list|nodes|edges|rows|elements|matches|objects|entities|search_?results?)$/i;
+
+const RESULT_WRAPPER_OBJECT_KEY_RE =
+  /^(?:data|response|payload|result|results|search|search_?results?|search_?response|search_?data|query|query_?results?|catalog|products?|product_?search|content|body|page|feed|list|listing|listings|collection|hits|items|connection|edges|nodes)$/i;
+
+type PrimaryJsonArrayResult =
+  | { kind: "array"; path: string; items: Record<string, unknown>[]; score: number }
+  | { kind: "empty_envelope" }
+  | null;
+
+function scoreJsonRecordArray(
+  arr: unknown[],
+  path: string,
+  minRecords: number,
+  fromEnvelopeKey: boolean,
+): { path: string; items: Record<string, unknown>[]; score: number } | null {
+  const records = arr.filter(
+    (x): x is Record<string, unknown> =>
+      typeof x === "object" && x !== null && !Array.isArray(x),
+  );
+  if (records.length < minRecords) return null;
+  const keys = Object.keys(records[0]);
+  const rich = keys.filter((k) =>
+    /title|name|headline|price|url|link|href|handle|slug|description|summary|author|id/i.test(k),
+  );
+  if (records.length === 1 && rich.length === 0 && keys.length < 2) return null;
+  return {
+    path,
+    items: records,
+    score:
+      Math.min(records.length, 25) * 2 +
+      rich.length * 10 +
+      Math.min(keys.length, 10) +
+      (fromEnvelopeKey ? 100 : 0),
+  };
+}
+
+/**
+ * Identifies the primary result envelope BEFORE evaluating auxiliary arrays (such as `recommendations`
+ * or `related`), preserving empty primary envelopes (`{ results: [], recommendations: [...] }`) and
+ * allowing single-record primary/root arrays.
+ */
+function findPrimaryEnvelopeFirst(
+  obj: unknown,
+  prefix = "",
+  depth = 0,
+): PrimaryJsonArrayResult {
+  if (depth > 5 || obj === null || obj === undefined || typeof obj !== "object" || Array.isArray(obj)) {
+    return null;
+  }
+  let bestPrimary: { path: string; items: Record<string, unknown>[]; score: number } | null = null;
+  let sawEmptyPrimary = false;
+  const entries = Object.entries(obj as Record<string, unknown>);
+
+  // Direct primary envelope array keys at this level take strict precedence over all auxiliary keys
+  for (const [k, v] of entries) {
+    if (!RESULT_ENVELOPE_ARRAY_KEY_RE.test(k) || !Array.isArray(v)) continue;
+    if (v.length === 0) {
+      sawEmptyPrimary = true;
+      continue;
+    }
+    const escaped = encodeJsonKeySegment(k);
+    const next = prefix ? `${prefix}.${escaped}` : escaped;
+    const scored = scoreJsonRecordArray(v, next, 1, true);
+    if (scored && (!bestPrimary || scored.score > bestPrimary.score)) {
+      bestPrimary = scored;
+    }
+  }
+  if (bestPrimary) {
+    return { kind: "array", ...bestPrimary };
+  }
+  if (sawEmptyPrimary) {
+    return { kind: "empty_envelope" };
+  }
+
+  // Recurse into standard response wrapper objects (`data`, `response`, `payload`, `result`)
+  for (const [k, v] of entries) {
+    if (!RESULT_WRAPPER_OBJECT_KEY_RE.test(k)) continue;
+    if (!v || typeof v !== "object" || Array.isArray(v)) continue;
+    const escaped = encodeJsonKeySegment(k);
+    const next = prefix ? `${prefix}.${escaped}` : escaped;
+    const nested = findPrimaryEnvelopeFirst(v, next, depth + 1);
+    if (nested) return nested;
+  }
+  return null;
+}
+
+function findAuxiliaryJsonArray(
   obj: unknown,
   prefix = "",
   depth = 0,
 ): { path: string; items: Record<string, unknown>[]; score: number } | null {
   if (depth > 5 || obj === null || obj === undefined) return null;
   if (Array.isArray(obj)) {
-    const records = obj.filter(
-      (x): x is Record<string, unknown> =>
-        typeof x === "object" && x !== null && !Array.isArray(x),
-    );
-    if (records.length >= 2) {
-      const keys = Object.keys(records[0]);
-      const rich = keys.filter((k) =>
-        /title|name|headline|price|url|link|href|handle|slug|description|summary|author|id/i.test(k),
-      );
-      return {
-        path: prefix,
-        items: records,
-        score: records.length * 2 + rich.length * 10 + Math.min(keys.length, 10),
-      };
-    }
-    return null;
+    return scoreJsonRecordArray(obj, prefix, depth === 0 ? 1 : 2, false);
   }
   if (typeof obj === "object") {
     let best: { path: string; items: Record<string, unknown>[]; score: number } | null = null;
     for (const [k, v] of Object.entries(obj as Record<string, unknown>)) {
-      const next = prefix ? `${prefix}.${k}` : k;
-      const cand = findPrimaryJsonArray(v, next, depth + 1);
+      if (BOILERPLATE_JSON_ARRAY_KEY_RE.test(k)) continue;
+      const escaped = encodeJsonKeySegment(k);
+      const next = prefix ? `${prefix}.${escaped}` : escaped;
+      const cand = findAuxiliaryJsonArray(v, next, depth + 1);
       if (cand && (!best || cand.score > best.score)) {
         best = cand;
       }
@@ -104,19 +228,207 @@ function findPrimaryJsonArray(
   return null;
 }
 
-function extractQueryFromUrl(urlObj: URL, explicitQuery?: string): { key?: string; value?: string } {
-  if (explicitQuery?.trim()) {
-    for (const [k, v] of urlObj.searchParams.entries()) {
-      if (v.trim().toLowerCase() === explicitQuery.trim().toLowerCase()) {
-        return { key: k, value: explicitQuery.trim() };
+function findPrimaryJsonArray(obj: unknown): PrimaryJsonArrayResult {
+  if (Array.isArray(obj)) {
+    if (obj.length === 0) return { kind: "empty_envelope" };
+    const scored = scoreJsonRecordArray(obj, "", 1, true);
+    return scored ? { kind: "array", ...scored } : null;
+  }
+  const primary = findPrimaryEnvelopeFirst(obj);
+  if (primary) return primary;
+  const aux = findAuxiliaryJsonArray(obj);
+  return aux ? { kind: "array", ...aux } : null;
+}
+
+const SEMANTIC_SEARCH_PARAM_RE =
+  /^(?:q|query|search|search_?query|search_?term|search_?text|s|k|kw|keyword|keywords|term|terms|text|find|prompt)$/i;
+const WP_PAGINATION_ALIAS_RE =
+  /^(?:per_?page|limit|page_?size|count|size|max_?results|max_?items|num)$/i;
+
+/**
+ * Rewrites a redirected pathname segment matching `queryValue` to `{{query}}` ONLY when:
+ * 1) The pathname changed across a redirect.
+ * 2) The segment is NOT part of the LCS alignment of fixed segments from `origPathname`
+ * (so shifted routes like `/wp-json/wp/v2/posts` -> `/en/wp-json/wp/v2/posts` NEVER corrupt
+ * `/posts` when searching `"posts"`).
+ * 3) There is at most ONE unprotected matching segment (multiple matches like `/find/find?q=find`
+ * are flagged `ambiguous: true` so callers reject ambiguous substitutions cleanly).
+ */
+function rewriteRedirectedSearchPath(
+  origPathname: string,
+  finalPathname: string,
+  queryValue?: string,
+): { pathname: string; matched: boolean; ambiguous: boolean } {
+  if (!queryValue?.trim() || origPathname === finalPathname) {
+    return { pathname: finalPathname, matched: false, ambiguous: false };
+  }
+  const lowerQ = queryValue.trim().toLowerCase();
+  const normSegVal = (s: string): string => {
+    try {
+      return decodeURIComponent(s).trim().toLowerCase();
+    } catch {
+      return s.trim().toLowerCase();
+    }
+  };
+  const origNonEmpty = origPathname.split("/").filter(Boolean).map(normSegVal);
+  const finalSegs = finalPathname.split("/");
+  const finalNonEmptyIndices: number[] = [];
+  const finalNonEmpty: string[] = [];
+  for (let i = 0; i < finalSegs.length; i++) {
+    if (finalSegs[i]) {
+      finalNonEmptyIndices.push(i);
+      finalNonEmpty.push(normSegVal(finalSegs[i]!));
+    }
+  }
+  // Establish exact protection invariance across ALL optimal maximum-length LCS alignments between
+  // `origNonEmpty` and `finalNonEmpty` using prefix (`pref`) and suffix (`suff`) DP tables:
+  //   - `finalNonEmpty[j]` CAN be matched in some optimal alignment iff
+  //       exists i: origNonEmpty[i] === finalNonEmpty[j] && pref[i][j] + 1 + suff[i + 1][j + 1] === L
+  //   - `finalNonEmpty[j]` CAN be unmatched in some optimal alignment iff
+  //       exists i in [0..m]: pref[i][j] + suff[i][j + 1] === L
+  // If ANY query-matching segment has BOTH `canBeMatched` AND `canBeUnmatched` (e.g.
+  // `/old/search?q=search` -> `/search/search?q=search` or `/search` -> `/search/search`), its
+  // protected status is NOT invariant across optimal alignments -> reject with `ambiguous: true`.
+  const m = origNonEmpty.length;
+  const n = finalNonEmpty.length;
+  if (m > 64 || n > 64) {
+    const hasAnyMatch = finalSegs.some((seg) => {
+      if (!seg) return false;
+      const normSeg = normSegVal(seg);
+      return seg.toLowerCase() === lowerQ || normSeg === lowerQ;
+    });
+    return { pathname: finalPathname, matched: false, ambiguous: hasAnyMatch };
+  }
+  const pref: number[][] = Array.from({ length: m + 1 }, () => Array<number>(n + 1).fill(0));
+  for (let i = 1; i <= m; i++) {
+    for (let j = 1; j <= n; j++) {
+      if (origNonEmpty[i - 1] === finalNonEmpty[j - 1]) {
+        pref[i]![j] = pref[i - 1]![j - 1]! + 1;
+      } else {
+        pref[i]![j] = Math.max(pref[i - 1]![j]!, pref[i]![j - 1]!);
       }
     }
-    return { key: "q", value: explicitQuery.trim() };
   }
-  for (const [k, v] of urlObj.searchParams.entries()) {
-    if (/^(q|query|search|s|k|keyword|term)$/i.test(k) && v.trim().length >= 2) {
-      return { key: k, value: v.trim() };
+  const suff: number[][] = Array.from({ length: m + 1 }, () => Array<number>(n + 1).fill(0));
+  for (let i = m - 1; i >= 0; i--) {
+    for (let j = n - 1; j >= 0; j--) {
+      if (origNonEmpty[i] === finalNonEmpty[j]) {
+        suff[i]![j] = suff[i + 1]![j + 1]! + 1;
+      } else {
+        suff[i]![j] = Math.max(suff[i + 1]![j]!, suff[i]![j + 1]!);
+      }
     }
+  }
+  const lcsLen = pref[m]![n]!;
+
+  const unprotectedMatches: number[] = [];
+  for (let j = 0; j < n; j++) {
+    const segIdx = finalNonEmptyIndices[j]!;
+    const seg = finalSegs[segIdx]!;
+    const normSeg = finalNonEmpty[j]!;
+    if (seg.toLowerCase() !== lowerQ && normSeg !== lowerQ) continue;
+
+    let canBeMatched = false;
+    for (let i = 0; i < m; i++) {
+      if (origNonEmpty[i] === normSeg && pref[i]![j]! + 1 + suff[i + 1]![j + 1]! === lcsLen) {
+        canBeMatched = true;
+        break;
+      }
+    }
+    let canBeUnmatched = false;
+    for (let i = 0; i <= m; i++) {
+      if (pref[i]![j]! + suff[i]![j + 1]! === lcsLen) {
+        canBeUnmatched = true;
+        break;
+      }
+    }
+    if (canBeMatched && canBeUnmatched) {
+      return { pathname: finalPathname, matched: false, ambiguous: true };
+    }
+    if (!canBeMatched) {
+      unprotectedMatches.push(segIdx);
+    }
+  }
+
+  if (unprotectedMatches.length > 1) {
+    return { pathname: finalPathname, matched: false, ambiguous: true };
+  }
+  if (unprotectedMatches.length === 1) {
+    const rewritten = [...finalSegs];
+    rewritten[unprotectedMatches[0]!] = "{{query}}";
+    return { pathname: rewritten.join("/"), matched: true, ambiguous: false };
+  }
+  return { pathname: finalPathname, matched: false, ambiguous: false };
+}
+const AMBIGUOUS_METADATA_PARAM_RE =
+  /^(?:lang|language|locale|hl|gl|tab|page|p|limit|per_?page|offset|sort|order|dir|type|format|view|mode|theme|currency|country|region|version|v|ref|source|utm_[a-z0-9_]+|callback|_)$/i;
+
+function extractQueryFromUrl(
+  urlObj: URL,
+  explicitQuery?: string,
+): { key?: string; keys?: string[]; value?: string; matchedInUrl?: boolean } {
+  if (explicitQuery?.trim()) {
+    const qVal = explicitQuery.trim();
+    const lowerQ = qVal.toLowerCase();
+    const entries = Array.from(urlObj.searchParams.entries());
+    // 1) Collect ALL explicit semantic search parameters whose value matches `explicitQuery`
+    // using exact case-sensitive matching first (preserving distinct `q=US&k=us`).
+    const exactSemanticKeys = Array.from(
+      new Set(
+        entries
+          .filter(([k, v]) => SEMANTIC_SEARCH_PARAM_RE.test(k) && v.trim() === qVal)
+          .map(([k]) => k),
+      ),
+    );
+    const ciMatchedEntries =
+      exactSemanticKeys.length === 0
+        ? entries.filter(([k, v]) => SEMANTIC_SEARCH_PARAM_RE.test(k) && v.trim().toLowerCase() === lowerQ)
+        : [];
+    // Allow case-insensitive fallback ONLY when all matching entries share ONE unambiguous original value
+    // (so `?q=US&k=us` with explicit query `"Us"` NEVER collapses distinct values).
+    const ciDistinctVals = new Set(ciMatchedEntries.map(([, v]) => v.trim()));
+    const semanticKeys =
+      exactSemanticKeys.length > 0
+        ? exactSemanticKeys
+        : ciDistinctVals.size === 1
+          ? Array.from(new Set(ciMatchedEntries.map(([k]) => k)))
+          : [];
+    if (semanticKeys.length > 0) {
+      return { key: semanticKeys[0], keys: semanticKeys, value: qVal, matchedInUrl: true };
+    }
+    // 2) Otherwise accept a non-ambiguous, non-sensitive parameter ONLY when the match is unambiguous (exactly 1)
+    const nonAmbiguousMatches = entries.filter(
+      ([k, v]) =>
+        !AMBIGUOUS_METADATA_PARAM_RE.test(k) &&
+        !isSensitiveParamKey(k) &&
+        v.trim().toLowerCase() === lowerQ,
+    );
+    if (nonAmbiguousMatches.length === 1) {
+      const k = nonAmbiguousMatches[0][0];
+      return { key: k, keys: [k], value: qVal, matchedInUrl: true };
+    }
+    return { value: qVal, matchedInUrl: false };
+  }
+  const semanticEntries = Array.from(urlObj.searchParams.entries()).filter(
+    ([k, v]) => {
+      const trimmed = v.trim();
+      return (
+        SEMANTIC_SEARCH_PARAM_RE.test(k) &&
+        (trimmed.length >= 2 || (trimmed.length >= 1 && CJK_SCRIPT_RE.test(trimmed)))
+      );
+    },
+  );
+  if (semanticEntries.length > 0) {
+    const primaryVal = semanticEntries[0][1].trim();
+    // Exact case-sensitive match preserves case-distinct query params like `?q=US&k=us`
+    const matchedKeys = Array.from(
+      new Set(
+        semanticEntries
+          .filter(([, v]) => v.trim() === primaryVal)
+          .map(([k]) => k),
+      ),
+    );
+    return { key: matchedKeys[0], keys: matchedKeys, value: primaryVal, matchedInUrl: true };
   }
   return {};
 }
@@ -142,6 +454,7 @@ function buildVerifiedJsonBlueprint(opts: {
   origin: string;
   rawBody: string;
   limit: number;
+  dedupeBy?: string;
 }): { blueprint: Blueprint; items: ExtractedItem[] } | null {
   const isLocal = (() => {
     try {
@@ -177,6 +490,7 @@ function buildVerifiedJsonBlueprint(opts: {
       impersonate: isLocal ? "none" : "chrome",
       responseType: "json",
       itemsPath: opts.itemsPath || undefined,
+      ...(opts.dedupeBy ? { dedupeBy: opts.dedupeBy } : {}),
       fields: opts.fields,
     },
     outputContract: {
@@ -192,6 +506,7 @@ function buildVerifiedJsonBlueprint(opts: {
     blueprint.tier1_http!.fields,
     opts.origin,
     opts.limit,
+    opts.dedupeBy,
   );
   const check = verifyOutput(items, blueprint.outputContract, opts.limit);
   if (!check.valid || items.length === 0) return null;
@@ -199,7 +514,7 @@ function buildVerifiedJsonBlueprint(opts: {
 }
 
 /**
- * Tier 1.5 Browserless HTTP Auto-Discovery.
+ * Automatic First-Run Direct-HTTP Discovery.
  * Attempts pure-HTTP discovery (Direct JSON, Shopify Storefront, WooCommerce/WordPress REST,
  * __NEXT_DATA__, JSON-LD, RSS/Atom, Semantic SSR HTML) in ~300-500ms with ZERO browser launched.
  * Respects bot/CAPTCHA walls (never bypasses) and enforces strict SSRF protection.
@@ -208,7 +523,70 @@ export async function discoverTier15Http(
   opts: Tier15DiscoveryOptions,
 ): Promise<Tier15DiscoveryResult> {
   const start = performance.now();
-  const limit = Math.max(1, Math.min(opts.limit ?? 10, 50));
+  if (isOfflineMode(opts.offline)) {
+    return {
+      ok: false,
+      tier: "tier1.5_http_discovery",
+      strategy: "none",
+      latencyMs: 0,
+      needsBrowser: false,
+      items: [],
+      summary: "OFFLINE_BLOCKED: Direct HTTP discovery blocked in offline mode.",
+    };
+  }
+  const optLimitCheck = parseStrictReadLimitParam(opts.limit);
+  if (!optLimitCheck.ok) {
+    return {
+      ok: false,
+      tier: "tier1.5_http_discovery",
+      strategy: "none",
+      latencyMs: 0,
+      needsBrowser: false,
+      items: [],
+      summary: `INVALID_PARAM: ${optLimitCheck.error}`,
+    };
+  }
+  const limit = Math.min(optLimitCheck.provided ? optLimitCheck.value : 10, MAX_EXTRACTION_LIMIT);
+  // Preserve exact finite `upstreamRequestLimit` (including `0`, negative, or fractional `2.4`) without
+  // clamping to `1` or rounding so Cold discovery executes the exact same upstream query as Warm replay.
+  const upstreamLimit =
+    opts.upstreamRequestLimit !== undefined && Number.isFinite(opts.upstreamRequestLimit)
+      ? opts.upstreamRequestLimit
+      : limit;
+  // Fixed bounded discovery sample completely independent of caller `limit` (whether limit is 1 or 10000).
+  // Caller `limit` is applied strictly AFTER strategy selection and verification.
+  const DISCOVERY_SAMPLE_LIMIT = 10;
+  const callerRequiredFields = Array.from(
+    new Set((opts.requiredFields ?? []).map((f) => f.trim()).filter(Boolean)),
+  );
+  const applyCallerRequiredFields = (
+    bp: Blueprint,
+    sampleItems: ExtractedItem[],
+    outItems: ExtractedItem[],
+    evalLimit: number,
+  ): Blueprint | null => {
+    if (callerRequiredFields.length === 0) return bp;
+    const declaredFields = bp.tier1_http?.fields ?? {};
+    if (callerRequiredFields.some((rf) => !(rf in declaredFields))) {
+      return null;
+    }
+    const mergedReq = Array.from(
+      new Set([...(bp.outputContract?.requiredFields ?? []), ...callerRequiredFields]),
+    );
+    const updated = sanitizeBlueprint({
+      ...bp,
+      outputContract: {
+        ...bp.outputContract,
+        requiredFields: mergedReq,
+      },
+    });
+    const sampleCheck = verifyOutput(sampleItems, updated.outputContract, DISCOVERY_SAMPLE_LIMIT);
+    const outCheck = verifyOutput(outItems, updated.outputContract, evalLimit);
+    if (!sampleCheck.valid || !outCheck.valid) {
+      return null;
+    }
+    return updated;
+  };
   const timeoutMs = Math.max(1500, Math.min(opts.timeoutMs ?? 8000, 15000));
   const allowLocal = opts.allowLocalhost ?? allowLocalhostInEnv();
 
@@ -223,13 +601,13 @@ export async function discoverTier15Http(
       latencyMs: Math.round(performance.now() - start),
       needsBrowser: false,
       items: [],
-      summary: `Invalid URL for Tier 1.5 discovery: ${opts.url}`,
+      summary: "Invalid URL for direct HTTP discovery.",
     };
   }
 
   await assertSafePublicUrl(urlObj.toString(), { allowLocalhost: allowLocal });
   const domain = normalizeDomain(urlObj.hostname);
-  const origin = urlObj.origin;
+  const safeLoginOrigin = formatSafeOriginUrl(urlObj.toString());
   const effectiveVisibility = classifyRecordedVisibility({
     explicitVisibility: opts.visibility,
     hostname: urlObj.hostname,
@@ -246,11 +624,22 @@ export async function discoverTier15Http(
     primaryRes = await executeHttp({
       url: urlObj.toString(),
       method: "GET",
+      headers: {
+        accept: "text/html,application/xhtml+xml,application/xml;q=0.9,application/json;q=0.8,*/*;q=0.7",
+      },
       impersonate,
       timeoutMs,
       enforcePublicHost: !allowLocal,
+      offline: opts.offline,
+      actionKind: "read",
+      policyCheck: opts.policyCheck,
     });
   } catch (err) {
+    const rawMsg = err instanceof Error ? err.message : String(err);
+    if (/POLICY_[A-Z_]+/.test(rawMsg)) {
+      throw err;
+    }
+    const safeErr = sanitizeDiagnosticMessage(rawMsg);
     return {
       ok: false,
       tier: "tier1.5_http_discovery",
@@ -258,40 +647,142 @@ export async function discoverTier15Http(
       latencyMs: Math.round(performance.now() - start),
       needsBrowser: true,
       items: [],
-      summary: `Tier 1.5 HTTP fetch failed (${err instanceof Error ? err.message : String(err)}); falling back to Tier 2 browser.`,
+      summary: `Direct HTTP fetch failed (${safeErr}); using browser fallback.`,
     };
   }
 
-  // Check HTTP 401 authentication wall BEFORE detectBlock so login walls are never misclassified as bot blocks
-  if (primaryRes.status === 401) {
+  // Use the post-redirect final URL & origin for relative link resolution and same-origin probes,
+  // while keeping `domain` bound to the caller's requested hostname so subsequent runs always find the blueprint.
+  // Also handle bare-apex root soft-404 / 404 misconfigurations (e.g. apex DNS serving a "link does not exist"
+  // placeholder while `www.<host>/` hosts the real homepage) cleanly with full SSRF validation.
+  let effectiveFinalUrl = primaryRes.finalUrl || urlObj.toString();
+  let effectiveUrlObj = urlObj;
+  try {
+    const parsedFinal = new URL(effectiveFinalUrl);
+    if (parsedFinal.protocol === "http:" || parsedFinal.protocol === "https:") {
+      effectiveUrlObj = parsedFinal;
+    } else {
+      effectiveFinalUrl = urlObj.toString();
+      effectiveUrlObj = urlObj;
+    }
+  } catch {
+    effectiveFinalUrl = urlObj.toString();
+    effectiveUrlObj = urlObj;
+  }
+
+  const isBareApexRoot =
+    !isLocal &&
+    net.isIP(urlObj.hostname) === 0 &&
+    !urlObj.hostname.includes(":") &&
+    !urlObj.hostname.toLowerCase().startsWith("www.") &&
+    (urlObj.pathname === "/" || urlObj.pathname === "") &&
+    !urlObj.search &&
+    effectiveUrlObj.hostname.toLowerCase() === urlObj.hostname.toLowerCase();
+  if (isBareApexRoot) {
+    const looksApexSoft404 =
+      primaryRes.status === 404 ||
+      (primaryRes.status === 200 &&
+        primaryRes.body.length < 60_000 &&
+        /<(?:title|h1)\b[^>]*>[^<]{0,120}\b(?:link\s+does\s+not\s+exist|page\s+not\s+found|404\s+not\s+found|does\s+not\s+exist)\b/i.test(
+          primaryRes.body,
+        ));
+    if (looksApexSoft404) {
+      const wwwUrl = `${urlObj.protocol}//www.${urlObj.hostname}/`;
+      try {
+        await assertSafePublicUrl(wwwUrl, { allowLocalhost: allowLocal });
+        const wwwRes = await executeHttp({
+          url: wwwUrl,
+          method: "GET",
+          headers: {
+            accept: "text/html,application/xhtml+xml,application/xml;q=0.9,application/json;q=0.8,*/*;q=0.7",
+          },
+          impersonate,
+          timeoutMs: Math.min(timeoutMs, 5000),
+          enforcePublicHost: !allowLocal,
+          offline: opts.offline,
+          actionKind: "read",
+          policyCheck: opts.policyCheck,
+        });
+        const wwwSoft404 =
+          wwwRes.status !== 200 ||
+          (wwwRes.body.length < 60_000 &&
+            /<(?:title|h1)\b[^>]*>[^<]{0,120}\b(?:link\s+does\s+not\s+exist|page\s+not\s+found|404\s+not\s+found|does\s+not\s+exist)\b/i.test(
+              wwwRes.body,
+            ));
+        if (!wwwSoft404 && wwwRes.body.length > primaryRes.body.length) {
+          primaryRes = wwwRes;
+          effectiveFinalUrl = wwwRes.finalUrl || wwwUrl;
+          try {
+            effectiveUrlObj = new URL(effectiveFinalUrl);
+          } catch {
+            effectiveUrlObj = new URL(wwwUrl);
+          }
+        }
+      } catch {
+        // Keep original apex response if www.<host> is unreachable or blocked
+      }
+    }
+  }
+  const effectiveOrigin = effectiveUrlObj.origin;
+  // Single authoritative permitted origin for same-origin RSS/WordPress discovery across redirects
+  const allowedOrigin = effectiveOrigin;
+  // Reconcile search query parameter key against the post-redirect final URL so `/search?q=boots` -> `/results?term=boots`
+  // binds `term: "{{query}}"` instead of freezing `"term": "boots"`.
+  const effectiveQueryInfo = extractQueryFromUrl(effectiveUrlObj, queryInfo.value ?? opts.query);
+  const contentType = String(primaryRes.headers["content-type"] ?? "").toLowerCase();
+
+  // Unified typed HTTP & HTML page failure classification (shared identically with Warm replay)
+  const pageFailure = classifyHttpResponseFailure({
+    status: primaryRes.status,
+    body: primaryRes.body,
+    finalUrl: effectiveFinalUrl,
+    contentType,
+    blockIndicators: DEFAULT_BLOCK_INDICATORS,
+  });
+  if (pageFailure) {
     const latencyMs = Math.round(performance.now() - start);
+    if (pageFailure.kind === "auth_required") {
+      return {
+        ok: false,
+        tier: "tier1.5_http_discovery",
+        strategy: "none",
+        latencyMs,
+        loginRequired: true,
+        failureKind: "auth_required",
+        needsBrowser: true,
+        items: [],
+        summary: `Login required on ${domain} (${pageFailure.reason}, ${latencyMs}ms). Sign in once via \`npx webrail login ${safeLoginOrigin}\` or attach Chrome via: npx webrail compile <url> <intent> --private --cdp http://127.0.0.1:9222`,
+      };
+    }
+    if (pageFailure.kind === "service_unavailable") {
+      return {
+        ok: false,
+        tier: "tier1.5_http_discovery",
+        strategy: "none",
+        latencyMs,
+        serviceUnavailable: true,
+        failureKind: "service_unavailable",
+        needsBrowser: false,
+        items: [],
+        summary: `Target server is temporarily unavailable (${pageFailure.reason}, ${latencyMs}ms); retry shortly.`,
+      };
+    }
     return {
       ok: false,
       tier: "tier1.5_http_discovery",
       strategy: "none",
       latencyMs,
-      loginRequired: true,
-      needsBrowser: true,
-      items: [],
-      summary: `Login required on ${domain} (HTTP 401, ${latencyMs}ms). Attach your already-logged-in Chrome privately via: npx webrail compile <url> <intent> --private --cdp http://127.0.0.1:9222`,
-    };
-  }
-
-  const blockReason = detectBlock(primaryRes.status, primaryRes.body, []);
-  if (blockReason) {
-    return {
-      ok: false,
-      tier: "tier1.5_http_discovery",
-      strategy: "none",
-      latencyMs: Math.round(performance.now() - start),
       blocked: true,
+      failureKind: pageFailure.kind,
       needsBrowser: false,
       items: [],
-      summary: `Target returned bot/access block (${blockReason}); respecting boundary without bypass.`,
+      summary:
+        pageFailure.kind === "geo_restricted"
+          ? `Target site is geo-restricted or discontinued in this region (${pageFailure.reason}); respecting boundary.`
+          : `Target returned bot/access block (${pageFailure.reason}); respecting boundary without bypass.`,
     };
   }
 
-  const contentType = String(primaryRes.headers["content-type"] ?? "").toLowerCase();
   const trimmedBody = primaryRes.body.trim();
   const safePathLabel = (() => {
     try {
@@ -310,14 +801,31 @@ export async function discoverTier15Http(
   ) {
     try {
       const parsed = JSON.parse(trimmedBody) as unknown;
-      const found = findPrimaryJsonArray(parsed);
-      if (found && found.items.length >= 1) {
-        const fields = alignSemanticFields(found.items[0], origin);
+      const foundEnvelope = findPrimaryJsonArray(parsed);
+      const isEmptyEnvelope = foundEnvelope?.kind === "empty_envelope";
+      const found = foundEnvelope?.kind === "array" ? foundEnvelope : null;
+      const isRootObj =
+        !found &&
+        !isEmptyEnvelope &&
+        parsed !== null &&
+        typeof parsed === "object" &&
+        !Array.isArray(parsed);
+      const sampleRec = found
+        ? found.items[0]
+        : isRootObj
+          ? (parsed as Record<string, unknown>)
+          : null;
+      if (sampleRec) {
+        // Omit persisted `urlPrefix` so runtime `resp.finalUrl` resolves document-relative URLs without storing query tokens
+        const fields = alignSemanticFields(sampleRec, undefined, {
+          preserveScalarFields: isRootObj,
+        });
         if (fields.title || Object.keys(fields).length >= 2) {
           const qp: Record<string, string> = {};
           const inputs: Blueprint["inputs"] = {};
           let inlineScrubbed = 0;
-          for (const [k, v] of urlObj.searchParams.entries()) {
+          let boundSearchQuery = false;
+          for (const [k, v] of effectiveUrlObj.searchParams.entries()) {
             if (isSensitiveParamKey(k) || isSensitiveSecretValue(v)) {
               inlineScrubbed++;
               const safeParam = k.replace(/[^a-zA-Z0-9_]+/g, "_").replace(/^_+|_+$/g, "") || "token";
@@ -327,51 +835,92 @@ export async function discoverTier15Http(
                 required: true,
                 description: `Runtime credential/token parameter (${safeParam}); never stored in blueprints.`,
               };
-            } else if (queryInfo.key && k === queryInfo.key) {
+            } else if (
+              effectiveQueryInfo.matchedInUrl &&
+              ((effectiveQueryInfo.keys && effectiveQueryInfo.keys.includes(k)) ||
+                (effectiveQueryInfo.key && k === effectiveQueryInfo.key))
+            ) {
+              boundSearchQuery = true;
               qp[k] = "{{query}}";
               inputs.query = {
                 type: "string",
                 required: true,
-                default: queryInfo.value,
+                default: effectiveQueryInfo.value,
                 description: `Search query for ${domain}/${opts.intent}`,
               };
             } else {
               qp[k] = v;
             }
           }
-          const built = buildVerifiedJsonBlueprint({
-            domain,
-            intent: opts.intent,
-            urlTemplate: `${origin}${urlObj.pathname}`,
-            queryParams: qp,
-            itemsPath: found.path || undefined,
-            fields,
-            description: `Tier 1.5 direct JSON discovery for ${domain} (${safePathLabel})`,
-            visibility: inlineScrubbed > 0 ? "private" : effectiveVisibility,
-            orgId: opts.orgId,
-            inputs,
-            origin,
-            rawBody: trimmedBody,
-            limit,
-          });
-          if (built) {
-            const scrubbed = scrubBlueprintCredentials(built.blueprint);
-            const finalBp = sanitizeBlueprint({
-              ...scrubbed.blueprint,
-              visibility:
-                inlineScrubbed + scrubbed.scrubbedCount > 0 ? "private" : effectiveVisibility,
+          const jsonPathRewrite = rewriteRedirectedSearchPath(
+            urlObj.pathname,
+            effectiveUrlObj.pathname,
+            effectiveQueryInfo.value,
+          );
+          if (jsonPathRewrite.matched && effectiveQueryInfo.value) {
+            boundSearchQuery = true;
+            if (!inputs.query) {
+              inputs.query = {
+                type: "string",
+                required: true,
+                default: effectiveQueryInfo.value,
+                description: `Search query for ${domain}/${opts.intent}`,
+              };
+            }
+          }
+          // Reject ambiguous path rewrites (e.g. `/find/find?q=find`) or unparameterizable queries
+          if (!jsonPathRewrite.ambiguous && (!effectiveQueryInfo.value || boundSearchQuery)) {
+            const built = buildVerifiedJsonBlueprint({
+              domain,
+              intent: opts.intent,
+              urlTemplate: `${effectiveOrigin}${jsonPathRewrite.pathname}`,
+              queryParams: qp,
+              itemsPath: found?.path || undefined,
+              fields,
+              description: `Direct HTTP JSON discovery for ${domain} (${safePathLabel})`,
+              visibility: inlineScrubbed > 0 ? "private" : effectiveVisibility,
+              orgId: opts.orgId,
+              inputs,
+              origin: effectiveFinalUrl,
+              rawBody: trimmedBody,
+              limit: DISCOVERY_SAMPLE_LIMIT,
             });
-            const latencyMs = Math.round(performance.now() - start);
-            return {
-              ok: true,
-              tier: "tier1.5_http_discovery",
-              strategy: "direct_json",
-              latencyMs,
-              needsBrowser: false,
-              blueprint: finalBp,
-              items: built.items,
-              summary: `Tier 1.5 compiled ${finalBp.id} via direct JSON in ${latencyMs}ms (0 browser, ${built.items.length} items).`,
-            };
+            if (built && (!effectiveQueryInfo.value || itemsMatchSearchQuery(built.items, effectiveQueryInfo.value))) {
+              const scrubbed = scrubBlueprintCredentials(built.blueprint);
+              const finalBp = sanitizeBlueprint({
+                ...scrubbed.blueprint,
+                visibility:
+                  inlineScrubbed + scrubbed.scrubbedCount > 0 ? "private" : effectiveVisibility,
+              });
+              const outItems =
+                limit <= DISCOVERY_SAMPLE_LIMIT
+                  ? built.items.slice(0, limit)
+                  : extractFromJson(
+                      trimmedBody,
+                      finalBp.tier1_http!.itemsPath,
+                      finalBp.tier1_http!.fields,
+                      effectiveFinalUrl,
+                      limit,
+                    );
+              const outCheck = verifyOutput(outItems, finalBp.outputContract, limit);
+              const validatedJsonBp =
+                outCheck.valid && outItems.length >= 1
+                  ? applyCallerRequiredFields(finalBp, built.items, outItems, limit)
+                  : null;
+              if (validatedJsonBp) {
+                const latencyMs = Math.round(performance.now() - start);
+                return {
+                  ok: true,
+                  tier: "tier1.5_http_discovery",
+                  strategy: "direct_json",
+                  latencyMs,
+                  needsBrowser: false,
+                  blueprint: validatedJsonBp,
+                  items: outItems,
+                  summary: `Direct HTTP discovery compiled ${validatedJsonBp.id} via direct JSON in ${latencyMs}ms (0 browser, ${outItems.length} items).`,
+                };
+              }
+            }
           }
         }
       }
@@ -393,62 +942,135 @@ export async function discoverTier15Http(
     const hasItems = isAtom || /<item\b/i.test(trimmedBody);
     if (hasItems) {
       const itemSelector = isAtom ? "entry" : "item";
+      // Omit persisted `urlPrefix` so runtime `resp.finalUrl` resolves feed-relative links cleanly
       const fields: Record<string, FieldExtractRule> = isAtom
         ? {
             title: { selector: "title", transform: "trim", regexGroup: 1 },
-            url: { selector: "link", attr: "href", transform: "url", urlPrefix: origin, regexGroup: 1 },
+            url: { selector: "link", attr: "href", transform: "url", regexGroup: 1 },
             publishedAt: { selector: "updated, published", transform: "trim", regexGroup: 1 },
           }
         : {
             title: { selector: "title", transform: "trim", regexGroup: 1 },
-            url: { selector: "link", transform: "url", urlPrefix: origin, regexGroup: 1 },
+            url: { selector: "link", transform: "url", regexGroup: 1 },
             publishedAt: { selector: "pubDate", transform: "trim", regexGroup: 1 },
           };
-      const rawRssBp = sanitizeBlueprint({
-        id: `${domain}/${opts.intent}`,
-        domain,
-        intent: opts.intent,
-        actionKind: "read",
-        visibility: effectiveVisibility,
-        orgId: opts.orgId,
-        description: `Tier 1.5 RSS/Atom feed discovery for ${domain} (${safePathLabel})`,
-        version: 1,
-        updatedAt: new Date().toISOString(),
-        source: "learned",
-        inputs: {},
-        tier1_http: {
-          method: "GET",
-          urlTemplate: urlObj.toString(),
-          impersonate,
-          responseType: "html",
-          itemSelector,
-          fields,
-        },
-        outputContract: {
-          minItems: 1,
-          requiredFields: ["title"],
-          minFieldCoverage: 0.7,
-        },
-      });
-      const scrubbedRss = scrubBlueprintCredentials(rawRssBp);
-      const bp = sanitizeBlueprint({
-        ...scrubbedRss.blueprint,
-        visibility: scrubbedRss.scrubbedCount > 0 ? "private" : effectiveVisibility,
-      });
-      const items = extractFromHtml(trimmedBody, itemSelector, undefined, fields, origin, limit);
-      const check = verifyOutput(items, bp.outputContract, limit);
-      if (check.valid && items.length >= 1) {
-        const latencyMs = Math.round(performance.now() - start);
-        return {
-          ok: true,
-          tier: "tier1.5_http_discovery",
-          strategy: "rss_atom",
-          latencyMs,
-          needsBrowser: false,
-          blueprint: bp,
-          items,
-          summary: `Tier 1.5 compiled ${bp.id} via RSS/Atom feed in ${latencyMs}ms (0 browser, ${items.length} items).`,
-        };
+      // Parameterize search query params (or reject frozen search feed) and scrub sensitive tokens
+      const rssQp: Record<string, string> = {};
+      const rssInputs: Blueprint["inputs"] = {};
+      let rssInlineScrubbed = 0;
+      let rssBoundSearch = false;
+      for (const [k, v] of effectiveUrlObj.searchParams.entries()) {
+        if (isSensitiveParamKey(k) || isSensitiveSecretValue(v)) {
+          rssInlineScrubbed++;
+          const safeParam =
+            k.replace(/[^a-zA-Z0-9_]+/g, "_").replace(/^_+|_+$/g, "") || "token";
+          rssQp[k] = `{{${safeParam}}}`;
+          rssInputs[safeParam] = {
+            type: "string",
+            required: true,
+            description: `Runtime credential/token parameter (${safeParam}); never stored in blueprints.`,
+          };
+        } else if (
+          effectiveQueryInfo.matchedInUrl &&
+          ((effectiveQueryInfo.keys && effectiveQueryInfo.keys.includes(k)) ||
+            (effectiveQueryInfo.key && k === effectiveQueryInfo.key))
+        ) {
+          rssBoundSearch = true;
+          rssQp[k] = "{{query}}";
+          rssInputs.query = {
+            type: "string",
+            required: true,
+            default: effectiveQueryInfo.value,
+            description: `Search query for ${domain}/${opts.intent}`,
+          };
+        } else {
+          rssQp[k] = v;
+        }
+      }
+      const rssPathRewrite = rewriteRedirectedSearchPath(
+        urlObj.pathname,
+        effectiveUrlObj.pathname,
+        effectiveQueryInfo.value,
+      );
+      if (rssPathRewrite.matched && effectiveQueryInfo.value) {
+        rssBoundSearch = true;
+        if (!rssInputs.query) {
+          rssInputs.query = {
+            type: "string",
+            required: true,
+            default: effectiveQueryInfo.value,
+            description: `Search query for ${domain}/${opts.intent}`,
+          };
+        }
+      }
+      if (!rssPathRewrite.ambiguous && (!effectiveQueryInfo.value || rssBoundSearch)) {
+        const rssUrlTemplate =
+          rssPathRewrite.matched || Object.keys(rssQp).length > 0
+            ? `${effectiveOrigin}${rssPathRewrite.pathname}`
+            : effectiveFinalUrl;
+        const rawRssBp = sanitizeBlueprint({
+          id: `${domain}/${opts.intent}`,
+          domain,
+          intent: opts.intent,
+          actionKind: "read",
+          visibility: rssInlineScrubbed > 0 ? "private" : effectiveVisibility,
+          orgId: opts.orgId,
+          description: `Direct HTTP RSS/Atom feed discovery for ${domain} (${safePathLabel})`,
+          version: 1,
+          updatedAt: new Date().toISOString(),
+          source: "learned",
+          inputs: rssInputs,
+          tier1_http: {
+            method: "GET",
+            urlTemplate: rssUrlTemplate,
+            ...(Object.keys(rssQp).length > 0 ? { queryParams: rssQp } : {}),
+            headers: { accept: "application/rss+xml, application/atom+xml, application/xml, text/xml" },
+            impersonate,
+            responseType: "html",
+            itemSelector,
+            dedupeBy: "url",
+            fields,
+          },
+          outputContract: {
+            minItems: 1,
+            requiredFields: ["title"],
+            minFieldCoverage: 0.7,
+          },
+        });
+        const scrubbedRss = scrubBlueprintCredentials(rawRssBp);
+        const bp = sanitizeBlueprint({
+          ...scrubbedRss.blueprint,
+          visibility:
+            rssInlineScrubbed + scrubbedRss.scrubbedCount > 0 ? "private" : effectiveVisibility,
+        });
+        const sampledItems = extractFromHtml(trimmedBody, itemSelector, undefined, fields, effectiveFinalUrl, DISCOVERY_SAMPLE_LIMIT, "url");
+        const check = verifyOutput(sampledItems, bp.outputContract, DISCOVERY_SAMPLE_LIMIT);
+        const rssQueryMatches =
+          !effectiveQueryInfo.value || itemsMatchSearchQuery(sampledItems, effectiveQueryInfo.value);
+        if (check.valid && sampledItems.length >= 1 && rssQueryMatches) {
+          const outItems =
+            limit <= DISCOVERY_SAMPLE_LIMIT
+              ? sampledItems.slice(0, limit)
+              : extractFromHtml(trimmedBody, itemSelector, undefined, fields, effectiveFinalUrl, limit, "url");
+          const outCheck = verifyOutput(outItems, bp.outputContract, limit);
+          const validatedRssBp =
+            outCheck.valid && outItems.length >= 1
+              ? applyCallerRequiredFields(bp, sampledItems, outItems, limit)
+              : null;
+          if (validatedRssBp) {
+            const latencyMs = Math.round(performance.now() - start);
+            return {
+              ok: true,
+              tier: "tier1.5_http_discovery",
+              strategy: "rss_atom",
+              latencyMs,
+              needsBrowser: false,
+              blueprint: validatedRssBp,
+              items: outItems,
+              summary: `Direct HTTP discovery compiled ${validatedRssBp.id} via RSS/Atom feed in ${latencyMs}ms (0 browser, ${outItems.length} items).`,
+            };
+          }
+        }
       }
     }
   }
@@ -461,7 +1083,7 @@ export async function discoverTier15Http(
       latencyMs: Math.round(performance.now() - start),
       needsBrowser: true,
       items: [],
-      summary: `Tier 1.5 received HTTP ${primaryRes.status}; requires Tier 2 browser.`,
+      summary: `Direct HTTP discovery received HTTP ${primaryRes.status}; requires browser fallback.`,
     };
   }
 
@@ -472,14 +1094,18 @@ export async function discoverTier15Http(
   const looksShopify =
     /cdn\.shopify\.com|Shopify\.theme|myshopify\.com|shopify-section/i.test(html);
   if (looksShopify) {
-    if (queryInfo.value) {
-      const shopifyBp = createShopifySearchBlueprint(domain);
+    if (effectiveQueryInfo.value) {
+      const shopifyBp = createShopifySearchBlueprint(domain, effectiveOrigin);
       shopifyBp.intent = opts.intent;
       shopifyBp.id = `${domain}/${opts.intent}`;
       shopifyBp.visibility = effectiveVisibility;
       if (opts.orgId) shopifyBp.orgId = opts.orgId;
+      // Preserve the discovered query as the blueprint's default rather than hardcoded `"shirt"`
+      if (shopifyBp.inputs.query) {
+        shopifyBp.inputs.query.default = effectiveQueryInfo.value;
+      }
       try {
-        const suggestUrl = `${origin}/search/suggest.json?q=${encodeURIComponent(queryInfo.value)}&resources[type]=product&resources[limit]=${limit}`;
+        const suggestUrl = `${effectiveOrigin}/search/suggest.json?q=${encodeURIComponent(effectiveQueryInfo.value)}&resources[type]=product&resources[limit]=${DISCOVERY_SAMPLE_LIMIT}`;
         await assertSafePublicUrl(suggestUrl, { allowLocalhost: allowLocal });
         const sRes = await executeHttp({
           url: suggestUrl,
@@ -488,16 +1114,28 @@ export async function discoverTier15Http(
           impersonate,
           timeoutMs: Math.min(timeoutMs, 5000),
           enforcePublicHost: !allowLocal,
+          offline: opts.offline,
+          actionKind: "read",
+          policyCheck: opts.policyCheck,
         });
         if (sRes.status >= 200 && sRes.status < 300) {
           const items = extractFromJson(
             sRes.body,
             shopifyBp.tier1_http!.itemsPath,
             shopifyBp.tier1_http!.fields,
-            origin,
-            limit,
+            sRes.finalUrl || suggestUrl,
+            DISCOVERY_SAMPLE_LIMIT,
           );
-          if (items.length >= 1) {
+          const check = verifyOutput(items, shopifyBp.outputContract, DISCOVERY_SAMPLE_LIMIT);
+          // Shopify Predictive Search API enforces max `resources[limit]=10` (HTTP 422 above 10),
+          // so never request >10 and verify the ACTUAL sliced output against the blueprint's outputContract.
+          const outItems = limit <= DISCOVERY_SAMPLE_LIMIT ? items.slice(0, limit) : items;
+          const outCheck = verifyOutput(outItems, shopifyBp.outputContract, limit);
+          const validatedShopifyBp =
+            check.valid && outCheck.valid && outItems.length >= 1
+              ? applyCallerRequiredFields(shopifyBp, items, outItems, limit)
+              : null;
+          if (validatedShopifyBp) {
             const latencyMs = Math.round(performance.now() - start);
             return {
               ok: true,
@@ -505,9 +1143,9 @@ export async function discoverTier15Http(
               strategy: "shopify_suggest",
               latencyMs,
               needsBrowser: false,
-              blueprint: shopifyBp,
-              items,
-              summary: `Tier 1.5 auto-discovered Shopify storefront search for ${domain} in ${latencyMs}ms (0 browser, ${items.length} products).`,
+              blueprint: validatedShopifyBp,
+              items: outItems,
+              summary: `Direct HTTP discovery found Shopify storefront search for ${domain} in ${latencyMs}ms (0 browser, ${outItems.length} products).`,
             };
           }
         }
@@ -518,9 +1156,9 @@ export async function discoverTier15Http(
 
     // Only fall back to unsearchable /products.json when no search query was requested
     // (prevents saving an unsearchable catalog blueprint under a search intent on 0 search matches).
-    if (!queryInfo.value) {
+    if (!effectiveQueryInfo.value) {
       try {
-        const prodUrl = `${origin}/products.json?limit=${Math.min(limit, 25)}`;
+        const prodUrl = `${effectiveOrigin}/products.json?limit=${DISCOVERY_SAMPLE_LIMIT}`;
         await assertSafePublicUrl(prodUrl, { allowLocalhost: allowLocal });
         const pRes = await executeHttp({
           url: prodUrl,
@@ -529,12 +1167,15 @@ export async function discoverTier15Http(
           impersonate,
           timeoutMs: Math.min(timeoutMs, 5000),
           enforcePublicHost: !allowLocal,
+          offline: opts.offline,
+          actionKind: "read",
+          policyCheck: opts.policyCheck,
         });
         if (pRes.status >= 200 && pRes.status < 300) {
           const built = buildVerifiedJsonBlueprint({
             domain,
             intent: opts.intent,
-            urlTemplate: `${origin}/products.json`,
+            urlTemplate: `${effectiveOrigin}/products.json`,
             queryParams: { limit: "{{limit}}" },
             itemsPath: "products",
             fields: {
@@ -545,30 +1186,111 @@ export async function discoverTier15Http(
               url: {
                 path: "handle",
                 transform: "url",
-                urlPrefix: `${origin}/products/`,
+                urlPrefix: `${effectiveOrigin}/products/`,
                 regexGroup: 1,
               },
             },
-            description: `Tier 1.5 auto-discovered Shopify /products.json catalog for ${domain}`,
+            description: `Direct HTTP discovery for Shopify /products.json catalog on ${domain}`,
             visibility: effectiveVisibility,
             orgId: opts.orgId,
             inputs: { limit: { type: "number", required: false, default: 10 } },
-            origin,
+            origin: pRes.finalUrl || prodUrl,
             rawBody: pRes.body,
-            limit,
+            limit: DISCOVERY_SAMPLE_LIMIT,
           });
           if (built) {
-            const latencyMs = Math.round(performance.now() - start);
-            return {
-              ok: true,
-              tier: "tier1.5_http_discovery",
-              strategy: "shopify_products",
-              latencyMs,
-              needsBrowser: false,
-              blueprint: built.blueprint,
-              items: built.items,
-              summary: `Tier 1.5 auto-discovered Shopify catalog for ${domain} in ${latencyMs}ms (0 browser, ${built.items.length} products).`,
-            };
+            let outItems =
+              limit <= DISCOVERY_SAMPLE_LIMIT
+                ? built.items.slice(0, limit)
+                : extractFromJson(
+                    pRes.body,
+                    built.blueprint.tier1_http!.itemsPath,
+                    built.blueprint.tier1_http!.fields,
+                    pRes.finalUrl || prodUrl,
+                    limit,
+                  );
+            let hydrationContractFailed = false;
+            // Always validate the ACTUAL upstream request size whenever `upstreamLimit !== DISCOVERY_SAMPLE_LIMIT`
+            // (both smaller limits like 2 AND larger limits like 15 or 125) so Cold discovery matches
+            // Warm replay's exact upstream limit and error handling.
+            if (upstreamLimit !== DISCOVERY_SAMPLE_LIMIT) {
+              try {
+                const fullProdUrl = `${effectiveOrigin}/products.json?limit=${upstreamLimit}`;
+                await assertSafePublicUrl(fullProdUrl, { allowLocalhost: allowLocal });
+                const fullRes = await executeHttp({
+                  url: fullProdUrl,
+                  method: "GET",
+                  headers: { accept: "application/json" },
+                  impersonate,
+                  timeoutMs: Math.min(timeoutMs, 5000),
+                  enforcePublicHost: !allowLocal,
+                  offline: opts.offline,
+                  actionKind: "read",
+                  policyCheck: opts.policyCheck,
+                });
+                // Fail closed on ANY non-2xx status (e.g. HTTP 422), malformed JSON, or invalid contract
+                // rather than falling back to the stale 10-item probe.
+                if (fullRes.status < 200 || fullRes.status >= 300) {
+                  hydrationContractFailed = true;
+                } else {
+                  const fullProdFinal = fullRes.finalUrl || fullProdUrl;
+                  let fullProdOriginOk = true;
+                  try {
+                    if (new URL(fullProdFinal).origin !== allowedOrigin) {
+                      fullProdOriginOk = false;
+                    }
+                  } catch {
+                    fullProdOriginOk = false;
+                  }
+                  let parsedFullJson = fullProdOriginOk;
+                  if (parsedFullJson) {
+                    try {
+                      JSON.parse(fullRes.body);
+                    } catch {
+                      parsedFullJson = false;
+                    }
+                  }
+                  if (!parsedFullJson) {
+                    hydrationContractFailed = true;
+                  } else {
+                    const hydrated = extractFromJson(
+                      fullRes.body,
+                      built.blueprint.tier1_http!.itemsPath,
+                      built.blueprint.tier1_http!.fields,
+                      fullProdFinal,
+                      limit,
+                    );
+                    const hydCheck = verifyOutput(hydrated, built.blueprint.outputContract, limit);
+                    if (!hydCheck.valid || hydrated.length === 0) {
+                      hydrationContractFailed = true;
+                    } else {
+                      // Always return the actual hydrated response (even when smaller than 10) for Warm replay parity
+                      outItems = hydrated;
+                    }
+                  }
+                }
+              } catch {
+                hydrationContractFailed = true;
+              }
+            }
+            const outCheck = verifyOutput(outItems, built.blueprint.outputContract, limit);
+            const validatedProdBp =
+              !hydrationContractFailed && outCheck.valid && outItems.length >= 1
+                ? applyCallerRequiredFields(built.blueprint, built.items, outItems, limit)
+                : null;
+            if (validatedProdBp) {
+              const latencyMs = Math.round(performance.now() - start);
+              return {
+                ok: true,
+                tier: "tier1.5_http_discovery",
+                strategy: "shopify_products",
+                latencyMs,
+                needsBrowser: false,
+                blueprint: validatedProdBp,
+                items: outItems,
+                summary: `Direct HTTP discovery found Shopify catalog for ${domain} in ${latencyMs}ms (0 browser, ${outItems.length} products).`,
+              };
+            }
           }
         }
       } catch {
@@ -577,105 +1299,512 @@ export async function discoverTier15Http(
     }
   }
 
-  // Strategy 3: WordPress / WooCommerce REST API auto-discovery (same-origin only)
+  // Strategy 3: WordPress / WooCommerce REST API auto-discovery (strictly same `allowedOrigin` before and after redirects)
+  let deferredWpFallback: Tier15DiscoveryResult | null = null;
   const wpApiLink = $('link[rel="https://api.w.org/"]').attr("href")?.trim();
   const looksWordPress = Boolean(wpApiLink) || /\/wp-content\/|wp-json/i.test(html);
   if (looksWordPress) {
-    const wpBase = (() => {
+    const wpBaseUrl = (() => {
       if (wpApiLink) {
         try {
-          const parsed = new URL(wpApiLink, origin);
-          if (parsed.origin === origin) return parsed.toString().replace(/\/+$/, "");
+          const parsed = new URL(wpApiLink, effectiveFinalUrl);
+          if (parsed.origin === allowedOrigin) {
+            return parsed;
+          }
+          // Advertised WP API link points to a different origin; refuse to probe cross-origin
+          return null;
         } catch {
-          // ignore
+          return null;
         }
       }
-      return `${origin}/wp-json`;
+      return new URL(`${allowedOrigin}/wp-json`);
     })();
+
+    const buildWpEndpointUrl = (base: URL, subPath: string, perPage: number, query?: string): string => {
+      const u = new URL(base.toString());
+      if (u.searchParams.has("rest_route")) {
+        const baseRoute = (u.searchParams.get("rest_route") || "/").replace(/\/+$/, "");
+        u.searchParams.set("rest_route", `${baseRoute}${subPath}`);
+      } else {
+        const basePath = u.pathname.replace(/\/+$/, "");
+        u.pathname = `${basePath}${subPath}`;
+      }
+      u.searchParams.set("per_page", String(perPage));
+      if (query) {
+        u.searchParams.set("search", query);
+      }
+      return u.toString();
+    };
 
     const wpCandidates: Array<{
       strategy: "woocommerce_rest" | "wordpress_rest";
-      endpoint: string;
+      subPath: string;
       fields: Record<string, FieldExtractRule>;
       desc: string;
-    }> = [
-      {
-        strategy: "woocommerce_rest",
-        endpoint: `${wpBase}/wc/store/v1/products`,
-        fields: {
-          title: { path: "name", transform: "decode_html", regexGroup: 1 },
-          price: { path: "prices.price", transform: "price_cents", regexGroup: 1 },
-          currency: { path: "prices.currency_code", transform: "trim", regexGroup: 1 },
-          url: { path: "permalink", transform: "url", urlPrefix: origin, regexGroup: 1 },
-        },
-        desc: `Tier 1.5 WooCommerce Store API discovery for ${domain}`,
-      },
-      {
-        strategy: "wordpress_rest",
-        endpoint: `${wpBase}/wp/v2/posts`,
-        fields: {
-          title: { path: "title.rendered", transform: "decode_html", regexGroup: 1 },
-          url: { path: "link", transform: "url", urlPrefix: origin, regexGroup: 1 },
-          publishedAt: { path: "date", transform: "trim", regexGroup: 1 },
-        },
-        desc: `Tier 1.5 WordPress REST API discovery for ${domain}`,
-      },
-    ];
+    }> = wpBaseUrl
+      ? [
+          {
+            strategy: "woocommerce_rest",
+            subPath: "/wc/store/v1/products",
+            fields: {
+              title: { path: "name", transform: "decode_html", regexGroup: 1 },
+              price: { path: "prices.price", transform: "price_cents", regexGroup: 1 },
+              currency: { path: "prices.currency_code", transform: "trim", regexGroup: 1 },
+              url: { path: "permalink", transform: "url", regexGroup: 1 },
+            },
+            desc: `Direct HTTP WooCommerce Store API discovery for ${domain}`,
+          },
+          {
+            strategy: "wordpress_rest",
+            subPath: "/wp/v2/posts",
+            fields: {
+              title: { path: "title.rendered", transform: "decode_html", regexGroup: 1 },
+              url: { path: "link", transform: "url", regexGroup: 1 },
+              summary: { path: "excerpt.rendered", transform: "strip_html", regexGroup: 1 },
+              publishedAt: { path: "date", transform: "trim", regexGroup: 1 },
+            },
+            desc: `Direct HTTP WordPress REST API discovery for ${domain}`,
+          },
+        ]
+      : [];
 
     for (const cand of wpCandidates) {
+      if (!wpBaseUrl) continue;
       try {
-        const probeUrl = queryInfo.value
-          ? `${cand.endpoint}?per_page=${Math.min(limit, 20)}&search=${encodeURIComponent(queryInfo.value)}`
-          : `${cand.endpoint}?per_page=${Math.min(limit, 20)}`;
+        const probeUrl = buildWpEndpointUrl(
+          wpBaseUrl,
+          cand.subPath,
+          DISCOVERY_SAMPLE_LIMIT,
+          effectiveQueryInfo.value,
+        );
         await assertSafePublicUrl(probeUrl, { allowLocalhost: allowLocal });
         const wRes = await executeHttp({
           url: probeUrl,
           method: "GET",
           headers: { accept: "application/json" },
           impersonate,
-          timeoutMs: Math.min(timeoutMs, 4000),
+          timeoutMs: Math.max(3500, Math.min(timeoutMs, 4500)),
           enforcePublicHost: !allowLocal,
+          offline: opts.offline,
+          actionKind: "read",
+          policyCheck: opts.policyCheck,
         });
         if (wRes.status >= 200 && wRes.status < 300) {
-          const qp: Record<string, string> = { per_page: "{{limit}}" };
+          const wFinalUrl = wRes.finalUrl || probeUrl;
+          let wFinalParsed: URL;
+          try {
+            wFinalParsed = new URL(wFinalUrl);
+          } catch {
+            continue;
+          }
+          // Enforce same `allowedOrigin` AFTER redirects too
+          if (wFinalParsed.origin !== allowedOrigin) {
+            continue;
+          }
+          // Preserve non-dynamic, non-sensitive routing query parameters (e.g. `rest_route=/wp/v2/posts`),
+          // AND rebind any redirected search query alias (e.g. `search=boots` -> `q=boots`) to `{{query}}`!
+          const redirectedQueryInfo = effectiveQueryInfo.value
+            ? extractQueryFromUrl(wFinalParsed, effectiveQueryInfo.value)
+            : {};
+          const redirectedSearchKeys = new Set<string>(
+            redirectedQueryInfo.matchedInUrl && redirectedQueryInfo.keys?.length
+              ? redirectedQueryInfo.keys
+              : redirectedQueryInfo.matchedInUrl && redirectedQueryInfo.key
+                ? [redirectedQueryInfo.key]
+                : [],
+          );
+          const origProbeParsed = new URL(probeUrl);
+          const origProbePathname = origProbeParsed.pathname;
+          const qp: Record<string, string> = {};
+          const boundLimitKeys = new Set<string>();
+          let boundWpSearch = false;
+          let boundWpLimit = false;
+          for (const [qk, qv] of wFinalParsed.searchParams.entries()) {
+            if (qk === "per_page" && Number(qv) === DISCOVERY_SAMPLE_LIMIT) {
+              qp[qk] = "{{limit}}";
+              boundLimitKeys.add(qk);
+              boundWpLimit = true;
+              continue;
+            }
+            if (isSensitiveParamKey(qk) || isSensitiveSecretValue(qv)) continue;
+            // Rebind ALL redirected/mirrored pagination aliases (e.g. `limit=10&per_page=10` or
+            // `limit=10&page_size=10`) rather than stopping after the first key.
+            if (WP_PAGINATION_ALIAS_RE.test(qk) && Number(qv) === DISCOVERY_SAMPLE_LIMIT) {
+              qp[qk] = "{{limit}}";
+              boundLimitKeys.add(qk);
+              boundWpLimit = true;
+              continue;
+            }
+            if (redirectedSearchKeys.has(qk)) {
+              qp[qk] = "{{query}}";
+              boundWpSearch = true;
+              continue;
+            }
+            if (qk === "search" && effectiveQueryInfo.value) {
+              qp[qk] = "{{query}}";
+              boundWpSearch = true;
+              continue;
+            }
+            qp[qk] = qv;
+          }
+          const wpSynthesizedPerPage = !boundWpLimit;
+          if (!boundWpLimit) {
+            qp.per_page = "{{limit}}";
+            boundLimitKeys.add("per_page");
+          }
+          // Detect ANY redirect (including query-only redirects like `/posts?per_page=10` ->
+          // `/posts?per_page=10&batch=10`) so dependent routing params are always compared.
+          const wpWasRedirected =
+            wFinalParsed.pathname !== origProbePathname ||
+            wFinalParsed.search !== origProbeParsed.search;
+          const hasSpeculativeLimitBinding =
+            wpSynthesizedPerPage ||
+            boundLimitKeys.size > 1 ||
+            Array.from(boundLimitKeys).some((bk) => bk !== "per_page");
           const inputs: Blueprint["inputs"] = {
             limit: { type: "number", required: false, default: 10 },
           };
-          if (queryInfo.value) {
-            qp.search = "{{query}}";
+          let wpUrlTemplatePath = wFinalParsed.pathname;
+          if (effectiveQueryInfo.value) {
+            // Rewrite matching search segments ONLY when the pathname changed across a redirect,
+            // preserving LCS-aligned fixed route segments and rejecting ambiguous duplicates.
+            const wpPathRewrite = rewriteRedirectedSearchPath(
+              origProbePathname,
+              wFinalParsed.pathname,
+              effectiveQueryInfo.value,
+            );
+            if (wpPathRewrite.ambiguous) {
+              continue;
+            }
+            if (wpPathRewrite.matched) {
+              wpUrlTemplatePath = wpPathRewrite.pathname;
+              boundWpSearch = true;
+            }
+            if (!boundWpSearch) {
+              // Redirect dropped/froze search query with no parameterizable slot; reject candidate
+              continue;
+            }
             inputs.query = {
               type: "string",
               required: false,
-              default: queryInfo.value,
+              default: effectiveQueryInfo.value,
               description: `Search query for ${domain}`,
             };
           }
           const built = buildVerifiedJsonBlueprint({
             domain,
             intent: opts.intent,
-            urlTemplate: cand.endpoint,
+            urlTemplate: `${wFinalParsed.origin}${wpUrlTemplatePath}`,
             queryParams: qp,
             fields: cand.fields,
             description: cand.desc,
             visibility: effectiveVisibility,
             orgId: opts.orgId,
             inputs,
-            origin,
+            origin: wFinalUrl,
             rawBody: wRes.body,
-            limit,
+            limit: DISCOVERY_SAMPLE_LIMIT,
+            dedupeBy: "url",
           });
-          if (built) {
+          // Reject default/unused or duplicate-title WordPress blogs using the caller-independent sample
+          const rawWpCount = built?.items.length ?? 0;
+          const uniqueWpTitles = built
+            ? new Set(
+                built.items
+                  .map((it) => String(it.title ?? "").trim().toLowerCase())
+                  .filter(Boolean),
+              ).size
+            : 0;
+          const isDuplicateHeavyWpFeed =
+            cand.strategy === "wordpress_rest" &&
+            rawWpCount >= 4 &&
+            uniqueWpTitles / rawWpCount < 0.7;
+          const isStubWpFeed =
+            cand.strategy === "wordpress_rest" &&
+            !effectiveQueryInfo.value &&
+            built &&
+            (uniqueWpTitles < 3 ||
+              isDuplicateHeavyWpFeed ||
+              built.items.every((it) =>
+                /^(?:hello world!?|sample page|privacy policy|test post)$/i.test(
+                  String(it.title ?? "").trim(),
+                ),
+              ));
+          // Parse raw array once so we know pre-deduplication count AND can match exact per_page=limit slicing for small limits
+          const rawWpArray = (() => {
+            try {
+              const p = JSON.parse(wRes.body) as unknown;
+              return Array.isArray(p) ? p : null;
+            } catch {
+              return null;
+            }
+          })();
+          const rawProbeCount = rawWpArray?.length ?? 0;
+          if (built && !isStubWpFeed) {
+            let outItems: ExtractedItem[] =
+              limit <= DISCOVERY_SAMPLE_LIMIT
+                ? built.items.slice(0, limit)
+                : extractFromJson(
+                    wRes.body,
+                    built.blueprint.tier1_http!.itemsPath,
+                    built.blueprint.tier1_http!.fields,
+                    wFinalUrl,
+                    limit,
+                    "url",
+                  );
+            let wpHydrationFailed = false;
+            // Reconcile WP pagination across two observed sizes (DISCOVERY_SAMPLE_LIMIT -> compareSize):
+            // 1) Reject cross-origin or path-based pagination (`/batch/10` -> `/batch/15`).
+            // 2) Reject unexpected non-limit query mutations or newly injected params.
+            // 3) Require at least ONE demonstrably dynamic query parameter (`dynamicChangedKeys.size > 0`).
+            // 4) Restore EVERY non-dynamic `boundLimitKeys` entry (including omitted keys!) to its
+            // original literal value so speculative bindings like shoe `size=10` NEVER leak.
+            const reconcileWpPagination = (
+              baseQp: Record<string, string>,
+              compareParsed: URL,
+              compareSize: number,
+            ): Record<string, string> | null => {
+              if (
+                compareParsed.origin !== allowedOrigin ||
+                compareParsed.pathname !== wFinalParsed.pathname
+              ) {
+                return null;
+              }
+              const nextQp = { ...baseQp };
+              const dynamicChangedKeys = new Set<string>();
+              // Forward check: every non-sensitive key in `compareParsed` must exist in `wFinalParsed`
+              // and either track `DISCOVERY_SAMPLE_LIMIT -> compareSize` or remain identical.
+              for (const [ck, cv] of compareParsed.searchParams.entries()) {
+                if (isSensitiveParamKey(ck) || isSensitiveSecretValue(cv)) continue;
+                const origVal = wFinalParsed.searchParams.get(ck);
+                if (
+                  origVal !== null &&
+                  Number(origVal) === DISCOVERY_SAMPLE_LIMIT &&
+                  Number(cv) === compareSize
+                ) {
+                  nextQp[ck] = "{{limit}}";
+                  dynamicChangedKeys.add(ck);
+                } else if (origVal === null || cv !== origVal) {
+                  return null;
+                }
+              }
+              // Reverse check: every non-sensitive key in `wFinalParsed` that disappeared
+              // in `compareParsed` MUST be rejected unless it is a non-dynamic speculative pagination alias
+              // (like shoe `size=10`, which we restore to literal `"10"` below).
+              for (const [ok, ov] of wFinalParsed.searchParams.entries()) {
+                if (isSensitiveParamKey(ok) || isSensitiveSecretValue(ov)) continue;
+                if (!compareParsed.searchParams.has(ok) && !boundLimitKeys.has(ok)) {
+                  return null;
+                }
+              }
+              if (dynamicChangedKeys.size === 0) {
+                return null;
+              }
+              for (const bk of boundLimitKeys) {
+                if (dynamicChangedKeys.has(bk)) continue;
+                const origVal = wFinalParsed.searchParams.get(bk);
+                if (origVal !== null) {
+                  nextQp[bk] = origVal;
+                } else {
+                  delete nextQp[bk];
+                }
+              }
+              return nextQp;
+            };
+            // Always validate the ACTUAL upstream `per_page` request whenever `upstreamLimit !== DISCOVERY_SAMPLE_LIMIT`
+            // (both small limits like 2 AND large limits like 15 or 125) so Cold discovery matches Warm replay
+            // identically.
+            if (upstreamLimit !== DISCOVERY_SAMPLE_LIMIT) {
+              try {
+                const fullWpUrl = buildWpEndpointUrl(
+                  wpBaseUrl,
+                  cand.subPath,
+                  upstreamLimit,
+                  effectiveQueryInfo.value,
+                );
+                await assertSafePublicUrl(fullWpUrl, { allowLocalhost: allowLocal });
+                const fullRes = await executeHttp({
+                  url: fullWpUrl,
+                  method: "GET",
+                  headers: { accept: "application/json" },
+                  impersonate,
+                  timeoutMs: Math.max(3500, Math.min(timeoutMs, 4500)),
+                  enforcePublicHost: !allowLocal,
+                  offline: opts.offline,
+                  actionKind: "read",
+                  policyCheck: opts.policyCheck,
+                });
+                // Fail closed on HTTP 4xx/5xx (e.g. 422), cross-origin/path-changing redirects, malformed JSON,
+                // or invalid contracts rather than returning the stale 10-item probe.
+                if (fullRes.status < 200 || fullRes.status >= 300) {
+                  wpHydrationFailed = true;
+                } else {
+                  const fullFinalUrl = fullRes.finalUrl || fullWpUrl;
+                  const fullParsed = new URL(fullFinalUrl);
+                  const reconciledQp = built.blueprint.tier1_http?.queryParams
+                    ? reconcileWpPagination(
+                        built.blueprint.tier1_http.queryParams,
+                        fullParsed,
+                        upstreamLimit,
+                      )
+                    : null;
+                  if (!reconciledQp) {
+                    wpHydrationFailed = true;
+                  } else {
+                    built.blueprint.tier1_http!.queryParams = reconciledQp;
+                    let parsedFullJson = true;
+                    try {
+                      JSON.parse(fullRes.body);
+                    } catch {
+                      parsedFullJson = false;
+                    }
+                    if (!parsedFullJson) {
+                      wpHydrationFailed = true;
+                    } else {
+                      const hydrated = extractFromJson(
+                        fullRes.body,
+                        built.blueprint.tier1_http!.itemsPath,
+                        built.blueprint.tier1_http!.fields,
+                        fullFinalUrl,
+                        limit,
+                        "url",
+                      );
+                      const hydCheck = verifyOutput(hydrated, built.blueprint.outputContract, limit);
+                      if (!hydCheck.valid || hydrated.length === 0) {
+                        wpHydrationFailed = true;
+                      } else {
+                        // Always use the actual hydrated response (even if < 10 items) to match Warm replay
+                        outItems = hydrated;
+                      }
+                    }
+                  }
+                }
+              } catch {
+                wpHydrationFailed = true;
+              }
+            } else if (
+              built.blueprint.tier1_http?.queryParams &&
+              (hasSpeculativeLimitBinding || wpWasRedirected)
+            ) {
+              // Default discovery (`upstreamLimit === 10`) on ANY redirected endpoint (path OR query-only!)
+              // or endpoint with multiple / non-`per_page` / synthesized pagination candidates: run one
+              // comparison probe at `per_page=9` and validate BOTH URL reconciliation AND JSON response
+              // extraction + outputContract.
+              const probeDiffSize = DISCOVERY_SAMPLE_LIMIT - 1;
+              try {
+                const diffWpUrl = buildWpEndpointUrl(
+                  wpBaseUrl,
+                  cand.subPath,
+                  probeDiffSize,
+                  effectiveQueryInfo.value,
+                );
+                await assertSafePublicUrl(diffWpUrl, { allowLocalhost: allowLocal });
+                const diffRes = await executeHttp({
+                  url: diffWpUrl,
+                  method: "GET",
+                  headers: { accept: "application/json" },
+                  impersonate,
+                  timeoutMs: Math.max(2500, Math.min(timeoutMs, 3500)),
+                  enforcePublicHost: !allowLocal,
+                  offline: opts.offline,
+                  actionKind: "read",
+                  policyCheck: opts.policyCheck,
+                });
+                const diffFinalUrl = diffRes.finalUrl || diffWpUrl;
+                const diffParsed = new URL(diffFinalUrl);
+                if (diffRes.status < 200 || diffRes.status >= 300) {
+                  wpHydrationFailed = true;
+                } else {
+                  const reconciledQp = reconcileWpPagination(
+                    built.blueprint.tier1_http.queryParams,
+                    diffParsed,
+                    probeDiffSize,
+                  );
+                  if (!reconciledQp) {
+                    wpHydrationFailed = true;
+                  } else {
+                    let parsedDiffJson = true;
+                    try {
+                      JSON.parse(diffRes.body);
+                    } catch {
+                      parsedDiffJson = false;
+                    }
+                    if (!parsedDiffJson) {
+                      wpHydrationFailed = true;
+                    } else {
+                      const diffItems = extractFromJson(
+                        diffRes.body,
+                        built.blueprint.tier1_http!.itemsPath,
+                        built.blueprint.tier1_http!.fields,
+                        diffFinalUrl,
+                        probeDiffSize,
+                        "url",
+                      );
+                      const diffCheck = verifyOutput(
+                        diffItems,
+                        built.blueprint.outputContract,
+                        probeDiffSize,
+                      );
+                      if (!diffCheck.valid || diffItems.length === 0) {
+                        wpHydrationFailed = true;
+                      } else {
+                        built.blueprint.tier1_http.queryParams = reconciledQp;
+                      }
+                    }
+                  }
+                }
+              } catch {
+                // Fail closed: NEVER save speculative `{{limit}}` bindings when comparison probe failed
+                wpHydrationFailed = true;
+              }
+            }
+            const outCheck = verifyOutput(outItems, built.blueprint.outputContract, limit);
+            const validatedWpBp =
+              !wpHydrationFailed && outCheck.valid && outItems.length >= 1
+                ? applyCallerRequiredFields(built.blueprint, built.items, outItems, limit)
+                : null;
+            if (!validatedWpBp) {
+              continue;
+            }
             const latencyMs = Math.round(performance.now() - start);
-            return {
+            const wpResult: Tier15DiscoveryResult = {
               ok: true,
               tier: "tier1.5_http_discovery",
               strategy: cand.strategy,
               latencyMs,
               needsBrowser: false,
-              blueprint: built.blueprint,
-              items: built.items,
-              summary: `Tier 1.5 compiled ${built.blueprint.id} via ${cand.strategy} in ${latencyMs}ms (0 browser, ${built.items.length} items).`,
+              blueprint: validatedWpBp,
+              items: outItems,
+              summary: `Direct HTTP discovery compiled ${validatedWpBp.id} via ${cand.strategy} in ${latencyMs}ms (0 browser, ${outItems.length} items).`,
             };
+            // On a homepage `/`, check whether the homepage actually surfaces these blog posts; if not,
+            // prefer the homepage's own product/content HTML first and keep WP REST as fallback!
+            const isHomepageRoot =
+              !effectiveQueryInfo.value && (effectiveUrlObj.pathname === "/" || effectiveUrlObj.pathname === "");
+            if (cand.strategy === "wordpress_rest" && isHomepageRoot) {
+              const lowerHtml = html.toLowerCase();
+              const overlapCount = built.items.slice(0, 6).filter((it) => {
+                const u = typeof it.url === "string" ? it.url.trim() : "";
+                const slug = u ? u.replace(/\/+$/, "").split("/").pop()?.toLowerCase() ?? "" : "";
+                const t = typeof it.title === "string" ? it.title.trim().slice(0, 28).toLowerCase() : "";
+                return (slug.length >= 6 && lowerHtml.includes(slug)) || (t.length >= 14 && lowerHtml.includes(t));
+              }).length;
+              // Detect repetitive boilerplate announcement posts (e.g. 3+ monthly posts sharing the exact same opening sentence)
+              const topPrefixes = built.items
+                .slice(0, 4)
+                .map((it) => String(it.summary ?? "").trim().slice(0, 35).toLowerCase())
+                .filter((p) => p.length >= 25);
+              const maxPrefixFreq = topPrefixes.reduce((bestCnt, p) => {
+                const c = topPrefixes.filter((x) => x === p).length;
+                return Math.max(bestCnt, c);
+              }, 0);
+              const isRepetitiveAnnouncementFeed = maxPrefixFreq >= 3;
+              if (overlapCount === 0 || isRepetitiveAnnouncementFeed) {
+                deferredWpFallback = wpResult;
+                continue;
+              }
+            }
+            return wpResult;
           }
         }
       } catch {
@@ -684,13 +1813,172 @@ export async function discoverTier15Http(
     }
   }
 
-  // Strategy 4: __NEXT_DATA__, Schema.org JSON-LD, and Semantic Static HTML via html-infer
+  // Helper for Strategy 5: Same-origin RSS / Atom feed discovery (strictly `allowedOrigin` before and after redirects)
+  const tryRssAtomDiscovery = async (): Promise<{ result: Tier15DiscoveryResult; sampleCount: number } | null> => {
+    if (effectiveQueryInfo.value) return null;
+    const feedHref = $(
+      'link[rel~="alternate"][type="application/rss+xml"], link[rel~="alternate"][type="application/atom+xml"], link[rel~="alternate"][type="text/xml"]',
+    )
+      .first()
+      .attr("href")
+      ?.trim();
+    if (!feedHref) return null;
+    try {
+      const feedUrl = new URL(feedHref, effectiveFinalUrl);
+      if (feedUrl.origin !== allowedOrigin) return null;
+      await assertSafePublicUrl(feedUrl.toString(), { allowLocalhost: allowLocal });
+      const rssAcceptHeader = "application/rss+xml, application/atom+xml, application/xml, text/xml";
+      const fRes = await executeHttp({
+        url: feedUrl.toString(),
+        method: "GET",
+        headers: { accept: rssAcceptHeader },
+        impersonate,
+        timeoutMs: Math.min(timeoutMs, 4000),
+        enforcePublicHost: !allowLocal,
+        offline: opts.offline,
+        actionKind: "read",
+        policyCheck: opts.policyCheck,
+      });
+      if (fRes.status < 200 || fRes.status >= 300) return null;
+      const effectiveFeedUrl = fRes.finalUrl || feedUrl.toString();
+      const effectiveFeedParsed = new URL(effectiveFeedUrl);
+      if (effectiveFeedParsed.origin !== allowedOrigin) return null;
+      const isAtom = /<entry\b/i.test(fRes.body);
+      const hasItems = isAtom || /<item\b/i.test(fRes.body);
+      if (!hasItems) return null;
+      const itemSelector = isAtom ? "entry" : "item";
+      // Omit persisted `urlPrefix` so runtime `resp.finalUrl` resolves feed-relative URLs cleanly
+      const fields: Record<string, FieldExtractRule> = isAtom
+        ? {
+            title: { selector: "title", transform: "decode_html", regexGroup: 1 },
+            url: { selector: "link", attr: "href", transform: "url", regexGroup: 1 },
+            summary: { selector: "summary, content", transform: "strip_html", regexGroup: 1 },
+            publishedAt: { selector: "updated, published", transform: "trim", regexGroup: 1 },
+          }
+        : {
+            title: { selector: "title", transform: "decode_html", regexGroup: 1 },
+            url: { selector: "link", transform: "url", regexGroup: 1 },
+            summary: { selector: "description", transform: "strip_html", regexGroup: 1 },
+            publishedAt: { selector: "pubDate", transform: "trim", regexGroup: 1 },
+          };
+      const rawBp = sanitizeBlueprint({
+        id: `${domain}/${opts.intent}`,
+        domain,
+        intent: opts.intent,
+        actionKind: "read",
+        visibility: effectiveVisibility,
+        orgId: opts.orgId,
+        description: `Direct HTTP RSS/Atom feed discovery for ${domain} (${effectiveFeedParsed.pathname})`,
+        version: 1,
+        updatedAt: new Date().toISOString(),
+        source: "learned",
+        inputs: {},
+        tier1_http: {
+          method: "GET",
+          urlTemplate: effectiveFeedUrl,
+          headers: { accept: rssAcceptHeader },
+          impersonate,
+          responseType: "html",
+          itemSelector,
+          dedupeBy: "url",
+          fields,
+        },
+        outputContract: {
+          minItems: 1,
+          requiredFields: ["title"],
+          minFieldCoverage: 0.7,
+        },
+      });
+      const scrubbedFeed = scrubBlueprintCredentials(rawBp);
+      const bp = sanitizeBlueprint({
+        ...scrubbedFeed.blueprint,
+        visibility: scrubbedFeed.scrubbedCount > 0 ? "private" : effectiveVisibility,
+      });
+      const sampledItems = extractFromHtml(fRes.body, itemSelector, undefined, fields, effectiveFeedUrl, DISCOVERY_SAMPLE_LIMIT, "url");
+      const check = verifyOutput(sampledItems, bp.outputContract, DISCOVERY_SAMPLE_LIMIT);
+      if (check.valid && sampledItems.length >= 1) {
+        const rssPrefixes = sampledItems
+          .slice(0, 4)
+          .map((it) => String(it.summary ?? "").trim().slice(0, 35).toLowerCase())
+          .filter((p) => p.length >= 25);
+        const maxRssPrefixFreq = rssPrefixes.reduce(
+          (bestCnt, p) => Math.max(bestCnt, rssPrefixes.filter((x) => x === p).length),
+          0,
+        );
+        if (maxRssPrefixFreq >= 3) return null;
+        const outItems =
+          limit <= DISCOVERY_SAMPLE_LIMIT
+            ? sampledItems.slice(0, limit)
+            : extractFromHtml(fRes.body, itemSelector, undefined, fields, effectiveFeedUrl, limit, "url");
+        const outCheck = verifyOutput(outItems, bp.outputContract, limit);
+        const validatedFeedBp =
+          outCheck.valid && outItems.length >= 1
+            ? applyCallerRequiredFields(bp, sampledItems, outItems, limit)
+            : null;
+        if (!validatedFeedBp) return null;
+        const latencyMs = Math.round(performance.now() - start);
+        return {
+          sampleCount: sampledItems.length,
+          result: {
+            ok: true,
+            tier: "tier1.5_http_discovery",
+            strategy: "rss_atom",
+            latencyMs,
+            needsBrowser: false,
+            blueprint: validatedFeedBp,
+            items: outItems,
+            summary: `Direct HTTP discovery compiled ${validatedFeedBp.id} via RSS/Atom feed in ${latencyMs}ms (0 browser, ${outItems.length} items).`,
+          },
+        };
+      }
+    } catch {
+      // fall through
+    }
+    return null;
+  };
+
+  // Strategy 4: __NEXT_DATA__, Embedded SSR JSON, Schema.org JSON-LD, and Semantic Static HTML via html-infer
+  // Allow fast page-overview fallback during direct-HTTP discovery ONLY for pure static search-box homepages (no SPA mount, <form action>, short body)
+  const visibleBodyLenT15 = $("body")
+    .clone()
+    .find("script,style,noscript,svg,template")
+    .remove()
+    .end()
+    .text()
+    .replace(/\s+/g, " ")
+    .trim().length;
+  const metaDescT15 =
+    $('meta[name="description"]').first().attr("content")?.trim() ||
+    $('meta[property="og:description"]').first().attr("content")?.trim() ||
+    "";
+  const pageTitleT15 = $("title").first().text().replace(/\s+/g, " ").trim();
+  const metaDescLenT15 = metaDescT15.length;
+  const subHeadingCountT15 = $("h2, h3").length;
+  const isTinyClientUtilityShell =
+    !effectiveQueryInfo.value &&
+    html.length < 15_000 &&
+    visibleBodyLenT15 < 80 &&
+    metaDescLenT15 >= 35 &&
+    /data-ssr=["']false["']/i.test(html) &&
+    /\b(?:url\s+shorten|link\s+shorten|shortening\s+(?:of\s+)?(?:long\s+)?links|speed\s+test|ip\s+lookup|qr\s+code\s+generat|password\s+generat)\b/i.test(
+      `${pageTitleT15} ${metaDescT15}`,
+    );
+  const isStaticSearchUtilityPage =
+    isTinyClientUtilityShell ||
+    (!effectiveQueryInfo.value &&
+      $("#root, #app, #__next, [data-reactroot], app-root").length === 0 &&
+      visibleBodyLenT15 > 0 &&
+      (($('form[action] input[name="q"], form[action] input[type="search"]').length > 0 &&
+        visibleBodyLenT15 < 350) ||
+        ($("form").length > 0 && metaDescLenT15 >= 80 && visibleBodyLenT15 < 1200) ||
+        (subHeadingCountT15 <= 1 && metaDescLenT15 >= 30 && visibleBodyLenT15 < 8000)));
+
   const inferred = inferHtmlBlueprintFromPages(
     [
       {
         timestamp: Date.now(),
-        url: urlObj.toString(),
-        pathname: urlObj.pathname,
+        url: effectiveFinalUrl,
+        pathname: effectiveUrlObj.pathname,
         status: primaryRes.status,
         html,
       },
@@ -700,140 +1988,220 @@ export async function discoverTier15Http(
       domain,
       visibility: effectiveVisibility,
       orgId: opts.orgId,
+      allowPageOverview: isStaticSearchUtilityPage,
     },
   );
 
   if (inferred?.blueprint?.tier1_http) {
     const t1 = inferred.blueprint.tier1_http;
-    let items: ExtractedItem[] = [];
-    if (t1.responseType === "nextdata") {
-      items = extractFromNextData(html, t1.itemsPath, t1.fields, origin, limit);
-    } else if (t1.responseType === "jsonld") {
-      items = extractFromJsonLd(html, t1.jsonLdType, t1.itemsPath, t1.fields, origin, limit);
-    } else if (t1.responseType === "html" && t1.itemSelector) {
-      items = extractFromHtml(html, t1.itemSelector, undefined, t1.fields, origin, limit);
-    }
-    const check = verifyOutput(items, inferred.blueprint.outputContract, limit);
-    if (check.valid && items.length >= 1) {
-      const strategy: Tier15Strategy =
-        inferred.responseType === "nextdata"
-          ? "nextdata"
-          : inferred.responseType === "jsonld"
-            ? "jsonld"
-            : "static_html";
-      const latencyMs = Math.round(performance.now() - start);
-      return {
-        ok: true,
-        tier: "tier1.5_http_discovery",
-        strategy,
-        latencyMs,
-        needsBrowser: false,
-        blueprint: inferred.blueprint,
-        items,
-        summary: `Tier 1.5 compiled ${inferred.blueprint.id} via ${strategy} in ${latencyMs}ms (0 browser, ${items.length} items).`,
-      };
+    const extractHtmlStrategyItems = (maxItems: number): ExtractedItem[] => {
+      if (t1.responseType === "nextdata") {
+        return extractFromNextData(
+          html,
+          t1.itemsPath,
+          t1.fields,
+          effectiveFinalUrl,
+          maxItems,
+          t1.dedupeBy,
+          { embeddedSource: t1.embeddedSource },
+        );
+      }
+      if (t1.responseType === "jsonld") {
+        return extractFromJsonLd(
+          html,
+          t1.jsonLdType,
+          t1.itemsPath,
+          t1.fields,
+          effectiveFinalUrl,
+          maxItems,
+          t1.dedupeBy,
+        );
+      }
+      if (t1.responseType === "html" && t1.itemSelector) {
+        return extractFromHtml(
+          html,
+          t1.itemSelector,
+          undefined,
+          t1.fields,
+          effectiveFinalUrl,
+          maxItems,
+          t1.dedupeBy,
+          { editorialFilter: t1.editorialFilter, pageUrl: effectiveFinalUrl },
+        );
+      }
+      return [];
+    };
+    const sampledItems = extractHtmlStrategyItems(DISCOVERY_SAMPLE_LIMIT);
+    const check = verifyOutput(sampledItems, inferred.blueprint.outputContract, DISCOVERY_SAMPLE_LIMIT);
+    const queryMatches = !effectiveQueryInfo.value || itemsMatchSearchQuery(sampledItems, effectiveQueryInfo.value);
+    if (check.valid && sampledItems.length >= 1 && queryMatches) {
+      let finalBp: Blueprint | undefined = inferred.blueprint;
+      if (effectiveQueryInfo.value) {
+        const matchedKeys =
+          effectiveQueryInfo.keys && effectiveQueryInfo.keys.length > 0
+            ? effectiveQueryInfo.keys
+            : effectiveQueryInfo.key
+              ? [effectiveQueryInfo.key]
+              : [];
+        try {
+          const bpUrl = new URL(t1.urlTemplate);
+          const htmlPathRewrite = rewriteRedirectedSearchPath(
+            urlObj.pathname,
+            bpUrl.pathname,
+            effectiveQueryInfo.value,
+          );
+          const hasQueryInUrl =
+            effectiveQueryInfo.matchedInUrl &&
+            matchedKeys.some((mk) => bpUrl.searchParams.has(mk) || effectiveUrlObj.searchParams.has(mk));
+          const hasQueryInParams = Boolean(
+            effectiveQueryInfo.matchedInUrl &&
+              t1.queryParams &&
+              matchedKeys.some((mk) => mk in t1.queryParams!),
+          );
+          if (!htmlPathRewrite.ambiguous && (htmlPathRewrite.matched || hasQueryInUrl || hasQueryInParams)) {
+            const boundQueryParams: Record<string, string> = { ...(t1.queryParams ?? {}) };
+            const replacedVars = new Set<string>();
+            if (effectiveQueryInfo.matchedInUrl) {
+              for (const mk of matchedKeys) {
+                const prevVal = boundQueryParams[mk];
+                if (typeof prevVal === "string") {
+                  for (const m of prevVal.matchAll(/\{\{\s*([a-zA-Z0-9_]+)\s*\}\}/g)) {
+                    if (m[1] && m[1] !== "query") replacedVars.add(m[1]);
+                  }
+                }
+                bpUrl.searchParams.delete(mk);
+                boundQueryParams[mk] = "{{query}}";
+              }
+            }
+            // Build URL string without percent-encoding `{{query}}` in rewritten path segments
+            const nextUrlStr = `${bpUrl.origin}${htmlPathRewrite.pathname}${bpUrl.search}`;
+            const remainingTemplateText = [
+              nextUrlStr,
+              t1.bodyTemplate ?? "",
+              ...Object.values(boundQueryParams),
+            ].join(" ");
+            const cleanedInputs: Blueprint["inputs"] = { ...inferred.blueprint.inputs };
+            for (const rv of replacedVars) {
+              if (!new RegExp(`\\{\\{\\s*${rv}\\s*\\}\\}`).test(remainingTemplateText)) {
+                delete cleanedInputs[rv];
+              }
+            }
+            cleanedInputs.query = {
+              type: "string",
+              required: true,
+              default: effectiveQueryInfo.value,
+              description: `Search query for ${domain}`,
+            };
+            finalBp = sanitizeBlueprint({
+              ...inferred.blueprint,
+              inputs: cleanedInputs,
+              tier1_http: {
+                ...t1,
+                urlTemplate: nextUrlStr,
+                queryParams: boundQueryParams,
+              },
+            });
+          } else {
+            finalBp = undefined;
+          }
+        } catch {
+          finalBp = undefined;
+        }
+      }
+      if (finalBp) {
+        const strategy: Tier15Strategy =
+          inferred.responseType === "nextdata"
+            ? "nextdata"
+            : inferred.responseType === "jsonld"
+              ? "jsonld"
+              : "static_html";
+        // Evaluate static HTML richness using the fixed caller-independent discovery sample (`sampledItems`),
+        // never the caller's `limit`, so requested limit never alters which source compiles.
+        if (strategy === "static_html" && !effectiveQueryInfo.value) {
+          const withUrls = sampledItems.filter((it) => typeof it.url === "string" && it.url.trim().length > 0).length;
+          const withSummaries = sampledItems.filter((it) => typeof it.summary === "string" && it.summary.trim().length >= 20).length;
+          const avgTitleLen =
+            sampledItems.reduce((s, it) => s + String(it.title ?? "").length, 0) / Math.max(1, sampledItems.length);
+          const withPrices = sampledItems.filter((it) => it.price !== null && it.price !== undefined).length;
+          const isPricedProductCatalog =
+            sampledItems.length >= 4 &&
+            withPrices >= Math.ceil(sampledItems.length * 0.5) &&
+            withUrls >= Math.ceil(sampledItems.length * 0.5);
+          const isRichSummarizedHomepage =
+            sampledItems.length >= 4 &&
+            withSummaries >= Math.ceil(sampledItems.length * 0.6) &&
+            avgTitleLen >= 18;
+          const isRichHeadingsHomepage =
+            /^html-headings/.test(inferred.selectorSummary) &&
+            sampledItems.length >= 4 &&
+            withSummaries >= Math.ceil(sampledItems.length * 0.5);
+          const isWeakStatic =
+            !isPricedProductCatalog &&
+            !isRichSummarizedHomepage &&
+            !isRichHeadingsHomepage &&
+            inferred.blueprint.tier1_http?.itemSelector !== "html" &&
+            (sampledItems.length < 5 ||
+              withUrls < Math.ceil(sampledItems.length * 0.6) ||
+              avgTitleLen < 20 ||
+              /^(?:html-headings|html-paragraphs)/.test(inferred.selectorSummary));
+          if (isWeakStatic) {
+            const rssBetter = await tryRssAtomDiscovery();
+            if (rssBetter && rssBetter.sampleCount >= 3) {
+              return rssBetter.result;
+            }
+          }
+        }
+        const outItems =
+          limit <= DISCOVERY_SAMPLE_LIMIT
+            ? sampledItems.slice(0, limit)
+            : extractHtmlStrategyItems(limit);
+        const outCheck = verifyOutput(outItems, finalBp.outputContract, limit);
+        const validatedHtmlBp =
+          outCheck.valid && outItems.length >= 1
+            ? applyCallerRequiredFields(finalBp, sampledItems, outItems, limit)
+            : null;
+        if (validatedHtmlBp) {
+          const latencyMs = Math.round(performance.now() - start);
+          return {
+            ok: true,
+            tier: "tier1.5_http_discovery",
+            strategy,
+            latencyMs,
+            needsBrowser: false,
+            blueprint: validatedHtmlBp,
+            items: outItems,
+            summary: `Direct HTTP discovery compiled ${validatedHtmlBp.id} via ${strategy} in ${latencyMs}ms (0 browser, ${outItems.length} items).`,
+          };
+        }
+      }
     }
   }
 
-  // Strategy 5: Same-origin RSS / Atom feed discovery
-  const feedHref = $(
-    'link[rel~="alternate"][type="application/rss+xml"], link[rel~="alternate"][type="application/atom+xml"], link[rel~="alternate"][type="text/xml"]',
-  )
-    .first()
-    .attr("href")
-    ?.trim();
-  if (feedHref) {
-    try {
-      const feedUrl = new URL(feedHref, origin);
-      if (feedUrl.origin === origin) {
-        await assertSafePublicUrl(feedUrl.toString(), { allowLocalhost: allowLocal });
-        const fRes = await executeHttp({
-          url: feedUrl.toString(),
-          method: "GET",
-          headers: { accept: "application/rss+xml, application/atom+xml, application/xml, text/xml" },
-          impersonate,
-          timeoutMs: Math.min(timeoutMs, 4000),
-          enforcePublicHost: !allowLocal,
-        });
-        if (fRes.status >= 200 && fRes.status < 300) {
-          const isAtom = /<entry\b/i.test(fRes.body);
-          const itemSelector = isAtom ? "entry" : "item";
-          const fields: Record<string, FieldExtractRule> = isAtom
-            ? {
-                title: { selector: "title", transform: "trim", regexGroup: 1 },
-                url: { selector: "link", attr: "href", transform: "url", urlPrefix: origin, regexGroup: 1 },
-                publishedAt: { selector: "updated, published", transform: "trim", regexGroup: 1 },
-              }
-            : {
-                title: { selector: "title", transform: "trim", regexGroup: 1 },
-                url: { selector: "link", transform: "url", urlPrefix: origin, regexGroup: 1 },
-                publishedAt: { selector: "pubDate", transform: "trim", regexGroup: 1 },
-              };
-          const bp = sanitizeBlueprint({
-            id: `${domain}/${opts.intent}`,
-            domain,
-            intent: opts.intent,
-            actionKind: "read",
-            visibility: effectiveVisibility,
-            orgId: opts.orgId,
-            description: `Tier 1.5 RSS/Atom feed discovery for ${domain} (${feedUrl.pathname})`,
-            version: 1,
-            updatedAt: new Date().toISOString(),
-            source: "learned",
-            inputs: {},
-            tier1_http: {
-              method: "GET",
-              urlTemplate: feedUrl.toString(),
-              impersonate,
-              responseType: "html",
-              itemSelector,
-              fields,
-            },
-            outputContract: {
-              minItems: 1,
-              requiredFields: ["title"],
-              minFieldCoverage: 0.7,
-            },
-          });
-          const items = extractFromHtml(fRes.body, itemSelector, undefined, fields, origin, limit);
-          const check = verifyOutput(items, bp.outputContract, limit);
-          if (check.valid && items.length >= 1) {
-            const latencyMs = Math.round(performance.now() - start);
-            return {
-              ok: true,
-              tier: "tier1.5_http_discovery",
-              strategy: "rss_atom",
-              latencyMs,
-              needsBrowser: false,
-              blueprint: bp,
-              items,
-              summary: `Tier 1.5 compiled ${bp.id} via RSS/Atom feed in ${latencyMs}ms (0 browser, ${items.length} items).`,
-            };
-          }
-        }
-      }
-    } catch {
-      // fall through
-    }
+  // Strategy 5: Same-origin RSS / Atom feed discovery (skip when user asked for a specific search query)
+  const rssFallback = await tryRssAtomDiscovery();
+  if (rssFallback) {
+    return rssFallback.result;
+  }
+
+  // If a corporate WordPress site had no homepage HTML sections or RSS feed, fall back to its deferred WP REST posts
+  if (deferredWpFallback) {
+    return deferredWpFallback;
   }
 
   const spaDetected = isSpaShellHtml(html);
-  const pageTitle = $("title").first().text().trim();
-  const hasPasswordInput = $('input[type="password"]').length > 0;
-  const loginWallDetected =
-    hasPasswordInput ||
-    /\b(?:sign in|log in|login|authenticate)\b/i.test(pageTitle);
   const latencyMs = Math.round(performance.now() - start);
-  if (loginWallDetected) {
+  const fallbackLoginReason = detectLoginWall(html, effectiveFinalUrl, contentType);
+  if (fallbackLoginReason) {
     return {
       ok: false,
       tier: "tier1.5_http_discovery",
       strategy: "none",
       latencyMs,
       loginRequired: true,
+      failureKind: "auth_required",
       needsBrowser: true,
       items: [],
-      summary: `Login required on ${domain} (${latencyMs}ms). Attach your already-logged-in Chrome privately via: npx webrail compile <url> <intent> --private --cdp http://127.0.0.1:9222`,
+      summary: `Login required on ${domain} (${fallbackLoginReason}, ${latencyMs}ms). Sign in once via \`npx webrail login ${safeLoginOrigin}\` or attach Chrome via: npx webrail compile <url> <intent> --private --cdp http://127.0.0.1:9222`,
     };
   }
   return {
@@ -844,7 +2212,7 @@ export async function discoverTier15Http(
     needsBrowser: true,
     items: [],
     summary: spaDetected
-      ? `Tier 1.5 detected client-side JS SPA shell on ${domain} in ${latencyMs}ms; escalating cleanly to Tier 2 browser.`
-      : `Tier 1.5 found no structured public HTTP surface on ${domain} in ${latencyMs}ms; escalating to Tier 2 browser.`,
+      ? `Direct HTTP discovery detected client-side JS SPA shell on ${domain} in ${latencyMs}ms; escalating cleanly to browser fallback.`
+      : `Direct HTTP discovery found no structured public HTTP surface on ${domain} in ${latencyMs}ms; escalating to browser fallback.`,
   };
 }

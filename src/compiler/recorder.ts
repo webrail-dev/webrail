@@ -2,7 +2,7 @@ import fs from "node:fs";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
-import { type Page, type Response as PwResponse } from "playwright";
+import { type Page, type Request as PwRequest, type Response as PwResponse } from "playwright";
 import { launchChromiumWithFallback } from "../engine/dom-runner.js";
 import {
   captureCompactAxTree,
@@ -15,26 +15,57 @@ import {
 } from "../engine/cdp-fallback.js";
 import { discoverTier15Http } from "./tier15-discovery.js";
 import {
+  DEFAULT_BLOCK_INDICATORS,
+  isPaymentCardText,
+  isPaymentPciParamKey,
+  isSafeCssSelector,
   isSensitiveParamKey,
   isSensitiveSecretValue,
   sanitizeBlueprint,
   scrubBlueprintCredentials,
   scrubBlueprintForPublicShare,
+  scrubBodyPaymentPci,
+  scrubJsonValuePaymentPci,
   scrubUrlPathTokens,
+  scrubUrlPaymentPci,
   type Blueprint,
+  type DomStep,
   type PreFlightStep,
+  type Tier2Dom,
 } from "../schema/blueprint.js";
 export { scrubBlueprintForPublicShare };
+import { isLikelyPaymentCard, LocalBlindVault } from "../vault/local-vault.js";
+import { ExecutionLedger } from "../engine/write-guard.js";
+import {
+  assertZeroPciRenderedRequest,
+  isEffectiveWriteBlueprint,
+  isReplaySafeHttpRequest,
+  isStrictReadOnlyLookupPost,
+  isWriteIntentName,
+} from "../engine/safety-policy.js";
+export { isWriteIntentName };
+import {
+  synthesizeBlueprintWithLlm,
+  type LlmTransportFn,
+} from "./llm-synthesizer.js";
 import { BlueprintRegistry, normalizeDomain } from "../registry/store.js";
 import { WebRailRunner } from "../engine/runner.js";
 import {
   alignSemanticFields,
+  DEFAULT_MAX_VISIBLE_TEXT_CHARS,
+  DEFAULT_MAX_VISIBLE_TEXT_ENTRIES,
+  findBestArrayOrObject,
+  generalizeRecordedRequestBody,
   inferDynamicParameters,
   isSafeRecordedDefaultValue,
   resolveSafeRecordedDefault,
-  SAFE_RECORDED_DEFAULT_KEY_RE,
+  sanitizeVisibleDomCues,
+  sanitizeVisibleTextSamples,
+  STRICT_NON_CONTENT_JSON_KEYS_RE,
   synthesizePreFlightCsrfStep,
 } from "./diff-infer.js";
+export { findBestArrayOrObject, sanitizeVisibleTextSamples };
+import type { DomTextCue } from "./learn-types.js";
 import {
   inferHtmlBlueprintFromPages,
   type RecordedHtmlPage,
@@ -42,9 +73,21 @@ import {
 import { compileMultiStepChain } from "./chain-compiler.js";
 import { assertSafePublicUrl, isPrivateOrReservedIp } from "../engine/net-guard.js";
 import {
+  classifyHttpResponseFailure,
+  detectGeoRestriction,
+  detectNegativeWriteAck,
+  encodeJsonKeySegment,
+  extractFromHtml,
   extractFromJson,
+  extractFromJsonLd,
+  extractFromNextData,
+  formatSafeOriginUrl,
+  getByPath,
+  sanitizeDiagnosticMessage,
   verifyOutput,
   type ExtractedItem,
+  type HttpFailureClassification,
+  type PageFailureKind,
 } from "../engine/extractor.js";
 
 const ANALYTICS_BLOCKLIST = [
@@ -78,27 +121,47 @@ const ANALYTICS_BLOCKLIST = [
 ];
 
 const NOISE_PATH_REGEX =
-  /\/(feature[-_]?flags?|config|metrics|telemetry|analytics|translations?|settings|context|consent|cookies?|browsing_context|ravenconfig|revenuesourcemaps|envelope|session|health|ping|_assets\/|tags\/|header-lazy|country_regions|manifest\.json|site\.webmanifest|asset-manifest\.json|browserconfig\.xml)/i;
+  /(?:\/(?:feature[-_]?flags?|config|ad_configs?|analytics_config|hero-banner|maintenance|metrics|telemetry|analytics|collect|exlog|log(?:ger|ging)?|translations?|settings|context|consent|cookies?|browsing_context|ravenconfig|revenuesourcemaps|envelope|session|auth\/session|health|ping|geo-?chk|geoip|ip-?check|country-?check|region-?check|build-manifest|tags|header-lazy|country_regions|location|manifest\.json|site\.webmanifest|asset-manifest\.json|browserconfig\.xml|gfp|ads|adserver|pixel|beacon|(?:analytics|track|telemetry|ingest|beacon|pixel)[-_]?events?|banner\/v\d+|widget-config|theme|lottie|animations?|bubbles\.json)(?:\/|$)|\/(?:_assets|_nuxt\/builds|_next\/static)\/|\/_next\/data\/[^/]+\/index\.json(?:$|\?))/i;
+
+const NICHE_SIDEBAR_PATH_REGEX =
+  /\/(?:sidebar|widget|promo|sponsored|ticker)\b/i;
 
 const DATA_ENDPOINT_HINT_REGEX =
-  /\/(search|suggest|products?|jobs?|items?|catalog|listings?|repos?|repositories|packages?|mods?|projects?|articles?|stories|papers?|books?|issues?|graphql|query)\b/i;
+  /\/(search|suggest|products?|jobs?|items?|catalog|collection|listings?|repos?|repositories|packages?|mods?|projects?|articles?|stories|topics?|headlines?|news|date|matches|fixtures|papers?|books?|issues?|graphql|query)\b/i;
+
+const TWO_PART_PUBLIC_SUFFIXES = new Set([
+  "co.uk", "org.uk", "ac.uk", "gov.uk", "me.uk",
+  "com.au", "net.au", "org.au", "edu.au", "gov.au",
+  "co.nz", "org.nz", "co.jp", "ne.jp", "or.jp", "ac.jp", "go.jp",
+  "co.kr", "or.kr", "ne.kr", "go.kr", "ac.kr",
+  "com.br", "org.br", "net.br", "com.mx", "com.sg", "com.hk", "com.tw", "com.cn",
+  "co.in", "org.in", "co.za", "co.il", "com.tr", "com.ar", "co.id",
+]);
 
 function rootSiteDomain(hostname: string): string {
   const parts = normalizeDomain(hostname).split(".").filter(Boolean);
   if (parts.length <= 2) return parts.join(".");
-  return parts.slice(-2).join(".");
+  const lastTwo = parts.slice(-2).join(".");
+  if (TWO_PART_PUBLIC_SUFFIXES.has(lastTwo) && parts.length >= 3) {
+    return parts.slice(-3).join(".");
+  }
+  return lastTwo;
 }
 
 export interface RecordedExchange {
+  seq?: number;
   timestamp: number;
   method: "GET" | "POST";
   url: string;
   pathname: string;
   postData?: string;
+  requestContentType?: string;
   requestHeaders?: Record<string, string>;
   hadAuthHeader?: boolean;
   /** Strictly non-secret auth mechanism observed (never stores secret values). */
   authKind?: "authorization" | "cookie";
+  /** True when the raw captured request (URL, headers, or body) contained PCI signals before normalization. */
+  hadPci?: boolean;
   status: number;
   responseJson: unknown;
 }
@@ -110,7 +173,25 @@ export interface SessionRecorderOptions {
   visibility?: "public" | "private";
   orgId?: string;
   sampleQuery?: string;
+  /**
+   * True when the browser carries a pre-existing user session (e.g. --cdp, --profile, --private, or direct unit tests).
+   * Set to false for fresh ephemeral unauthenticated browser sessions so anonymous cookies minted during public page load
+   * do not skip direct-HTTP verification or attach bogus Vault cookie bindings.
+   */
+  isAuthenticatedSession?: boolean;
+  /** Optional bounded visible DOM text samples for 0-LLM-token DOM-to-JSON cross-matching. */
+  visibleTextSamples?: string[];
+  /** Optional lightweight DOM role/href cues paired with visible text samples. */
+  visibleDomCues?: DomTextCue[];
 }
+
+export type RecordedActionStep =
+  | { action: "goto"; url: string }
+  | { action: "fill"; selector: string; value: string; label?: string }
+  | { action: "click"; selector: string; label?: string }
+  | { action: "select"; selector: string; value: string; label?: string }
+  | { action: "press"; selector: string; key: string; label?: string }
+  | { action: "waitMs"; ms: number };
 
 export interface CompiledRecordingResult {
   ok: boolean;
@@ -123,11 +204,14 @@ export interface CompiledRecordingResult {
   preFlightDetected: boolean;
   twoQueryDiffUsed: boolean;
   verifiedDirect: boolean;
-  /** True when the action succeeded in an authenticated session (e.g. --cdp) and requires Blind Local Vault credentials for direct HTTP replay. */
+  /** Number of LLM tokens spent during compilation (0 on Fast Path). */
+  llmTokensUsed?: number;
+  /** True when the action succeeded in an authenticated session (e.g. --cdp) and requires local encrypted vault credentials for direct HTTP replay. */
   authRequiredForDirect?: boolean;
-  /** Safe local CLI command to bind credentials in Blind Local Vault for 0-browser direct replay. */
+  /** Safe local CLI command to bind credentials in the local encrypted vault for 0-browser direct replay. */
   vaultSetupHint?: string;
   tierUsed?: "tier1.5_http_discovery" | "tier2_cdp" | "tier2_profile" | "tier2_playwright";
+  failureKind?: PageFailureKind;
   axSnapshot?: CompactAxSnapshot;
   sampleItems: ExtractedItem[];
   summary: string;
@@ -208,15 +292,30 @@ function hasSensitiveQueryOrBodyToken(opts: {
   return false;
 }
 
+const API_AUTH_HEADER_RE =
+  /^(?:authorization|proxy-authorization|x-api-key|api-key|apikey|x-auth-token|x-access-token|x-session-token|x-user-token|x-secret-key)$/i;
+
+function hasApiAuthRequestHeader(headers?: Record<string, string>): boolean {
+  if (!headers) return false;
+  for (const [k, v] of Object.entries(headers)) {
+    if (API_AUTH_HEADER_RE.test(k.trim()) && v && v.trim().length > 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function hasSensitiveAuthSignal(opts: {
   pathname: string;
   searchParams?: URLSearchParams;
   cookieHeader?: string;
   setCookieHeader?: string;
   authorization?: string;
+  requestHeaders?: Record<string, string>;
   postData?: string;
 }): boolean {
   if (opts.authorization) return true;
+  if (hasApiAuthRequestHeader(opts.requestHeaders)) return true;
   if (hasSessionAuthCookie(opts.cookieHeader)) return true;
   if (hasSessionSetCookie(opts.setCookieHeader)) return true;
   if (SENSITIVE_AUTH_PATH_REGEX.test(opts.pathname)) return true;
@@ -262,31 +361,314 @@ function isAnalyticsHost(hostname: string): boolean {
   return ANALYTICS_BLOCKLIST.some((blocked) => h === blocked || h.endsWith(`.${blocked}`));
 }
 
-function findBestArrayOrObject(
-  obj: unknown,
-  prefix = "",
-  depth = 0,
-): { path: string; items: Record<string, unknown>[] } | null {
-  if (depth > 4 || !obj || typeof obj !== "object") return null;
-  if (Array.isArray(obj)) {
-    const records = obj.filter(
-      (x): x is Record<string, unknown> =>
-        Boolean(x) && typeof x === "object" && !Array.isArray(x),
+const TRIVIAL_STATUS_VALUE_RE = /^(?:ok|success|true|false|pong|healthy|alive|accepted|received|done|error|fail|failed)$/i;
+const STATUS_ONLY_KEY_RE = /^(?:code|status|err|error|msg|message|result|ok|timestamp|ts|requestId|traceId)$/i;
+
+/**
+ * Identifies non-content READ payloads (CMP/ad configs, empty pings like `{"status":"ok"}`)
+ * while preserving responses that also carry content arrays (e.g. `{ vendors: [...], products: [...] }`)
+ * AND preserving informative numeric records (e.g. `/weather` with temperature/pressure/wind).
+ * Never invoked to discard write acknowledgements (`POST`/`PUT`/`PATCH`/`DELETE`).
+ */
+function looksLikeNonContentReadJsonPayload(payload: unknown): boolean {
+  if (!payload || typeof payload !== "object") return true;
+  if (!Array.isArray(payload)) {
+    const rec = payload as Record<string, unknown>;
+    const keys = Object.keys(rec);
+    if (keys.length === 0) return true;
+    const hasContentArray = Boolean(findBestArrayOrObject(rec));
+    if (!hasContentArray && keys.some((k) => STRICT_NON_CONTENT_JSON_KEYS_RE.test(k))) {
+      return true;
+    }
+    if (
+      !hasContentArray &&
+      keys.some((k) => /^(?:purposes|vendors)$/i.test(k)) &&
+      keys.every((k) => /^(?:purposes|vendors|specialFeatures|features|stacks|gvlSpecificationVersion|vendorListVersion|tcfPolicyVersion|lastUpdated|consent|cookies?)$/i.test(k))
+    ) {
+      return true;
+    }
+    if (hasContentArray) return false;
+    // Reject trivial status-ping objects like {"status":"ok"} or {"message":"Success","code":0}
+    // while accepting informative numeric/scalar records like {"temperature":21.5,"pressure":1013,"wind":12}
+    let meaningfulStrings = 0;
+    let informativeNumericScalars = 0;
+    let hasNestedObjects = false;
+    for (const [k, v] of Object.entries(rec)) {
+      if (v && typeof v === "object") {
+        hasNestedObjects = true;
+        continue;
+      }
+      if (typeof v === "string") {
+        const t = v.trim();
+        if (!t || TRIVIAL_STATUS_VALUE_RE.test(t)) continue;
+        if (STATUS_ONLY_KEY_RE.test(k) && t.length < 24) continue;
+        meaningfulStrings++;
+      } else if (typeof v === "number" && Number.isFinite(v)) {
+        if (!STATUS_ONLY_KEY_RE.test(k)) informativeNumericScalars++;
+      }
+    }
+    if (!hasNestedObjects && meaningfulStrings === 0 && informativeNumericScalars < 2) return true;
+  }
+  return false;
+}
+
+/**
+ * Safely captures a bounded, deduplicated, secret/card-scrubbed snapshot of visible rendered DOM text
+ * and role/href cues from a live Playwright page (skipping `<script>`, `<style>`, `<noscript>`, hidden
+ * elements, and form inputs). Strictly bounded to <= 200 entries, <= 200 chars each, and a hard
+ * evaluation deadline (`timeoutMs`, default 1500ms) so hung pages can never strand callers.
+ */
+export async function captureVisibleDomTextSamples(
+  page: Page,
+  opts?: { maxEntries?: number; maxCharsPerEntry?: number; timeoutMs?: number },
+): Promise<{ visibleTextSamples: string[]; visibleDomCues: DomTextCue[] }> {
+  if (
+    !page ||
+    (typeof page.isClosed === "function" && page.isClosed()) ||
+    typeof page.evaluate !== "function"
+  ) {
+    return { visibleTextSamples: [], visibleDomCues: [] };
+  }
+  const maxEntries = Math.max(
+    1,
+    Math.min(opts?.maxEntries ?? DEFAULT_MAX_VISIBLE_TEXT_ENTRIES, 300),
+  );
+  const maxChars = Math.max(
+    16,
+    Math.min(opts?.maxCharsPerEntry ?? DEFAULT_MAX_VISIBLE_TEXT_CHARS, 400),
+  );
+  const timeoutMs = Math.max(100, Math.min(opts?.timeoutMs ?? 1_500, 5_000));
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    const evalPromise = page.evaluate(
+      ({ capEntries }: { capEntries: number }) => {
+        if (typeof document === "undefined" || !document.body) {
+          return [] as Array<{
+            text: string;
+            role: "heading" | "link" | "item" | "cell" | "card" | "text";
+            href?: string;
+          }>;
+        }
+        const SKIP_TAGS = new Set([
+          "SCRIPT",
+          "STYLE",
+          "NOSCRIPT",
+          "TEMPLATE",
+          "SVG",
+          "CANVAS",
+          "IFRAME",
+          "OBJECT",
+          "EMBED",
+          "HEAD",
+          "META",
+          "LINK",
+          "TITLE",
+          "INPUT",
+          "TEXTAREA",
+          "SELECT",
+          "OPTION",
+        ]);
+        const BLOCK_TAGS = new Set([
+          "DIV",
+          "P",
+          "UL",
+          "OL",
+          "LI",
+          "TABLE",
+          "THEAD",
+          "TBODY",
+          "TR",
+          "SECTION",
+          "ARTICLE",
+          "HEADER",
+          "FOOTER",
+          "MAIN",
+          "NAV",
+          "ASIDE",
+          "H1",
+          "H2",
+          "H3",
+          "H4",
+          "H5",
+          "H6",
+          "FORM",
+          "DL",
+        ]);
+        const MAX_NODES = 2000;
+        const rawCap = Math.min(capEntries * 2, 400);
+        const out: Array<{
+          text: string;
+          role: "heading" | "link" | "item" | "cell" | "card" | "text";
+          href?: string;
+        }> = [];
+        const seen = new Set<string>();
+        let visited = 0;
+
+        const isHidden = (el: Element): boolean => {
+          if (SKIP_TAGS.has(el.tagName)) return true;
+          if (
+            el.closest(
+              '[hidden], [aria-hidden="true"], script, style, noscript, template, svg, canvas',
+            )
+          ) {
+            return true;
+          }
+          const cs = window.getComputedStyle(el);
+          if (
+            cs.display === "none" ||
+            cs.visibility === "hidden" ||
+            cs.visibility === "collapse" ||
+            parseFloat(cs.opacity || "1") === 0
+          ) {
+            return true;
+          }
+          if (
+            el instanceof HTMLElement &&
+            el.offsetParent === null &&
+            cs.position !== "fixed" &&
+            cs.position !== "sticky" &&
+            el.tagName !== "BODY"
+          ) {
+            return true;
+          }
+          let parent = el.parentElement;
+          let steps = 0;
+          while (parent && parent !== document.body && steps < 6) {
+            const pcs = window.getComputedStyle(parent);
+            if (pcs.display === "none" || parseFloat(pcs.opacity || "1") === 0) {
+              return true;
+            }
+            parent = parent.parentElement;
+            steps++;
+          }
+          return false;
+        };
+
+        const pushCue = (
+          rawText: string | null | undefined,
+          role: "heading" | "link" | "item" | "cell" | "card" | "text",
+          href?: string | null,
+        ) => {
+          if (!rawText || out.length >= rawCap) return;
+          const collapsed = rawText.replace(/\s+/g, " ").trim();
+          if (collapsed.length < 2 || collapsed.length > 1600) return;
+          const bounded = collapsed.slice(0, 600);
+          const cleanHref = href && href.trim().length > 0 ? href.trim().slice(0, 400) : undefined;
+          const dedupeKey = `${role}\0${bounded.toLowerCase()}\0${cleanHref ?? ""}`;
+          if (seen.has(dedupeKey)) return;
+          seen.add(dedupeKey);
+          out.push(cleanHref ? { text: bounded, role, href: cleanHref } : { text: bounded, role });
+        };
+
+        const readDirectText = (el: Element): string => {
+          const parts: string[] = [];
+          for (let n = el.firstChild; n; n = n.nextSibling) {
+            if (n.nodeType === Node.TEXT_NODE && n.textContent) {
+              const t = n.textContent.replace(/\s+/g, " ").trim();
+              if (t) parts.push(t);
+            }
+          }
+          return parts.join(" ");
+        };
+
+        const hasBlockChild = (el: Element): boolean => {
+          for (let c = el.firstElementChild; c; c = c.nextElementSibling) {
+            if (BLOCK_TAGS.has(c.tagName)) return true;
+          }
+          return false;
+        };
+
+        // Pass 1: Headings (strongest primary title cues)
+        for (const el of Array.from(document.querySelectorAll('h1, h2, h3, h4, h5, h6, [role="heading"]'))) {
+          if (++visited > MAX_NODES || out.length >= rawCap) break;
+          if (isHidden(el)) continue;
+          const linkChild = el.querySelector("a[href]");
+          const href = linkChild ? linkChild.getAttribute("href") : el.closest("a[href]")?.getAttribute("href");
+          const txt = el instanceof HTMLElement ? el.innerText : el.textContent;
+          pushCue(txt, "heading", href);
+        }
+
+        // Pass 2: Visible links with hrefs
+        for (const el of Array.from(document.querySelectorAll("a[href]"))) {
+          if (++visited > MAX_NODES || out.length >= rawCap) break;
+          if (isHidden(el)) continue;
+          const txt = el instanceof HTMLElement ? el.innerText : el.textContent;
+          pushCue(txt, "link", el.getAttribute("href"));
+        }
+
+        // Pass 3: Table cells
+        for (const el of Array.from(document.querySelectorAll('td, th, [role="cell"], [role="gridcell"]'))) {
+          if (++visited > MAX_NODES || out.length >= rawCap) break;
+          if (isHidden(el)) continue;
+          const txt = el instanceof HTMLElement ? el.innerText : el.textContent;
+          pushCue(txt, "cell");
+        }
+
+        // Pass 4: List items, cards, and atomic leaf text blocks
+        const contentNodes = document.querySelectorAll(
+          'li, [role="listitem"], [role="option"], article, [role="article"], [class*="card"], [data-testid*="card"], [class*="item"], [data-testid*="item"], p, dd, dt, span, em, strong, small, time, label, div',
+        );
+        for (const el of Array.from(contentNodes)) {
+          if (++visited > MAX_NODES || out.length >= rawCap) break;
+          if (isHidden(el)) continue;
+          const tag = el.tagName;
+          const roleAttr = el.getAttribute("role");
+          const isListItem = tag === "LI" || roleAttr === "listitem" || roleAttr === "option";
+          const isCard =
+            tag === "ARTICLE" ||
+            roleAttr === "article" ||
+            (typeof el.className === "string" && /card/i.test(el.className));
+          const cueRole: "item" | "card" | "text" = isListItem ? "item" : isCard ? "card" : "text";
+
+          const directText = readDirectText(el);
+          if (directText.length >= 2) {
+            pushCue(directText, cueRole);
+          }
+          if (!hasBlockChild(el)) {
+            const inner = el instanceof HTMLElement ? el.innerText : el.textContent;
+            if (inner && inner.trim().length <= 320) {
+              pushCue(inner, cueRole);
+            }
+          } else if (isListItem || isCard) {
+            const inner = el instanceof HTMLElement ? el.innerText : el.textContent;
+            if (inner && inner.trim().length <= 160) {
+              pushCue(inner, cueRole);
+            }
+          }
+        }
+
+        return out;
+      },
+      { capEntries: maxEntries },
     );
-    if (records.length >= 1) {
-      return { path: prefix, items: records };
+    // Attach no-op rejection handler so late post-timeout rejections never become unhandled
+    void evalPromise.catch(() => {});
+
+    const rawCues = await Promise.race([
+      evalPromise,
+      new Promise<null>((resolve) => {
+        timer = setTimeout(() => resolve(null), timeoutMs);
+        if (typeof timer.unref === "function") timer.unref();
+      }),
+    ]);
+    if (!Array.isArray(rawCues)) {
+      return { visibleTextSamples: [], visibleDomCues: [] };
     }
-    return null;
+
+    const visibleDomCues = sanitizeVisibleDomCues(rawCues, {
+      maxEntries,
+      maxCharsPerEntry: maxChars,
+    });
+    const visibleTextSamples = sanitizeVisibleTextSamples(
+      visibleDomCues.map((c) => c.text),
+      { maxEntries, maxCharsPerEntry: maxChars },
+    );
+    return { visibleTextSamples, visibleDomCues };
+  } catch {
+    return { visibleTextSamples: [], visibleDomCues: [] };
+  } finally {
+    if (timer) clearTimeout(timer);
   }
-  let best: { path: string; items: Record<string, unknown>[] } | null = null;
-  for (const [k, v] of Object.entries(obj as Record<string, unknown>)) {
-    const nextPath = prefix ? `${prefix}.${k}` : k;
-    const candidate = findBestArrayOrObject(v, nextPath, depth + 1);
-    if (candidate && (!best || candidate.items.length > best.items.length)) {
-      best = candidate;
-    }
-  }
-  return best;
 }
 
 function extractFirstCsrfTokenValue(html: string): string | null {
@@ -307,22 +689,144 @@ function extractFirstCsrfTokenValue(html: string): string | null {
  * while the user clicks/searches/submits once, strips forbidden headers, and compiles a verified
  * zero-eval declarative Blueprint JSON (no video recording, 0 bytes of media).
  */
+const MAX_RECORDED_EXCHANGES = 80;
+const MAX_TOTAL_EXCHANGE_BYTES = 4 * 1024 * 1024;
+const MAX_TOTAL_HTML_BYTES = 8 * 1024 * 1024;
+const MAX_CONCURRENT_RESPONSE_READS = 24;
+const SKIP_RECORDER_RESOURCE_TYPES = new Set([
+  "image",
+  "font",
+  "media",
+  "stylesheet",
+  "script",
+  "websocket",
+  "eventsource",
+  "manifest",
+  "texttrack",
+  "ping",
+]);
+
 export function createSessionRecorder(
   page: Page,
   opts: SessionRecorderOptions,
 ) {
   const exchanges: RecordedExchange[] = [];
+  const exchangeByteSizes: number[] = [];
+  let totalExchangeBytes = 0;
+  // Extract RPC/command discriminator (`action`, `op`, `operation`, `operationName`, `command`, `cmd`,
+  // `intent`, `method`, `mutation`) from JSON/form POST bodies so separate operations sharing one endpoint
+  // (e.g. `POST /api/articles` with `action: "save_draft"` vs `"publish"`) are NEVER merged as sibling samples.
+  const OP_DISCRIMINATOR_KEY_RE =
+    /^(?:action|op|operation|operationName|command|cmd|intent|method|mutation)$/i;
+  const OP_DISCRIMINATOR_VAL_RE = /^[a-zA-Z][a-zA-Z0-9_.:-]{0,39}$/;
+  const extractOperationDiscriminator = (postData?: string): string | undefined => {
+    if (!postData) return undefined;
+    const trimmed = postData.trim();
+    if (!trimmed) return undefined;
+    if (trimmed.startsWith("{")) {
+      try {
+        const parsed = JSON.parse(trimmed) as unknown;
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+            if (OP_DISCRIMINATOR_KEY_RE.test(k) && typeof v === "string") {
+              const tv = v.trim();
+              if (OP_DISCRIMINATOR_VAL_RE.test(tv)) return tv;
+            }
+          }
+        }
+      } catch {
+        // ignore invalid json
+      }
+      return undefined;
+    }
+    if (!trimmed.startsWith("[") && !trimmed.startsWith("<") && trimmed.includes("=")) {
+      try {
+        const sp = new URLSearchParams(trimmed);
+        for (const [k, v] of sp.entries()) {
+          if (OP_DISCRIMINATOR_KEY_RE.test(k)) {
+            const tv = v.trim();
+            if (OP_DISCRIMINATOR_VAL_RE.test(tv)) return tv;
+          }
+        }
+      } catch {
+        // ignore
+      }
+    }
+    return undefined;
+  };
+  const makeOperationGroupKey = (
+    origin: string,
+    method: string,
+    pathname: string,
+    postData?: string,
+    includeOpDisc = false,
+  ): { groupKey: string; opDiscriminator?: string } => {
+    const opDisc = includeOpDisc ? extractOperationDiscriminator(postData) : undefined;
+    return {
+      groupKey: opDisc
+        ? `${origin}|${method}|${pathname}#op=${opDisc.toLowerCase()}`
+        : `${origin}|${method}|${pathname}`,
+      ...(opDisc ? { opDiscriminator: opDisc } : {}),
+    };
+  };
+
+  // Unified sequence-aware ledger of EVERY mutating attempt (JSON, HTML, HTTP 4xx/5xx, 204, network-failed,
+  // unresolved, or oversized/dropped) registered at request time and reconciled on response/failure.
+  type MutatingAttemptRecord = {
+    seq: number;
+    timestamp: number;
+    method: string;
+    url: string;
+    origin: string;
+    pathname: string;
+    opDiscriminator?: string;
+    groupKey: string;
+    status: number;
+    outcome: "json_ok" | "html_ok" | "negative_ack" | "http_error" | "dropped";
+    reason?: string;
+  };
+  const recordedMutatingAttempts: MutatingAttemptRecord[] = [];
+  const requestMutatingAttemptMap = new WeakMap<PwRequest, MutatingAttemptRecord>();
   const htmlPages: RecordedHtmlPage[] = [];
+  const htmlPageByteSizes: number[] = [];
+  let totalHtmlBytes = 0;
+  const typedInputs: string[] = [];
+  const recordedSteps: RecordedActionStep[] = [];
+  let visibleTextSamples: string[] = sanitizeVisibleTextSamples(opts.visibleTextSamples);
+  let visibleDomCues: DomTextCue[] = sanitizeVisibleDomCues(opts.visibleDomCues);
+  let hasCapturedLiveVisibleDom = false;
   const pendingReads = new Set<Promise<void>>();
+  // Single per-admitted-operation concurrency counter (retained until BOTH task and raw body read settle; no double-counting)
+  let activeReadOps = 0;
+  let activeRawReads = 0;
+  let requestSeq = 0;
+  const requestSeqMap = new WeakMap<PwRequest, number>();
   let detectedCsrfStep: PreFlightStep | null = null;
   let detectedCsrfValue: string | null = null;
+  let detectedCsrfStepHadPci = false;
+  let detectedCsrfStepHadAuth = false;
+  let detectedCsrfMintedCookies = new Set<string>();
   let observedAuthOnHtml = false;
+  let observedPreExistingAuthHeaderOrCookie = false;
+  let mainDocGeneration = 0;
+  let pendingMainDocNavs = 0;
+  let lastMainDocumentUnsettled = false;
+  let lastMainDocumentStatus = 200;
+  let lastMainDocumentUrl = "";
+  let lastMainDocumentFailure: HttpFailureClassification | null = null;
+  const treatCookiesAsSessionAuth = opts.isAuthenticatedSession !== false;
 
   let lastPageHost = "";
+  let lastPageOrigin = "";
   const trackPageHost = () => {
     try {
       const pu = new URL(page.url());
-      if (pu.hostname) lastPageHost = normalizeDomain(pu.hostname);
+      if (pu.hostname) {
+        lastPageHost = normalizeDomain(pu.hostname);
+        if (pu.protocol === "http:" || pu.protocol === "https:") {
+          lastPageOrigin = pu.origin;
+        }
+      }
     } catch {
       // ignore about:blank
     }
@@ -330,52 +834,297 @@ export function createSessionRecorder(
   page.on("framenavigated", trackPageHost);
   trackPageHost();
 
-  const readResponseTextBounded = async (
+  const readResponseTextBoundedWithMeta = async (
     response: PwResponse,
     timeoutMs = 2500,
-  ): Promise<string> => {
+    onRawReadPromise?: (p: Promise<string>) => void,
+  ): Promise<{ text: string; timedOut: boolean; errored: boolean }> => {
     let timer: NodeJS.Timeout | undefined;
+    let errored = false;
+    // Account for the underlying `response.text()` read until it ACTUALLY settles, even if timeout wins Promise.race
+    activeRawReads++;
+    const rawRead = response
+      .text()
+      .catch(() => {
+        errored = true;
+        return "";
+      })
+      .finally(() => {
+        activeRawReads = Math.max(0, activeRawReads - 1);
+      });
+    onRawReadPromise?.(rawRead);
     try {
-      return await Promise.race([
-        response.text().catch(() => ""),
-        new Promise<string>((resolve) => {
-          timer = setTimeout(() => resolve(""), timeoutMs);
+      const outcome = await Promise.race([
+        rawRead.then((text) => ({ text, timedOut: false })),
+        new Promise<{ text: string; timedOut: boolean }>((resolve) => {
+          timer = setTimeout(() => resolve({ text: "", timedOut: true }), timeoutMs);
           if (typeof timer.unref === "function") timer.unref();
         }),
       ]);
+      return { text: outcome.text, timedOut: outcome.timedOut, errored };
     } finally {
       if (timer) clearTimeout(timer);
     }
   };
+  const readResponseTextBounded = async (
+    response: PwResponse,
+    timeoutMs = 2500,
+    onRawReadPromise?: (p: Promise<string>) => void,
+  ): Promise<string> => (await readResponseTextBoundedWithMeta(response, timeoutMs, onRawReadPromise)).text;
+
+  const registerMutatingAttemptFromRequest = (
+    req: PwRequest,
+    seq: number,
+    explicitUrl?: string,
+    status = 0,
+  ): MutatingAttemptRecord | null => {
+    const existing = requestMutatingAttemptMap.get(req);
+    if (existing) {
+      if (status > 0) {
+        existing.status = status;
+        existing.outcome = status >= 400 ? "http_error" : "dropped";
+        existing.reason =
+          status >= 400
+            ? `HTTP ${status} error`
+            : status === 204
+              ? "HTTP 204 empty response"
+              : "response exceeded capture limits or was not retained";
+      }
+      return existing;
+    }
+    const reqMethod = req.method();
+    if (
+      reqMethod !== "POST" &&
+      reqMethod !== "PUT" &&
+      reqMethod !== "PATCH" &&
+      reqMethod !== "DELETE"
+    ) {
+      return null;
+    }
+    try {
+      const rawUrl = explicitUrl ?? req.url();
+      const urlObj = new URL(rawUrl);
+      if (isAnalyticsHost(urlObj.hostname)) return null;
+      const postData = req.postData() ?? undefined;
+      if (
+        isStrictReadOnlyLookupPost({
+          method: reqMethod,
+          status: status > 0 ? status : undefined,
+          url: rawUrl,
+          bodyTemplate: postData,
+        })
+      ) {
+        return null;
+      }
+      const origin = urlObj.origin.toLowerCase();
+      const { groupKey, opDiscriminator } = makeOperationGroupKey(
+        origin,
+        reqMethod,
+        urlObj.pathname,
+        postData,
+        true,
+      );
+      const attempt: MutatingAttemptRecord = {
+        seq,
+        timestamp: Date.now(),
+        method: reqMethod,
+        url: scrubUrlPaymentPci(rawUrl),
+        origin,
+        pathname: urlObj.pathname,
+        ...(opDiscriminator ? { opDiscriminator } : {}),
+        groupKey,
+        status,
+        outcome: status >= 400 ? "http_error" : "dropped",
+        reason:
+          status >= 400
+            ? `HTTP ${status} error`
+            : status === 204
+              ? "HTTP 204 empty response"
+              : status === 0
+                ? "mutating request failed or did not receive a response"
+                : "response exceeded capture limits or was not retained",
+      };
+      requestMutatingAttemptMap.set(req, attempt);
+      recordedMutatingAttempts.push(attempt);
+      return attempt;
+    } catch {
+      return null;
+    }
+  };
+
+  const onRequest = (req: PwRequest) => {
+    let seq = requestSeqMap.get(req);
+    if (seq === undefined) {
+      seq = ++requestSeq;
+      requestSeqMap.set(req, seq);
+    }
+    registerMutatingAttemptFromRequest(req, seq);
+  };
+  const onRequestFailed = (req: PwRequest) => {
+    try {
+      let seq = requestSeqMap.get(req);
+      if (seq === undefined) {
+        seq = ++requestSeq;
+        requestSeqMap.set(req, seq);
+      }
+      const attempt = registerMutatingAttemptFromRequest(req, seq);
+      if (attempt) {
+        attempt.outcome = "http_error";
+        const errText =
+          typeof req.failure === "function" ? req.failure()?.errorText : undefined;
+        attempt.reason = errText ? `network request failed (${errText})` : "network request failed";
+      }
+    } catch {
+      // ignore
+    }
+  };
+  page.on("request", onRequest);
+  page.on("requestfailed", onRequestFailed);
 
   const onResponse = (response: PwResponse) => {
     trackPageHost();
-    const task = (async () => {
+    const req = response.request();
+    const seq = requestSeqMap.get(req) ?? ++requestSeq;
+    let isMainFrameNavPre = false;
+    try {
+      isMainFrameNavPre = req.isNavigationRequest() && response.frame() === page.mainFrame();
+    } catch {
+      isMainFrameNavPre = false;
+    }
+    // Synchronously skip static asset resource types (images/fonts/CSS/JS) BEFORE entering pendingReads
+    // so bursty page loads never shed genuine XHR/fetch/document responses.
+    if (!isMainFrameNavPre && typeof req.resourceType === "function") {
       try {
-        const status = response.status();
+        if (SKIP_RECORDER_RESOURCE_TYPES.has(req.resourceType())) {
+          return;
+        }
+      } catch {
+        // ignore
+      }
+    }
+    // Bound concurrent background response reads using a single per-operation slot
+    // (retained until BOTH the task and any timed-out underlying body read settle, with zero double-counting).
+    if (!isMainFrameNavPre && activeReadOps >= MAX_CONCURRENT_RESPONSE_READS) {
+      return;
+    }
+    const status = response.status();
+    let navGen = 0;
+    if (isMainFrameNavPre && (status < 300 || status >= 400)) {
+      navGen = ++mainDocGeneration;
+      pendingMainDocNavs++;
+      lastMainDocumentUnsettled = false;
+      lastMainDocumentStatus = status;
+      lastMainDocumentUrl = response.url();
+      lastMainDocumentFailure = null;
+    }
+    activeReadOps++;
+    const rawReadsForOp: Promise<unknown>[] = [];
+    const trackRawRead = (p: Promise<string>) => {
+      rawReadsForOp.push(p);
+    };
+    const task = (async () => {
+      // Track whether a terminal main-frame document was actually classified or retained;
+      // any early exit (empty body, >600KB JSON, declared >600KB Content-Length, evicted budget,
+      // unsupported content-type, or error) marks the final document unsettled so stale fetches
+      // can NEVER be compiled in its place.
+      let mainDocSettled = false;
+      try {
+        if (isMainFrameNavPre && navGen > 0 && status >= 400) {
+          const errHeaders = await response.allHeaders().catch(() => response.headers());
+          const errCt = (errHeaders["content-type"] ?? "").toLowerCase();
+          const errBody = await readResponseTextBounded(response, 1500, trackRawRead);
+          const failure = classifyHttpResponseFailure({
+            status,
+            body: errBody,
+            finalUrl: response.url(),
+            contentType: errCt,
+            blockIndicators: DEFAULT_BLOCK_INDICATORS,
+            checkLoginAndGeo: true,
+          });
+          if (navGen === mainDocGeneration) {
+            lastMainDocumentFailure = failure;
+          }
+          mainDocSettled = true;
+        }
+        // Reconcile/register mutating non-GET attempts BEFORE status/content-type/size early exits so HTTP 422, 204,
+        // network failures, undeclared >600KB responses, HTTP 201 creations, and HTML write confirmations are ALL tracked.
+        const mutAttempt = registerMutatingAttemptFromRequest(req, seq, response.url(), status);
         if (status < 200 || status >= 400) return;
         const urlObj = new URL(response.url());
         if (isAnalyticsHost(urlObj.hostname)) return;
 
-        const req = response.request();
         const method = req.method();
         const [rawReqHeaders, rawResHeaders] = await Promise.all([
           req.allHeaders().catch(() => req.headers()),
           response.allHeaders().catch(() => response.headers()),
         ]);
         const ct = (rawResHeaders["content-type"] ?? "").toLowerCase();
+        const declaredContentLength = Number(rawResHeaders["content-length"] ?? "");
+        const rawReqContentLength = rawReqHeaders["content-length"];
+        const hasDeclaredReqContentLength =
+          rawReqContentLength !== undefined && String(rawReqContentLength).trim() !== "";
+        const declaredReqContentLength = hasDeclaredReqContentLength
+          ? Number(rawReqContentLength)
+          : NaN;
+        const reqTransferEncoding = (rawReqHeaders["transfer-encoding"] ?? "").toLowerCase();
+        const reqContentTypeHeader = (rawReqHeaders["content-type"] ?? "").trim();
+        const isExplicitlyEmptyPost =
+          hasDeclaredReqContentLength &&
+          Number.isFinite(declaredReqContentLength) &&
+          declaredReqContentLength === 0;
         const postData = method === "POST" || method === "PUT" || method === "PATCH"
           ? (req.postData() ?? undefined)
           : undefined;
+        // Detect unavailable POST/PUT/PATCH bodies (oversized >600KB, chunked/streamed without
+        // Content-Length, or typed payload bodies where Playwright returns null/undefined) so we
+        // NEVER retain or compile an empty-body POST.
+        const unavailablePostBody =
+          (method === "POST" || method === "PUT" || method === "PATCH") &&
+          postData === undefined &&
+          !isExplicitlyEmptyPost &&
+          ((Number.isFinite(declaredReqContentLength) && declaredReqContentLength > 0) ||
+            reqTransferEncoding.includes("chunked") ||
+            Boolean(reqContentTypeHeader));
 
-        // Fail-closed auth/session/login detection across EVERY response (2xx + 3xx redirects, Set-Cookie via allHeaders)
+        const hasExplicitApiAuthHeader = hasApiAuthRequestHeader(rawReqHeaders);
+        const cookieCountsAsAuth =
+          treatCookiesAsSessionAuth && hasSessionAuthCookie(rawReqHeaders.cookie);
+        if (hasExplicitApiAuthHeader || cookieCountsAsAuth) {
+          // Track whether pre-existing auth headers/cookies were sent on non-CSRF-minted requests
+          const reqCookieNames = (rawReqHeaders.cookie ?? "")
+            .split(";")
+            .map((p) => p.split("=")[0]?.trim())
+            .filter(Boolean) as string[];
+          const allCookiesMintedByCsrfGet =
+            !hasExplicitApiAuthHeader &&
+            reqCookieNames.length > 0 &&
+            reqCookieNames.every(
+              (cn) =>
+                !hasSessionAuthCookie(`${cn}=1`) || detectedCsrfMintedCookies.has(cn.toLowerCase()),
+            );
+          if (!allCookiesMintedByCsrfGet) {
+            observedPreExistingAuthHeaderOrCookie = true;
+          }
+        }
+        // Fail-closed auth/session/login detection across EVERY response (2xx + 3xx redirects, Set-Cookie via allHeaders, API key headers).
+        // In fresh ephemeral unauthenticated browser sessions (`isAuthenticatedSession === false`), ignore anonymous server-minted
+        // cookies AND third-party/background subresource requests (e.g. login widget iframes on public homepages) so public pages
+        // still verify directly over HTTP instead of fabricating bogus Vault/private gates.
+        let isMainFrameNav = false;
+        try {
+          isMainFrameNav = req.isNavigationRequest() && response.frame() === page.mainFrame();
+        } catch {
+          isMainFrameNav = false;
+        }
         if (
+          (treatCookiesAsSessionAuth || isMainFrameNav) &&
           hasSensitiveAuthSignal({
             pathname: urlObj.pathname,
             searchParams: urlObj.searchParams,
-            cookieHeader: rawReqHeaders.cookie,
-            setCookieHeader: rawResHeaders["set-cookie"],
+            cookieHeader: treatCookiesAsSessionAuth ? rawReqHeaders.cookie : undefined,
+            setCookieHeader: treatCookiesAsSessionAuth ? rawResHeaders["set-cookie"] : undefined,
             authorization: rawReqHeaders.authorization,
+            requestHeaders: rawReqHeaders,
             postData,
           })
         ) {
@@ -383,25 +1132,170 @@ export function createSessionRecorder(
         }
         if (status >= 300) return;
 
-        // Capture HTML pages for both CSRF pre-flight tokens AND pure-SSR HTML auto-compilation
-        if (ct.includes("text/html") && method === "GET") {
-          const html = await readResponseTextBounded(response, 2500);
-          if (html && html.length < 3_500_000) {
-            if (!detectedCsrfStep && html.length < 500_000) {
-              const step = synthesizePreFlightCsrfStep(html, response.url());
+        // Inspect RAW captured request (URL, headers, and body) for PCI BEFORE any header stripping,
+        // query deduplication, or parameterization: retaining only a boolean flag (never raw PCI values).
+        let capturedHadPci = false;
+        try {
+          assertZeroPciRenderedRequest(
+            response.url(),
+            postData || undefined,
+            rawReqHeaders,
+          );
+          const origReqUrl = req.url();
+          if (origReqUrl && origReqUrl !== response.url()) {
+            assertZeroPciRenderedRequest(
+              origReqUrl,
+              postData || undefined,
+              rawReqHeaders,
+            );
+          }
+        } catch {
+          capturedHadPci = true;
+        }
+
+        // Scrub PCI literals IMMEDIATELY on ingest (AFTER computing `capturedHadPci` on the raw request)
+        // so zero raw PCI values are ever retained in memory or returned by recorder getters.
+        const safeRecordedUrl = scrubUrlPaymentPci(response.url());
+        const safeRecordedPathname = (() => {
+          try {
+            return new URL(safeRecordedUrl).pathname;
+          } catch {
+            return urlObj.pathname;
+          }
+        })();
+        const safeRecordedPostData =
+          method === "POST" && postData ? scrubBodyPaymentPci(postData) : undefined;
+        const postDataBytes = safeRecordedPostData ? Buffer.byteLength(safeRecordedPostData, "utf8") : 0;
+
+        // Capture HTML / XHTML pages (and classify missing-Content-Type main-frame documents)
+        // for CSRF pre-flight tokens, pure-SSR GET pages, AND legacy POST form responses.
+        const isHtmlLikeCt =
+          ct.includes("text/html") || ct.includes("application/xhtml+xml");
+        const isMissingCtMainDoc = !ct && isMainFrameNavPre;
+        if ((isHtmlLikeCt || isMissingCtMainDoc) && (method === "GET" || method === "POST")) {
+          if (
+            !isMainFrameNavPre &&
+            Number.isFinite(declaredContentLength) &&
+            declaredContentLength > 3_500_000
+          ) {
+            return;
+          }
+          const htmlRead = await readResponseTextBoundedWithMeta(response, 2500, trackRawRead);
+          const html = htmlRead.text;
+          const htmlBytes = html ? Buffer.byteLength(html, "utf8") : 0;
+          // Fail closed if a main-frame document body read timed out or errored before classification
+          if (isMainFrameNavPre && navGen > 0 && (htmlRead.timedOut || htmlRead.errored)) {
+            if (navGen === mainDocGeneration) {
+              lastMainDocumentUnsettled = true;
+            }
+            return;
+          }
+          const trimmedHtml = html.replace(/^\uFEFF/, "").trimStart();
+          // Distinguish structured JSON without Content-Type (which may contain `<p>` HTML excerpts inside
+          // JSON string values!) from an actual HTML document before applying markup heuristics.
+          const startsLikeJsonBody =
+            trimmedHtml.startsWith("{") ||
+            trimmedHtml.startsWith("[") ||
+            (trimmedHtml.startsWith('"') &&
+              (() => {
+                try {
+                  return typeof JSON.parse(trimmedHtml) === "string";
+                } catch {
+                  return false;
+                }
+              })());
+          const looksLikeHtmlBody =
+            trimmedHtml.length > 0 &&
+            !startsLikeJsonBody &&
+            /<(?:!doctype\s+html|html|head|title|body|form|main|div|p|h1|section)\b/i.test(
+              trimmedHtml.slice(0, 4096),
+            );
+          // Always classify non-empty main-frame HTML/XHTML (including missing Content-Type) BEFORE size caps;
+          // NEVER mark missing-Content-Type non-HTML (e.g. JSON) or whitespace-only HTML as settled.
+          if (trimmedHtml.length > 0 && isMainFrameNavPre && navGen > 0) {
+            const docFailure = classifyHttpResponseFailure({
+              status,
+              body: html.length > 800_000 ? html.slice(0, 800_000) : html,
+              finalUrl: safeRecordedUrl,
+              contentType: ct,
+              blockIndicators: DEFAULT_BLOCK_INDICATORS,
+              checkLoginAndGeo: true,
+            });
+            if (navGen === mainDocGeneration) {
+              lastMainDocumentFailure = docFailure;
+            }
+            if (docFailure) {
+              mainDocSettled = true;
+            }
+          }
+          if (!isHtmlLikeCt && !looksLikeHtmlBody) {
+            return;
+          }
+          if (trimmedHtml.length === 0) {
+            return;
+          }
+          // Never retain a POST HTML capture if its POST body is oversized or unavailable
+          if (method === "POST" && (postDataBytes > 600_000 || unavailablePostBody)) {
+            if (mutAttempt) {
+              mutAttempt.outcome = "dropped";
+              mutAttempt.reason = "POST HTML request body exceeded 600KB capture limit or was unavailable";
+            }
+            return;
+          }
+          const totalPageBytes = htmlBytes + postDataBytes;
+          if (html && htmlBytes < 3_500_000) {
+            if (method === "GET" && !detectedCsrfStep && htmlBytes < 500_000) {
+              const step = synthesizePreFlightCsrfStep(html, safeRecordedUrl);
               if (step) {
                 detectedCsrfStep = step;
                 detectedCsrfValue = extractFirstCsrfTokenValue(html);
+                detectedCsrfStepHadPci = capturedHadPci;
+                detectedCsrfStepHadAuth =
+                  hasExplicitApiAuthHeader || hasSessionAuthCookie(rawReqHeaders.cookie);
+                if (rawResHeaders["set-cookie"]) {
+                  for (const line of rawResHeaders["set-cookie"].split(/\r?\n/)) {
+                    const cn = line.split(";")[0]?.split("=")[0]?.trim();
+                    if (cn) detectedCsrfMintedCookies.add(cn.toLowerCase());
+                  }
+                }
               }
             }
-            if (htmlPages.length < 8) {
+            if (totalPageBytes > MAX_TOTAL_HTML_BYTES) {
+              return;
+            }
+            while (
+              htmlPages.length >= 12 ||
+              (htmlPages.length > 0 && totalHtmlBytes + totalPageBytes > MAX_TOTAL_HTML_BYTES)
+            ) {
+              const oldestGetIdx = htmlPages.findIndex((p) => (p.method ?? "GET") === "GET");
+              const evictIdx = oldestGetIdx >= 0 ? oldestGetIdx : 0;
+              totalHtmlBytes = Math.max(0, totalHtmlBytes - (htmlPageByteSizes[evictIdx] ?? 0));
+              htmlPages.splice(evictIdx, 1);
+              htmlPageByteSizes.splice(evictIdx, 1);
+            }
+            if (totalHtmlBytes + totalPageBytes <= MAX_TOTAL_HTML_BYTES) {
+              totalHtmlBytes += totalPageBytes;
+              htmlPageByteSizes.push(totalPageBytes);
               htmlPages.push({
                 timestamp: Date.now(),
-                url: response.url(),
-                pathname: urlObj.pathname,
+                url: safeRecordedUrl,
+                pathname: safeRecordedPathname,
                 status,
                 html,
+                method,
+                ...(safeRecordedPostData ? { postData: safeRecordedPostData } : {}),
+                ...(rawReqHeaders["content-type"]
+                  ? { requestContentType: rawReqHeaders["content-type"] }
+                  : {}),
+                ...(capturedHadPci ? { hadPci: true } : {}),
               });
+              if (mutAttempt) {
+                mutAttempt.outcome = "html_ok";
+                mutAttempt.reason = undefined;
+              }
+              if (isMainFrameNavPre && navGen > 0) {
+                mainDocSettled = true;
+              }
             }
           }
           return;
@@ -409,74 +1303,342 @@ export function createSessionRecorder(
 
         if (!ct.includes("application/json")) return;
         if (method !== "GET" && method !== "POST") return;
+        // Exclude oversized or unavailable POST requests completely rather than discarding their body and compiling an empty-body POST
+        if (method === "POST" && (postDataBytes > 600_000 || unavailablePostBody)) {
+          if (mutAttempt) {
+            mutAttempt.outcome = "dropped";
+            mutAttempt.reason = "POST JSON request body exceeded 600KB capture limit or was unavailable";
+          }
+          return;
+        }
+        if (Number.isFinite(declaredContentLength) && declaredContentLength > 600_000) {
+          if (mutAttempt) {
+            mutAttempt.outcome = "dropped";
+            mutAttempt.reason = "POST JSON response exceeded 600KB capture limit";
+          }
+          return;
+        }
 
-        const text = await readResponseTextBounded(response, 2500);
-        if (!text || text.length > 600_000) return;
-        const parsed = JSON.parse(text) as unknown;
+        const jsonRead = await readResponseTextBoundedWithMeta(response, 2500, trackRawRead);
+        if (isMainFrameNavPre && navGen > 0 && (jsonRead.timedOut || jsonRead.errored)) {
+          if (navGen === mainDocGeneration) {
+            lastMainDocumentUnsettled = true;
+          }
+          return;
+        }
+        const text = jsonRead.text;
+        const textBytes = text ? Buffer.byteLength(text, "utf8") : 0;
+        const retainedPostData = safeRecordedPostData;
+        const retainedPostBytes = retainedPostData ? postDataBytes : 0;
+        const totalEntryBytes = textBytes + retainedPostBytes;
+        if (!text || textBytes > 600_000) return;
+        const parsed = scrubJsonValuePaymentPci(JSON.parse(text) as unknown);
 
         const safeReqHeaders: Record<string, string> = {};
         for (const [hk, hv] of Object.entries(rawReqHeaders)) {
           const lower = hk.toLowerCase();
           if (lower.startsWith("x-") && lower !== "x-forwarded-for") {
-            safeReqHeaders[hk] = hv;
+            let headerIsPci = false;
+            try {
+              assertZeroPciRenderedRequest("https://hdr.invalid/", undefined, { [hk]: hv });
+            } catch {
+              headerIsPci = true;
+            }
+            if (!headerIsPci) safeReqHeaders[hk] = hv;
           }
         }
 
+        const primaryCookieNames = (rawReqHeaders.cookie ?? "")
+          .split(";")
+          .map((p) => p.split("=")[0]?.trim())
+          .filter(Boolean) as string[];
+        const onlyPreFlightMintedCookies =
+          !hasExplicitApiAuthHeader &&
+          primaryCookieNames.length > 0 &&
+          primaryCookieNames.every(
+            (cn) =>
+              !hasSessionAuthCookie(`${cn}=1`) || detectedCsrfMintedCookies.has(cn.toLowerCase()),
+          );
+
+        // Enforce aggregate exchange count & UTF-8 byte budgets (including retained request bodies; evict oldest GET first)
+        while (
+          exchanges.length >= MAX_RECORDED_EXCHANGES ||
+          (exchanges.length > 0 && totalExchangeBytes + totalEntryBytes > MAX_TOTAL_EXCHANGE_BYTES)
+        ) {
+          const oldestGetIdx = exchanges.findIndex((e) => e.method === "GET");
+          const evictIdx = oldestGetIdx >= 0 ? oldestGetIdx : 0;
+          totalExchangeBytes = Math.max(0, totalExchangeBytes - (exchangeByteSizes[evictIdx] ?? 0));
+          exchanges.splice(evictIdx, 1);
+          exchangeByteSizes.splice(evictIdx, 1);
+        }
+        if (totalExchangeBytes + totalEntryBytes > MAX_TOTAL_EXCHANGE_BYTES) {
+          return;
+        }
+        totalExchangeBytes += totalEntryBytes;
+        exchangeByteSizes.push(totalEntryBytes);
         exchanges.push({
+          seq,
           timestamp: Date.now(),
           method,
-          url: response.url(),
-          pathname: urlObj.pathname,
-          postData: method === "POST" ? postData : undefined,
+          url: safeRecordedUrl,
+          pathname: safeRecordedPathname,
+          postData: retainedPostData,
+          ...(rawReqHeaders["content-type"]
+            ? { requestContentType: rawReqHeaders["content-type"] }
+            : {}),
           requestHeaders: Object.keys(safeReqHeaders).length > 0 ? safeReqHeaders : undefined,
           hadAuthHeader:
-            Boolean(rawReqHeaders.authorization) ||
-            hasSessionAuthCookie(rawReqHeaders.cookie) ||
+            hasExplicitApiAuthHeader ||
+            cookieCountsAsAuth ||
             hasSensitiveAuthSignal({
               pathname: urlObj.pathname,
               searchParams: urlObj.searchParams,
-              setCookieHeader: rawResHeaders["set-cookie"],
+              setCookieHeader: treatCookiesAsSessionAuth ? rawResHeaders["set-cookie"] : undefined,
+              requestHeaders: rawReqHeaders,
               postData,
             }),
-          authKind: rawReqHeaders.authorization
+          authKind: hasExplicitApiAuthHeader
             ? "authorization"
-            : hasSessionAuthCookie(rawReqHeaders.cookie)
+            : cookieCountsAsAuth && !onlyPreFlightMintedCookies
               ? "cookie"
               : undefined,
+          ...(capturedHadPci ? { hadPci: true } : {}),
           status,
           responseJson: parsed,
         });
+        if (mutAttempt) {
+          const isNeg = Boolean(detectNegativeWriteAck([], JSON.stringify(parsed)));
+          mutAttempt.outcome = isNeg ? "negative_ack" : "json_ok";
+          mutAttempt.reason = isNeg ? "negative write acknowledgement" : undefined;
+        }
+        if (isMainFrameNavPre && navGen > 0) {
+          mainDocSettled = true;
+        }
       } catch {
-        // Never disrupt the user's browser session
+        // If a main-frame navigation response threw during read/parse, fail closed instead of compiling stale data
+        if (isMainFrameNavPre && navGen > 0 && navGen === mainDocGeneration) {
+          lastMainDocumentUnsettled = true;
+        }
+      } finally {
+        if (isMainFrameNavPre && navGen > 0 && !mainDocSettled && navGen === mainDocGeneration) {
+          lastMainDocumentUnsettled = true;
+        }
+        if (navGen > 0) {
+          pendingMainDocNavs = Math.max(0, pendingMainDocNavs - 1);
+        }
       }
     })();
     pendingReads.add(task);
-    void task.finally(() => pendingReads.delete(task));
+    void task.finally(() => {
+      pendingReads.delete(task);
+      void Promise.allSettled(rawReadsForOp).finally(() => {
+        activeReadOps = Math.max(0, activeReadOps - 1);
+      });
+    });
   };
 
   page.on("response", onResponse);
 
   return {
     getExchanges: () => [...exchanges],
+    getHtmlPages: () => [...htmlPages],
+    getRecordedSteps: () => [...recordedSteps],
+    getVisibleTextSamples: () => [...visibleTextSamples],
+    getLastMainDocumentStatus: () => lastMainDocumentStatus,
+    getLastMainDocumentUrl: () => lastMainDocumentUrl,
+    getLastMainDocumentFailure: () => lastMainDocumentFailure,
+    getTotalHtmlBytes: () => totalHtmlBytes,
+    getTotalExchangeBytes: () => totalExchangeBytes,
+    getActiveRawReadCount: () => activeRawReads,
+    getActiveReadOpCount: () => activeReadOps,
+    getMainDocGeneration: () => mainDocGeneration,
+
+    recordVisibleTextSamples(
+      samples: readonly string[],
+      cues?: readonly DomTextCue[],
+      recordOpts?: { replace?: boolean },
+    ): void {
+      hasCapturedLiveVisibleDom = true;
+      if (samples.length > 0) {
+        visibleTextSamples = sanitizeVisibleTextSamples(
+          recordOpts?.replace ? [...samples] : [...visibleTextSamples, ...samples],
+        );
+      }
+      if (cues && cues.length > 0) {
+        visibleDomCues = sanitizeVisibleDomCues(
+          recordOpts?.replace ? [...cues] : [...visibleDomCues, ...cues],
+        );
+      }
+    },
+
+    async captureVisibleTextSamples(captureOpts?: {
+      replace?: boolean;
+      timeoutMs?: number;
+    }): Promise<string[]> {
+      hasCapturedLiveVisibleDom = true;
+      const captured = await captureVisibleDomTextSamples(page, {
+        timeoutMs: captureOpts?.timeoutMs,
+      });
+      if (captured.visibleTextSamples.length > 0) {
+        visibleTextSamples = sanitizeVisibleTextSamples(
+          captureOpts?.replace
+            ? [...captured.visibleTextSamples]
+            : [...visibleTextSamples, ...captured.visibleTextSamples],
+        );
+      }
+      if (captured.visibleDomCues.length > 0) {
+        visibleDomCues = sanitizeVisibleDomCues(
+          captureOpts?.replace
+            ? [...captured.visibleDomCues]
+            : [...visibleDomCues, ...captured.visibleDomCues],
+        );
+      }
+      return [...visibleTextSamples];
+    },
+
+    recordRenderedHtml(url: string, html: string, status = 200, expectedGeneration?: number): void {
+      if (expectedGeneration !== undefined && expectedGeneration !== mainDocGeneration) {
+        return;
+      }
+      const htmlBytes = html ? Buffer.byteLength(html, "utf8") : 0;
+      if (!url || !html || htmlBytes > 3_500_000) return;
+      try {
+        const safeUrl = scrubUrlPaymentPci(url);
+        const u = new URL(safeUrl);
+        mainDocGeneration++;
+        lastMainDocumentStatus = status;
+        lastMainDocumentUrl = safeUrl;
+        lastMainDocumentFailure = classifyHttpResponseFailure({
+          status,
+          body: html,
+          finalUrl: safeUrl,
+          contentType: "text/html",
+          blockIndicators: DEFAULT_BLOCK_INDICATORS,
+          checkLoginAndGeo: true,
+        });
+        while (
+          htmlPages.length >= 12 ||
+          (htmlPages.length > 0 && totalHtmlBytes + htmlBytes > MAX_TOTAL_HTML_BYTES)
+        ) {
+          const oldestGetIdx = htmlPages.findIndex((p) => (p.method ?? "GET") === "GET");
+          const evictIdx = oldestGetIdx >= 0 ? oldestGetIdx : 0;
+          totalHtmlBytes = Math.max(0, totalHtmlBytes - (htmlPageByteSizes[evictIdx] ?? 0));
+          htmlPages.splice(evictIdx, 1);
+          htmlPageByteSizes.splice(evictIdx, 1);
+        }
+        if (totalHtmlBytes + htmlBytes > MAX_TOTAL_HTML_BYTES) {
+          return;
+        }
+        totalHtmlBytes += htmlBytes;
+        htmlPageByteSizes.push(htmlBytes);
+        htmlPages.push({
+          timestamp: Date.now(),
+          url: safeUrl,
+          pathname: u.pathname,
+          status,
+          html,
+          method: "GET",
+        });
+      } catch {
+        // ignore invalid url
+      }
+    },
+
+    noteTypedInput(rawText: string): void {
+      const trimmed = rawText.trim();
+      if (!trimmed || trimmed.length > 120) return;
+      if (isSensitiveSecretValue(trimmed) || isLikelyPaymentCard(trimmed)) return;
+      try {
+        assertZeroPciRenderedRequest(`https://typed.invalid/?v=${encodeURIComponent(trimmed)}`);
+      } catch {
+        return;
+      }
+      if (!typedInputs.includes(trimmed) && typedInputs.length < 16) {
+        typedInputs.push(trimmed);
+      }
+    },
+
+    noteActionStep(step: RecordedActionStep): void {
+      if (recordedSteps.length >= 24) return;
+      if (step.action === "goto") {
+        const rawGotoUrl = step.url.trim();
+        if (!/^https?:\/\//i.test(rawGotoUrl)) return;
+        const cleanUrl = scrubUrlPaymentPci(rawGotoUrl);
+        const prev = recordedSteps[recordedSteps.length - 1];
+        if (prev && prev.action === "goto" && prev.url === cleanUrl) return;
+        recordedSteps.push({ action: "goto", url: cleanUrl });
+        return;
+      }
+      if (step.action === "waitMs") {
+        const ms = Math.max(50, Math.min(Math.round(step.ms), 10_000));
+        recordedSteps.push({ action: "waitMs", ms });
+        return;
+      }
+      if (!isSafeCssSelector(step.selector)) return;
+      if (step.action === "fill" || step.action === "select") {
+        // Never record password, payment, or sensitive credential fields in replay recipes
+        if (
+          isPaymentPciParamKey(step.selector) ||
+          (step.label && isPaymentPciParamKey(step.label)) ||
+          /password|passwd|pwd|secret|token|cvv|cvc|csc|cc[-_]?num|card[-_ ]?num|ssn|otp|pin/i.test(
+            `${step.selector} ${step.label ?? ""}`,
+          )
+        ) {
+          return;
+        }
+        if (isSensitiveSecretValue(step.value) || isLikelyPaymentCard(step.value)) {
+          return;
+        }
+        try {
+          assertZeroPciRenderedRequest(
+            `https://step.invalid/?v=${encodeURIComponent(step.value)}`,
+            step.value,
+          );
+        } catch {
+          return;
+        }
+        if (step.action === "fill") {
+          this.noteTypedInput(step.value);
+        }
+        recordedSteps.push({
+          ...step,
+          value: step.value.slice(0, 200),
+          ...(step.label ? { label: step.label.slice(0, 80) } : {}),
+        });
+        return;
+      }
+      recordedSteps.push({
+        ...step,
+        ...(step.label ? { label: step.label.slice(0, 80) } : {}),
+      });
+    },
 
     async flush(timeoutMs = 3000): Promise<void> {
-      const tasks = Array.from(pendingReads);
-      if (tasks.length === 0) return;
-      let timer: NodeJS.Timeout | undefined;
-      try {
-        await Promise.race([
-          Promise.allSettled(tasks),
-          new Promise<void>((resolve) => {
-            timer = setTimeout(resolve, timeoutMs);
-            if (typeof timer.unref === "function") timer.unref();
-          }),
-        ]);
-      } finally {
-        if (timer) clearTimeout(timer);
+      const deadline = Date.now() + timeoutMs;
+      // Drain iteratively without a small pass cap so staggered navigations/responses that start
+      // while earlier batches settle are ALWAYS awaited until quiescent or deadline.
+      for (let pass = 0; pass < 500 && pendingReads.size > 0; pass++) {
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) break;
+        const tasks = Array.from(pendingReads);
+        let timer: NodeJS.Timeout | undefined;
+        try {
+          await Promise.race([
+            Promise.allSettled(tasks),
+            new Promise<void>((resolve) => {
+              timer = setTimeout(resolve, remaining);
+              if (typeof timer.unref === "function") timer.unref();
+            }),
+          ]);
+        } finally {
+          if (timer) clearTimeout(timer);
+        }
       }
     },
 
     detach(): void {
+      page.off("request", onRequest);
+      page.off("requestfailed", onRequestFailed);
       page.off("response", onResponse);
       page.off("framenavigated", trackPageHost);
     },
@@ -488,8 +1650,76 @@ export function createSessionRecorder(
       actionKind?: "read" | "write";
       visibility?: "public" | "private";
       orgId?: string;
+      allowLlmAssist?: boolean;
+      llmCall?: LlmTransportFn;
+      requiredFields?: string[];
+      visibleTextSamples?: string[];
+      visibleDomCues?: DomTextCue[];
     }): Promise<CompiledRecordingResult> {
       await this.flush();
+      if (
+        verifyOpts?.visibleTextSamples === undefined &&
+        verifyOpts?.visibleDomCues === undefined &&
+        !hasCapturedLiveVisibleDom &&
+        visibleTextSamples.length === 0 &&
+        visibleDomCues.length === 0
+      ) {
+        await this.captureVisibleTextSamples().catch(() => []);
+      }
+      const effectiveVisibleTextSamples =
+        verifyOpts?.visibleTextSamples !== undefined
+          ? sanitizeVisibleTextSamples(verifyOpts.visibleTextSamples)
+          : visibleTextSamples;
+      const effectiveVisibleDomCues =
+        verifyOpts?.visibleDomCues !== undefined
+          ? sanitizeVisibleDomCues(verifyOpts.visibleDomCues)
+          : visibleDomCues;
+      // Fail closed if the latest main-frame navigation classification did not settle before flush/body timeout
+      if (pendingMainDocNavs > 0 || lastMainDocumentUnsettled) {
+        return {
+          ok: false,
+          capturedExchanges: exchanges.length,
+          capturedHtmlPages: htmlPages.length,
+          chainStepCount: 0,
+          responseTypeUsed: "none",
+          autoClassifiedVisibility: verifyOpts?.visibility ?? opts.visibility ?? "public",
+          preFlightDetected: Boolean(detectedCsrfStep),
+          twoQueryDiffUsed: false,
+          verifiedDirect: false,
+          llmTokensUsed: 0,
+          sampleItems: [],
+          summary:
+            "Final main-frame navigation classification did not settle before timeout; aborting compilation.",
+        };
+      }
+      // Abort compilation if the FINAL main-frame navigation ended on an HTTP >= 400 error
+      // OR a classified failure document (including HTTP 200 soft-WAF, geo-restriction, or unauthenticated login wall),
+      // so stale earlier exchanges/HTML can NEVER be compiled after a failed final navigation.
+      const fatalFinalFailure =
+        lastMainDocumentFailure &&
+        (lastMainDocumentFailure.kind !== "auth_required" ||
+          !treatCookiesAsSessionAuth ||
+          lastMainDocumentStatus === 401 ||
+          lastMainDocumentStatus === 403);
+      if (lastMainDocumentStatus >= 400 || fatalFinalFailure) {
+        return {
+          ok: false,
+          capturedExchanges: exchanges.length,
+          capturedHtmlPages: htmlPages.length,
+          chainStepCount: 0,
+          responseTypeUsed: "none",
+          autoClassifiedVisibility: verifyOpts?.visibility ?? opts.visibility ?? "public",
+          preFlightDetected: Boolean(detectedCsrfStep),
+          twoQueryDiffUsed: false,
+          verifiedDirect: false,
+          llmTokensUsed: 0,
+          ...(lastMainDocumentFailure ? { failureKind: lastMainDocumentFailure.kind } : {}),
+          sampleItems: [],
+          summary: lastMainDocumentFailure
+            ? `Final navigation failed (${lastMainDocumentFailure.reason}); aborting compilation.`
+            : `Target returned HTTP ${lastMainDocumentStatus} error page on final navigation; aborting compilation.`,
+        };
+      }
       const effOpts: SessionRecorderOptions = {
         ...opts,
         ...(verifyOpts?.intent ? { intent: verifyOpts.intent } : {}),
@@ -501,8 +1731,275 @@ export function createSessionRecorder(
       // Shadow outer opts inside compileAndVerify cleanly so overrides apply everywhere
       const activeOpts = effOpts;
 
+      const buildActionSummaryLines = (): string[] =>
+        recordedSteps.map((s) => {
+          if (s.action === "goto") return `opened ${scrubUrlPathTokens(s.url).urlTemplate}`;
+          if (s.action === "fill") {
+            return `filled ${s.selector}${s.label ? ` (${s.label})` : ""}`;
+          }
+          if (s.action === "select") {
+            return `selected option on ${s.selector}${s.label ? ` (${s.label})` : ""}`;
+          }
+          if (s.action === "click") {
+            return `clicked ${s.selector}${s.label ? ` ("${s.label}")` : ""}`;
+          }
+          if (s.action === "press") {
+            return `pressed ${s.key} on ${s.selector}`;
+          }
+          return `waited ${s.ms}ms`;
+        });
+
+      const attachParameterizedTier2Recipe = (
+        bp: Blueprint,
+        runtimeVerifyParams?: Record<string, string>,
+      ): Blueprint => {
+        // Only persist replay recipes on read blueprints with safe recorded steps
+        if (bp.actionKind !== "read" || recordedSteps.length === 0) return bp;
+
+        const valueToParam = new Map<string, string>();
+        const registerVal = (rawVal: unknown, paramName: string) => {
+          if (typeof rawVal !== "string") return;
+          const t = rawVal.trim();
+          if (!t || t === "sample") return;
+          if (!valueToParam.has(t.toLowerCase())) {
+            valueToParam.set(t.toLowerCase(), paramName);
+          }
+        };
+
+        const stringInputKeys = Object.entries(bp.inputs)
+          .filter(([k, def]) => k !== "limit" && def.type === "string")
+          .map(([k]) => k);
+        const primaryParam =
+          stringInputKeys.find((k) => /^(?:query|q|search|keyword|term|query_string)$/i.test(k)) ??
+          stringInputKeys[0];
+
+        if (runtimeVerifyParams) {
+          for (const [k, v] of Object.entries(runtimeVerifyParams)) {
+            registerVal(v, k);
+          }
+        }
+        for (const [k, def] of Object.entries(bp.inputs)) {
+          if (k === "limit") continue;
+          registerVal(def.default, k);
+        }
+        if (primaryParam) {
+          if (activeOpts.sampleQuery) registerVal(activeOpts.sampleQuery, primaryParam);
+          if (typedInputs[0]) registerVal(typedInputs[0], primaryParam);
+        }
+
+        const fillSteps = recordedSteps.filter((s) => s.action === "fill");
+        const fillCount = fillSteps.length;
+        const usedDerivedParams = new Set<string>(Object.keys(bp.inputs));
+        const extraInputs: Blueprint["inputs"] = {};
+        const deriveFillParamName = (selector: string, label: string | undefined, idx: number): string => {
+          const hint = `${label ?? ""} ${selector}`;
+          const m =
+            hint.match(/name=["']?([a-zA-Z][a-zA-Z0-9_-]{1,28})/i) ??
+            hint.match(/#([a-zA-Z][a-zA-Z0-9_-]{1,28})/) ??
+            hint.match(/([a-zA-Z][a-zA-Z0-9_-]{2,24})/);
+          let candidate = (m?.[1] ?? `input_${idx + 1}`)
+            .toLowerCase()
+            .replace(/[^a-z0-9]+/g, "_")
+            .replace(/^_+|_+$/g, "");
+          if (!candidate || candidate === "limit") candidate = `input_${idx + 1}`;
+          let unique = candidate;
+          let suffix = 2;
+          while (usedDerivedParams.has(unique)) {
+            unique = `${candidate}_${suffix++}`;
+          }
+          usedDerivedParams.add(unique);
+          return unique;
+        };
+
+        let fillIdx = 0;
+        const paramSteps: DomStep[] = [];
+        for (const s of recordedSteps) {
+          if (s.action === "goto") {
+            let urlTpl = scrubUrlPathTokens(s.url).urlTemplate;
+            try {
+              const u = new URL(urlTpl);
+              const qParts: string[] = [];
+              for (const [k, v] of u.searchParams.entries()) {
+                if (
+                  isPaymentPciParamKey(k) ||
+                  isPaymentCardText(v) ||
+                  isSensitiveParamKey(k) ||
+                  isSensitiveSecretValue(v)
+                ) {
+                  continue;
+                }
+                const matched = valueToParam.get(v.trim().toLowerCase());
+                if (matched) {
+                  qParts.push(`${encodeURIComponent(k)}={{${matched}}}`);
+                } else {
+                  qParts.push(`${encodeURIComponent(k)}=${encodeURIComponent(v)}`);
+                }
+              }
+              // Preserve safe non-secret, non-PCI URL fragment (e.g. SPA hash routes like #/search)
+              const safeHash =
+                u.hash &&
+                u.hash.length <= 160 &&
+                !/token|secret|access_token|id_token|code=|session|cvv|cvc|csc|card|pan|iban|ssn|payment|security/i.test(
+                  u.hash,
+                ) &&
+                !isSensitiveSecretValue(u.hash) &&
+                !isPaymentCardText(u.hash)
+                  ? u.hash
+                  : "";
+              urlTpl =
+                qParts.length > 0
+                  ? `${u.origin}${u.pathname}?${qParts.join("&")}${safeHash}`
+                  : `${u.origin}${u.pathname}${safeHash}`;
+            } catch {
+              // keep scrubbed urlTpl
+            }
+            // Guard against >2048-char URL crashing Zod validation on an otherwise valid HTTP compile
+            if (urlTpl.length > 2048) {
+              try {
+                const u = new URL(urlTpl);
+                urlTpl = `${u.origin}${u.pathname}`.slice(0, 2048);
+              } catch {
+                urlTpl = urlTpl.slice(0, 2048);
+              }
+            }
+            paramSteps.push({
+              action: "goto",
+              urlTemplate: urlTpl,
+              waitUntil: "domcontentloaded",
+            });
+          } else if (s.action === "fill" || s.action === "select") {
+            const trimmedVal = s.value.trim();
+            if (
+              isPaymentPciParamKey(s.selector) ||
+              (s.label && isPaymentPciParamKey(s.label)) ||
+              isPaymentCardText(trimmedVal)
+            ) {
+              continue;
+            }
+            let valueTemplate = trimmedVal;
+            const matchedParam = valueToParam.get(trimmedVal.toLowerCase());
+            if (matchedParam) {
+              valueTemplate = `{{${matchedParam}}}`;
+            } else if (s.action === "fill" && fillCount === 1 && primaryParam) {
+              valueTemplate = `{{${primaryParam}}}`;
+            } else if (s.action === "fill" && fillCount > 1) {
+              // Distinct parameters per input field so #origin and #destination never collapse into {{query}}
+              const distinctParam = deriveFillParamName(s.selector, s.label, fillIdx);
+              valueTemplate = `{{${distinctParam}}}`;
+              extraInputs[distinctParam] = {
+                type: "string",
+                required: true,
+                description: s.label ? `Input for ${s.label}` : `Input for ${s.selector}`,
+              };
+            } else if (
+              isSensitiveSecretValue(trimmedVal) ||
+              /^\d{4,}$/.test(trimmedVal) ||
+              trimmedVal.includes("@")
+            ) {
+              const distinctParam =
+                primaryParam && fillCount <= 1
+                  ? primaryParam
+                  : deriveFillParamName(s.selector, s.label, fillIdx);
+              valueTemplate = `{{${distinctParam}}}`;
+              if (!bp.inputs[distinctParam] && !extraInputs[distinctParam]) {
+                extraInputs[distinctParam] = { type: "string", required: true };
+              }
+            }
+            if (s.action === "fill") fillIdx++;
+            paramSteps.push({
+              action: s.action,
+              selector: s.selector,
+              valueTemplate,
+            });
+          } else if (s.action === "click") {
+            paramSteps.push({ action: "click", selector: s.selector });
+          } else if (s.action === "press") {
+            paramSteps.push({ action: "press", selector: s.selector, key: s.key });
+          } else if (s.action === "waitMs") {
+            paramSteps.push({ action: "waitMs", ms: s.ms });
+          }
+        }
+
+        if (paramSteps.length === 0) return bp;
+        if (paramSteps[0]!.action !== "goto") {
+          const fallbackStartUrl =
+            htmlPages[0]?.url ??
+            (() => {
+              try {
+                const u = page.url();
+                return /^https?:\/\//i.test(u) ? u : undefined;
+              } catch {
+                return undefined;
+              }
+            })();
+          if (fallbackStartUrl) {
+            let safeStartUrl = scrubUrlPathTokens(fallbackStartUrl).urlTemplate;
+            if (safeStartUrl.length > 2048) {
+              try {
+                const u = new URL(safeStartUrl);
+                safeStartUrl = `${u.origin}${u.pathname}`.slice(0, 2048);
+              } catch {
+                safeStartUrl = safeStartUrl.slice(0, 2048);
+              }
+            }
+            paramSteps.unshift({
+              action: "goto",
+              urlTemplate: safeStartUrl,
+              waitUntil: "domcontentloaded",
+            });
+          }
+        }
+
+        // NEVER use selector "body" inside itemSelector "body" (Cheerio looks for descendant <body> -> always [])!
+        // Use `@self` sentinel (or real HTML itemSelector/fields when HTML-backed).
+        const t2ItemSelector =
+          bp.tier2_dom?.itemSelector ??
+          (bp.tier1_http?.responseType === "html" && bp.tier1_http.itemSelector
+            ? bp.tier1_http.itemSelector
+            : "body");
+        const t2Fields =
+          bp.tier2_dom?.fields ??
+          (bp.tier1_http?.responseType === "html" && bp.tier1_http.itemSelector
+            ? bp.tier1_http.fields
+            : {
+                title: {
+                  selector: "h1, h2, main",
+                  fallbackSelectors: ["@self"],
+                  transform: "trim" as const,
+                  regexGroup: 1,
+                },
+              });
+
+        const tier2: Tier2Dom = {
+          steps: paramSteps,
+          itemSelector: t2ItemSelector,
+          ...(bp.tier2_dom?.fallbackItemSelectors ?? bp.tier1_http?.fallbackItemSelectors
+            ? {
+                fallbackItemSelectors:
+                  bp.tier2_dom?.fallbackItemSelectors ?? bp.tier1_http?.fallbackItemSelectors,
+              }
+            : {}),
+          ...(bp.tier2_dom?.dedupeBy ?? bp.tier1_http?.dedupeBy
+            ? { dedupeBy: bp.tier2_dom?.dedupeBy ?? bp.tier1_http?.dedupeBy }
+            : {}),
+          fields: t2Fields,
+        };
+
+        try {
+          return sanitizeBlueprint({
+            ...bp,
+            inputs: { ...bp.inputs, ...extraInputs },
+            tier2_dom: tier2,
+          });
+        } catch {
+          // Never fail an otherwise valid direct-HTTP compile if recipe attachment hits a schema edge case
+          return bp;
+        }
+      };
+
       const verifyBlueprintLive = async (
         candidate: Blueprint,
+        runtimeVerifyParams?: Record<string, string>,
       ): Promise<{ ok: boolean; latencyMs: number; items: ExtractedItem[]; error?: string }> => {
         if (verifyOpts?.skipLiveVerify) {
           return { ok: true, latencyMs: 0, items: [] };
@@ -511,16 +2008,39 @@ export function createSessionRecorder(
         try {
           const tmpReg = new BlueprintRegistry(tmpDir);
           tmpReg.save(candidate);
-          const runner = new WebRailRunner(tmpReg);
-          const testParams: Record<string, string | number | boolean> = { limit: 3 };
+          // Fully isolated verification Vault & Ledger, vcrMode="off"
+          const isolatedVault = new LocalBlindVault({
+            vaultPath: path.join(tmpDir, "vault.enc.json"),
+            keyPath: path.join(tmpDir, "vault.key"),
+          });
+          const isolatedLedger = new ExecutionLedger({ persistPath: null });
+          const runner = new WebRailRunner(tmpReg, undefined, {
+            ledger: isolatedLedger,
+            vault: isolatedVault,
+            cwd: tmpDir,
+            disableProjectOverlay: true,
+            skipLocalStats: true,
+          });
+          // Verify normal default replay sample size (10) so incomplete records 6..10 fail live verification too
+          const verifyLimit = Math.max(10, candidate.outputContract.minItems ?? 1);
+          const testParams: Record<string, string | number | boolean> = { limit: verifyLimit };
           for (const [k, def] of Object.entries(candidate.inputs)) {
             if (def.default !== undefined) testParams[k] = def.default;
+          }
+          if (runtimeVerifyParams) {
+            for (const [k, v] of Object.entries(runtimeVerifyParams)) {
+              if (v !== undefined && v !== "") testParams[k] = v;
+            }
           }
           const verifyRes = await runner.run(candidate.domain, candidate.intent, testParams, {
             allowBrowserFallback: false,
             autoHeal: false,
             noCache: true,
-            limit: 3,
+            vcrMode: "off",
+            limit: verifyLimit,
+            writePolicy: { maxWritesPerDay: 0 },
+            skipLocalStats: true,
+            disableProjectOverlay: true,
           });
           return {
             ok: verifyRes.ok,
@@ -533,12 +2053,8 @@ export function createSessionRecorder(
         }
       };
 
-      const isWriteIntentName =
-        /^(?:add|create|update|delete|remove|submit|post|save|rename|edit|set|send|star|follow|archive|publish|invite|assign)_/i.test(
-          activeOpts.intent,
-        );
       const desiredKind: "read" | "write" | undefined =
-        activeOpts.actionKind ?? (isWriteIntentName ? "write" : undefined);
+        activeOpts.actionKind ?? (isWriteIntentName(activeOpts.intent) ? "write" : undefined);
       let visitedPageHost = lastPageHost;
       if (!visitedPageHost) {
         try {
@@ -548,49 +2064,580 @@ export function createSessionRecorder(
           // page may already be closed
         }
       }
-      const targetRootDomain = rootSiteDomain(activeOpts.domain ?? visitedPageHost);
+      const targetRootDomains = new Set<string>(
+        [
+          activeOpts.domain ? rootSiteDomain(activeOpts.domain) : "",
+          visitedPageHost && visitedPageHost !== "blank" ? rootSiteDomain(visitedPageHost) : "",
+        ].filter(Boolean),
+      );
 
-      const tryHtmlAutoCompile = async (): Promise<CompiledRecordingResult | null> => {
-        if (htmlPages.length === 0) return null;
-        const firstHost = new URL(htmlPages[htmlPages.length - 1].url).hostname;
+      const tryLlmSynthesizerFallback = async (
+        fallbackVis: "public" | "private",
+      ): Promise<CompiledRecordingResult | null> => {
+        // Explicit allowLlmAssist: false overrides env var
+        const allowLlm =
+          verifyOpts?.allowLlmAssist !== undefined
+            ? verifyOpts.allowLlmAssist
+            : process.env.WEBRAIL_ALLOW_LLM_SYNTHESIS === "true";
+        if (!allowLlm) return null;
+        const resolvedDomain = normalizeDomain(
+          activeOpts.domain ??
+            (visitedPageHost && visitedPageHost !== "blank"
+              ? visitedPageHost
+              : htmlPages[htmlPages.length - 1]?.url
+                ? new URL(htmlPages[htmlPages.length - 1]!.url).hostname
+                : exchanges[exchanges.length - 1]?.url
+                  ? new URL(exchanges[exchanges.length - 1]!.url).hostname
+                  : ""),
+        );
+        if (!resolvedDomain) return null;
+        const finalUrl =
+          htmlPages[htmlPages.length - 1]?.url ??
+          exchanges[exchanges.length - 1]?.url ??
+          (() => {
+            try {
+              return page.url();
+            } catch {
+              return `https://${resolvedDomain}/`;
+            }
+          })();
+        const anyAuth =
+          observedAuthOnHtml ||
+          exchanges.some((e) => Boolean(e.hadAuthHeader));
+        const llmRes = await synthesizeBlueprintWithLlm({
+          domain: resolvedDomain,
+          intent: activeOpts.intent,
+          actionKind: desiredKind ?? "read",
+          visibility: anyAuth || activeOpts.visibility === "private" ? "private" : fallbackVis,
+          orgId: activeOpts.orgId,
+          finalUrl,
+          exchanges,
+          htmlPages,
+          actionSummary: buildActionSummaryLines(),
+          typedInputs,
+          sampleQuery: activeOpts.sampleQuery,
+          requiredFields: verifyOpts?.requiredFields,
+          allowLlmAssist: true,
+          skipLiveVerify: verifyOpts?.skipLiveVerify,
+          isAuthenticatedSession: anyAuth,
+          llmCall: verifyOpts?.llmCall,
+        });
+        if (!llmRes.ok || !llmRes.blueprint) {
+          // Preserve NO_LLM_KEY / OFFLINE_BLOCKED skip summary instead of swallowing silently
+          if (llmRes.skipped && llmRes.reason === "LLM_DISABLED") return null;
+          return {
+            ok: false,
+            capturedExchanges: exchanges.length,
+            capturedHtmlPages: htmlPages.length,
+            chainStepCount: 0,
+            responseTypeUsed: "none",
+            autoClassifiedVisibility: anyAuth ? "private" : fallbackVis,
+            preFlightDetected: Boolean(detectedCsrfStep),
+            twoQueryDiffUsed: false,
+            verifiedDirect: false,
+            llmTokensUsed: llmRes.llmTokensUsed,
+            sampleItems: [],
+            summary: llmRes.summary,
+          };
+        }
+        const withRecipeRaw = attachParameterizedTier2Recipe(
+          llmRes.blueprint,
+          activeOpts.sampleQuery
+            ? { query: activeOpts.sampleQuery }
+            : typedInputs[0]
+              ? { query: typedInputs[0] }
+              : undefined,
+        );
+        const withRecipeScrubbed = scrubBlueprintCredentials(withRecipeRaw);
+        const withRecipe = sanitizeBlueprint({
+          ...withRecipeScrubbed.blueprint,
+          visibility: withRecipeScrubbed.scrubbedCount > 0 ? "private" : withRecipeRaw.visibility,
+        });
+        // Enforce write-action isolation on the LLM fallback identically to deterministic compilers:
+        // NEVER accept a GET or replay-safe read-only blueprint for a write intent.
+        if (desiredKind === "write") {
+          const llmT1 = withRecipe.tier1_http;
+          const isReadOnlyLlm =
+            !llmT1 ||
+            llmT1.method === "GET" ||
+            isReplaySafeHttpRequest({
+              method: llmT1.method,
+              actionKind: "read",
+              urlTemplate: llmT1.urlTemplate,
+              queryParams: llmT1.queryParams,
+              bodyTemplate: llmT1.bodyTemplate,
+            });
+          if (isReadOnlyLlm) {
+            return {
+              ok: false,
+              capturedExchanges: exchanges.length,
+              capturedHtmlPages: htmlPages.length,
+              chainStepCount: 0,
+              responseTypeUsed: "none",
+              autoClassifiedVisibility: withRecipe.visibility ?? fallbackVis,
+              preFlightDetected: Boolean(detectedCsrfStep),
+              twoQueryDiffUsed: false,
+              verifiedDirect: false,
+              llmTokensUsed: llmRes.llmTokensUsed,
+              sampleItems: [],
+              summary: "Rejected read-only/GET blueprint synthesized for write intent.",
+            };
+          }
+          const llmNegAck = detectNegativeWriteAck(llmRes.items);
+          if (llmNegAck) {
+            return {
+              ok: false,
+              capturedExchanges: exchanges.length,
+              capturedHtmlPages: htmlPages.length,
+              chainStepCount: 0,
+              responseTypeUsed: "none",
+              autoClassifiedVisibility: withRecipe.visibility ?? fallbackVis,
+              preFlightDetected: Boolean(detectedCsrfStep),
+              twoQueryDiffUsed: false,
+              verifiedDirect: false,
+              llmTokensUsed: llmRes.llmTokensUsed,
+              sampleItems: [],
+              summary: `Rejected write blueprint from LLM fallback: ${llmNegAck}.`,
+            };
+          }
+        }
+        const rt = withRecipe.tier1_http?.responseType ?? "none";
+        return {
+          ok: true,
+          blueprint: withRecipe,
+          capturedExchanges: exchanges.length,
+          capturedHtmlPages: htmlPages.length,
+          chainStepCount: (withRecipe.tier1_http?.preFlight?.length ?? 0) + 1,
+          responseTypeUsed: rt,
+          autoClassifiedVisibility: withRecipe.visibility ?? fallbackVis,
+          preFlightDetected: Boolean(withRecipe.tier1_http?.preFlight?.length),
+          twoQueryDiffUsed: false,
+          verifiedDirect: llmRes.verifiedDirect,
+          llmTokensUsed: llmRes.llmTokensUsed,
+          sampleItems: llmRes.items,
+          summary: llmRes.summary,
+        };
+      };
+
+      const tryHtmlAutoCompile = async (htmlCompileOpts?: {
+        allowPageOverview?: boolean;
+        onlyPageOverview?: boolean;
+        filterGroupKey?: string;
+      }): Promise<CompiledRecordingResult | null> => {
+        const candidateHtmlPages = htmlCompileOpts?.filterGroupKey
+          ? htmlPages.filter((p) => {
+              try {
+                const u = new URL(p.url);
+                const method = p.method ?? "GET";
+                const isMutHtml =
+                  method !== "GET" &&
+                  !isStrictReadOnlyLookupPost({
+                    method,
+                    status: p.status,
+                    url: p.url,
+                    bodyTemplate: p.postData,
+                  });
+                const gk = makeOperationGroupKey(
+                  u.origin.toLowerCase(),
+                  method,
+                  p.pathname,
+                  p.postData,
+                  isMutHtml,
+                ).groupKey;
+                return gk === htmlCompileOpts.filterGroupKey;
+              } catch {
+                return false;
+              }
+            })
+          : htmlPages;
+        if (candidateHtmlPages.length === 0) return null;
+        const firstHost = new URL(candidateHtmlPages[candidateHtmlPages.length - 1].url).hostname;
         const vis = classifyRecordedVisibility({
           explicitVisibility: activeOpts.visibility,
           hostname: activeOpts.domain ?? (visitedPageHost || firstHost),
           hadAuthHeader: observedAuthOnHtml,
         });
-        const inferred = inferHtmlBlueprintFromPages(htmlPages, {
-          intent: activeOpts.intent,
-          domain: activeOpts.domain ?? (visitedPageHost && visitedPageHost !== "blank" ? visitedPageHost : undefined),
-          visibility: vis,
-          orgId: activeOpts.orgId,
-        });
+        let inferred: ReturnType<typeof inferHtmlBlueprintFromPages> = null;
+        try {
+          inferred = inferHtmlBlueprintFromPages(candidateHtmlPages, {
+            intent: activeOpts.intent,
+            domain: activeOpts.domain ?? (visitedPageHost && visitedPageHost !== "blank" ? visitedPageHost : undefined),
+            visibility: vis,
+            orgId: activeOpts.orgId,
+            actionKind: desiredKind,
+            sampleQuery: activeOpts.sampleQuery,
+            typedInputs,
+            allowPageOverview: htmlCompileOpts?.allowPageOverview,
+            onlyPageOverview: htmlCompileOpts?.onlyPageOverview,
+          });
+        } catch (err) {
+          return {
+            ok: false,
+            capturedExchanges: exchanges.length,
+            capturedHtmlPages: htmlPages.length,
+            chainStepCount: 0,
+            responseTypeUsed: "none",
+            autoClassifiedVisibility: vis,
+            preFlightDetected: Boolean(detectedCsrfStep),
+            twoQueryDiffUsed: false,
+            verifiedDirect: false,
+            llmTokensUsed: 0,
+            sampleItems: [],
+            summary: `HTML inference exceeded blueprint schema bounds: ${err instanceof Error ? err.message.slice(0, 140) : String(err).slice(0, 140)}`,
+          };
+        }
         if (!inferred) return null;
-        const scrubbedHtml = scrubBlueprintCredentials(inferred.blueprint);
-        const cleanHtmlBp = sanitizeBlueprint({
-          ...scrubbedHtml.blueprint,
-          visibility: scrubbedHtml.scrubbedCount > 0 ? "private" : vis,
+        const htmlWithRecipe = attachParameterizedTier2Recipe(
+          inferred.blueprint,
+          inferred.runtimeVerifyParams,
+        );
+        const scrubbedHtml = scrubBlueprintCredentials(htmlWithRecipe);
+        const requestedHtmlReq = (verifyOpts?.requiredFields ?? []).filter(Boolean);
+        if (
+          requestedHtmlReq.length > 0 &&
+          requestedHtmlReq.some((rf) => !(rf in (scrubbedHtml.blueprint.tier1_http?.fields ?? {})))
+        ) {
+          return null;
+        }
+        let cleanHtmlBp: Blueprint;
+        try {
+          cleanHtmlBp = sanitizeBlueprint({
+            ...scrubbedHtml.blueprint,
+            visibility: scrubbedHtml.scrubbedCount > 0 ? "private" : vis,
+            ...(requestedHtmlReq.length > 0
+              ? {
+                  outputContract: {
+                    ...scrubbedHtml.blueprint.outputContract,
+                    requiredFields: Array.from(
+                      new Set([...scrubbedHtml.blueprint.outputContract.requiredFields, ...requestedHtmlReq]),
+                    ),
+                  },
+                }
+              : {}),
+          });
+        } catch (err) {
+          return {
+            ok: false,
+            capturedExchanges: exchanges.length,
+            capturedHtmlPages: htmlPages.length,
+            chainStepCount: 0,
+            responseTypeUsed: "none",
+            autoClassifiedVisibility: vis,
+            preFlightDetected: Boolean(detectedCsrfStep),
+            twoQueryDiffUsed: false,
+            verifiedDirect: false,
+            llmTokensUsed: 0,
+            sampleItems: [],
+            summary: `HTML blueprint exceeded schema bounds: ${err instanceof Error ? err.message.slice(0, 140) : String(err).slice(0, 140)}`,
+          };
+        }
+        // Unified replay safety on HTML path too: NEVER live-replay write, unsafe POST, PCI-bearing, or authenticated HTML captures
+        // even when skipLiveVerify=false! Always inspect the EXACT capture selected by inferHtmlBlueprintFromPages!
+        const selectedHtmlPage =
+          inferred.selectedPage ??
+          [...htmlPages].reverse().find((p) => (p.method ?? "GET") === cleanHtmlBp.tier1_http?.method) ??
+          htmlPages[htmlPages.length - 1];
+        const htmlReplaySafe = isReplaySafeHttpRequest({
+          method: cleanHtmlBp.tier1_http?.method,
+          actionKind: cleanHtmlBp.actionKind,
+          urlTemplate: cleanHtmlBp.tier1_http?.urlTemplate,
+          queryParams: cleanHtmlBp.tier1_http?.queryParams,
+          bodyTemplate: cleanHtmlBp.tier1_http?.bodyTemplate,
         });
-        const vr = await verifyBlueprintLive(cleanHtmlBp);
+        const capturedHtmlReplaySafe = selectedHtmlPage
+          ? isReplaySafeHttpRequest({
+              method: selectedHtmlPage.method ?? "GET",
+              actionKind: cleanHtmlBp.actionKind,
+              urlTemplate: selectedHtmlPage.url,
+              bodyTemplate: selectedHtmlPage.postData,
+            })
+          : true;
+        const capturedHtmlHadPci = Boolean(selectedHtmlPage?.hadPci);
+        const htmlEffectiveWrite = isEffectiveWriteBlueprint(
+          cleanHtmlBp,
+          inferred.runtimeVerifyParams,
+        );
+        // In fresh unauthenticated ephemeral sessions (`!treatCookiesAsSessionAuth`), background subresource
+        // API-key headers (e.g. third-party widgets) must NOT skip live verification of a public GET HTML page.
+        const htmlAuthRequiresSkip =
+          observedAuthOnHtml ||
+          (treatCookiesAsSessionAuth && observedPreExistingAuthHeaderOrCookie);
+        const shouldSkipHtmlReplay =
+          verifyOpts?.skipLiveVerify === true ||
+          cleanHtmlBp.actionKind === "write" ||
+          htmlEffectiveWrite ||
+          !htmlReplaySafe ||
+          !capturedHtmlReplaySafe ||
+          capturedHtmlHadPci ||
+          htmlAuthRequiresSkip;
+        const latestPage = selectedHtmlPage ?? htmlPages[htmlPages.length - 1]!;
+        const t1 = cleanHtmlBp.tier1_http!;
+        // Never allow a write intent to compile from a passive GET HTML page without a captured write submission
+        if (desiredKind === "write" && t1.method === "GET") {
+          return null;
+        }
+        const coldHtmlItems =
+          t1.responseType === "nextdata"
+            ? extractFromNextData(
+                latestPage.html,
+                t1.itemsPath,
+                t1.fields,
+                latestPage.url,
+                10,
+                t1.dedupeBy,
+                { embeddedSource: t1.embeddedSource },
+              )
+            : t1.responseType === "jsonld"
+              ? extractFromJsonLd(
+                  latestPage.html,
+                  t1.jsonLdType,
+                  t1.itemsPath,
+                  t1.fields,
+                  latestPage.url,
+                  10,
+                  t1.dedupeBy,
+                )
+              : t1.responseType === "html" && t1.itemSelector
+                ? extractFromHtml(
+                    latestPage.html,
+                    t1.itemSelector,
+                    t1.fallbackItemSelectors,
+                    t1.fields,
+                    latestPage.url,
+                    10,
+                    t1.dedupeBy,
+                    { editorialFilter: t1.editorialFilter, pageUrl: latestPage.url },
+                  )
+                : [];
+        if (shouldSkipHtmlReplay) {
+          const capturedCheck = verifyOutput(coldHtmlItems, cleanHtmlBp.outputContract, 10);
+          const negWriteAck =
+            cleanHtmlBp.actionKind === "write" ? detectNegativeWriteAck(coldHtmlItems) : null;
+          if (!capturedCheck.valid || coldHtmlItems.length === 0 || negWriteAck) {
+            return null;
+          }
+          const capturedItems = coldHtmlItems.slice(0, 5);
+          return {
+            ok: true,
+            blueprint: cleanHtmlBp,
+            capturedExchanges: exchanges.length,
+            capturedHtmlPages: htmlPages.length,
+            chainStepCount: 1,
+            responseTypeUsed: inferred.responseType,
+            autoClassifiedVisibility: cleanHtmlBp.visibility ?? vis,
+            preFlightDetected: Boolean(detectedCsrfStep),
+            twoQueryDiffUsed: inferred.twoUrlDiffUsed,
+            verifiedDirect: false,
+            llmTokensUsed: 0,
+            sampleItems: capturedItems,
+            summary: `Compiled ${cleanHtmlBp.actionKind} HTML schema ${cleanHtmlBp.id} via ${inferred.selectorSummary} (verified from live session without duplicate replay, visibility=${cleanHtmlBp.visibility ?? vis}).`,
+          };
+        }
+        const vr = await verifyBlueprintLive(cleanHtmlBp, inferred.runtimeVerifyParams);
+        // Strip all-null optional fields (e.g. JS-only `links` on Tier F page-overview) so Warm output has zero dead null keys
+        let finalVerifiedBp = cleanHtmlBp;
+        let finalVerifiedItems = vr.items;
+        if (vr.ok && t1.responseType === "html" && t1.itemSelector === "html" && vr.items.length > 0) {
+          const deadOptionalKeys = Object.keys(t1.fields).filter(
+            (k) =>
+              k !== "title" &&
+              k !== "summary" &&
+              vr.items.every((it) => it[k] === null || it[k] === undefined || String(it[k]).trim() === ""),
+          );
+          if (deadOptionalKeys.length > 0) {
+            const prunedFields: Record<string, (typeof t1.fields)[string]> = {};
+            for (const [k, v] of Object.entries(t1.fields)) {
+              if (!deadOptionalKeys.includes(k)) prunedFields[k] = v;
+            }
+            finalVerifiedBp = sanitizeBlueprint({
+              ...cleanHtmlBp,
+              tier1_http: { ...t1, fields: prunedFields },
+            });
+            finalVerifiedItems = vr.items.map((it) => {
+              const copy = { ...it };
+              for (const dk of deadOptionalKeys) delete copy[dk];
+              return copy;
+            });
+          }
+        }
+        // Enforce Cold-vs-Warm parity: reject HTML blueprints that extracted >= 3 items in rendered DOM
+        // but collapse to a thin 1-item stub in Warm direct HTTP (e.g. SPA modal headings -> 1 footer blurb).
+        if (
+          vr.ok &&
+          t1.responseType === "html" &&
+          t1.itemSelector !== "html" &&
+          coldHtmlItems.length >= 3 &&
+          vr.items.length < Math.max(2, Math.floor(coldHtmlItems.length * 0.35))
+        ) {
+          return {
+            ok: false,
+            blueprint: cleanHtmlBp,
+            capturedExchanges: exchanges.length,
+            capturedHtmlPages: htmlPages.length,
+            chainStepCount: 1,
+            responseTypeUsed: inferred.responseType,
+            autoClassifiedVisibility: cleanHtmlBp.visibility ?? vis,
+            preFlightDetected: Boolean(detectedCsrfStep),
+            twoQueryDiffUsed: inferred.twoUrlDiffUsed,
+            verifiedDirect: false,
+            llmTokensUsed: 0,
+            sampleItems: [],
+            summary: `HTML blueprint ${cleanHtmlBp.id} collapsed from ${coldHtmlItems.length} rendered items to ${vr.items.length} in direct HTTP; rejecting low-parity selector.`,
+          };
+        }
         return {
           ok: vr.ok,
-          blueprint: cleanHtmlBp,
+          blueprint: finalVerifiedBp,
           capturedExchanges: exchanges.length,
           capturedHtmlPages: htmlPages.length,
           chainStepCount: 1,
           responseTypeUsed: inferred.responseType,
-          autoClassifiedVisibility: cleanHtmlBp.visibility ?? vis,
+          autoClassifiedVisibility: finalVerifiedBp.visibility ?? vis,
           preFlightDetected: Boolean(detectedCsrfStep),
           twoQueryDiffUsed: inferred.twoUrlDiffUsed,
           verifiedDirect: verifyOpts?.skipLiveVerify ? false : vr.ok,
-          sampleItems: vr.items,
+          llmTokensUsed: 0,
+          sampleItems: finalVerifiedItems,
           summary: vr.ok
-            ? `Compiled & verified ${cleanHtmlBp.id} via ${inferred.selectorSummary} in ${vr.latencyMs}ms direct HTTP (${vr.items.length} items, diff=${inferred.twoUrlDiffUsed}, visibility=${cleanHtmlBp.visibility ?? vis}).`
+            ? `Compiled & verified ${finalVerifiedBp.id} via ${inferred.selectorSummary} in ${vr.latencyMs}ms direct HTTP (${finalVerifiedItems.length} items, diff=${inferred.twoUrlDiffUsed}, visibility=${finalVerifiedBp.visibility ?? vis}).`
             : `Compiled HTML blueprint ${cleanHtmlBp.id} (${inferred.selectorSummary}) but direct replay verification failed: ${vr.error}`,
         };
       };
 
+      const tryHtmlWithOverviewFallback = async (): Promise<CompiledRecordingResult | null> => {
+        const regular = await tryHtmlAutoCompile({ allowPageOverview: false });
+        if (regular && regular.ok) return regular;
+        // NEVER compile a Tier F GET page overview as a write action
+        if (desiredKind === "write") return regular;
+        const overview = await tryHtmlAutoCompile({ allowPageOverview: true, onlyPageOverview: true });
+        if (overview && overview.ok) return overview;
+        return regular ?? overview;
+      };
+
+      // Reconcile ALL recorded mutating attempts (JSON, HTML, HTTP 4xx/5xx, 204, dropped >600KB) in ONE
+      // sequence-aware ledger BEFORE JSON/HTML scoring so failed/HTML/competing writes NEVER substitute
+      // an earlier draft or get outscored by an earlier GET.
+      const INTENT_STOP_WORDS = new Set([
+        "api", "get", "set", "run", "put", "post", "patch", "delete", "write", "read",
+        "action", "form", "data", "item", "items", "record", "entry", "entries",
+        "create", "update", "submit", "send", "do", "new", "add", "make", "my", "the", "to",
+      ]);
+      const intentTokens = activeOpts.intent
+        .toLowerCase()
+        .split(/[^a-z0-9]+/)
+        .filter((t) => t.length >= 3 && !INTENT_STOP_WORDS.has(t));
+      const leadingIntentToken = intentTokens[0] ?? "";
+      const countIntentPathMatches = (pathname: string, opDiscriminator?: string): number => {
+        if (intentTokens.length === 0) return 0;
+        const combined = opDiscriminator ? `${pathname}/${opDiscriminator}` : pathname;
+        const lowerCombined = combined.toLowerCase();
+        const pathWords = new Set(lowerCombined.split(/[^a-z0-9]+/).filter(Boolean));
+        let score = 0;
+        for (const tok of intentTokens) {
+          if (pathWords.has(tok) || lowerCombined.includes(tok)) {
+            // Leading operation verb (e.g. `publish` in `publish_product`) breaks ties against
+            // resource collection nouns (`/api/products`) cleanly.
+            score += tok === leadingIntentToken ? 3 : 2;
+          }
+        }
+        return score;
+      };
+      const failWriteCompilation = (summary: string): CompiledRecordingResult => ({
+        ok: false,
+        capturedExchanges: exchanges.length,
+        capturedHtmlPages: htmlPages.length,
+        chainStepCount: 0,
+        responseTypeUsed: "none",
+        autoClassifiedVisibility: activeOpts.visibility ?? "public",
+        preFlightDetected: Boolean(detectedCsrfStep),
+        twoQueryDiffUsed: false,
+        verifiedDirect: false,
+        llmTokensUsed: 0,
+        sampleItems: [],
+        summary,
+      });
+
+      type UnifiedMutatingGroup = {
+        groupKey: string;
+        pathname: string;
+        opDiscriminator?: string;
+        maxSeq: number;
+        latestOutcome: MutatingAttemptRecord["outcome"];
+        latestReason?: string;
+        intentMatchCount: number;
+      };
+      const mutatingGroups = new Map<string, UnifiedMutatingGroup>();
+      for (const att of recordedMutatingAttempts) {
+        const gk = att.groupKey;
+        const prev = mutatingGroups.get(gk);
+        if (!prev || att.seq >= prev.maxSeq) {
+          mutatingGroups.set(gk, {
+            groupKey: gk,
+            pathname: att.pathname,
+            ...(att.opDiscriminator ? { opDiscriminator: att.opDiscriminator } : {}),
+            maxSeq: att.seq,
+            latestOutcome: att.outcome,
+            latestReason: att.reason,
+            intentMatchCount: countIntentPathMatches(att.pathname, att.opDiscriminator),
+          });
+        }
+      }
+
+      let restrictedWriteGroupKey: string | null = null;
+      let selectedWriteGroupLabel: string | null = null;
+      if (desiredKind === "write" || (desiredKind === undefined && mutatingGroups.size > 0)) {
+        const groups = Array.from(mutatingGroups.values());
+        const maxIntentHits = groups.reduce((m, g) => Math.max(m, g.intentMatchCount), 0);
+        const topIntentGroups =
+          maxIntentHits > 0 ? groups.filter((g) => g.intentMatchCount === maxIntentHits) : [];
+        let selectedWriteGroup: UnifiedMutatingGroup | null = null;
+        if (topIntentGroups.length === 1) {
+          selectedWriteGroup = topIntentGroups[0]!;
+        } else if (groups.length >= 2) {
+          // Reject unresolved competing distinct mutating operations (even if one has a richer response)
+          return failWriteCompilation(
+            `Ambiguous multi-write session: multiple distinct mutating operations (${groups.map((g) => (g.opDiscriminator ? `${g.pathname}#${g.opDiscriminator}` : g.pathname)).join(", ")}) were recorded without a uniquely matching intent.`,
+          );
+        } else if (groups.length === 1) {
+          selectedWriteGroup = groups[0]!;
+        }
+
+        if (selectedWriteGroup) {
+          selectedWriteGroupLabel = selectedWriteGroup.opDiscriminator
+            ? `${selectedWriteGroup.pathname}#${selectedWriteGroup.opDiscriminator}`
+            : selectedWriteGroup.pathname;
+          if (selectedWriteGroup.latestOutcome === "html_ok") {
+            const htmlWriteRes = await tryHtmlAutoCompile({
+              allowPageOverview: false,
+              filterGroupKey: selectedWriteGroup.groupKey,
+            });
+            if (htmlWriteRes && htmlWriteRes.ok) {
+              return htmlWriteRes;
+            }
+            return failWriteCompilation(
+              htmlWriteRes?.summary ??
+                `Primary HTML write operation (${selectedWriteGroupLabel}) could not be compiled; refused to substitute another endpoint.`,
+            );
+          }
+          if (selectedWriteGroup.latestOutcome !== "json_ok") {
+            return failWriteCompilation(
+              `Primary write operation (${selectedWriteGroupLabel}) failed or was not retained (${selectedWriteGroup.latestReason ?? selectedWriteGroup.latestOutcome}); refused to substitute another endpoint.`,
+            );
+          }
+          restrictedWriteGroupKey = selectedWriteGroup.groupKey;
+        }
+      }
+
       if (exchanges.length === 0) {
-        const htmlResult = await tryHtmlAutoCompile();
+        if (restrictedWriteGroupKey) {
+          return failWriteCompilation(
+            `Primary write operation (${selectedWriteGroupLabel ?? restrictedWriteGroupKey}) was not retained in JSON exchanges; refused unrestricted fallback.`,
+          );
+        }
+        const htmlResult = await tryHtmlWithOverviewFallback();
+        if (htmlResult && htmlResult.ok) return htmlResult;
+        const llmFallback = await tryLlmSynthesizerFallback(activeOpts.visibility ?? "public");
+        if (llmFallback) return llmFallback;
         if (htmlResult) return htmlResult;
         return {
           ok: false,
@@ -602,22 +2649,112 @@ export function createSessionRecorder(
           preFlightDetected: Boolean(detectedCsrfStep),
           twoQueryDiffUsed: false,
           verifiedDirect: false,
+          llmTokensUsed: 0,
           sampleItems: [],
           summary: "No usable JSON/GraphQL or repeating-card HTML pages were captured during the session.",
         };
       }
 
-      // Filter clean first-party / non-noise JSON exchanges for scoring and multi-step chain tracing
-      const cleanExchanges = exchanges.filter((ex) => {
-        const u = new URL(ex.url);
-        return !NOISE_PATH_REGEX.test(u.pathname);
-      });
+      // Separate mutating write candidates from strictly verified read-only search/GraphQL POSTs
+      // (NEVER misclassifying HTTP 201 creations or `POST /api/products` as read-only).
+      const isMutatingExchange = (ex: RecordedExchange): boolean =>
+        ex.method !== "GET" &&
+        !isStrictReadOnlyLookupPost({
+          method: ex.method,
+          status: ex.status,
+          url: ex.url,
+          bodyTemplate: ex.postData,
+        });
+
+      // Preserve ALL chronological non-noise exchanges (including 1-ID GET dependency lookups such as
+      // `GET /lookup -> {"id": 42}`) for multi-step chain inference, independently of primary-response richness filtering.
+      const chainExchanges = [...exchanges]
+        .sort((a, b) => (a.seq ?? 0) - (b.seq ?? 0) || a.timestamp - b.timestamp)
+        .filter((ex) => {
+          const u = new URL(ex.url);
+          if (NOISE_PATH_REGEX.test(u.pathname)) return false;
+          // Reject static asset JSON bundles (e.g. static.*.com/bubbles.json, animations, lottie)
+          if (
+            /^static\./i.test(u.hostname) &&
+            /\.json$/i.test(u.pathname) &&
+            !/\/(?:products|catalog|items|posts|articles|search)\.json$/i.test(u.pathname)
+          ) {
+            return false;
+          }
+          return ex.responseJson !== null && ex.responseJson !== undefined;
+        });
+
+      // Pre-index exchanges AND distinct request signatures per (origin, method, pathname[, opDiscriminator])
+      // so separate RPC operations sharing one endpoint are NEVER merged as siblings.
+      const endpointGroupMap = new Map<string, RecordedExchange[]>();
+      const groupFirstSignature = new Map<string, string>();
+      const groupHasDistinctSiblings = new Set<string>();
+      for (const ex of chainExchanges) {
+        try {
+          const u = new URL(ex.url);
+          const groupKey = makeOperationGroupKey(
+            u.origin.toLowerCase(),
+            ex.method,
+            ex.pathname,
+            ex.postData,
+            isMutatingExchange(ex),
+          ).groupKey;
+          const list = endpointGroupMap.get(groupKey);
+          if (list) list.push(ex);
+          else endpointGroupMap.set(groupKey, [ex]);
+          const sig = `${ex.url}\0${ex.postData ?? ""}`;
+          const prevSig = groupFirstSignature.get(groupKey);
+          if (prevSig === undefined) {
+            groupFirstSignature.set(groupKey, sig);
+          } else if (prevSig !== sig) {
+            groupHasDistinctSiblings.add(groupKey);
+          }
+        } catch {
+          // ignore malformed url
+        }
+      }
 
       // Prefer same-site, non-noise, chained, diffable, item-rich endpoints over third-party widgets/configs
-      const scored = cleanExchanges
+      const scored = chainExchanges
         .map((ex, idx) => {
+          const isMut = isMutatingExchange(ex);
+          // Resolve per-candidate write classification BEFORE read-only noise filtering and compact
+          // acknowledgement preservation so omitted-`actionKind` writes compile cleanly.
+          const candidateIsWrite =
+            desiredKind === "write" || (desiredKind === undefined && isMut);
+          if (desiredKind === "write" && !isMut) {
+            return { ex, idx, found: null, fields: {}, score: -999, chainHops: 0, isWrite: false, groupKey: "" };
+          }
+          let exGroupKey = "";
+          try {
+            const u = new URL(ex.url);
+            exGroupKey = makeOperationGroupKey(
+              u.origin.toLowerCase(),
+              ex.method,
+              ex.pathname,
+              ex.postData,
+              isMut,
+            ).groupKey;
+          } catch {
+            // ignore
+          }
+          // When a single intended write operation was uniquely established above, restrict ALL primary
+          // candidates (including earlier GET searches!) strictly to that operation.
+          if (restrictedWriteGroupKey && exGroupKey !== restrictedWriteGroupKey) {
+            return { ex, idx, found: null, fields: {}, score: -999, chainHops: 0, isWrite: candidateIsWrite, groupKey: exGroupKey };
+          }
+          if (candidateIsWrite) {
+            if (detectNegativeWriteAck([], JSON.stringify(ex.responseJson))) {
+              return { ex, idx, found: null, fields: {}, score: -999, chainHops: 0, isWrite: true, groupKey: exGroupKey };
+            }
+          } else if (looksLikeNonContentReadJsonPayload(ex.responseJson)) {
+            return { ex, idx, found: null, fields: {}, score: -999, chainHops: 0, isWrite: false, groupKey: exGroupKey };
+          }
           const urlObj = new URL(ex.url);
-          const found = findBestArrayOrObject(ex.responseJson);
+          const found = findBestArrayOrObject(ex.responseJson, {
+            visibleTextSamples: effectiveVisibleTextSamples,
+            visibleDomCues: effectiveVisibleDomCues,
+          });
           const isRootObj =
             !found &&
             ex.responseJson &&
@@ -628,20 +2765,77 @@ export function createSessionRecorder(
             : isRootObj
               ? (ex.responseJson as Record<string, unknown>)
               : null;
+          // When a JSON feed is hosted on a CDN/API subdomain of the same root site (e.g. mws.cdn.site.jp),
+          // resolve relative article paths (e.g. "/news/...") against the visited website origin instead of the CDN host.
+          const isApiOrCdnSubdomain = /^(?:api\d*|cdn|[a-z0-9-]+\.cdn|static|data|feeds?)\./i.test(urlObj.hostname);
+          const effectiveLinkOrigin =
+            isApiOrCdnSubdomain &&
+            lastPageOrigin &&
+            rootSiteDomain(urlObj.hostname) === rootSiteDomain(new URL(lastPageOrigin).hostname)
+              ? lastPageOrigin
+              : undefined;
           const fields = itemSample
-            ? alignSemanticFields(itemSample, urlObj.origin)
+            ? alignSemanticFields(itemSample, effectiveLinkOrigin, {
+                preserveScalarFields: Boolean(isRootObj),
+                visibleTextSamples: effectiveVisibleTextSamples,
+                visibleDomCues: effectiveVisibleDomCues,
+                sampleItems: found?.items.slice(0, 12),
+              })
             : {};
+          // For write actions (both explicit AND auto-inferred!) returning compact acknowledgements
+          // (e.g. {"status":"ok"}, {"ok":true,"id":42}), preserve status/id fields cleanly.
+          if (candidateIsWrite && isRootObj && Object.keys(fields).length === 0 && itemSample) {
+            for (const [rk, rv] of Object.entries(itemSample)) {
+              if (rk === "__proto__" || rk === "constructor" || rk === "prototype") continue;
+              if (typeof rv === "boolean") {
+                fields[rk] = { path: encodeJsonKeySegment(rk), transform: "boolean", regexGroup: 1 };
+              } else if (typeof rv === "string" && rv.trim()) {
+                fields[rk] = { path: encodeJsonKeySegment(rk), transform: "trim", regexGroup: 1 };
+              } else if (typeof rv === "number" && Number.isFinite(rv)) {
+                fields[rk] = { path: encodeJsonKeySegment(rk), transform: "number", regexGroup: 1 };
+              }
+              if (Object.keys(fields).length >= 4) break;
+            }
+          }
+          // Reject single-object read utility stubs with < 2 fields or only bare URL/status without title
+          // (while allowing legitimate 2-measurement numeric records such as { temperature, humidity }).
+          const numericFieldCount = Object.values(fields).filter((r) => r.transform === "number").length;
+          if (
+            !candidateIsWrite &&
+            isRootObj &&
+            (Object.keys(fields).length < 2 ||
+              (!fields.title && Object.keys(fields).length <= 2 && numericFieldCount < 2))
+          ) {
+            return { ex, idx, found, fields, score: -999, chainHops: 0, isWrite: false, groupKey: exGroupKey };
+          }
           const exRoot = rootSiteDomain(urlObj.hostname);
-          const hasSiblings = cleanExchanges.some(
-            (other) =>
-              other.method === ex.method &&
-              other.pathname === ex.pathname &&
-              (other.url !== ex.url || other.postData !== ex.postData),
-          );
+          const exOrigin = urlObj.origin.toLowerCase();
+          const isFirstParty =
+            targetRootDomains.size === 0 || targetRootDomains.has(exRoot);
+          // For third-party / sibling-CDN API hosts on read actions, require a genuine multi-item structured array
+          // with >= 3 unique human-readable titles (rejects single-object pings & low-entropy configs).
+          if (!isFirstParty && !candidateIsWrite) {
+            const titleKey = fields.title?.path;
+            const uniqueTitles =
+              found && titleKey
+                ? new Set(
+                    found.items
+                      .slice(0, 12)
+                      .map((r) => String(getByPath(r, titleKey) ?? "").trim().toLowerCase())
+                      .filter((t) => t.length >= 2),
+                  ).size
+                : 0;
+            const hasRichPayload = Boolean(fields.url || fields.price || fields.summary);
+            if (!found || found.items.length < 3 || (!hasRichPayload && uniqueTitles < 3)) {
+              return { ex, idx, found, fields, score: -999, chainHops: 0, isWrite: false, groupKey: exGroupKey };
+            }
+          }
+          const groupKey = exGroupKey || `${exOrigin}|${ex.method}|${ex.pathname}`;
+          const hasSiblings = groupHasDistinctSiblings.has(groupKey);
           // Probe whether this exchange consumes dynamic IDs/tokens from earlier steps (multi-step chain!)
           const chainProbe =
             idx > 0
-              ? compileMultiStepChain(cleanExchanges, idx, {
+              ? compileMultiStepChain(chainExchanges, idx, {
                   urlTemplate: `${urlObj.origin}${urlObj.pathname}`,
                   queryParams: Object.fromEntries(urlObj.searchParams.entries()),
                   bodyTemplate: ex.postData,
@@ -655,12 +2849,20 @@ export function createSessionRecorder(
 
           let score = Object.keys(fields).length * 10;
           if (found) score += Math.min(found.items.length, 20);
-          if (desiredKind === "write" && ex.method === "POST") score += 100;
+          if (!candidateIsWrite && found && (found.domMatchCount ?? 0) > 0) {
+            score += Math.min((found.domMatchCount ?? 0) * 15, 90);
+            score += Math.round((found.domMatchRatio ?? 0) * 40);
+          }
+          if (candidateIsWrite && isMut) score += 100;
           if (desiredKind === "read" && ex.method === "GET") score += 20;
           if (fields.title) score += 25;
+          if (fields.url) score += 20;
+          if (fields.summary || fields.price) score += 15;
           if (hasSiblings) score += 150;
-          if (chainHops > 0) score += 140 * chainHops;
+          if (chainHops > 0) score += isFirstParty ? 140 * chainHops : -45;
           if (DATA_ENDPOINT_HINT_REGEX.test(urlObj.pathname)) score += 60;
+          if (/\/(?:recommended|related|similar)\b/i.test(urlObj.pathname)) score -= 35;
+          if (NICHE_SIDEBAR_PATH_REGEX.test(urlObj.pathname)) score -= 90;
           if (
             urlObj.searchParams.has("q") ||
             urlObj.searchParams.has("query") ||
@@ -668,19 +2870,42 @@ export function createSessionRecorder(
           ) {
             score += 50;
           }
-          if (targetRootDomain && exRoot === targetRootDomain) {
+          if (targetRootDomains.size > 0 && isFirstParty) {
             score += 80;
-          } else if (targetRootDomain && exRoot !== targetRootDomain) {
-            score -= 100;
+          } else if (targetRootDomains.size > 0 && !isFirstParty) {
+            score -= 55;
           }
-          return { ex, idx, found, fields, score, chainHops };
+          return { ex, idx, found, fields, score, chainHops, isWrite: candidateIsWrite, groupKey };
         })
         .filter((s) => Object.keys(s.fields).length > 0 && s.score > 0)
         .sort((a, b) => b.score - a.score);
 
-      const best = scored[0];
-      if (!best) {
-        const htmlResult = await tryHtmlAutoCompile();
+      // Reject unresolved multi-write ambiguity when >=2 distinct mutating endpoints tie at the top score
+      if (scored.length >= 2 && scored[0]!.isWrite) {
+        const topScore = scored[0]!.score;
+        const topGroup = scored[0]!.groupKey;
+        const tiedDistinctWrite = scored.find(
+          (s) => s.isWrite && s.score === topScore && s.groupKey !== topGroup,
+        );
+        if (tiedDistinctWrite) {
+          return failWriteCompilation(
+            `Ambiguous multi-write session: multiple distinct write endpoints (${scored[0]!.ex.pathname}, ${tiedDistinctWrite.ex.pathname}) tied; specify an explicit intent matching the target operation.`,
+          );
+        }
+      }
+
+      if (scored.length === 0) {
+        // When a primary write operation was already selected, NEVER fall back to unrestricted HTML or LLM
+        // (which could restore an unrelated earlier draft confirmation).
+        if (restrictedWriteGroupKey) {
+          return failWriteCompilation(
+            `Primary write operation (${selectedWriteGroupLabel ?? restrictedWriteGroupKey}) returned no extractable JSON schema; refused to substitute another endpoint.`,
+          );
+        }
+        const htmlResult = await tryHtmlWithOverviewFallback();
+        if (htmlResult && htmlResult.ok) return htmlResult;
+        const llmFallback = await tryLlmSynthesizerFallback(activeOpts.visibility ?? "public");
+        if (llmFallback) return llmFallback;
         if (htmlResult) return htmlResult;
         return {
           ok: false,
@@ -692,38 +2917,114 @@ export function createSessionRecorder(
           preFlightDetected: Boolean(detectedCsrfStep),
           twoQueryDiffUsed: false,
           verifiedDirect: false,
+          llmTokensUsed: 0,
           sampleItems: [],
           summary: `Captured ${exchanges.length} JSON exchanges but none mapped to recognizable first-party action data.`,
         };
       }
 
+      const compileJsonCandidate = async (
+        best: (typeof scored)[number],
+      ): Promise<{ result: CompiledRecordingResult; retryNextCandidate: boolean; terminalFailure?: boolean }> => {
       const primary = best.ex;
       const urlObj = new URL(primary.url);
       const domain = normalizeDomain(
         activeOpts.domain ?? (visitedPageHost && visitedPageHost !== "blank" ? visitedPageHost : urlObj.hostname),
       );
       const actionKind: "read" | "write" =
-        desiredKind ?? (primary.method === "POST" ? "write" : "read");
+        desiredKind ?? (isMutatingExchange(primary) ? "write" : "read");
 
-      // Check if the user triggered the same endpoint twice with different inputs -> run 2-Query Diff!
-      const siblings = cleanExchanges.filter(
-        (e) =>
-          e.method === primary.method &&
-          e.pathname === primary.pathname &&
-          (e.url !== primary.url || e.postData !== primary.postData),
+      // Check if the user triggered the same operation (origin + method + pathname [+ opDiscriminator]) twice with different inputs -> run 2-Query Diff!
+      const primaryOrigin = urlObj.origin.toLowerCase();
+      const primaryGroupKey = makeOperationGroupKey(
+        primaryOrigin,
+        primary.method,
+        primary.pathname,
+        primary.postData,
+        isMutatingExchange(primary),
+      ).groupKey;
+      const rawSiblings = (endpointGroupMap.get(primaryGroupKey) ?? []).filter(
+        (e) => e.url !== primary.url || e.postData !== primary.postData,
       );
+      const areWriteJsonShapesCompatible = (bodyA?: string, bodyB?: string): boolean => {
+        if (!bodyA || !bodyB) return true;
+        const trimA = bodyA.trim();
+        const trimB = bodyB.trim();
+        if (!trimA.startsWith("{") || !trimB.startsWith("{")) return true;
+        try {
+          const objA = JSON.parse(trimA) as unknown;
+          const objB = JSON.parse(trimB) as unknown;
+          if (
+            !objA ||
+            !objB ||
+            typeof objA !== "object" ||
+            typeof objB !== "object" ||
+            Array.isArray(objA) ||
+            Array.isArray(objB)
+          ) {
+            return true;
+          }
+          const keysA = Object.keys(objA as Record<string, unknown>);
+          const keysB = Object.keys(objB as Record<string, unknown>);
+          if (keysA.length === 0 || keysB.length === 0) return true;
+          const setB = new Set(keysB);
+          let shared = 0;
+          for (const k of keysA) if (setB.has(k)) shared++;
+          const unionSize = new Set([...keysA, ...keysB]).size;
+          return unionSize > 0 && shared / unionSize >= 0.5;
+        } catch {
+          return true;
+        }
+      };
+      if (
+        actionKind === "write" &&
+        rawSiblings.some((e) => !areWriteJsonShapesCompatible(primary.postData, e.postData))
+      ) {
+        return {
+          retryNextCandidate: false,
+          terminalFailure: true,
+          result: failWriteCompilation(
+            `Ambiguous write request shapes recorded on ${primary.pathname}; refused to merge incompatible write operations into one template.`,
+          ),
+        };
+      }
+      const siblings = rawSiblings;
 
       let urlTemplate = `${urlObj.origin}${urlObj.pathname}`;
       let queryParams: Record<string, string> = {};
       let bodyTemplate = primary.postData;
+      const explicitJsonCt = /(?:application\/json|\+json)/i.test(primary.requestContentType ?? "");
+      const isFormUrlEncodedPost =
+        primary.method === "POST" &&
+        !explicitJsonCt &&
+        (/application\/x-www-form-urlencoded/i.test(primary.requestContentType ?? "") ||
+          Boolean(
+            primary.postData &&
+              primary.postData.includes("=") &&
+              !primary.postData.trimStart().startsWith("{") &&
+              !primary.postData.trimStart().startsWith("[") &&
+              !primary.postData.trimStart().startsWith('"') &&
+              !primary.postData.trimStart().startsWith("<"),
+          ));
       let requestHeaders: Record<string, string> =
         primary.method === "POST"
-          ? { "content-type": "application/json", accept: "application/json" }
+          ? {
+              "content-type": isFormUrlEncodedPost
+                ? "application/x-www-form-urlencoded"
+                : "application/json",
+              accept: "application/json",
+            }
           : { accept: "application/json" };
       const inputs: Blueprint["inputs"] = {};
       let twoQueryDiffUsed = false;
       let inlineScrubbedCount = 0;
 
+      const isWriteCandidate = actionKind === "write";
+      const singleSampleSearchValToParam = new Map<string, string>();
+      const compilerTemplatedJsonPaths = new Set<string>();
+      const compilerTypedJsonParamNames = new Set<string>();
+      const compilerTemplatedFormKeys = new Set<string>();
+      const compilerExactBodyPlaceholders = new Set<string>();
       if (siblings.length > 0) {
         const diff = inferDynamicParameters(
           { method: primary.method, url: primary.url, body: primary.postData },
@@ -734,8 +3035,14 @@ export function createSessionRecorder(
         queryParams = diff.queryParams;
         bodyTemplate = diff.bodyTemplate;
         twoQueryDiffUsed = true;
+        for (const p of diff.inferredBodyJsonPaths ?? []) compilerTemplatedJsonPaths.add(p);
+        for (const fk of diff.inferredBodyFormKeys ?? []) compilerTemplatedFormKeys.add(fk);
         for (const pName of diff.inferredParams) {
           const origKey = diff.inferredOriginalKeys?.[pName] ?? pName;
+          const inferredType = diff.inferredParamTypes?.[pName] ?? "string";
+          if (inferredType === "number" || inferredType === "boolean") {
+            compilerTypedJsonParamNames.add(pName);
+          }
           const explicitSample = pName === "query" ? opts.sampleQuery : undefined;
           const recordedVal =
             diff.inferredSampleValues?.[pName] ??
@@ -743,6 +3050,16 @@ export function createSessionRecorder(
             urlObj.searchParams.get(pName) ??
             (pName === "query" ? (urlObj.searchParams.get("q") ?? urlObj.searchParams.get("query")) : null) ??
             "";
+          if (
+            isPaymentPciParamKey(pName) ||
+            isPaymentPciParamKey(origKey) ||
+            isPaymentCardText(recordedVal)
+          ) {
+            inlineScrubbedCount++;
+            delete queryParams[origKey];
+            delete queryParams[pName];
+            continue;
+          }
           const sampleVal = explicitSample ?? (recordedVal || "sample");
           const resolved = resolveSafeRecordedDefault({
             paramName: pName,
@@ -752,14 +3069,33 @@ export function createSessionRecorder(
             hasExplicitSampleQuery: Boolean(explicitSample),
           });
           if (resolved.isSecret) inlineScrubbedCount++;
+          const typedSample =
+            resolved.isSecret
+              ? undefined
+              : inferredType === "number"
+                ? Number.isFinite(Number(recordedVal))
+                  ? Number(recordedVal)
+                  : undefined
+                : inferredType === "boolean"
+                  ? recordedVal === "true"
+                  : resolved.defaultValue;
+          // Never store fallback defaults on required write inputs across diff-inferred paths,
+          // while preserving safe read-sync defaults (e.g. Todoist `POST /api/sync` with omitted actionKind).
+          const omitDiffWriteDefault =
+            desiredKind === "write" ||
+            (isWriteCandidate && !/\/sync(?:\/|$)/i.test(primary.pathname));
           inputs[pName] = {
-            type: "string",
+            type: inferredType,
             required: true,
-            ...(resolved.isSecret ? {} : { default: resolved.defaultValue }),
+            ...(!omitDiffWriteDefault && typedSample !== undefined ? { default: typedSample } : {}),
           };
         }
       } else {
         for (const [k, v] of urlObj.searchParams.entries()) {
+          if (isPaymentPciParamKey(k) || isPaymentCardText(v)) {
+            inlineScrubbedCount++;
+            continue;
+          }
           if (isSensitiveParamKey(k) || isSensitiveSecretValue(v)) {
             inlineScrubbedCount++;
             const safeParam = k.replace(/[^a-zA-Z0-9_]+/g, "_").replace(/^_+|_+$/g, "") || "token";
@@ -769,13 +3105,33 @@ export function createSessionRecorder(
               required: true,
               description: `Runtime credential/token parameter (${safeParam}); never stored in blueprints.`,
             };
-          } else if (/^(q|query|search|keyword|term|s)$/i.test(k) && v.trim()) {
-            queryParams[k] = "{{query}}";
-            inputs.query = {
-              type: "string",
-              required: true,
-              default: isSafeRecordedDefaultValue(v) ? v : "sample",
-            };
+          } else if (
+            /^(?:q|query|search|search_?query|search_?term|search_?text|keyword|keywords|term|terms|s|k|kw)$/i.test(k) &&
+            v.trim()
+          ) {
+            // Share `{{query}}` ONLY across mirrored search aliases carrying the EXACT same value
+            // (preserving case-sensitive distinct values like `q=US&k=us`).
+            const exactV = v.trim();
+            const existingP = singleSampleSearchValToParam.get(exactV);
+            if (existingP) {
+              queryParams[k] = `{{${existingP}}}`;
+            } else {
+              let pName = !inputs.query
+                ? "query"
+                : k.replace(/[^a-zA-Z0-9_]+/g, "_").replace(/^_+|_+$/g, "") || "query";
+              if (inputs[pName]) {
+                let n = 2;
+                while (inputs[`${pName}_${n}`]) n++;
+                pName = `${pName}_${n}`;
+              }
+              singleSampleSearchValToParam.set(exactV, pName);
+              queryParams[k] = `{{${pName}}}`;
+              inputs[pName] = {
+                type: "string",
+                required: true,
+                default: isSafeRecordedDefaultValue(v) ? v : "sample",
+              };
+            }
           } else {
             queryParams[k] = v;
           }
@@ -783,7 +3139,7 @@ export function createSessionRecorder(
       }
 
       // Trace multi-step upstream JSON data-flow dependencies (up to 4 upstream hops = 5-step chain!)
-      const chain = compileMultiStepChain(cleanExchanges, best.idx, {
+      const chain = compileMultiStepChain(chainExchanges, best.idx, {
         urlTemplate,
         queryParams,
         bodyTemplate,
@@ -795,6 +3151,9 @@ export function createSessionRecorder(
         queryParams = chain.rewrittenQueryParams;
         bodyTemplate = chain.rewrittenBodyTemplate;
         requestHeaders = chain.rewrittenHeaders;
+        for (const ph of chain.boundBodyPlaceholders ?? []) {
+          compilerExactBodyPlaceholders.add(ph);
+        }
         for (const [k, def] of Object.entries(chain.extraInputs)) {
           if (!inputs[k]) inputs[k] = def;
         }
@@ -803,6 +3162,7 @@ export function createSessionRecorder(
 
       // Wire HTML Pre-Flight CSRF step if the recorded POST body contained the page's CSRF token
       let preFlightDetected = preFlightSteps.length > 0;
+      let usedDetectedCsrfStep = false;
       if (
         detectedCsrfStep &&
         detectedCsrfValue &&
@@ -810,79 +3170,103 @@ export function createSessionRecorder(
         bodyTemplate.includes(detectedCsrfValue)
       ) {
         bodyTemplate = bodyTemplate.split(detectedCsrfValue).join("{{csrfToken}}");
+        compilerExactBodyPlaceholders.add("{{csrfToken}}");
         preFlightSteps.unshift(detectedCsrfStep);
         preFlightDetected = true;
+        usedDetectedCsrfStep = true;
       }
 
-      // Generalize single-sample POST string fields safely:
-      // 1) Any secret/PII key or value is parameterized with NO default (strictly scrubbed).
-      // 2) Safe search/filter keys (excluding GraphQL documents) are parameterized with a safe default.
-      // 3) All other non-sensitive structural constants (operationName, action, storeId, currency,
-      //    indexName, country, channel, GraphQL query bodies, etc.) stay verbatim in `bodyTemplate`
-      //    so default no-arg replay works reliably.
-      if (primary.method === "POST" && bodyTemplate && Object.keys(inputs).length === 0) {
-        const SINGLE_POST_WRITE_CONTENT_KEY_RE =
-          /^(?:name|title|text|body|note|content|description|message|summary|comment|label|subject|value|input)$/i;
-        const looksLikeSinglePostPii = (val: string): boolean => {
-          const t = val.trim();
-          return (
-            t.includes("@") ||
-            /^\d{4,}$/.test(t) ||
-            /\d{3}[-.\s]?\d{2,4}[-.\s]?\d{3,4}/.test(t) ||
-            /^\+?\d[\d\s().-]{6,}\d$/.test(t) ||
-            /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(t)
-          );
-        };
-        try {
-          const parsedBody = JSON.parse(bodyTemplate) as Record<string, unknown>;
-          for (const [k, v] of Object.entries(parsedBody)) {
-            if (typeof v !== "string" || v.includes("{{") || v.length === 0 || v.length >= 120) {
-              continue;
-            }
-            const isGraphQlDoc =
-              /^(?:query|mutation|subscription|graphql)$/i.test(k) && /\{[\s\S]*\}/.test(v);
-            const resolved = resolveSafeRecordedDefault({
-              paramName: k,
-              origKey: k,
-              sampleVal: v,
-              recordedVal: v,
-            });
-            const isSecretOrPii = resolved.isSecret || looksLikeSinglePostPii(v);
-            if (isSecretOrPii) {
-              inlineScrubbedCount++;
-              parsedBody[k] = `{{${k}}}`;
-              inputs[k] = {
-                type: "string",
-                required: true,
-              };
-              continue;
-            }
-            if (
-              !isGraphQlDoc &&
-              (SAFE_RECORDED_DEFAULT_KEY_RE.test(k) ||
-                (desiredKind === "write" && SINGLE_POST_WRITE_CONTENT_KEY_RE.test(k)))
-            ) {
-              parsedBody[k] = `{{${k}}}`;
-              inputs[k] = {
-                type: "string",
-                required: true,
-                default: resolved.defaultValue,
-              };
-            }
-          }
-          bodyTemplate = JSON.stringify(parsedBody);
-        } catch {
-          // Non-JSON POST body
+      // Unified provenance-safe POST body generalization shared with HTML inference
+      //.
+      if (primary.method === "POST" && bodyTemplate) {
+        const gen = generalizeRecordedRequestBody({
+          bodyTemplate,
+          isWriteCandidate,
+          requestContentType: primary.requestContentType,
+          inputs,
+          compilerTemplatedJsonPaths,
+          compilerTypedJsonParamNames,
+          compilerExactBodyPlaceholders,
+          compilerTemplatedFormKeys,
+          sharedSearchValToParam: singleSampleSearchValToParam,
+          allowWriteIdParams: !twoQueryDiffUsed,
+        });
+        inlineScrubbedCount += gen.inlineScrubbedCount;
+        if (gen.writeFailed) {
+          return {
+            result: {
+              ok: false,
+              capturedExchanges: exchanges.length,
+              capturedHtmlPages: htmlPages.length,
+              chainStepCount: 0,
+              responseTypeUsed: "none",
+              autoClassifiedVisibility: activeOpts.visibility ?? "public",
+              preFlightDetected: Boolean(detectedCsrfStep),
+              twoQueryDiffUsed,
+              verifiedDirect: false,
+              llmTokensUsed: 0,
+              sampleItems: [],
+              summary:
+                gen.failureReason ??
+                "Recorded write payload exceeded safe generalization limits; refused to compile literal write body.",
+            },
+            retryNextCandidate: false,
+            terminalFailure: true,
+          };
+        }
+        bodyTemplate = gen.bodyTemplate;
+        // Align request content-type with the shared helper's detected encoding
+        if (gen.detectedEncoding === "json") {
+          requestHeaders["content-type"] = "application/json";
+        } else if (gen.detectedEncoding === "form") {
+          requestHeaders["content-type"] = "application/x-www-form-urlencoded";
         }
       }
 
-      const requiredFields = best.fields.title
-        ? ["title"]
-        : [Object.keys(best.fields)[0]];
+      // Remove fallback defaults from ALL required write inputs after URL, body, and chain inputs
+      // have been assembled (preserving safe `/api/sync` read-sync defaults).
+      if (
+        isWriteCandidate &&
+        (desiredKind === "write" || !/\/sync(?:\/|$)/i.test(primary.pathname))
+      ) {
+        for (const def of Object.values(inputs)) {
+          if (def.required && def.default !== undefined) {
+            delete def.default;
+          }
+        }
+      }
+
+      const requestedJsonReq = (verifyOpts?.requiredFields ?? []).filter(Boolean);
+      if (requestedJsonReq.length > 0 && requestedJsonReq.some((rf) => !(rf in best.fields))) {
+        return {
+          retryNextCandidate: true,
+          result: {
+            ok: false,
+            capturedExchanges: exchanges.length,
+            capturedHtmlPages: htmlPages.length,
+            chainStepCount: preFlightSteps.length + 1,
+            responseTypeUsed: "none",
+            autoClassifiedVisibility: activeOpts.visibility ?? "public",
+            preFlightDetected,
+            twoQueryDiffUsed,
+            verifiedDirect: false,
+            llmTokensUsed: 0,
+            sampleItems: [],
+            summary: `Candidate JSON payload is missing requested required fields (${requestedJsonReq.filter((rf) => !(rf in best.fields)).join(", ")}).`,
+          },
+        };
+      }
+      const requiredFields =
+        requestedJsonReq.length > 0
+          ? Array.from(new Set(requestedJsonReq))
+          : best.fields.title
+            ? ["title"]
+            : [Object.keys(best.fields)[0]];
 
       const anyAuthInChain =
         Boolean(primary.hadAuthHeader) ||
-        (chain.chainStepCount > 1 && cleanExchanges.slice(0, best.idx + 1).some((e) => e.hadAuthHeader));
+        (usedDetectedCsrfStep && detectedCsrfStepHadAuth) ||
+        (chain.chainStepCount > 1 && chainExchanges.slice(0, best.idx + 1).some((e) => e.hadAuthHeader));
       const visibility = classifyRecordedVisibility({
         explicitVisibility: activeOpts.visibility,
         hostname: domain,
@@ -899,43 +3283,68 @@ export function createSessionRecorder(
         }
       })();
 
-      const rawCandidate = sanitizeBlueprint({
-        id: `${domain}/${activeOpts.intent}`,
-        domain,
-        intent: activeOpts.intent,
-        actionKind,
-        visibility,
-        orgId: activeOpts.orgId,
-        description:
-          chainStepCount > 1
-            ? `Compiled ${chainStepCount}-step HTTP chain via webrail compile (${primary.method} ${safePathForDesc})`
-            : `Compiled via webrail compile (${primary.method} ${safePathForDesc})`,
-        version: 1,
-        updatedAt: new Date().toISOString(),
-        source: "learned",
-        inputs,
-        tier1_http: {
-          method: primary.method,
-          urlTemplate,
-          queryParams: Object.keys(queryParams).length > 0 ? queryParams : undefined,
-          headers: requestHeaders,
-          bodyTemplate,
-          preFlight: preFlightSteps.length > 0 ? preFlightSteps : undefined,
-          impersonate:
-            urlObj.hostname === "127.0.0.1" || urlObj.hostname === "localhost"
-              ? "none"
-              : "chrome",
-          responseType: "json",
-          itemsPath: best.found?.path || undefined,
-          fields: best.fields,
-        },
-        outputContract: {
-          minItems: 1,
-          requiredFields,
-          minFieldCoverage: 0.7,
-        },
-      });
-      const scrubbedResult = scrubBlueprintCredentials(rawCandidate);
+      let rawCandidate: Blueprint;
+      try {
+        rawCandidate = sanitizeBlueprint({
+          id: `${domain}/${activeOpts.intent}`,
+          domain,
+          intent: activeOpts.intent,
+          actionKind,
+          visibility,
+          orgId: activeOpts.orgId,
+          description:
+            chainStepCount > 1
+              ? `Compiled ${chainStepCount}-step HTTP chain via webrail compile (${primary.method} ${safePathForDesc})`
+              : `Compiled via webrail compile (${primary.method} ${safePathForDesc})`,
+          version: 1,
+          updatedAt: new Date().toISOString(),
+          source: "learned",
+          inputs,
+          tier1_http: {
+            method: primary.method,
+            urlTemplate,
+            queryParams: Object.keys(queryParams).length > 0 ? queryParams : undefined,
+            headers: requestHeaders,
+            bodyTemplate,
+            preFlight: preFlightSteps.length > 0 ? preFlightSteps : undefined,
+            impersonate:
+              urlObj.hostname === "127.0.0.1" || urlObj.hostname === "localhost"
+                ? "none"
+                : "chrome",
+            responseType: "json",
+            itemsPath: best.found?.path || undefined,
+            fields: best.fields,
+          },
+          outputContract: {
+            minItems: 1,
+            requiredFields,
+            minFieldCoverage: 0.7,
+          },
+        });
+      } catch (err) {
+        // Write schema-bound failures (e.g. expanded bodyTemplate > 16KB) MUST fail terminally
+        // and NEVER substitute another write endpoint such as `/api/save-draft`.
+        return {
+          retryNextCandidate: !isWriteCandidate,
+          ...(isWriteCandidate ? { terminalFailure: true } : {}),
+          result: {
+            ok: false,
+            capturedExchanges: exchanges.length,
+            capturedHtmlPages: htmlPages.length,
+            chainStepCount,
+            responseTypeUsed: "none",
+            autoClassifiedVisibility: visibility,
+            preFlightDetected,
+            twoQueryDiffUsed,
+            verifiedDirect: false,
+            llmTokensUsed: 0,
+            sampleItems: [],
+            summary: `Captured JSON candidate (${primary.method} ${safePathForDesc}) exceeded blueprint schema bounds: ${err instanceof Error ? err.message.slice(0, 140) : String(err).slice(0, 140)}`,
+          },
+        };
+      }
+      const rawWithRecipe = attachParameterizedTier2Recipe(rawCandidate);
+      const scrubbedResult = scrubBlueprintCredentials(rawWithRecipe);
       const scrubbedTokenCount = inlineScrubbedCount + scrubbedResult.scrubbedCount;
       const effectiveVisibility: "public" | "private" =
         scrubbedTokenCount > 0 ? "private" : visibility;
@@ -944,25 +3353,349 @@ export function createSessionRecorder(
         visibility: effectiveVisibility,
       });
 
-      // Never replay a recorded write or mutating POST/PUT/PATCH/DELETE live by default
-      // (prevents duplicate remote mutations even if actionKind='read' was passed on finish).
-      const hasWritePreFlight = preFlightSteps.some((s) => s.method && s.method !== "GET");
-      const hasMutatingPrimary = primary.method !== "GET";
+      // Unified replay policy: NEVER replay recorded writes or non-replay-safe POST/PUT/PATCH/DELETE live,
+      // while allowing verified read-only search/query POST endpoints (when actionKind='read') to live-verify cleanly.
+      const hasUnsafePreFlight = preFlightSteps.some(
+        (s) =>
+          s.method &&
+          !isReplaySafeHttpRequest({
+            method: s.method,
+            actionKind,
+            urlTemplate: s.urlTemplate,
+            queryParams: s.queryParams,
+            bodyTemplate: s.bodyTemplate,
+          }),
+      );
+      const primaryReplaySafe = isReplaySafeHttpRequest({
+        method: primary.method,
+        actionKind,
+        urlTemplate: candidate.tier1_http?.urlTemplate,
+        queryParams: candidate.tier1_http?.queryParams,
+        bodyTemplate: candidate.tier1_http?.bodyTemplate,
+      });
+      const capturedPrimaryReplaySafe = isReplaySafeHttpRequest({
+        method: primary.method,
+        actionKind,
+        urlTemplate: primary.url,
+        bodyTemplate: primary.postData,
+      });
+      const upstreamSourceExchanges = chain.sourceIndices
+        .map((idx) => chainExchanges[idx])
+        .filter((ex): ex is RecordedExchange => Boolean(ex));
+      const siblingSource = twoQueryDiffUsed ? siblings[0] : undefined;
+      const allSourceExchanges = siblingSource
+        ? [...upstreamSourceExchanges, siblingSource]
+        : upstreamSourceExchanges;
+      const hasUnsafeUpstreamCapture = allSourceExchanges.some(
+        (ex) =>
+          Boolean(ex.hadPci) ||
+          !isReplaySafeHttpRequest({
+            method: ex.method,
+            actionKind,
+            urlTemplate: ex.url,
+            bodyTemplate: ex.postData,
+          }),
+      );
+      const capturedPrimaryHadPci =
+        Boolean(primary.hadPci) ||
+        (usedDetectedCsrfStep && detectedCsrfStepHadPci) ||
+        (preFlightSteps.length > 0 && exchanges.some((e) => Boolean(e.hadPci)));
+      // Never allow verifyOpts.skipLiveVerify=false to override write/unsafe-POST/PCI/auth replay protection
       const shouldSkipReplay =
         verifyOpts?.skipLiveVerify === true ||
-        ((actionKind === "write" || hasWritePreFlight || hasMutatingPrimary) &&
-          verifyOpts?.skipLiveVerify !== false);
+        actionKind === "write" ||
+        isEffectiveWriteBlueprint(candidate) ||
+        hasUnsafePreFlight ||
+        hasUnsafeUpstreamCapture ||
+        !primaryReplaySafe ||
+        !capturedPrimaryReplaySafe ||
+        capturedPrimaryHadPci ||
+        anyAuthInChain;
 
       if (shouldSkipReplay) {
-        const capturedItems = extractFromJson(
-          JSON.stringify(primary.responseJson),
+        // In unauthenticated public read sessions (`!treatCookiesAsSessionAuth`), never return an unreplayable
+        // background JSON endpoint that requires scrubbed runtime tokens or unprovided params; try next candidate or HTML!
+        const hasMissingRequiredParam = Object.values(candidate.inputs).some(
+          (def) => def.required && def.default === undefined,
+        );
+        if (
+          !treatCookiesAsSessionAuth &&
+          actionKind === "read" &&
+          verifyOpts?.skipLiveVerify !== true &&
+          (hasMissingRequiredParam || !primaryReplaySafe || anyAuthInChain || scrubbedTokenCount > 0)
+        ) {
+          // If this is a public GET JSON endpoint with NO preFlight chain dependencies whose ONLY blocker
+          // is explicitly optional guest-session query params (e.g. `?session=...&relevance_cookie=...`), test
+          // omitting ONLY those guest-session keys directly against the live endpoint, never discarding user
+          // inputs (like `author`/`design`/`signal`), never freezing preFlight variables, and retaining
+          // `private` visibility whenever any auth or scrubbed-state requirement remains!
+          const GUEST_OPTIONAL_PARAM_RE =
+            /^(?:(?:guest|anon|anonymous|user|client|browser|visitor|app|relevance|tracking|device|web|ab|exp)[-_]?)?(?:session(?:_?id|_?token)?|cookie(?:_?id)?|csrf(?:_?token)?|xsrf(?:_?token)?|nonce|ab_?bucket|visitor_?id|client_?id|device_?id)$/i;
+          const hasPreFlightDeps = (candidate.tier1_http?.preFlight?.length ?? 0) > 0;
+          if (
+            primary.method === "GET" &&
+            !primary.authKind &&
+            !primary.hadPci &&
+            !observedPreExistingAuthHeaderOrCookie &&
+            !hasPreFlightDeps &&
+            candidate.tier1_http &&
+            !scrubUrlPathTokens(`${urlObj.origin}${urlObj.pathname}`).urlTemplate.includes("{{")
+          ) {
+            const baseQp = candidate.tier1_http.queryParams ?? Object.fromEntries(urlObj.searchParams.entries());
+            const directCleanQp: Record<string, string> = {};
+            const omittedParamNames = new Set<string>();
+            let omittedSensitiveCount = 0;
+            for (const [qk, qv] of Object.entries(baseQp)) {
+              const rawRecordedVal = urlObj.searchParams.get(qk) ?? qv;
+              const templateVars = [...qv.matchAll(/\{\{\s*([a-zA-Z0-9_]+)\s*\}\}/g)]
+                .map((m) => m[1])
+                .filter((v): v is string => Boolean(v));
+              const isOptionalGuestParam =
+                GUEST_OPTIONAL_PARAM_RE.test(qk) ||
+                isSensitiveParamKey(qk) ||
+                isSensitiveSecretValue(rawRecordedVal) ||
+                isPaymentPciParamKey(qk);
+              if (isOptionalGuestParam) {
+                omittedSensitiveCount++;
+                for (const v of templateVars) omittedParamNames.add(v);
+                continue;
+              }
+              directCleanQp[qk] = qv;
+            }
+            const keptInputs: Blueprint["inputs"] = {};
+            const trimmedVerifyParams: Record<string, string> = {};
+            for (const [inName, inDef] of Object.entries(candidate.inputs)) {
+              if (omittedParamNames.has(inName) || isSensitiveParamKey(inName)) continue;
+              const matchingEntry = Object.entries(directCleanQp).find(([, v]) => v === `{{${inName}}}`);
+              const recVal = matchingEntry ? urlObj.searchParams.get(matchingEntry[0]) : null;
+              if (inDef.required && inDef.default === undefined) {
+                if (inName === "query" && (activeOpts.sampleQuery || typedInputs[0])) {
+                  trimmedVerifyParams[inName] = activeOpts.sampleQuery || typedInputs[0]!;
+                  keptInputs[inName] = inDef;
+                } else if (inDef.example !== undefined) {
+                  trimmedVerifyParams[inName] = String(inDef.example);
+                  keptInputs[inName] = inDef;
+                } else if (
+                  recVal &&
+                  !isSensitiveSecretValue(recVal) &&
+                  recVal.length <= 40 &&
+                  /^[a-zA-Z0-9._-]+$/.test(recVal)
+                ) {
+                  trimmedVerifyParams[inName] = recVal;
+                  keptInputs[inName] = inDef;
+                } else {
+                  keptInputs[inName] = inDef;
+                }
+              } else {
+                keptInputs[inName] = inDef;
+              }
+            }
+            const urlTemplateHasOmittedVar = [
+              ...candidate.tier1_http.urlTemplate.matchAll(/\{\{\s*([a-zA-Z0-9_]+)\s*\}\}/g),
+            ].some((m) => m[1] && omittedParamNames.has(m[1]));
+            if (omittedSensitiveCount > 0 && !urlTemplateHasOmittedVar) {
+              try {
+                const candidateTrimmedRaw = sanitizeBlueprint({
+                  ...candidate,
+                  inputs: keptInputs,
+                  tier1_http: {
+                    ...candidate.tier1_http,
+                    preFlight: undefined,
+                    queryParams: Object.keys(directCleanQp).length > 0 ? directCleanQp : undefined,
+                  },
+                });
+                const remainingScrub = scrubBlueprintCredentials(candidateTrimmedRaw);
+                const hostVis = classifyRecordedVisibility({
+                  explicitVisibility: activeOpts.visibility,
+                  hostname: domain,
+                  hadAuthHeader: false,
+                });
+                const trimmedVisibility: "public" | "private" =
+                  activeOpts.visibility === "private" ||
+                  hostVis === "private" ||
+                  observedAuthOnHtml ||
+                  remainingScrub.scrubbedCount > 0
+                    ? "private"
+                    : "public";
+                const publicTrimmedBp = sanitizeBlueprint({
+                  ...remainingScrub.blueprint,
+                  visibility: trimmedVisibility,
+                });
+                const trimmedVr = await verifyBlueprintLive(
+                  publicTrimmedBp,
+                  Object.keys(trimmedVerifyParams).length > 0 ? trimmedVerifyParams : undefined,
+                );
+                const minExpectedItems = Math.min(2, best.found?.items.length ?? 1);
+                const trimmedCheck = verifyOutput(trimmedVr.items, publicTrimmedBp.outputContract);
+                const capturedRefItems = extractFromJson(
+                  JSON.stringify(primary.responseJson),
+                  best.found?.path || undefined,
+                  best.fields,
+                  primary.url,
+                  10,
+                  undefined,
+                  { allowAutoEnrich: !anyAuthInChain },
+                );
+                const refKeys = capturedRefItems[0]
+                  ? Object.entries(capturedRefItems[0])
+                      .filter(([, v]) => v !== null && v !== undefined && String(v).trim() !== "")
+                      .map(([k]) => k)
+                  : [];
+                const liveKeys = new Set(
+                  trimmedVr.items[0]
+                    ? Object.entries(trimmedVr.items[0])
+                        .filter(([, v]) => v !== null && v !== undefined && String(v).trim() !== "")
+                        .map(([k]) => k)
+                    : [],
+                );
+                const keyOverlapRatio =
+                  refKeys.length > 0 ? refKeys.filter((k) => liveKeys.has(k)).length / refKeys.length : 1;
+                const normalizeExactUrlIdentity = (rawUrl: string): string => {
+                  const trimmed = rawUrl.trim();
+                  try {
+                    const u = new URL(trimmed);
+                    const normPath = u.pathname.length > 1 && u.pathname.endsWith("/") ? u.pathname.slice(0, -1) : u.pathname;
+                    return `${u.origin.toLowerCase()}${normPath}${u.search}${u.hash}`;
+                  } catch {
+                    return trimmed;
+                  }
+                };
+                const collectKeyTokens = (rows: ExtractedItem[], keys: ReadonlyArray<string>): Set<string> => {
+                  const tokens = new Set<string>();
+                  for (const row of rows) {
+                    for (const k of keys) {
+                      const val = row[k];
+                      if (val !== null && val !== undefined) {
+                        // Preserve case-sensitive path/query/hash on URLs so `/Product/ABC` != `/product/abc`
+                        const s = k === "url" ? normalizeExactUrlIdentity(String(val)) : String(val).trim().toLowerCase();
+                        if (s.length >= 2) tokens.add(`${k}:${s}`);
+                      }
+                    }
+                  }
+                  return tokens;
+                };
+                const refUrls = collectKeyTokens(capturedRefItems, ["url"]);
+                const liveUrls = collectKeyTokens(trimmedVr.items, ["url"]);
+                const refTokens = collectKeyTokens(capturedRefItems, ["url", "title", "id"]);
+                const liveTokens = collectKeyTokens(trimmedVr.items, ["url", "title", "id"]);
+                let hasContentIdentityMatch = false;
+                if (refUrls.size > 0 && liveUrls.size > 0) {
+                  // When BOTH responses contain URLs, require actual case-preserving URL overlap
+                  hasContentIdentityMatch = Array.from(liveUrls).some((u) => refUrls.has(u));
+                } else if (refTokens.size > 0) {
+                  hasContentIdentityMatch = Array.from(liveTokens).some((t) => refTokens.has(t));
+                } else if (capturedRefItems[0] && trimmedVr.items[0] && keyOverlapRatio >= 0.7) {
+                  // For non-titled scalar/numeric records (e.g. weather/metrics), require ALL comparable fields to agree within tolerance
+                  const refRow = capturedRefItems[0];
+                  const liveRow = trimmedVr.items[0];
+                  let comparable = 0;
+                  let closeMatches = 0;
+                  for (const k of refKeys) {
+                    const rv = refRow[k];
+                    const lv = liveRow[k];
+                    if (lv === null || lv === undefined) continue;
+                    comparable++;
+                    if (typeof rv === "number" && typeof lv === "number") {
+                      if (Math.abs(rv - lv) <= Math.max(1, Math.abs(rv) * 0.1)) {
+                        closeMatches++;
+                      }
+                    } else if (String(rv).trim().toLowerCase() === String(lv).trim().toLowerCase()) {
+                      closeMatches++;
+                    }
+                  }
+                  hasContentIdentityMatch = comparable > 0 && closeMatches === comparable;
+                }
+                if (
+                  trimmedVr.ok &&
+                  trimmedCheck.valid &&
+                  trimmedVr.items.length >= minExpectedItems &&
+                  keyOverlapRatio >= 0.5 &&
+                  hasContentIdentityMatch
+                ) {
+                  return {
+                    retryNextCandidate: false,
+                    result: {
+                      ok: true,
+                      blueprint: publicTrimmedBp,
+                      capturedExchanges: exchanges.length,
+                      capturedHtmlPages: htmlPages.length,
+                      chainStepCount: 1,
+                      responseTypeUsed: "json",
+                      autoClassifiedVisibility: trimmedVisibility,
+                      preFlightDetected: false,
+                      twoQueryDiffUsed,
+                      verifiedDirect: true,
+                      llmTokensUsed: 0,
+                      sampleItems: trimmedVr.items,
+                      summary: `Compiled & verified ${publicTrimmedBp.id} in ${trimmedVr.latencyMs}ms direct HTTP (${trimmedVr.items.length} items, omitted optional guest params, visibility=${trimmedVisibility}).`,
+                    },
+                  };
+                }
+              } catch {
+                // Fall through to retryNextCandidate
+              }
+            }
+          }
+          return {
+            retryNextCandidate: true,
+            result: {
+              ok: false,
+              capturedExchanges: exchanges.length,
+              capturedHtmlPages: htmlPages.length,
+              chainStepCount,
+              responseTypeUsed: "none",
+              autoClassifiedVisibility: effectiveVisibility,
+              preFlightDetected,
+              twoQueryDiffUsed,
+              verifiedDirect: false,
+              llmTokensUsed: 0,
+              sampleItems: [],
+              summary: `Captured background JSON endpoint (${primary.method} ${safePathForDesc}) requires runtime tokens/parameters not reusable without authentication, and no structured public HTML fallback was found.`,
+            },
+          };
+        }
+        const rawPrimaryJsonStr = JSON.stringify(primary.responseJson);
+        // Verify up to 10 records (matching default Warm replay limit=10) so incomplete rows 6..10 never sneak past compilation
+        const capturedVerifyItems = extractFromJson(
+          rawPrimaryJsonStr,
           best.found?.path || undefined,
           best.fields,
-          urlObj.origin,
-          5,
+          primary.url,
+          10,
+          undefined,
+          { allowAutoEnrich: !anyAuthInChain },
         );
+        // Enforce outputContract AND positive write-acknowledgement semantics unconditionally on captured payloads
+        const capturedCheck = verifyOutput(capturedVerifyItems, candidate.outputContract, 10);
+        const negativeAck =
+          actionKind === "write" ? detectNegativeWriteAck(capturedVerifyItems, rawPrimaryJsonStr) : null;
+        if (!capturedCheck.valid || capturedVerifyItems.length === 0 || negativeAck) {
+          return {
+            retryNextCandidate: actionKind !== "write",
+            ...(actionKind === "write" ? { terminalFailure: true } : {}),
+            result: {
+              ok: false,
+              capturedExchanges: exchanges.length,
+              capturedHtmlPages: htmlPages.length,
+              chainStepCount,
+              responseTypeUsed: "json",
+              autoClassifiedVisibility: effectiveVisibility,
+              preFlightDetected,
+              twoQueryDiffUsed,
+              verifiedDirect: false,
+              llmTokensUsed: 0,
+              sampleItems: [],
+              summary: negativeAck
+                ? `Captured ${actionKind} payload rejected (${negativeAck}).`
+                : `Captured ${actionKind} payload failed outputContract (${capturedCheck.reason}).`,
+            },
+          };
+        }
+        const capturedItems = capturedVerifyItems.slice(0, 5);
+        // Attach static Vault credential binding ONLY when pre-existing auth headers/cookies were required
+        // (never clobber self-contained preFlight CSRF cookie/token chains that acquire tokens at runtime!)
         const needsVaultBinding =
-          Boolean(primary.authKind) || observedAuthOnHtml;
+          Boolean(primary.authKind) || observedPreExistingAuthHeaderOrCookie;
         let finalBp = candidate;
         let vaultSetupHint: string | undefined;
         if (needsVaultBinding) {
@@ -997,48 +3730,56 @@ export function createSessionRecorder(
           });
         }
         return {
-          ok: true,
-          blueprint: finalBp,
-          capturedExchanges: exchanges.length,
-          capturedHtmlPages: htmlPages.length,
-          chainStepCount,
-          responseTypeUsed: "json",
-          autoClassifiedVisibility: finalBp.visibility ?? visibility,
-          preFlightDetected,
-          twoQueryDiffUsed,
-          verifiedDirect: false,
-          ...(needsVaultBinding ? { authRequiredForDirect: true, vaultSetupHint } : {}),
-          sampleItems: capturedItems,
-          summary: needsVaultBinding
-            ? `Compiled private ${actionKind} schema ${finalBp.id} (${chainStepCount} step(s), verified from live session without duplicate replay, zero cookies stored). For 0-browser direct replay, bind credentials locally via: ${vaultSetupHint}`
-            : `Compiled ${actionKind} schema ${finalBp.id} (${chainStepCount} step(s), verified from live session without duplicate replay).`,
+          retryNextCandidate: false,
+          result: {
+            ok: true,
+            blueprint: finalBp,
+            capturedExchanges: exchanges.length,
+            capturedHtmlPages: htmlPages.length,
+            chainStepCount,
+            responseTypeUsed: "json",
+            autoClassifiedVisibility: finalBp.visibility ?? visibility,
+            preFlightDetected,
+            twoQueryDiffUsed,
+            verifiedDirect: false,
+            llmTokensUsed: 0,
+            ...(needsVaultBinding ? { authRequiredForDirect: true, vaultSetupHint } : {}),
+            sampleItems: capturedItems,
+            summary: needsVaultBinding
+              ? `Compiled private ${actionKind} schema ${finalBp.id} (${chainStepCount} step(s), verified from live session without duplicate replay, zero cookies stored). For 0-browser direct replay, bind credentials locally via: ${vaultSetupHint}`
+              : `Compiled ${actionKind} schema ${finalBp.id} (${chainStepCount} step(s), verified from live session without duplicate replay).`,
+          },
         };
       }
 
       const vr = await verifyBlueprintLive(candidate);
       if (vr.ok) {
         return {
-          ok: true,
-          blueprint: candidate,
-          capturedExchanges: exchanges.length,
-          capturedHtmlPages: htmlPages.length,
-          chainStepCount,
-          responseTypeUsed: "json",
-          autoClassifiedVisibility: visibility,
-          preFlightDetected,
-          twoQueryDiffUsed,
-          verifiedDirect: verifyOpts?.skipLiveVerify ? false : true,
-          sampleItems: vr.items,
-          summary: verifyOpts?.skipLiveVerify
-            ? `Compiled ${candidate.id} (${chainStepCount} step(s), live verification skipped).`
-            : `Compiled & verified ${candidate.id} in ${vr.latencyMs}ms direct HTTP (${vr.items.length} items, steps=${chainStepCount}, preFlight=${preFlightDetected}, diff=${twoQueryDiffUsed}, visibility=${visibility}).`,
+          retryNextCandidate: false,
+          result: {
+            ok: true,
+            blueprint: candidate,
+            capturedExchanges: exchanges.length,
+            capturedHtmlPages: htmlPages.length,
+            chainStepCount,
+            responseTypeUsed: "json",
+            autoClassifiedVisibility: visibility,
+            preFlightDetected,
+            twoQueryDiffUsed,
+            verifiedDirect: verifyOpts?.skipLiveVerify ? false : true,
+            llmTokensUsed: 0,
+            sampleItems: vr.items,
+            summary: verifyOpts?.skipLiveVerify
+              ? `Compiled ${candidate.id} (${chainStepCount} step(s), live verification skipped).`
+              : `Compiled & verified ${candidate.id} in ${vr.latencyMs}ms direct HTTP (${vr.items.length} items, steps=${chainStepCount}, preFlight=${preFlightDetected}, diff=${twoQueryDiffUsed}, visibility=${visibility}).`,
+          },
         };
       }
 
       // Authenticated/private session capture (e.g. --cdp on a logged-in app):
       // Unauthenticated direct replay rightly returns 401/403 or missing required scrubbed token params
       // because cookies, bearer headers, and query/body tokens are stripped from blueprints.
-      // Verify the extractor directly against the captured live JSON payload and wire symbolic Blind Local Vault bindings!
+      // Verify the extractor directly against the captured live JSON payload and wire symbolic local encrypted vault bindings.
       const isAuthFailure =
         Boolean(vr.error) &&
         /\b(401|403|authentication required|auth_required|missing required parameter|missing required input)\b/i.test(vr.error ?? "");
@@ -1049,14 +3790,15 @@ export function createSessionRecorder(
           observedAuthOnHtml ||
           activeOpts.visibility === "private")
       ) {
-        const capturedItems = extractFromJson(
+        const capturedVerifyItems = extractFromJson(
           JSON.stringify(primary.responseJson),
           best.found?.path || undefined,
           best.fields,
-          urlObj.origin,
-          5,
+          primary.url,
+          10,
         );
-        const capCheck = verifyOutput(capturedItems, candidate.outputContract, 5);
+        const capCheck = verifyOutput(capturedVerifyItems, candidate.outputContract, 10);
+        const capturedItems = capturedVerifyItems.slice(0, 5);
         if (capCheck.valid && capturedItems.length >= 1) {
           const needsHeaderVaultBinding =
             Boolean(primary.authKind) || observedAuthOnHtml;
@@ -1091,46 +3833,93 @@ export function createSessionRecorder(
             },
           });
           return {
-            ok: true,
-            blueprint: authCandidate,
-            capturedExchanges: exchanges.length,
-            capturedHtmlPages: htmlPages.length,
-            chainStepCount,
-            responseTypeUsed: "json",
-            autoClassifiedVisibility: "private",
-            preFlightDetected,
-            twoQueryDiffUsed,
-            verifiedDirect: false,
-            authRequiredForDirect: true,
-            ...(needsHeaderVaultBinding ? { vaultSetupHint } : {}),
-            sampleItems: capturedItems,
-            summary: needsHeaderVaultBinding
-              ? `Compiled private authenticated schema ${authCandidate.id} (${capturedItems.length} live items verified from session, zero cookies/tokens stored). For 0-browser direct replay, bind credentials locally via: ${vaultSetupHint}`
-              : `Compiled private authenticated schema ${authCandidate.id} (${capturedItems.length} live items verified from session, sensitive query/body tokens scrubbed to runtime inputs).`,
+            retryNextCandidate: false,
+            result: {
+              ok: true,
+              blueprint: authCandidate,
+              capturedExchanges: exchanges.length,
+              capturedHtmlPages: htmlPages.length,
+              chainStepCount,
+              responseTypeUsed: "json",
+              autoClassifiedVisibility: "private",
+              preFlightDetected,
+              twoQueryDiffUsed,
+              verifiedDirect: false,
+              llmTokensUsed: 0,
+              authRequiredForDirect: true,
+              ...(needsHeaderVaultBinding ? { vaultSetupHint } : {}),
+              sampleItems: capturedItems,
+              summary: needsHeaderVaultBinding
+                ? `Compiled private authenticated schema ${authCandidate.id} (${capturedItems.length} live items verified from session, zero cookies/tokens stored). For 0-browser direct replay, bind credentials locally via: ${vaultSetupHint}`
+                : `Compiled private authenticated schema ${authCandidate.id} (${capturedItems.length} live items verified from session, sensitive query/body tokens scrubbed to runtime inputs).`,
+            },
           };
         }
       }
 
-      // If JSON direct verification failed, automatically try pure-HTML SSR compilation as fallback!
-      const htmlFallback = await tryHtmlAutoCompile();
+      return {
+        retryNextCandidate: true,
+        result: {
+          ok: false,
+          blueprint: candidate,
+          capturedExchanges: exchanges.length,
+          capturedHtmlPages: htmlPages.length,
+          chainStepCount,
+          responseTypeUsed: "json",
+          autoClassifiedVisibility: visibility,
+          preFlightDetected,
+          twoQueryDiffUsed,
+          verifiedDirect: false,
+          llmTokensUsed: 0,
+          sampleItems: [],
+          summary: `Compiled ${candidate.id} but direct replay verification failed: ${vr.error}`,
+        },
+      };
+      };
+
+      // Try up to the top 5 scored JSON candidates before falling back to HTML / Overview / LLM.
+      // When the primary candidate is a write operation, NEVER substitute a different write endpoint
+      // or fall through to HTML/Overview/LLM on failure.
+      let firstFailedJson: CompiledRecordingResult | null = null;
+      const primaryWriteGroupKey = scored[0]?.isWrite ? scored[0].groupKey : null;
+      for (const cand of scored.slice(0, 5)) {
+        if (primaryWriteGroupKey && cand.groupKey !== primaryWriteGroupKey) {
+          break;
+        }
+        const attempt = await compileJsonCandidate(cand);
+        if (attempt.result.ok) {
+          return attempt.result;
+        }
+        if (attempt.terminalFailure) {
+          return attempt.result;
+        }
+        if (!firstFailedJson) firstFailedJson = attempt.result;
+        if (!attempt.retryNextCandidate) break;
+      }
+      if (restrictedWriteGroupKey || primaryWriteGroupKey) {
+        return (
+          firstFailedJson ??
+          failWriteCompilation(
+            `Primary write operation (${selectedWriteGroupLabel ?? restrictedWriteGroupKey ?? primaryWriteGroupKey}) failed compilation; refused to substitute another endpoint.`,
+          )
+        );
+      }
+
+      // If all JSON candidates failed or required unavailable tokens, try pure-HTML SSR (and Page-Overview) fallback!
+      const htmlFallback = await tryHtmlWithOverviewFallback();
       if (htmlFallback && htmlFallback.ok) {
         return htmlFallback;
       }
 
-      return {
-        ok: false,
-        blueprint: candidate,
-        capturedExchanges: exchanges.length,
-        capturedHtmlPages: htmlPages.length,
-        chainStepCount,
-        responseTypeUsed: "json",
-        autoClassifiedVisibility: visibility,
-        preFlightDetected,
-        twoQueryDiffUsed,
-        verifiedDirect: false,
-        sampleItems: [],
-        summary: `Compiled ${candidate.id} but direct replay verification failed: ${vr.error}`,
-      };
+      // Verified LLM Blueprint Synthesizer fallback (opt-in only, 0 tokens on Fast Path)
+      const llmFallback = await tryLlmSynthesizerFallback(
+        firstFailedJson?.autoClassifiedVisibility ?? activeOpts.visibility ?? "public",
+      );
+      if (llmFallback) {
+        return llmFallback;
+      }
+
+      return firstFailedJson!;
     },
   };
 }
@@ -1148,9 +3937,15 @@ export async function recordInteractiveSession(opts: {
   headless?: boolean;
   httpFirst?: boolean;
   cdpUrl?: string;
+  reuseExistingPage?: boolean;
   useProfile?: boolean;
   timeoutMs?: number;
   allowLocalhost?: boolean;
+  allowLlmAssist?: boolean;
+  llmCall?: LlmTransportFn;
+  requiredFields?: string[];
+  /** Optional bounded visible DOM text samples for 0-LLM-token DOM-to-JSON cross-matching. */
+  visibleTextSamples?: string[];
 }): Promise<CompiledRecordingResult> {
   const allowLocal =
     opts.allowLocalhost ??
@@ -1161,22 +3956,28 @@ export async function recordInteractiveSession(opts: {
   const useProfile = !cdpUrl && opts.useProfile === true;
   const effectiveVisibility: "public" | "private" | undefined =
     cdpUrl || useProfile ? "private" : opts.visibility;
+  // Resolve inferred write intent BEFORE selecting a compilation strategy:
+  // write intents NEVER run read-only direct-HTTP auto-discovery (even when `httpFirst: true`).
+  const effectiveActionKind: "read" | "write" | undefined =
+    opts.actionKind ?? (isWriteIntentName(opts.intent) ? "write" : undefined);
   const tryTier15First =
-    opts.httpFirst ??
-    (opts.headless === true &&
-      opts.actionKind !== "write" &&
-      effectiveVisibility !== "private" &&
-      !cdpUrl &&
-      !useProfile);
+    effectiveActionKind !== "write" &&
+    (opts.httpFirst ??
+      (opts.headless === true &&
+        effectiveVisibility !== "private" &&
+        !cdpUrl &&
+        !useProfile));
 
-  // Tier 1.5: Try browserless HTTP auto-discovery FIRST (~300-500ms, 0 browser launched)
+  // Try browserless direct-HTTP auto-discovery FIRST (~300-500ms, 0 browser launched)
   if (tryTier15First) {
     try {
       const t15 = await discoverTier15Http({
         url: opts.url,
         intent: opts.intent,
+        requiredFields: opts.requiredFields,
         visibility: opts.visibility,
         orgId: opts.orgId,
+        timeoutMs: opts.timeoutMs ? Math.max(2800, Math.min(opts.timeoutMs, 4700)) : 4700,
         allowLocalhost: allowLocal,
       });
       if (t15.ok && t15.blueprint) {
@@ -1204,7 +4005,7 @@ export async function recordInteractiveSession(opts: {
           summary: t15.summary,
         };
       }
-      if (t15.blocked) {
+      if (t15.blocked || t15.serviceUnavailable) {
         return {
           ok: false,
           capturedExchanges: 0,
@@ -1216,96 +4017,351 @@ export async function recordInteractiveSession(opts: {
           twoQueryDiffUsed: false,
           verifiedDirect: false,
           tierUsed: "tier1.5_http_discovery",
+          ...(t15.failureKind ? { failureKind: t15.failureKind } : {}),
           sampleItems: [],
-          summary: t15.summary,
+          summary: sanitizeDiagnosticMessage(t15.summary),
+        };
+      }
+      // On an unauthenticated headless run without --cdp / --profile, do not waste 10s launching
+      // an empty browser against an explicit login wall; report it honestly right away.
+      if (t15.loginRequired && opts.headless && !cdpUrl && !useProfile) {
+        return {
+          ok: false,
+          capturedExchanges: 0,
+          capturedHtmlPages: 0,
+          chainStepCount: 0,
+          responseTypeUsed: "none",
+          autoClassifiedVisibility: "private",
+          preFlightDetected: false,
+          twoQueryDiffUsed: false,
+          verifiedDirect: false,
+          tierUsed: "tier1.5_http_discovery",
+          failureKind: "auth_required",
+          sampleItems: [],
+          summary: sanitizeDiagnosticMessage(t15.summary),
         };
       }
     } catch {
-      // Escalate cleanly to Tier 2 browser below
+      // Escalate cleanly to local browser fallback below
     }
   }
 
-  // Tier 2: Local CDP attach, saved `~/.webrail/chrome-profile`, or ephemeral Playwright Chromium
+  // Local browser fallback: local CDP attach, saved `~/.webrail/chrome-profile`, or ephemeral Playwright Chromium
+  // Begin cleanup region BEFORE acquiring any browser/context/page/guard resources so setup failures never leak handles.
   let cdpConn: Awaited<ReturnType<typeof connectToLocalCdp>> | null = null;
   let profileConn: PersistentProfileConnection | null = null;
   let browser: import("playwright").Browser | null = null;
-  let page: import("playwright").Page;
+  let recorder: ReturnType<typeof createSessionRecorder> | null = null;
+  let ssrfGuard: Awaited<ReturnType<typeof installPageSsrfGuards>> | null = null;
+  const openedPopups = new Set<import("playwright").Page>();
   const tierUsed: "tier2_cdp" | "tier2_profile" | "tier2_playwright" = cdpUrl
     ? "tier2_cdp"
     : useProfile
       ? "tier2_profile"
       : "tier2_playwright";
 
-  if (cdpUrl) {
-    cdpConn = await connectToLocalCdp(cdpUrl);
-    page = cdpConn.page;
-  } else if (useProfile) {
-    profileConn = await launchPersistentProfilePage({
-      headless: opts.headless ?? true,
-      requireExisting: true,
-    });
-    page = profileConn.page;
-  } else {
-    browser = await launchChromiumWithFallback({ headless: opts.headless ?? false });
-    const ctx = await browser.newContext({ viewport: { width: 1280, height: 860 } });
-    page = await ctx.newPage();
-  }
-
-  const recorder = createSessionRecorder(page, {
-    intent: opts.intent,
-    actionKind: opts.actionKind,
-    visibility: effectiveVisibility,
-    orgId: opts.orgId,
-  });
-
-  // Guard ALL http(s)/ws(s)/redirect/popup traffic on this dedicated tab against SSRF
-  let navigationSsrfError: string | null = null;
-  const openedPopups = new Set<import("playwright").Page>();
-  const ssrfGuard = await installPageSsrfGuards(page, {
-    allowLocalhost: allowLocal,
-    isolatedContext: !cdpUrl,
-    onNavigationBlock: (reason) => {
-      if (!navigationSsrfError) navigationSsrfError = reason;
-    },
-    onPopup: (popup) => {
-      openedPopups.add(popup);
-      popup.once("close", () => openedPopups.delete(popup));
-    },
-  });
-
   try {
-    await page.goto(opts.url, { waitUntil: "domcontentloaded", timeout: 20000 });
+    let page: import("playwright").Page;
+    if (cdpUrl) {
+      cdpConn = await connectToLocalCdp(cdpUrl, {
+        reuseExistingPage: opts.reuseExistingPage,
+      });
+      page = cdpConn.page;
+    } else if (useProfile) {
+      profileConn = await launchPersistentProfilePage({
+        headless: opts.headless ?? true,
+        requireExisting: true,
+      });
+      page = profileConn.page;
+    } else {
+      browser = await launchChromiumWithFallback({ headless: opts.headless ?? false });
+      const ctx = await browser.newContext({ viewport: { width: 1280, height: 860 } });
+      page = await ctx.newPage();
+    }
+
+    const requestedDomain = normalizeDomain(new URL(opts.url).hostname);
+    recorder = createSessionRecorder(page, {
+      intent: opts.intent,
+      domain: requestedDomain,
+      actionKind: effectiveActionKind,
+      visibility: effectiveVisibility,
+      orgId: opts.orgId,
+      isAuthenticatedSession: Boolean(cdpUrl || useProfile || opts.visibility === "private"),
+      ...(opts.visibleTextSamples ? { visibleTextSamples: opts.visibleTextSamples } : {}),
+    });
+
+    // Guard ALL http(s)/ws(s)/redirect/popup traffic on this dedicated tab against SSRF
+    let navigationSsrfError: string | null = null;
+    ssrfGuard = await installPageSsrfGuards(page, {
+      allowLocalhost: allowLocal,
+      isolatedContext: !cdpUrl,
+      preservePageGlobals: Boolean(cdpConn && !cdpConn.createdPage),
+      onNavigationBlock: (reason) => {
+        if (!navigationSsrfError) navigationSsrfError = reason;
+      },
+      onPopup: (popup) => {
+        openedPopups.add(popup);
+        popup.once("close", () => openedPopups.delete(popup));
+      },
+    });
+
+    const gotoRes = await page.goto(opts.url, { waitUntil: "domcontentloaded", timeout: 15000 });
+    recorder.noteActionStep({ action: "goto", url: opts.url });
     if (navigationSsrfError) {
       throw new Error(navigationSsrfError);
     }
+    let earlyBlockedOrGated = false;
     if (!page.isClosed()) {
       const finalUrl = page.url();
       if (finalUrl && finalUrl !== "about:blank") {
         await assertSafePublicUrl(finalUrl, { allowLocalhost: allowLocal });
       }
+      const initialStatus = gotoRes?.status() ?? recorder.getLastMainDocumentStatus();
+      if (
+        initialStatus === 403 ||
+        initialStatus === 429 ||
+        initialStatus === 503 ||
+        (initialStatus === 401 && opts.headless && !cdpUrl && !useProfile) ||
+        Boolean(detectGeoRestriction("", finalUrl))
+      ) {
+        earlyBlockedOrGated = true;
+      }
     }
-    if (opts.headless && !cdpUrl) {
+    if (!earlyBlockedOrGated && !page.isClosed() && opts.headless && !cdpUrl) {
       await page.waitForLoadState("networkidle", { timeout: 5000 }).catch(() => {});
       const settleMs = Math.max(0, Math.min(opts.timeoutMs ?? 1500, 15_000));
       if (settleMs > 0) {
         await new Promise((r) => setTimeout(r, settleMs));
       }
-    } else if (opts.headless && cdpUrl) {
+    } else if (!earlyBlockedOrGated && !page.isClosed() && opts.headless && cdpUrl) {
       await page.waitForLoadState("networkidle", { timeout: 5000 }).catch(() => {});
       const settleMs = Math.max(0, Math.min(opts.timeoutMs ?? 2000, 15_000));
       if (settleMs > 0) {
         await new Promise((r) => setTimeout(r, settleMs));
       }
-    } else {
-      await new Promise<void>((resolve) => {
-        const timer = setTimeout(resolve, opts.timeoutMs ?? 120_000);
-        page.once("close", () => {
-          clearTimeout(timer);
-          resolve();
+    } else if (!earlyBlockedOrGated && !page.isClosed()) {
+      // Interactive completion path (user performs action then closes the tab):
+      // Capture bounded visible DOM snapshots WHILE the tab is still open so closing the tab
+      // does not forfeit DOM-to-JSON cross-matching evidence.
+      let domSnapshotInFlight = false;
+      let debounceTimer: NodeJS.Timeout | null = null;
+      let stopped = false;
+
+      const sampleLiveDom = () => {
+        if (stopped || domSnapshotInFlight || page.isClosed()) return;
+        domSnapshotInFlight = true;
+        void captureVisibleDomTextSamples(page, { timeoutMs: 1_200 })
+          .then((snap) => {
+            if (recorder && (snap.visibleTextSamples.length > 0 || snap.visibleDomCues.length > 0)) {
+              recorder.recordVisibleTextSamples(
+                snap.visibleTextSamples,
+                snap.visibleDomCues,
+                { replace: true },
+              );
+            }
+          })
+          .catch(() => {})
+          .finally(() => {
+            domSnapshotInFlight = false;
+          });
+      };
+
+      const scheduleDebouncedSample = () => {
+        if (stopped || page.isClosed()) return;
+        if (debounceTimer) clearTimeout(debounceTimer);
+        debounceTimer = setTimeout(() => {
+          debounceTimer = null;
+          sampleLiveDom();
+        }, 400);
+        if (typeof debounceTimer.unref === "function") debounceTimer.unref();
+      };
+
+      const onDomResponse = (resp: PwResponse) => {
+        try {
+          const ct = resp.headers()["content-type"] ?? "";
+          if (ct.includes("json") || ct.includes("html")) {
+            scheduleDebouncedSample();
+          }
+        } catch {
+          // ignore
+        }
+      };
+
+      page.on("load", scheduleDebouncedSample);
+      page.on("framenavigated", scheduleDebouncedSample);
+      page.on("response", onDomResponse);
+      sampleLiveDom();
+      const pollInterval = setInterval(sampleLiveDom, 2_000);
+      if (typeof pollInterval.unref === "function") pollInterval.unref();
+
+      try {
+        await new Promise<void>((resolve) => {
+          if (page.isClosed()) {
+            resolve();
+            return;
+          }
+          const onClose = () => {
+            clearTimeout(timer);
+            resolve();
+          };
+          const timer = setTimeout(() => {
+            page.off("close", onClose);
+            resolve();
+          }, opts.timeoutMs ?? 120_000);
+          page.once("close", onClose);
         });
+      } finally {
+        stopped = true;
+        clearInterval(pollInterval);
+        if (debounceTimer) clearTimeout(debounceTimer);
+        page.off("load", scheduleDebouncedSample);
+        page.off("framenavigated", scheduleDebouncedSample);
+        page.off("response", onDomResponse);
+      }
+    }
+    // Flush pending main-frame response classification, capture rendered DOM snapshot if still open,
+    // and classify the final main document BEFORE attempting compilation (generation-checked so a stale
+    // rendered snapshot can NEVER supersede a newer navigation arriving during snapshot acquisition).
+    await recorder.flush();
+    let renderedFailure: HttpFailureClassification | null = null;
+    let renderedUrl = "";
+    let renderedHtml = "";
+    let snapshotGen = recorder.getMainDocGeneration();
+    let snapshotStillCurrent = false;
+    if (!page.isClosed()) {
+      for (let attempt = 0; attempt < 2 && !page.isClosed(); attempt++) {
+        snapshotGen = recorder.getMainDocGeneration();
+        renderedUrl = page.url();
+        renderedHtml = await page.content().catch(() => "");
+        await recorder.flush();
+        if (recorder.getMainDocGeneration() === snapshotGen) {
+          snapshotStillCurrent = Boolean(renderedHtml);
+          break;
+        }
+        // A newer navigation arrived during snapshot capture; retry once with the newer generation
+        renderedHtml = "";
+      }
+    }
+    const renderedStatus = recorder.getLastMainDocumentStatus();
+    if (snapshotStillCurrent && renderedHtml) {
+      renderedFailure = classifyHttpResponseFailure({
+        status: renderedStatus,
+        body: renderedHtml,
+        finalUrl: renderedUrl,
+        contentType: "text/html",
+        blockIndicators: DEFAULT_BLOCK_INDICATORS,
+        checkLoginAndGeo: true,
       });
     }
-    const result = await recorder.compileAndVerify();
+    const finalFailure = snapshotStillCurrent ? renderedFailure : recorder.getLastMainDocumentFailure();
+    if (finalFailure) {
+      if (finalFailure.kind === "bot_blocked" || finalFailure.kind === "rate_limited") {
+        return {
+          ok: false,
+          capturedExchanges: recorder.getExchanges().length,
+          capturedHtmlPages: renderedHtml ? 1 : recorder.getHtmlPages().length,
+          chainStepCount: 0,
+          responseTypeUsed: "none",
+          autoClassifiedVisibility: effectiveVisibility ?? "public",
+          preFlightDetected: false,
+          twoQueryDiffUsed: false,
+          verifiedDirect: false,
+          tierUsed,
+          failureKind: finalFailure.kind,
+          sampleItems: [],
+          summary: `Target returned bot/access block (${finalFailure.reason}); respecting boundary without bypass.`,
+        };
+      }
+      if (finalFailure.kind === "geo_restricted") {
+        return {
+          ok: false,
+          capturedExchanges: recorder.getExchanges().length,
+          capturedHtmlPages: renderedHtml ? 1 : recorder.getHtmlPages().length,
+          chainStepCount: 0,
+          responseTypeUsed: "none",
+          autoClassifiedVisibility: effectiveVisibility ?? "public",
+          preFlightDetected: false,
+          twoQueryDiffUsed: false,
+          verifiedDirect: false,
+          tierUsed,
+          failureKind: "geo_restricted",
+          sampleItems: [],
+          summary: `Target site is geo-restricted or unavailable in this region (${finalFailure.reason}); respecting boundary.`,
+        };
+      }
+      if (finalFailure.kind === "service_unavailable") {
+        return {
+          ok: false,
+          capturedExchanges: recorder.getExchanges().length,
+          capturedHtmlPages: renderedHtml ? 1 : recorder.getHtmlPages().length,
+          chainStepCount: 0,
+          responseTypeUsed: "none",
+          autoClassifiedVisibility: effectiveVisibility ?? "public",
+          preFlightDetected: false,
+          twoQueryDiffUsed: false,
+          verifiedDirect: false,
+          tierUsed,
+          failureKind: "service_unavailable",
+          sampleItems: [],
+          summary: `Target server is temporarily unavailable (${finalFailure.reason}); retry shortly.`,
+        };
+      }
+      if (
+        finalFailure.kind === "auth_required" &&
+        ((opts.headless && !cdpUrl && !useProfile) || renderedStatus === 401 || renderedStatus === 403)
+      ) {
+        const safeOrigin = formatSafeOriginUrl(opts.url);
+        return {
+          ok: false,
+          capturedExchanges: recorder.getExchanges().length,
+          capturedHtmlPages: renderedHtml ? 1 : recorder.getHtmlPages().length,
+          chainStepCount: 0,
+          responseTypeUsed: "none",
+          autoClassifiedVisibility: "private",
+          preFlightDetected: false,
+          twoQueryDiffUsed: false,
+          verifiedDirect: false,
+          tierUsed,
+          failureKind: "auth_required",
+          sampleItems: [],
+          summary: `Login required on ${requestedDomain} (${finalFailure.reason}). Sign in once via \`npx webrail login ${safeOrigin}\` or attach Chrome via: npx webrail compile <url> <intent> --private --cdp http://127.0.0.1:9222`,
+        };
+      }
+    }
+    if (renderedStatus >= 400) {
+      return {
+        ok: false,
+        capturedExchanges: recorder.getExchanges().length,
+        capturedHtmlPages: renderedHtml ? 1 : recorder.getHtmlPages().length,
+        chainStepCount: 0,
+        responseTypeUsed: "none",
+        autoClassifiedVisibility: effectiveVisibility ?? "public",
+        preFlightDetected: false,
+        twoQueryDiffUsed: false,
+        verifiedDirect: false,
+        tierUsed,
+        sampleItems: [],
+        summary: `Target returned HTTP ${renderedStatus} error page; aborting compilation.`,
+      };
+    }
+    if (snapshotStillCurrent && renderedHtml && renderedUrl && /^https?:\/\//i.test(renderedUrl)) {
+      recorder.recordRenderedHtml(renderedUrl, renderedHtml, renderedStatus, snapshotGen);
+    }
+    if (!page.isClosed()) {
+      const capturedDom = await captureVisibleDomTextSamples(page).catch(() => ({
+        visibleTextSamples: [],
+        visibleDomCues: [],
+      }));
+      recorder.recordVisibleTextSamples(
+        capturedDom.visibleTextSamples,
+        capturedDom.visibleDomCues,
+      );
+    }
+    const result = await recorder.compileAndVerify({
+      allowLlmAssist: opts.allowLlmAssist,
+      llmCall: opts.llmCall,
+      requiredFields: opts.requiredFields,
+    });
     const axSnapshot =
       !result.ok && !page.isClosed()
         ? await captureCompactAxTree(page).catch(() => undefined)
@@ -1316,17 +4372,27 @@ export async function recordInteractiveSession(opts: {
       ...(axSnapshot ? { axSnapshot } : {}),
     };
   } finally {
-    ssrfGuard.dispose();
-    recorder.detach();
+    try {
+      ssrfGuard?.dispose();
+    } catch {
+      // ignore cleanup error
+    }
+    try {
+      recorder?.detach();
+    } catch {
+      // ignore cleanup error
+    }
     for (const pop of openedPopups) {
       await pop.close().catch(() => {});
     }
     openedPopups.clear();
     if (cdpConn) {
-      await cdpConn.release();
-    } else if (profileConn) {
-      await profileConn.release();
-    } else if (browser) {
+      await cdpConn.release().catch(() => {});
+    }
+    if (profileConn) {
+      await profileConn.release().catch(() => {});
+    }
+    if (browser) {
       await browser.close().catch(() => {});
     }
   }

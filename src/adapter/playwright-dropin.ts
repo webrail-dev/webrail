@@ -4,8 +4,16 @@ import path from "node:path";
 import type { Page, Response as PwResponse } from "playwright";
 import { BlueprintRegistry, normalizeDomain } from "../registry/store.js";
 import { createRemoteSyncHooks } from "../registry/remote-client.js";
-import { WebRailRunner, type RunOptions, type RunResult } from "../engine/runner.js";
+import {
+  WebRailRunner,
+  type BrowserFileAttachment,
+  type BrowserTargetFrame,
+  type RunOptions,
+  type RunResult,
+  type ShowBrowserRunOptions,
+} from "../engine/runner.js";
 import { ActSessionManager } from "../engine/act-session.js";
+import { isWriteIntentName } from "../engine/safety-policy.js";
 import { captureCompactAxTree, type CompactAxSnapshot } from "../engine/cdp-fallback.js";
 import type { LearnOptions, LearnResult } from "../compiler/learn-types.js";
 import {
@@ -16,6 +24,8 @@ import {
 } from "../config/user-config.js";
 
 export { resolveDefaultBlueprintsDir };
+export type { BrowserFileAttachment, BrowserTargetFrame, ShowBrowserRunOptions };
+export type AcceleratedRunOptions = RunOptions & ShowBrowserRunOptions;
 
 async function loadLearner(): Promise<((opts: LearnOptions) => Promise<LearnResult>) | null> {
   try {
@@ -52,6 +62,7 @@ import type { ParamsMap } from "../engine/extractor.js";
 import { createCanonicalNamespaces } from "../canonical/interfaces.js";
 import { LocalBlindVault } from "../vault/local-vault.js";
 import type { SavingsSummary } from "../engine/write-guard.js";
+import { estimateRunSavings } from "../config/local-stats.js";
 
 export interface WebRailConfig {
   registryDir?: string;
@@ -63,15 +74,75 @@ export interface WebRailConfig {
   vault?: LocalBlindVault;
 }
 
+export interface AccelerationStats {
+  directCalls: number;
+  browserCalls: number;
+  totalCalls: number;
+  compiledBlueprints: string[];
+  accelerationRatePct: number;
+  totalDirectLatencyMs: number;
+  estimatedMsSaved: number;
+}
+
+export type AccelerationEvent =
+  | {
+      type: "passive_compiled";
+      domain: string;
+      intent: string;
+      blueprintId: string;
+      message: string;
+      stats: AccelerationStats;
+    }
+  | {
+      type: "direct_call";
+      domain: string;
+      intent: string;
+      blueprintId: string;
+      latencyMs: number;
+      estimatedMsSaved: number;
+      message: string;
+      stats: AccelerationStats;
+    }
+  | {
+      type: "browser_call";
+      domain: string;
+      intent: string;
+      source: "browser" | "playwright_fallback";
+      ok?: boolean;
+      latencyMs: number;
+      stats: AccelerationStats;
+    }
+  | {
+      type: "replay_call";
+      domain: string;
+      intent: string;
+      blueprintId: string;
+      source: "cache" | "idempotent_replay" | "vcr_replay";
+      latencyMs: number;
+      stats: AccelerationStats;
+    };
+
+export interface AccelerateOptions extends WebRailConfig {
+  /** Suppress live 1-line stderr acceleration feedback (also honors WEBRAIL_QUIET=1). */
+  quiet?: boolean;
+  /** Optional structured callback invoked on passive compilation, direct HTTPS hits, replays, and browser fallbacks. */
+  onAccelerationEvent?: (ev: AccelerationEvent) => unknown;
+}
+
 export interface AcceleratedPage {
   /** Underlying Playwright Page instance (pass-through). */
   page: Page;
-  /** Run any compiled web action directly at ~300ms without driving the Playwright page. */
+  /**
+   * Run any compiled web action:
+   * - Default (`showBrowser: false` / omitted): direct HTTP (~300ms, browser untouched).
+   * - `showBrowser: true`: executes compiled `tier2_dom.steps` live inside this single Playwright tab
+   *   with 0 new tabs, 0 LLM tokens, and 0 outbound screenshots (stops before submit unless `autoSubmit: true`).
+   */
   run(
     domain: string,
     intent: string,
     params?: ParamsMap,
-    opts?: RunOptions,
+    opts?: AcceleratedRunOptions,
   ): Promise<RunResult>;
   /**
    * Never-Break Passthrough guarantee:
@@ -83,7 +154,7 @@ export interface AcceleratedPage {
     intent: string,
     params: ParamsMap,
     fallback: (page: Page) => Promise<T>,
-    opts?: RunOptions,
+    opts?: AcceleratedRunOptions,
   ): Promise<
     | { source: "webrail"; result: RunResult }
     | { source: "playwright_fallback"; value: T; webrailReason?: string }
@@ -104,14 +175,16 @@ export interface AcceleratedPage {
   jobs: ReturnType<typeof createCanonicalNamespaces>["jobs"];
   /** Multi-domain parallel fan-out with strict budgetMs straggler cutoff. */
   fanout: ReturnType<typeof createCanonicalNamespaces>["fanout"];
-  /** Blind Local Vault for zero-knowledge local secret bindings. */
+  /** Local encrypted credential vault for zero-knowledge local secret bindings. */
   vault: LocalBlindVault;
-  /** Stateful interactive 1st-run browser act manager (compact AX-Tree + auto-compile on finish). */
+  /** Stateful interactive first-run browser act manager (interactive browser elements + auto-compile on finish). */
   act: ActSessionManager;
   /** Capture an ultra-compact [e1]..[e80] accessibility snapshot (~500-1500 tokens) of this Playwright page. */
   snapshot(opts?: { maxNodes?: number }): Promise<CompactAxSnapshot>;
   /** Cumulative live time & cost savings receipt for this session. */
   savings(): SavingsSummary;
+  /** Session-level acceleration telemetry snapshot for this accelerated page. */
+  getStats(): AccelerationStats;
   /** Learn and register a new declarative blueprint from any live URL. */
   learn(opts: LearnOptions): Promise<LearnResult>;
   /** List compiled actions in the active registry. */
@@ -190,7 +263,7 @@ export class WebRailClient {
     this.commerce = canonical.commerce;
     this.jobs = canonical.jobs;
     this.fanout = canonical.fanout;
-    this.act = new ActSessionManager();
+    this.act = new ActSessionManager({ registry: this.registry });
     this.autoLearnOnMiss = config.autoLearnOnMiss ?? true;
   }
 
@@ -226,7 +299,7 @@ export class WebRailClient {
     }
 
     if (this.autoLearnOnMiss) {
-      // Tier 1.5: Try browserless HTTP auto-discovery FIRST (Shopify, WooCommerce, WordPress,
+      // Try browserless direct-HTTP auto-discovery FIRST (Shopify, WooCommerce, WordPress,
       // Direct JSON, __NEXT_DATA__, JSON-LD, RSS, SSR HTML) without polluting local registry on miss!
       const probeUrl =
         opts.fallbackUrl ??
@@ -299,12 +372,26 @@ export class WebRailClient {
   }
 
   async learn(opts: LearnOptions): Promise<LearnResult> {
-    // Tier 1.5: Try zero-browser HTTP auto-discovery FIRST before touching Chromium
+    // Write/mutating intents must NEVER be compiled via passive read-only HTTP or URL discovery.
+    if (isWriteIntentName(opts.intent)) {
+      return {
+        ok: false,
+        items: [],
+        tier1Verified: false,
+        summary: `WRITE_INTENT_BLOCKED: "${opts.intent}" is a write/mutating intent and cannot be compiled via passive read-only learn(). Use interactive recording instead.`,
+        llmTokensUsed: 0,
+      };
+    }
+
+    // Try zero-browser direct-HTTP auto-discovery FIRST before touching Chromium
     const t15 = await discoverTier15Http({
       url: opts.url,
       intent: opts.intent,
       query: opts.querySampleValue,
+      requiredFields: opts.requiredFields,
       limit: opts.limit ?? 10,
+      allowLocalhost: opts.allowLocalhost,
+      offline: opts.offline,
     }).catch(() => null);
     if (t15?.ok && t15.blueprint) {
       this.registry.save(t15.blueprint);
@@ -332,6 +419,8 @@ export class WebRailClient {
       const compiled = await recordInteractiveSession({
         url: opts.url,
         intent: opts.intent,
+        requiredFields: opts.requiredFields,
+        ...(opts.visibleTextSamples ? { visibleTextSamples: opts.visibleTextSamples } : {}),
         headless: true,
         httpFirst: false,
         timeoutMs: 25_000,
@@ -375,14 +464,143 @@ export function createWebRail(config: WebRailConfig = {}): WebRailClient {
  */
 export function accelerate(
   page: Page,
-  config: WebRailConfig = {},
+  options: AccelerateOptions = {},
 ): AcceleratedPage {
-  const client = new WebRailClient(config);
-  const passiveEnabled = config.passiveAutoCompile ?? true;
+  const client = new WebRailClient(options);
+  const passiveEnabled = options.passiveAutoCompile ?? true;
   const pendingCompiles = new Set<Promise<void>>();
   const compiledKeys = new Set<string>();
+  const compiledBlueprintsSet = new Set<string>();
   const htmlPagesByDomain = new Map<string, RecordedHtmlPage[]>();
   let activeFallback: { domain: string; intent: string } | null = null;
+  let directCalls = 0;
+  let browserCalls = 0;
+  let totalDirectLatencyMs = 0;
+  let estimatedMsSaved = 0;
+
+  const getStats = (): AccelerationStats => {
+    const totalCalls = directCalls + browserCalls;
+    const accelerationRatePct =
+      totalCalls === 0 ? 0 : Math.round((directCalls / totalCalls) * 100);
+    return {
+      directCalls,
+      browserCalls,
+      totalCalls,
+      compiledBlueprints: Array.from(compiledBlueprintsSet),
+      accelerationRatePct,
+      totalDirectLatencyMs,
+      estimatedMsSaved,
+    };
+  };
+
+  const isStderrQuiet = (): boolean => {
+    if (options.quiet === true) return true;
+    if (options.quiet === false) return false;
+    const envQuiet = (process.env.WEBRAIL_QUIET ?? "").trim().toLowerCase();
+    return envQuiet === "1" || envQuiet === "true";
+  };
+
+  const emitStderrLine = (line: string): void => {
+    if (isStderrQuiet()) return;
+    try {
+      process.stderr.write(`${line}\n`);
+    } catch {
+      // Never interfere with user Playwright page
+    }
+  };
+
+  const emitAccelerationEvent = (ev: AccelerationEvent): void => {
+    if (!options.onAccelerationEvent) return;
+    try {
+      void Promise.resolve(options.onAccelerationEvent(ev)).catch(() => {});
+    } catch {
+      // Never interfere with user Playwright page
+    }
+  };
+
+  const recordPassiveCompiled = (domain: string, intent: string): void => {
+    const blueprintId = `${domain}/${intent}`;
+    if (compiledBlueprintsSet.has(blueprintId)) return;
+    compiledBlueprintsSet.add(blueprintId);
+    const message = `[webrail] Run #1 observed on ${domain} -> compiled & verified -> Run #2+ accelerated (direct HTTPS, $0 AI)`;
+    emitStderrLine(message);
+    emitAccelerationEvent({
+      type: "passive_compiled",
+      domain,
+      intent,
+      blueprintId,
+      message,
+      stats: getStats(),
+    });
+  };
+
+  const recordRunOutcome = (
+    fallbackDomain: string,
+    fallbackIntent: string,
+    res: RunResult,
+  ): void => {
+    if (!res.ok || res.dryRun) return;
+    const latencyMs = Math.max(
+      0,
+      Math.round(Number.isFinite(res.latencyMs) ? res.latencyMs : 0),
+    );
+    const idParts = (res.blueprintId || "").split("/");
+    const resolvedDomain =
+      idParts.length >= 2 && idParts[0] ? idParts[0] : fallbackDomain;
+    const resolvedIntent =
+      idParts.length >= 2 && idParts[1] ? idParts.slice(1).join("/") : fallbackIntent;
+
+    if (res.fromCache || res.idempotentReplay || res.fromVcrReplay) {
+      emitAccelerationEvent({
+        type: "replay_call",
+        domain: resolvedDomain,
+        intent: resolvedIntent,
+        blueprintId: res.blueprintId || `${resolvedDomain}/${resolvedIntent}`,
+        source: res.fromVcrReplay
+          ? "vcr_replay"
+          : res.idempotentReplay
+            ? "idempotent_replay"
+            : "cache",
+        latencyMs,
+        stats: getStats(),
+      });
+      return;
+    }
+
+    if (res.mode === "direct") {
+      const savedMs = estimateRunSavings({ mode: "direct", latencyMs, ok: true }).savedMs;
+      directCalls++;
+      totalDirectLatencyMs += latencyMs;
+      estimatedMsSaved += savedMs;
+      const stats = getStats();
+      const message = `[webrail] ${latencyMs}ms direct HTTPS ($0 AI) | ${stats.accelerationRatePct}% accelerated (${stats.directCalls}/${stats.totalCalls} calls)`;
+      emitStderrLine(message);
+      emitAccelerationEvent({
+        type: "direct_call",
+        domain: resolvedDomain,
+        intent: resolvedIntent,
+        blueprintId: res.blueprintId || `${resolvedDomain}/${resolvedIntent}`,
+        latencyMs,
+        estimatedMsSaved: savedMs,
+        message,
+        stats,
+      });
+      return;
+    }
+
+    if (res.mode === "browser" || res.mode === "healed") {
+      browserCalls++;
+      emitAccelerationEvent({
+        type: "browser_call",
+        domain: resolvedDomain,
+        intent: resolvedIntent,
+        source: "browser",
+        ok: true,
+        latencyMs,
+        stats: getStats(),
+      });
+    }
+  };
 
   if (passiveEnabled && typeof page.on === "function") {
     page.on("response", (response: PwResponse) => {
@@ -480,6 +698,7 @@ export function accelerate(
             if (verifyOk) {
               client.registry.save(candidate);
               compiledKeys.add(compileKey);
+              recordPassiveCompiled(domain, targetIntent);
               if (!isOfflineEnv() && !isShareDisabledEnv() && !client.autoProvisioned) {
                 if (candidate.visibility === "private" && client.sync?.pushPrivate) {
                   void client.sync.pushPrivate(candidate).catch(() => {});
@@ -657,6 +876,7 @@ export function accelerate(
             compiledKeys.delete(compileKey);
           } else {
             client.registry.save(candidate);
+            recordPassiveCompiled(domain, targetIntent);
             if (!isOfflineEnv() && !isShareDisabledEnv() && !client.autoProvisioned) {
               if (candidate.visibility === "private" && client.sync?.pushPrivate) {
                 void client.sync.pushPrivate(candidate).catch(() => {});
@@ -679,20 +899,59 @@ export function accelerate(
     });
   }
 
+  const runImpl = async (
+    domain: string,
+    intent: string,
+    params?: ParamsMap,
+    opts?: AcceleratedRunOptions,
+  ): Promise<RunResult> => {
+    const res = opts?.showBrowser
+      ? await client.runner.runInTabBrowser(page, domain, intent, params, opts)
+      : await client.run(domain, intent, params, opts);
+    recordRunOutcome(normalizeDomain(domain), intent, res);
+    return res;
+  };
+
   return {
     page,
-    run: (domain, intent, params, opts) =>
-      client.run(domain, intent, params, opts),
+    run: runImpl,
     async runOrFallback<T>(
       domain: string,
       intent: string,
       params: ParamsMap,
       fallback: (p: Page) => Promise<T>,
-      opts?: RunOptions,
+      opts?: AcceleratedRunOptions,
     ) {
       let webrailReason: string | undefined;
+      const nonFallbackCodes = new Set([
+        "WRITE_OUTCOME_UNCERTAIN",
+        "IDEMPOTENCY_CONFLICT",
+        "ZERO_PCI_BLOCKED",
+        "PAYMENT_HANDOFF_REQUIRED",
+        "CDP_MUTATION_BLOCKED",
+        "SSRF_BLOCKED",
+        "UNSAFE_GOTO_URL",
+        "INVALID_FILE_ATTACHMENT",
+        "INVALID_SELECTOR",
+        "INVALID_TARGET_FRAME",
+        "DRAFT_SUBMIT_BLOCKED",
+        "PAGE_BUSY",
+        "PLAN_TOO_LARGE",
+        "LEDGER_PERSIST_FAILED",
+        "VCR_REPLAY_UNSUPPORTED_IN_BROWSER",
+        "SHOW_BROWSER_REQUIRES_PAGE",
+        "OFFLINE_BLOCKED",
+        "AUTH_REQUIRED",
+        "VAULT_SECRET_MISSING",
+        "VAULT_HOST_BLOCKED",
+        "MISSING_REQUIRED_PARAM",
+        "INVALID_PARAM",
+        "INVALID_PARAMS",
+        "PROFILE_NOT_FOUND",
+        "PROFILE_IN_USE",
+      ]);
       try {
-        const res = await client.run(domain, intent, params, {
+        const res = await runImpl(domain, intent, params, {
           ...opts,
           allowBrowserFallback: opts?.allowBrowserFallback ?? false,
           autoHeal: opts?.autoHeal ?? false,
@@ -700,29 +959,91 @@ export function accelerate(
         if (res.ok) {
           return { source: "webrail" as const, result: res };
         }
-        // Never bypass explicit safety/policy guardrails or repeat an uncertain write via Playwright fallback
+        // NEVER execute live user Playwright callback during dryRun, on policy/auth/vault/input
+        // errors, or after ANY write/mutating browser interaction may have been transmitted!
         if (
-          res.errorCode &&
-          (res.errorCode.startsWith("POLICY_") ||
-            res.errorCode === "WRITE_OUTCOME_UNCERTAIN" ||
-            res.errorCode === "ZERO_PCI_BLOCKED" ||
-            res.errorCode === "PAYMENT_HANDOFF_REQUIRED" ||
-            res.errorCode === "CDP_MUTATION_BLOCKED" ||
-            res.errorCode === "SSRF_BLOCKED")
+          opts?.dryRun ||
+          res.actionKind === "write" ||
+          (res.mode === "browser" && res.remoteRequestSent === true) ||
+          (res.errorCode &&
+            (res.errorCode.startsWith("POLICY_") || nonFallbackCodes.has(res.errorCode)))
         ) {
           return { source: "webrail" as const, result: res };
         }
         webrailReason = res.error;
       } catch (err) {
-        webrailReason = err instanceof Error ? err.message : String(err);
+        const errMsg = err instanceof Error ? err.message : String(err);
+        // Never silently execute user Playwright fallback on dryRun or unexpected runtime/write exceptions
+        if (
+          opts?.dryRun ||
+          /OFFLINE_BLOCKED|ZERO_PCI_BLOCKED|SSRF_BLOCKED|POLICY_|WRITE_OUTCOME_UNCERTAIN|IDEMPOTENCY_CONFLICT|PAGE_BUSY/i.test(
+            errMsg,
+          )
+        ) {
+          return {
+            source: "webrail" as const,
+            result: {
+              ok: false,
+              blueprintId: `${normalizeDomain(domain)}/${intent}`,
+              version: 0,
+              actionKind: "read" as const,
+              mode: "direct" as const,
+              healed: false,
+              latencyMs: 0,
+              llmTokensUsed: 0,
+              estimatedCostUsd: 0,
+              items: [],
+              errorCode: "WEBRAIL_EXECUTION_ERROR",
+              error: errMsg,
+            },
+          };
+        }
+        // Also never fall back if this blueprint is a write action (remote write may have already succeeded before local throw)
+        const existingBp = client.registry.get(domain, intent);
+        if (existingBp?.actionKind === "write") {
+          return {
+            source: "webrail" as const,
+            result: {
+              ok: false,
+              blueprintId: existingBp.id,
+              version: existingBp.version,
+              actionKind: "write" as const,
+              mode: "direct" as const,
+              healed: false,
+              latencyMs: 0,
+              llmTokensUsed: 0,
+              estimatedCostUsd: 0,
+              items: [],
+              errorCode: "WRITE_OUTCOME_UNCERTAIN",
+              error: errMsg,
+              remoteRequestSent: true,
+            },
+          };
+        }
+        webrailReason = errMsg;
       }
       // Execute user fallback OUTSIDE webrail try/catch so it runs AT MOST ONCE even if it throws
-      activeFallback = { domain: normalizeDomain(domain), intent };
+      const normalizedFbDomain = normalizeDomain(domain);
+      activeFallback = { domain: normalizedFbDomain, intent };
+      const fbStart = performance.now();
+      let fbSucceeded = false;
       let value: T;
       try {
         value = await fallback(page);
+        fbSucceeded = true;
       } finally {
         activeFallback = null;
+        const fbLatencyMs = Math.max(0, Math.round(performance.now() - fbStart));
+        browserCalls++;
+        emitAccelerationEvent({
+          type: "browser_call",
+          domain: normalizedFbDomain,
+          intent,
+          source: "playwright_fallback",
+          ok: fbSucceeded,
+          latencyMs: fbLatencyMs,
+          stats: getStats(),
+        });
       }
       return {
         source: "playwright_fallback" as const,
@@ -730,8 +1051,19 @@ export function accelerate(
         webrailReason,
       };
     },
-    search: (domainOrUrl, query, opts) =>
-      client.search(domainOrUrl, query, opts),
+    search: async (domainOrUrl, query, opts) => {
+      if (opts?.showBrowser) {
+        const domain = normalizeDomain(domainOrUrl);
+        const candidates = client.registry
+          .list({ domain })
+          .filter((bp) => bp.intent.startsWith("search_"));
+        const intent = candidates[0]?.intent ?? "search_products";
+        return runImpl(domain, intent, { query, limit: opts.limit ?? 5 }, opts);
+      }
+      const res = await client.search(domainOrUrl, query, opts);
+      recordRunOutcome(normalizeDomain(domainOrUrl), "search_products", res);
+      return res;
+    },
     commerce: client.commerce,
     jobs: client.jobs,
     fanout: client.fanout,
@@ -739,6 +1071,7 @@ export function accelerate(
     act: client.act,
     snapshot: (opts) => captureCompactAxTree(page, opts),
     savings: () => client.savings(),
+    getStats,
     learn: (opts) => client.learn(opts),
     discover: (filter) => client.discover(filter),
     async flushPassiveCompiles(): Promise<number> {
