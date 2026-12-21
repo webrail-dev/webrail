@@ -687,16 +687,39 @@ const READ_HELP = [
   "Usage: webrail read <url> [options]",
   "",
   "Read any public URL into a compact structured summary over direct HTTP (0 MB Chrome RAM).",
+  "Detects binary files (PDF, PNG, ZIP, etc.) cleanly without printing binary garbage.",
   "",
   "Options:",
-  "  --max-items <n>   Maximum items to return (1-200)",
-  "  --max-text <n>    Maximum mainText characters (0-20000)",
-  "  --timeout <ms>    HTTP request timeout in ms (500-20000, default: 8000)",
-  "  --json            Output full structured response as JSON",
-  "  --pretty          Pretty-print JSON output (implies --json)",
-  "  --quiet           Suppress quiet trace and next-step footer",
-  "  --offline         Disable outbound network calls",
-  "  -h, --help        Show this help message",
+  "  --out <path>          Save binary response directly to file or directory",
+  "  --download-dir <dir>  Save binary response into directory using inferred filename",
+  "  --max-bytes <n>       Maximum binary download size in bytes (default: 25 MiB)",
+  "  --max-items <n>       Maximum items to return (1-200)",
+  "  --max-text <n>        Maximum mainText characters (0-20000)",
+  "  --timeout <ms>        HTTP request timeout in ms (500-20000, default: 8000)",
+  "  --json                Output full structured response as JSON",
+  "  --pretty              Pretty-print JSON output (implies --json)",
+  "  --quiet               Suppress quiet trace and next-step footer",
+  "  --offline             Disable outbound network calls",
+  "  -h, --help            Show this help message",
+].join("\n");
+
+const DOWNLOAD_HELP = [
+  "Usage: webrail download <url> [options]",
+  "",
+  "Download any binary file (PDF, PNG, CSV, ZIP, etc.) directly to disk over SSRF-pinned HTTP.",
+  "Verifies file magic bytes, writes atomically with SHA-256, and fails closed on HTML login walls.",
+  "",
+  "Options:",
+  "  --out <path>          Output file path or directory",
+  "  --dir <dir>           Output directory (filename inferred from Content-Disposition or URL)",
+  "  --expect <mime>       Expected MIME type or comma-separated list (e.g. application/pdf,image/png)",
+  "  --max-bytes <n>       Maximum file size in bytes (default: 25 MiB, max: 100 MiB)",
+  "  --timeout <ms>        HTTP request timeout in ms (500-60000, default: 15000)",
+  "  --json                Output download receipt as JSON",
+  "  --pretty              Pretty-print JSON output (implies --json)",
+  "  --quiet               Suppress quiet trace footer",
+  "  --offline             Disable outbound network calls",
+  "  -h, --help            Show this help message",
 ].join("\n");
 
 const SCAN_HELP = [
@@ -855,6 +878,9 @@ const RUN_HELP = [
   "Options:",
   "  --<param> <val>       Action input parameter (or pass --params '<json>')",
   "  --limit <n>           Maximum items to return (default: 5)",
+  "  --out <path>          Output file path or directory for binary/download blueprints",
+  "  --download-dir <dir>  Output directory for binary/download blueprints",
+  "  --max-bytes <n>       Maximum binary download size in bytes (default: 25 MiB)",
   "  --dry-run             Preview a write action without transmitting a live request",
   "  --idempotency-key <k> Deduplication key for write actions",
   "  --show-browser        Run visibly in a local browser window for review",
@@ -912,12 +938,12 @@ async function main() {
   const [, , cmd, ...rest] = process.argv;
 
   if (cmd === "--version" || cmd === "-v" || cmd === "version") {
-    console.log("1.2.0");
+    console.log("1.3.0");
     return;
   }
 
   const usageText = [
-    "webrail CLI v1.2.0",
+    "webrail CLI v1.3.0",
     "",
     "Quickstart:",
     "  webrail read https://en.wikipedia.org/wiki/HTTP     Read any public page over direct HTTP (0 browser RAM)",
@@ -925,7 +951,8 @@ async function main() {
     "  webrail replay --last                               Deterministic 0-network replay with SHA-256 verification",
     "",
     "Core:",
-    "  webrail read <url> [--max-items <n>] [--max-text <n>] [--json]     Extract structured page content over direct HTTP",
+    "  webrail read <url> [--out <path>] [--max-items <n>] [--json]       Extract structured page content (or save binary PDF/PNG)",
+    "  webrail download <url> [--out <path>] [--dir <dir>] [--json]       Download binary PDF/PNG/file directly to disk with SHA-256",
     "  webrail report <url> [--svg <path>] [--json]                       Grade Agent-Readiness (A+ to F) and compare browser vs direct HTTP",
     "  webrail scan <url> [--verify] [--save] [--json]                    Discover endpoints and candidate actions (0 Chrome)",
     "  webrail discover [--domain <d>] [--query <q>] [--intent <i>]       Search compiled catalog and project actions",
@@ -1031,13 +1058,230 @@ async function main() {
   let mayUseSharedBrowser = false;
 
   try {
+    if (cmd === "download") {
+      const preWantJson = hasJsonFlag(rest);
+      let parsedOpts: ReturnType<typeof parseCommandOptions>;
+      try {
+        parsedOpts = parseCommandOptions(rest, {
+          booleans: new Set(["json", "pretty", "offline", "debug", "quiet"]),
+          values: new Set(["out", "dir", "download-dir", "expect", "max-bytes", "timeout"]),
+        });
+      } catch (err) {
+        emitCliValidationError(err instanceof Error ? err.message : String(err), {
+          wantJson: preWantJson,
+          helpText: DOWNLOAD_HELP,
+        });
+      }
+      if (parsedOpts.help) {
+        console.log(DOWNLOAD_HELP);
+        return;
+      }
+      const { flags, positionals } = parsedOpts;
+      const wantJson = flags.json === "true" || flags.pretty === "true";
+      const rawTargetUrl = positionals[0];
+      if (!rawTargetUrl) {
+        emitCliValidationError(
+          "Usage: webrail download <url> [--out <path>] [--dir <dir>] [--expect <mime>] [--max-bytes <n>] [--json]",
+          { wantJson },
+        );
+      }
+      if (positionals.length > 1) {
+        emitCliValidationError(
+          `Unexpected extra argument "${positionals[1]}". Pass a single URL.`,
+          { wantJson },
+        );
+      }
+
+      let timeoutMs: number;
+      let maxDownloadBytes: number | undefined;
+      try {
+        timeoutMs =
+          parseStrictNumericFlag(flags.timeout, "timeout", { min: 500, max: 60_000 }) ?? 15_000;
+        maxDownloadBytes = parseStrictNumericFlag(flags["max-bytes"], "max-bytes", {
+          min: 1,
+          max: 100 * 1024 * 1024,
+          integer: true,
+        });
+      } catch (err) {
+        emitCliValidationError(err instanceof Error ? err.message : String(err), { wantJson });
+      }
+      const allowLocalhost =
+        process.env.VITEST === "true" || process.env.WEBRAIL_ALLOW_LOCALHOST === "true";
+
+      let targetUrl: string;
+      try {
+        targetUrl = normalizeUserInputUrl(rawTargetUrl, { allowLocalhost });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (wantJson) {
+          console.log(
+            JSON.stringify(
+              {
+                ok: false,
+                errorCode: /SSRF_BLOCKED/i.test(msg) ? "SSRF_BLOCKED" : "INVALID_URL",
+                error: msg,
+              },
+              null,
+              2,
+            ),
+          );
+          process.exitCode = 1;
+          return;
+        }
+        throw err;
+      }
+
+      if (cliOffline) {
+        const offlineMsg = `OFFLINE_BLOCKED: Live binary download for ${targetUrl} is blocked in offline mode. Disable --offline / WEBRAIL_OFFLINE to permit network traffic.`;
+        if (wantJson) {
+          console.log(
+            JSON.stringify({ ok: false, errorCode: "OFFLINE_BLOCKED", error: offlineMsg }, null, 2),
+          );
+        } else {
+          console.error(`Error: ${offlineMsg}`);
+        }
+        process.exitCode = 1;
+        return;
+      }
+
+      const dlDomain = extractDomainFromUrl(targetUrl);
+      const { RuntimeHook } = await import("./engine/runtime-hook.js");
+      const before = RuntimeHook.beforeAction({
+        frontDoor: "cli_read",
+        domain: dlDomain,
+        intent: "download_file",
+        actionKind: "read",
+        url: targetUrl,
+        method: "GET",
+      });
+      if (!before.allowed) {
+        const errCode = before.errorCode ?? "POLICY_DENIED";
+        const errMsg = before.error ?? "Blocked by webrail.policy.json.";
+        if (wantJson) {
+          console.log(JSON.stringify({ ok: false, errorCode: errCode, error: errMsg }, null, 2));
+        } else {
+          console.error(`Policy Blocked (${errCode}): ${errMsg}`);
+        }
+        process.exitCode = 1;
+        return;
+      }
+
+      let expectedContentTypes: string[] | undefined;
+      if (flags.expect !== undefined) {
+        const parsedExpect = flags.expect
+          .split(",")
+          .map((s) => s.trim())
+          .filter(Boolean);
+        if (parsedExpect.length === 0) {
+          emitCliValidationError(
+            'Invalid --expect value: provide at least one MIME type (e.g. "application/pdf" or "application/pdf,image/png").',
+            { wantJson },
+          );
+        }
+        expectedContentTypes = parsedExpect;
+      }
+      const dlPolicyCheck = await buildCliPolicyChecker(process.cwd());
+      const { WebRailClient } = await import("./adapter/playwright-dropin.js");
+      const dlClient = new WebRailClient({ registryDir: DEFAULT_BLUEPRINTS_DIR });
+      const dlResult = await dlClient.download(targetUrl, {
+        saveTo: flags.out,
+        downloadDir: flags.dir ?? flags["download-dir"],
+        maxDownloadBytes,
+        expectedContentTypes,
+        timeoutMs,
+        respectRobots: true,
+        allowLocalhost,
+        offline: cliOffline,
+        cwd: process.cwd(),
+        policyCheck: dlPolicyCheck,
+      });
+
+      const finalDomain =
+        extractDomainFromUrl(dlResult.download?.url || targetUrl) || dlDomain;
+      const hook = RuntimeHook.afterAction({
+        frontDoor: "cli_read",
+        ok: dlResult.ok,
+        actionKind: "read",
+        mode: dlResult.ok ? "direct" : "failed",
+        domain: finalDomain,
+        intent: "download_file",
+        method: "GET",
+        url: dlResult.download?.url || targetUrl,
+        httpStatus: dlResult.ok ? 200 : undefined,
+        latencyMs: dlResult.latencyMs,
+        itemCount: dlResult.ok ? 1 : 0,
+        output: dlResult.download ? { download: dlResult.download } : undefined,
+        errorCode: dlResult.errorCode,
+        error: dlResult.error,
+        policy: before.policy,
+        statsAlreadyRecorded: false,
+      });
+
+      if (wantJson) {
+        console.log(
+          JSON.stringify(
+            {
+              ...dlResult,
+              traceId: hook.traceId,
+              policyDecision: hook.policy.decision,
+              _webrail: {
+                traceId: hook.traceId,
+                policy: hook.policy,
+              },
+            },
+            null,
+            2,
+          ),
+        );
+        process.exitCode = dlResult.ok ? 0 : 1;
+        return;
+      }
+
+      if (!dlResult.ok || !dlResult.download) {
+        const code = dlResult.errorCode ?? "DOWNLOAD_FAILED";
+        const cleanMsg = (dlResult.error ?? "Unknown error")
+          .replace(/^(?:[A-Z][A-Z0-9_]+:\s*)+/, "")
+          .trim();
+        console.error(`Download failed (${code}): ${cleanMsg}`);
+        if (code === "AUTH_REQUIRED") {
+          console.error(
+            `Hint:        Sign in once locally with \`npx webrail login ${sanitizeSingleLineDisplay(targetUrl)}\` or call \`fast.download(url, { saveTo })\` inside your authenticated Playwright page.`,
+          );
+        } else if (code === "UNEXPECTED_CONTENT_TYPE") {
+          console.error(
+            "Hint:        The server did not return the expected binary file (for example, an HTML login/error page or a different file type). Check the URL or adjust --expect.",
+          );
+        } else if (code === "DOWNLOAD_TOO_LARGE") {
+          console.error(
+            "Hint:        Pass a higher --max-bytes limit (up to 104857600 bytes / 100 MiB) if this file is expected to be large.",
+          );
+        }
+        process.exitCode = 1;
+        return;
+      }
+
+      const d = dlResult.download;
+      console.log(`URL:         ${sanitizeSingleLineDisplay(d.url)}`);
+      console.log(`Saved To:    ${d.savedPath}`);
+      console.log(`Filename:    ${d.filename}`);
+      console.log(`Type:        ${d.contentType}`);
+      console.log(`Size:        ${d.bytes.toLocaleString("en-US")} bytes`);
+      console.log(`SHA-256:     ${d.sha256}`);
+      console.log(`Performance: ${dlResult.latencyMs}ms | 0 MB Browser RAM`);
+      if (flags.quiet !== "true") {
+        console.log(`\n${hook.footerLine}`);
+      }
+      process.exitCode = 0;
+      return;
+    }
+
     if (cmd === "read" || cmd === "page-state") {
       const preWantJson = hasJsonFlag(rest);
       let parsedOpts: ReturnType<typeof parseCommandOptions>;
       try {
         parsedOpts = parseCommandOptions(rest, {
           booleans: new Set(["json", "pretty", "offline", "debug", "quiet"]),
-          values: new Set(["max-items", "max-text", "timeout"]),
+          values: new Set(["max-items", "max-text", "timeout", "out", "download-dir", "max-bytes"]),
         });
       } catch (err) {
         emitCliValidationError(err instanceof Error ? err.message : String(err), {
@@ -1068,6 +1312,7 @@ async function main() {
       let timeoutMs: number;
       let maxItems: number | undefined;
       let maxMainTextChars: number | undefined;
+      let maxDownloadBytes: number | undefined;
       try {
         timeoutMs =
           parseStrictNumericFlag(flags.timeout, "timeout", { min: 500, max: 20_000 }) ?? 8000;
@@ -1079,6 +1324,11 @@ async function main() {
         maxMainTextChars = parseStrictNumericFlag(flags["max-text"], "max-text", {
           min: 0,
           max: 20_000,
+          integer: true,
+        });
+        maxDownloadBytes = parseStrictNumericFlag(flags["max-bytes"], "max-bytes", {
+          min: 1,
+          max: 100 * 1024 * 1024,
           integer: true,
         });
       } catch (err) {
@@ -1190,15 +1440,22 @@ async function main() {
             timeoutMs,
             allowLocalhost,
             offline: cliOffline,
-            coalesce: true,
+            coalesce: !(flags.out || flags["download-dir"]),
             ...(maxMainTextChars !== undefined ? { maxMainTextChars } : {}),
             ...(maxItems !== undefined ? { limits: { maxItems } } : {}),
+            ...(flags.out ? { saveTo: flags.out } : {}),
+            ...(flags["download-dir"] ? { downloadDir: flags["download-dir"] } : {}),
+            ...(maxDownloadBytes !== undefined ? { maxDownloadBytes } : {}),
           },
           readPolicyCheck,
         );
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         const polCodeMatch = msg.match(/^(POLICY_[A-Z0-9_]+):/);
+        const dlCodeMatch = msg.match(
+          /^(INVALID_DOWNLOAD_PATH|INVALID_DOWNLOAD_LIMIT|DOWNLOAD_TOO_LARGE|DOWNLOAD_FAILED|UNEXPECTED_CONTENT_TYPE):/,
+        );
+        const isBodyTooLarge = /^BODY_TOO_LARGE:/i.test(msg);
         if (wantJson) {
           console.log(
             JSON.stringify(
@@ -1206,15 +1463,19 @@ async function main() {
                 ok: false,
                 errorCode: polCodeMatch
                   ? polCodeMatch[1]
-                  : /OFFLINE_BLOCKED/i.test(msg)
-                    ? "OFFLINE_BLOCKED"
-                    : /SSRF_BLOCKED/i.test(msg)
-                      ? "SSRF_BLOCKED"
-                      : /INVALID_URL/i.test(msg)
-                        ? "INVALID_URL"
-                        : /HTTP_TIMEOUT|timed?\s*out/i.test(msg)
-                          ? "HTTP_TIMEOUT"
-                          : "FETCH_FAILED",
+                  : dlCodeMatch
+                    ? dlCodeMatch[1]
+                    : isBodyTooLarge
+                      ? "DOWNLOAD_TOO_LARGE"
+                      : /OFFLINE_BLOCKED/i.test(msg)
+                        ? "OFFLINE_BLOCKED"
+                        : /SSRF_BLOCKED/i.test(msg)
+                          ? "SSRF_BLOCKED"
+                          : /INVALID_URL/i.test(msg)
+                            ? "INVALID_URL"
+                            : /HTTP_TIMEOUT|timed?\s*out/i.test(msg)
+                              ? "HTTP_TIMEOUT"
+                              : "FETCH_FAILED",
                 error: msg,
               },
               null,
@@ -1330,7 +1591,7 @@ async function main() {
             : `, ${ps.accessBoundary.replace(/_/g, " ")}`;
         console.log(`Status:      HTTP ${ps.status} (${ps.pageType}${boundaryNote})`);
         console.log(`Performance: ${readLatencyMs}ms | 0 MB Browser RAM`);
-        if (!isFailedBoundary && ps.metrics.rawHtmlBytes > 0) {
+        if (!isFailedBoundary && ps.pageType !== "binary" && ps.metrics.rawHtmlBytes > 0) {
           if (ratio >= 1.05) {
             console.log(
               `Compression: ${ratio}x smaller (${rawTok} -> ${outTok} tokens, ${ps.metrics.pageStateBytes.toLocaleString("en-US")} bytes)`,
@@ -1398,6 +1659,23 @@ async function main() {
         console.log(
           `Hint:        Inspect JS-rendered pages with \`npx -y webrail studio\`, compile an action with \`npx -y webrail compile ${sanitizeSingleLineDisplay(ps.finalUrl)} <intent>\`, or connect \`webrail playwright-mcp\` to your MCP client.`,
         );
+      }
+
+      if (ps.pageType === "binary" && ps.binary) {
+        console.log(
+          `Binary File: ${ps.binary.filename} (${ps.binary.contentType}, ${ps.binary.bytes.toLocaleString("en-US")} bytes)`,
+        );
+        console.log(`SHA-256:     ${ps.binary.sha256}`);
+        if (ps.binary.savedPath) {
+          console.log(`Saved To:    ${ps.binary.savedPath}`);
+        } else {
+          console.log(`Hint:        ${ps.binary.hint}`);
+        }
+        if (flags.quiet !== "true") {
+          console.log(`\n${hook.footerLine}`);
+        }
+        process.exitCode = 0;
+        return;
       }
 
       if (ps.mainText && ps.mainText.trim().length > 0) {
@@ -4339,11 +4617,46 @@ async function main() {
           ? false
           : flags.llm === "true" || process.env.WEBRAIL_ALLOW_LLM_SYNTHESIS === "true";
       const maxWritesPerDay = flags["max-writes"] ? Number(flags["max-writes"]) : undefined;
+      let runSaveTo: string | undefined;
+      let runDownloadDir: string | undefined;
+      let runMaxDownloadBytes: number | undefined;
+      try {
+        if (flags.out !== undefined) {
+          if (flags.out === "true" || !flags.out.trim()) {
+            throw new Error("Missing value for --out. Pass a file or directory path.");
+          }
+          runSaveTo = flags.out.trim();
+        }
+        if (flags["download-dir"] !== undefined) {
+          if (flags["download-dir"] === "true" || !flags["download-dir"].trim()) {
+            throw new Error("Missing value for --download-dir. Pass a directory path.");
+          }
+          runDownloadDir = flags["download-dir"].trim();
+        }
+        if (flags["max-bytes"] !== undefined) {
+          if (flags["max-bytes"] === "true" || !flags["max-bytes"].trim()) {
+            throw new Error("Missing value for --max-bytes. Pass a positive integer.");
+          }
+          runMaxDownloadBytes = parseStrictNumericFlag(flags["max-bytes"], "max-bytes", {
+            min: 1,
+            max: 100 * 1024 * 1024,
+            integer: true,
+          });
+        }
+      } catch (err) {
+        emitCliValidationError(err instanceof Error ? err.message : String(err), {
+          wantJson: wantJsonRunErr,
+          helpText: RUN_HELP,
+        });
+      }
       const runParams: Record<string, string | number | boolean> = {};
       const reservedRunFlags = new Set([
         "limit",
         "params",
         "param-limit",
+        "out",
+        "download-dir",
+        "max-bytes",
         "no-heal",
         "no-cache",
         "no-discover",
@@ -4691,6 +5004,9 @@ async function main() {
                     tenantScope: runTenant,
                     showBrowser: true,
                     autoSubmit,
+                    saveTo: runSaveTo,
+                    downloadDir: runDownloadDir,
+                    maxDownloadBytes: runMaxDownloadBytes,
                     offline: cliOffline,
                     debug,
                     cwd: process.cwd(),
@@ -4703,7 +5019,10 @@ async function main() {
               } else {
                 const browser = await launchChromiumWithFallback({ headless: false });
                 try {
-                  const ctx = await browser.newContext({ viewport: { width: 1280, height: 860 } });
+                  const ctx = await browser.newContext({
+                    viewport: { width: 1280, height: 860 },
+                    acceptDownloads: true,
+                  });
                   const page = await ctx.newPage();
                   sbResult = await activeRunner.runInTabBrowser(page, effectiveDomain, effectiveIntent, runParams, {
                     limit,
@@ -4714,6 +5033,9 @@ async function main() {
                     tenantScope: runTenant,
                     showBrowser: true,
                     autoSubmit,
+                    saveTo: runSaveTo,
+                    downloadDir: runDownloadDir,
+                    maxDownloadBytes: runMaxDownloadBytes,
                     offline: cliOffline,
                     debug,
                     cwd: process.cwd(),
@@ -4856,6 +5178,9 @@ async function main() {
         estimatedSpendUsd,
         showBrowser: false,
         autoSubmit,
+        saveTo: runSaveTo,
+        downloadDir: runDownloadDir,
+        maxDownloadBytes: runMaxDownloadBytes,
         tenantScope: process.env.WEBRAIL_ORG_ID?.trim() || undefined,
         cdpUrl,
         reuseExistingPage,

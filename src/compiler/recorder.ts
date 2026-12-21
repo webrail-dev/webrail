@@ -199,7 +199,7 @@ export interface CompiledRecordingResult {
   capturedExchanges: number;
   capturedHtmlPages: number;
   chainStepCount: number;
-  responseTypeUsed: "json" | "html" | "jsonld" | "nextdata" | "none";
+  responseTypeUsed: "json" | "html" | "jsonld" | "nextdata" | "binary" | "none";
   autoClassifiedVisibility: "public" | "private";
   preFlightDetected: boolean;
   twoQueryDiffUsed: boolean;

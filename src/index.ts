@@ -40,6 +40,7 @@ export {
   type RenderingClassification,
 } from "./engine/public-fetch.js";
 export * from "./engine/page-state.js";
+export * from "./engine/binary-download.js";
 export * from "./engine/extractor.js";
 export * from "./engine/dom-runner.js";
 export * from "./engine/cdp-fallback.js";

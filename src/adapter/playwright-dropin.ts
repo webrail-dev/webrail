@@ -13,8 +13,25 @@ import {
   type ShowBrowserRunOptions,
 } from "../engine/runner.js";
 import { ActSessionManager } from "../engine/act-session.js";
-import { isWriteIntentName } from "../engine/safety-policy.js";
+import { assertNetworkAllowed, isOfflineMode, isWriteIntentName } from "../engine/safety-policy.js";
 import { captureCompactAxTree, type CompactAxSnapshot } from "../engine/cdp-fallback.js";
+import {
+  clampMaxDownloadBytes,
+  detectBinaryContent,
+  validateBinaryPayload,
+  writeBinaryFileSafely,
+  type BinaryDownloadOptions,
+  type DownloadedFile,
+} from "../engine/binary-download.js";
+import { downloadFromPlaywrightPage } from "../engine/dom-runner.js";
+import { checkRobotsAllowed, fetchPinnedPublicHttp } from "../engine/public-fetch.js";
+import { classifyHttpResponseFailure } from "../engine/extractor.js";
+import {
+  composePolicyUrlCheckers,
+  createPolicyUrlChecker,
+  loadPolicy,
+  resolvePolicyPath,
+} from "../policy/policy-engine.js";
 import type { LearnOptions, LearnResult } from "../compiler/learn-types.js";
 import {
   isOfflineEnv,
@@ -24,8 +41,86 @@ import {
 } from "../config/user-config.js";
 
 export { resolveDefaultBlueprintsDir };
-export type { BrowserFileAttachment, BrowserTargetFrame, ShowBrowserRunOptions };
+export type {
+  BinaryDownloadOptions,
+  BrowserFileAttachment,
+  BrowserTargetFrame,
+  DownloadedFile,
+  ShowBrowserRunOptions,
+};
 export type AcceleratedRunOptions = RunOptions & ShowBrowserRunOptions;
+
+export interface DirectDownloadOptions extends BinaryDownloadOptions {
+  timeoutMs?: number;
+  expectedContentTypes?: string[];
+  /** Respect robots.txt before fetching (default: false for explicit direct asset URLs; true on CLI `webrail download`). */
+  respectRobots?: boolean;
+  allowLocalhost?: boolean;
+  offline?: boolean;
+  cwd?: string;
+  policyPath?: string;
+  skipPolicy?: boolean;
+  policyCheck?: (url: string, actionKind: "read" | "write") => void;
+}
+
+export interface PageDownloadOptions extends BinaryDownloadOptions {
+  /** Click a DOM selector to trigger a download (supports both native waitForEvent('download')/saveAs and inline PDF/image fallback). */
+  selector?: string;
+  /** Direct URL to fetch using the authenticated Playwright BrowserContext (inherits cookies/session, handles inline PDFs & images). */
+  url?: string;
+  expectedContentTypes?: string[];
+  timeoutMs?: number;
+  allowLocalhost?: boolean;
+  offline?: boolean;
+  cwd?: string;
+  policyPath?: string;
+  skipPolicy?: boolean;
+  policyCheck?: (url: string, actionKind: "read" | "write") => void;
+  /** Optional Playwright Frame / FrameLocator target when clicking inside an iframe. */
+  targetFrame?: BrowserTargetFrame;
+}
+
+export interface DownloadActionResult {
+  ok: boolean;
+  mode: "direct" | "browser";
+  latencyMs: number;
+  download?: DownloadedFile;
+  errorCode?: string;
+  error?: string;
+}
+
+function buildEffectiveDownloadPolicyChecker(opts: {
+  cwd?: string;
+  policyPath?: string;
+  skipPolicy?: boolean;
+  policyCheck?: (url: string, actionKind: "read" | "write") => void;
+}): ((url: string, actionKind: "read" | "write") => void) | undefined {
+  if (opts.skipPolicy) return opts.policyCheck;
+  const cwd = opts.cwd ?? process.cwd();
+  const resolved = resolvePolicyPath(cwd, opts.policyPath);
+  if (!resolved.exists) return opts.policyCheck;
+  const loaded = loadPolicy({ cwd, policyPath: opts.policyPath });
+  const fileChecker = createPolicyUrlChecker(loaded);
+  return opts.policyCheck
+    ? composePolicyUrlCheckers(opts.policyCheck, fileChecker, loaded)
+    : fileChecker;
+}
+
+function mapDownloadErrorCode(msg: string): string {
+  const prefixMatch = msg.match(
+    /^(INVALID_ARGS|INVALID_DOWNLOAD_PATH|INVALID_DOWNLOAD_LIMIT|DOWNLOAD_TOO_LARGE|UNEXPECTED_CONTENT_TYPE|DOWNLOAD_FAILED|AUTH_REQUIRED|BOT_BLOCKED|OFFLINE_BLOCKED|SSRF_BLOCKED|ZERO_PCI_BLOCKED|INVALID_SELECTOR|POLICY_[A-Z0-9_]+):/,
+  );
+  if (prefixMatch?.[1]) return prefixMatch[1];
+  if (/^BODY_TOO_LARGE:|Response body exceeds \d+ byte safety limit/i.test(msg)) {
+    return "DOWNLOAD_TOO_LARGE";
+  }
+  if (/Blocked (?:cloud metadata|private|unsafe URL protocol|DNS resolution)|SSRF/i.test(msg)) {
+    return "SSRF_BLOCKED";
+  }
+  if (/ROBOTS_DISALLOWED/i.test(msg)) return "ROBOTS_DISALLOWED";
+  if (/HTTP_TIMEOUT|timed?\s*out/i.test(msg)) return "HTTP_TIMEOUT";
+  return "DOWNLOAD_FAILED";
+}
 
 async function loadLearner(): Promise<((opts: LearnOptions) => Promise<LearnResult>) | null> {
   try {
@@ -169,6 +264,17 @@ export interface AcceleratedPage {
     query: string,
     opts?: RunOptions & { fallbackUrl?: string },
   ): Promise<RunResult>;
+  /**
+   * Download any binary file (PDF, PNG, CSV, ZIP, etc.) using this live Playwright page/context.
+   * - Pass a URL (`fast.download(url, { saveTo })`): fetches directly through the authenticated
+   *   browser context (inherits portal cookies, handles inline PDFs & images with per-hop SSRF/policy checks).
+   * - Pass a selector (`fast.download({ selector: "#export-pdf", saveTo })`): wraps Playwright's
+   *   `waitForEvent("download")` + `saveAs()` with inline binary response fallback.
+   */
+  download(
+    urlOrOpts: string | PageDownloadOptions,
+    opts?: PageDownloadOptions,
+  ): Promise<DownloadActionResult>;
   /** Canonical USB-C Commerce namespace (multi-store parallel fan-out, getProduct, addToCart, checkoutHandoff). */
   commerce: ReturnType<typeof createCanonicalNamespaces>["commerce"];
   /** Canonical USB-C Jobs namespace (multi-board parallel fan-out). */
@@ -448,6 +554,140 @@ export class WebRailClient {
     return this.registry.list(filter);
   }
 
+  /**
+   * Fast direct SSRF-pinned HTTP binary download (0 browser RAM, 0 LLM tokens).
+   * Atomically writes verified PDF/PNG/binary bytes to disk with SHA-256 checksum and
+   * fails closed if the server returns an HTML login wall or unexpected content type.
+   */
+  async download(
+    url: string,
+    opts: DirectDownloadOptions = {},
+  ): Promise<DownloadActionResult> {
+    const start = performance.now();
+    try {
+      assertNetworkAllowed("direct binary download", opts.offline);
+      const maxBytes = clampMaxDownloadBytes(opts.maxDownloadBytes);
+      const allowLocalhost =
+        opts.allowLocalhost ??
+        (process.env.VITEST === "true" || process.env.WEBRAIL_ALLOW_LOCALHOST === "true");
+      const effectivePolicyCheck = buildEffectiveDownloadPolicyChecker(opts);
+
+      if (opts.respectRobots) {
+        const robots = await checkRobotsAllowed(url, {
+          timeoutMs: Math.min(opts.timeoutMs ?? 15_000, 6000),
+          allowLocalhost,
+          offline: isOfflineMode(opts.offline),
+          policyCheck: effectivePolicyCheck,
+        });
+        if (!robots.allowed) {
+          return {
+            ok: false,
+            mode: "direct",
+            latencyMs: Math.round(performance.now() - start),
+            errorCode: "ROBOTS_DISALLOWED",
+            error: `ROBOTS_DISALLOWED: Download blocked by robots.txt for ${url}${robots.reason ? ` (${robots.reason})` : ""}`,
+          };
+        }
+      }
+
+      const res = await fetchPinnedPublicHttp({
+        url,
+        timeoutMs: opts.timeoutMs ?? 15_000,
+        maxBytes,
+        returnRawBytes: true,
+        respectRobotsOnRedirect: Boolean(opts.respectRobots),
+        allowLocalhost,
+        offline: isOfflineMode(opts.offline),
+        coalesce: false,
+        policyCheck: effectivePolicyCheck,
+      });
+
+      const latencyMs = Math.round(performance.now() - start);
+      const ct = res.headers["content-type"] ?? "";
+      const cd = res.headers["content-disposition"];
+      if (res.status >= 400) {
+        const failure = classifyHttpResponseFailure({
+          status: res.status,
+          body: res.body,
+          finalUrl: res.finalUrl,
+          contentType: ct,
+          checkLoginAndGeo: true,
+        });
+        return {
+          ok: false,
+          mode: "direct",
+          latencyMs,
+          errorCode:
+            failure?.kind === "auth_required"
+              ? "AUTH_REQUIRED"
+              : failure?.kind === "bot_blocked" || failure?.kind === "geo_restricted"
+                ? "BOT_BLOCKED"
+                : "DOWNLOAD_FAILED",
+          error: failure?.reason ?? `HTTP ${res.status} while downloading ${res.finalUrl}`,
+        };
+      }
+
+      const rawBuf = res.rawBody ?? Buffer.from(res.body, "utf-8");
+      if (res.status === 204 || rawBuf.byteLength === 0) {
+        return {
+          ok: false,
+          mode: "direct",
+          latencyMs,
+          errorCode: "DOWNLOAD_FAILED",
+          error: `Binary download returned empty response body (HTTP ${res.status})`,
+        };
+      }
+
+      const { effectiveContentType } = validateBinaryPayload(rawBuf, {
+        contentType: ct,
+        contentDisposition: cd,
+        expectedContentTypes: opts.expectedContentTypes,
+        url: res.finalUrl,
+        status: res.status,
+        classifyHtmlFailure: (htmlSample) =>
+          classifyHttpResponseFailure({
+            status: res.status,
+            body: htmlSample,
+            finalUrl: res.finalUrl,
+            contentType: ct,
+            checkLoginAndGeo: true,
+          }),
+      });
+
+      const download = writeBinaryFileSafely(
+        rawBuf,
+        {
+          url: res.finalUrl,
+          contentType: effectiveContentType,
+          contentDisposition: cd,
+          source: "direct_http",
+        },
+        {
+          saveTo: opts.saveTo,
+          downloadDir: opts.downloadDir,
+          allowedDownloadRoots: opts.allowedDownloadRoots,
+          maxDownloadBytes: maxBytes,
+          filenameHint: opts.filenameHint,
+        },
+      );
+      return {
+        ok: true,
+        mode: "direct",
+        latencyMs: Math.round(performance.now() - start),
+        download,
+      };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      return {
+        ok: false,
+        mode: "direct",
+        latencyMs: Math.round(performance.now() - start),
+        errorCode: mapDownloadErrorCode(msg),
+        error: msg,
+      };
+    }
+  }
+
   savings(): SavingsSummary {
     return this.runner.ledger.getSavingsSummary();
   }
@@ -607,7 +847,11 @@ export function accelerate(
       const task = (async () => {
         try {
           if (response.status() < 200 || response.status() >= 300) return;
-          const ct = (response.headers()["content-type"] ?? "").toLowerCase();
+          const resHeaders = response.headers();
+          const ct = (resHeaders["content-type"] ?? "").toLowerCase();
+          const cd = (resHeaders["content-disposition"] ?? "").toLowerCase();
+          // Never intercept, buffer, or text-parse binary responses (PDFs, images, attachments)
+          if (detectBinaryContent(ct, cd).isBinary) return;
           const req = response.request();
           const method = req.method();
           const urlObj = new URL(response.url());
@@ -932,6 +1176,9 @@ export function accelerate(
         "SSRF_BLOCKED",
         "UNSAFE_GOTO_URL",
         "INVALID_FILE_ATTACHMENT",
+        "INVALID_DOWNLOAD_PATH",
+        "INVALID_DOWNLOAD_LIMIT",
+        "DOWNLOAD_TOO_LARGE",
         "INVALID_SELECTOR",
         "INVALID_TARGET_FRAME",
         "DRAFT_SUBMIT_BLOCKED",
@@ -1063,6 +1310,51 @@ export function accelerate(
       const res = await client.search(domainOrUrl, query, opts);
       recordRunOutcome(normalizeDomain(domainOrUrl), "search_products", res);
       return res;
+    },
+    async download(
+      urlOrOpts: string | PageDownloadOptions,
+      opts?: PageDownloadOptions,
+    ): Promise<DownloadActionResult> {
+      const start = performance.now();
+      const merged: PageDownloadOptions =
+        typeof urlOrOpts === "string"
+          ? { ...(opts ?? {}), url: urlOrOpts }
+          : { ...(opts ?? {}), ...urlOrOpts };
+      try {
+        assertNetworkAllowed("browser page download", merged.offline);
+        const effectivePolicyCheck = buildEffectiveDownloadPolicyChecker(merged);
+        const download = await downloadFromPlaywrightPage({
+          page,
+          target: merged.targetFrame ?? page,
+          url: merged.url,
+          selector: merged.selector,
+          expectedContentTypes: merged.expectedContentTypes,
+          timeoutMs: merged.timeoutMs,
+          allowLocalhost: merged.allowLocalhost,
+          policyCheck: effectivePolicyCheck,
+          actionKind: "read",
+          saveTo: merged.saveTo,
+          downloadDir: merged.downloadDir,
+          allowedDownloadRoots: merged.allowedDownloadRoots,
+          maxDownloadBytes: merged.maxDownloadBytes,
+          filenameHint: merged.filenameHint,
+        });
+        return {
+          ok: true,
+          mode: "browser",
+          latencyMs: Math.round(performance.now() - start),
+          download,
+        };
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        return {
+          ok: false,
+          mode: "browser",
+          latencyMs: Math.round(performance.now() - start),
+          errorCode: mapDownloadErrorCode(msg),
+          error: msg,
+        };
+      }
     },
     commerce: client.commerce,
     jobs: client.jobs,

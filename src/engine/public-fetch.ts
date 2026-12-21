@@ -4,6 +4,11 @@ import https from "node:https";
 import net from "node:net";
 import zlib from "node:zlib";
 import type * as cheerio from "cheerio";
+import {
+  DEFAULT_MAX_DOWNLOAD_BYTES,
+  detectBinaryContent,
+  HARD_MAX_DOWNLOAD_BYTES,
+} from "./binary-download.js";
 import { hasRawUrlUserinfo, isPrivateOrReservedIp } from "./net-guard.js";
 import { assertNetworkAllowed } from "./safety-policy.js";
 import {
@@ -978,6 +983,8 @@ interface HopResult {
   ok: boolean;
   headers: Record<string, string>;
   body: string;
+  rawBody?: Buffer;
+  isBinary?: boolean;
   bytesRead: number;
   rawBytesRead: number;
 }
@@ -990,6 +997,7 @@ async function executePinnedNativeHop(opts: {
   timeoutMs?: number;
   totalTimeoutMs?: number;
   maxBytes?: number;
+  returnRawBytes?: boolean;
   byteBudget?: ByteBudget;
   budgetReservation?: ByteBudgetReservation | null;
   signal?: AbortSignal;
@@ -1003,6 +1011,7 @@ async function executePinnedNativeHop(opts: {
     timeoutMs = 8000,
     totalTimeoutMs = timeoutMs,
     maxBytes = 2 * 1024 * 1024,
+    returnRawBytes = false,
     byteBudget,
     budgetReservation = null,
     signal,
@@ -1251,11 +1260,22 @@ async function executePinnedNativeHop(opts: {
           activeAbortStreams = null;
           cleanup();
           if (byteBudget) byteBudget.recordAccepted(totalDecoded);
+          const fullBuf = Buffer.concat(chunks);
+          const binDet = detectBinaryContent(
+            outHeaders["content-type"],
+            outHeaders["content-disposition"],
+            fullBuf,
+          );
+          const isBin = binDet.isBinary;
+          // Always decode non-binary responses (HTML, JSON, XML, text) even when returnRawBytes is true!
+          const shouldDecode = !isBin;
           resolve({
             status,
             ok: status >= 200 && status < 300,
             headers: outHeaders,
-            body: Buffer.concat(chunks).toString("utf-8"),
+            body: shouldDecode ? fullBuf.toString("utf-8") : "",
+            ...(isBin || returnRawBytes ? { rawBody: fullBuf } : {}),
+            ...(isBin ? { isBinary: true } : {}),
             bytesRead: totalDecoded,
             rawBytesRead: rawWireBytes,
           });
@@ -1318,6 +1338,8 @@ export interface PinnedPublicHttpOptions {
   lookupFn?: PublicUrlCheckOptions["lookupFn"];
   /** Optional policy hook evaluated on initial URL and every HTTP 3xx redirect hop before connecting. */
   policyCheck?: (url: string, actionKind: "read" | "write") => void;
+  /** When true, preserves exact raw bytes in `rawBody` and permits binary downloads up to maxBytes (default 25 MiB). */
+  returnRawBytes?: boolean;
   onBeforeRedirect?: (
     nextUrl: string,
     prevOrigin: string,
@@ -1331,6 +1353,10 @@ export interface PinnedPublicHttpResponse {
   ok: boolean;
   headers: Record<string, string>;
   body: string;
+  /** Raw bytes preserved for binary responses (PDF, PNG, ZIP, etc.) or when `returnRawBytes: true`. */
+  rawBody?: Buffer;
+  /** True when binary content was detected via Content-Type, Content-Disposition, or magic bytes. */
+  isBinary?: boolean;
   bytesRead: number;
   rawBytesRead: number;
   finalUrl: string;
@@ -1363,6 +1389,7 @@ async function fetchPinnedPublicHttpUncoalesced(
   }
   let timeoutMs: number;
   let deadlineAt: number;
+  const maxTimeoutCap = opts.returnRawBytes ? 60_000 : 20_000;
   if (opts.deadlineAt !== undefined) {
     const rem = opts.deadlineAt - Date.now();
     if (rem <= 0) {
@@ -1372,13 +1399,15 @@ async function fetchPinnedPublicHttpUncoalesced(
     if (capped <= 0) {
       throw makeTimeoutError(opts.timeoutMs ?? 1);
     }
-    timeoutMs = Math.max(1, Math.min(Math.floor(capped), 20_000));
+    timeoutMs = Math.max(1, Math.min(Math.floor(capped), maxTimeoutCap));
     deadlineAt = Math.min(opts.deadlineAt, Date.now() + timeoutMs);
   } else {
-    timeoutMs = Math.max(1, Math.min(Math.floor(opts.timeoutMs ?? 8000), 20_000));
+    timeoutMs = Math.max(1, Math.min(Math.floor(opts.timeoutMs ?? 8000), maxTimeoutCap));
     deadlineAt = Date.now() + timeoutMs;
   }
-  const maxBytes = Math.max(1, Math.min(opts.maxBytes ?? 2 * 1024 * 1024, 4 * 1024 * 1024));
+  const maxBytes = opts.returnRawBytes
+    ? Math.max(1, Math.min(opts.maxBytes ?? DEFAULT_MAX_DOWNLOAD_BYTES, HARD_MAX_DOWNLOAD_BYTES))
+    : Math.max(1, Math.min(opts.maxBytes ?? 2 * 1024 * 1024, 4 * 1024 * 1024));
   const maxRedirects = Math.max(0, Math.min(opts.maxRedirects ?? 5, 10));
   const allowLocalhost = Boolean(opts.allowLocalhost);
 
@@ -1437,6 +1466,7 @@ async function fetchPinnedPublicHttpUncoalesced(
         timeoutMs: remainingMs,
         totalTimeoutMs: timeoutMs,
         maxBytes,
+        returnRawBytes: opts.returnRawBytes,
         byteBudget: opts.byteBudget,
         budgetReservation: opts.budgetReservation,
         signal: controller.signal,
@@ -1559,6 +1589,8 @@ async function fetchPinnedPublicHttpUncoalesced(
       ok: Boolean(hopRes?.ok),
       headers: hopRes?.headers ?? Object.create(null),
       body: hopRes?.body ?? "",
+      ...(hopRes?.rawBody ? { rawBody: hopRes.rawBody } : {}),
+      ...(hopRes?.isBinary ? { isBinary: true } : {}),
       bytesRead: hopRes?.bytesRead ?? 0,
       rawBytesRead: totalHopRawBytes,
       finalUrl: currentUrl,
@@ -1582,8 +1614,10 @@ export async function fetchPinnedPublicHttp(
   if (opts.deadlineAt !== undefined && opts.deadlineAt - Date.now() <= 0) {
     throw makeTimeoutError(opts.timeoutMs ?? 1);
   }
-  if (!opts.policyCheck && canCoalesceHttpRequest({ ...opts, method })) {
-    const maxBytes = Math.max(1, Math.min(opts.maxBytes ?? 2 * 1024 * 1024, 4 * 1024 * 1024));
+  if (!opts.policyCheck && !opts.returnRawBytes && canCoalesceHttpRequest({ ...opts, method })) {
+    const maxBytes = opts.returnRawBytes
+    ? Math.max(1, Math.min(opts.maxBytes ?? DEFAULT_MAX_DOWNLOAD_BYTES, HARD_MAX_DOWNLOAD_BYTES))
+    : Math.max(1, Math.min(opts.maxBytes ?? 2 * 1024 * 1024, 4 * 1024 * 1024));
     const maxRedirects = Math.max(0, Math.min(opts.maxRedirects ?? 5, 10));
     const allowLocalhost = Boolean(opts.allowLocalhost);
     const key = buildHttpCoalesceKey({

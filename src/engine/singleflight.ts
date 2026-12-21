@@ -51,6 +51,7 @@ export interface CoalesceableHttpOptions {
 
 export interface PublicCloneableHttpResponse {
   headers?: Record<string, string>;
+  rawBody?: Buffer;
   ephemeralCookieHeader?: string;
   ephemeralCookies?: unknown;
   coalesced?: boolean;
@@ -140,6 +141,7 @@ export function clonePublicHttpResponse<T extends PublicCloneableHttpResponse>(
   return {
     ...res,
     headers: safeHeaders,
+    ...(res.rawBody ? { rawBody: Buffer.from(res.rawBody) } : {}),
     ephemeralCookieHeader: undefined,
     ephemeralCookies: undefined,
     coalesced,

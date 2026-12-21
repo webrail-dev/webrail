@@ -1,4 +1,10 @@
+import crypto from "node:crypto";
 import * as cheerio from "cheerio";
+import {
+  detectBinaryContent,
+  inferDownloadFilename,
+  writeBinaryFileSafely,
+} from "./binary-download.js";
 
 type CheerioAnyNode = ReturnType<cheerio.CheerioAPI>[number];
 type CheerioElement = Extract<CheerioAnyNode, { tagName: string }>;
@@ -248,6 +254,15 @@ export interface PageMetrics {
   ratioBasis?: string;
 }
 
+export interface PageBinaryInfo {
+  contentType: string;
+  bytes: number;
+  sha256: string;
+  filename: string;
+  savedPath?: string;
+  hint: string;
+}
+
 export interface PageState {
   schemaVersion: "1.0";
   url: string;
@@ -259,11 +274,12 @@ export interface PageState {
   title: string;
   description?: string;
   siteName?: string;
-  pageType: "api_json" | "feed" | "login_wall" | "blocked" | "app_shell" | "product" | "listing" | "article" | "form" | "docs" | "generic";
+  pageType: "api_json" | "feed" | "login_wall" | "blocked" | "app_shell" | "product" | "listing" | "article" | "form" | "docs" | "binary" | "generic";
   accessBoundary: AccessBoundaryKind;
   needsBrowser: boolean;
   needsBrowserReason?: string;
   blocked?: PageAccessBlock;
+  binary?: PageBinaryInfo;
   headings: string[];
   mainText: string;
   sections: PageSection[];
@@ -314,6 +330,14 @@ export interface FetchPageStateOptions {
   maxMainTextChars?: number;
   includeRawApiData?: boolean;
   limits?: Partial<PageStateLimits>;
+  /** Optional output file or directory path to save binary responses (PDF, PNG, etc.) cleanly to disk. */
+  saveTo?: string;
+  /** Optional directory to save binary responses using the inferred filename. */
+  downloadDir?: string;
+  /** Optional allowlist of root directories permitted for binary file output. */
+  allowedDownloadRoots?: string[];
+  /** Maximum permitted binary file size in bytes (default 25 MiB when saving binary). */
+  maxDownloadBytes?: number;
 }
 
 export interface PageStateFetchResult {
@@ -3641,15 +3665,24 @@ export async function fetchPageState(
 
   const fetchStart = performance.now();
   let res;
+  const wantsBinarySave = Boolean(opts.saveTo || opts.downloadDir);
+  const hasExplicitBinaryLimit = opts.maxDownloadBytes !== undefined;
+  const requestRawBytes = wantsBinarySave || hasExplicitBinaryLimit;
+  const effectiveMaxBytes = hasExplicitBinaryLimit
+    ? opts.maxDownloadBytes!
+    : wantsBinarySave
+      ? (opts.maxBytes ?? 25 * 1024 * 1024)
+      : (opts.maxBytes ?? 2 * 1024 * 1024);
   try {
     res = await fetchPinnedPublicHttp({
       url,
       timeoutMs: remainingPageMs,
       deadlineAt,
-      maxBytes: opts.maxBytes ?? 2 * 1024 * 1024,
+      maxBytes: effectiveMaxBytes,
+      returnRawBytes: requestRawBytes,
       allowLocalhost: opts.allowLocalhost,
       offline: opts.offline,
-      coalesce: opts.coalesce ?? true,
+      coalesce: requestRawBytes ? false : (opts.coalesce ?? true),
       respectRobotsOnRedirect: respectRobots,
       policyCheck: opts.policyCheck,
     });
@@ -3662,14 +3695,120 @@ export async function fetchPageState(
         Math.round(performance.now() - fetchStart),
       );
     }
+    const errMsg = err instanceof Error ? err.message : String(err);
+    if (requestRawBytes && /^BODY_TOO_LARGE:/i.test(errMsg)) {
+      throw new Error(
+        `DOWNLOAD_TOO_LARGE: Downloaded file exceeds maxDownloadBytes (${effectiveMaxBytes} bytes).`,
+      );
+    }
     throw err;
   }
 
+  const rawContentTypeHeader = res.headers["content-type"];
+  const rawContentDisp = res.headers["content-disposition"];
+  const binDet = detectBinaryContent(rawContentTypeHeader, rawContentDisp, res.rawBody);
+  if (res.isBinary || binDet.isBinary) {
+    const t0 = performance.now();
+    const rawBuf = res.rawBody ?? Buffer.from(res.body, "utf-8");
+    if (res.status >= 200 && res.status < 300 && rawBuf.byteLength === 0) {
+      throw new Error("DOWNLOAD_FAILED: Binary response body was empty (0 bytes).");
+    }
+    if (hasExplicitBinaryLimit && rawBuf.byteLength > opts.maxDownloadBytes!) {
+      throw new Error(
+        `DOWNLOAD_TOO_LARGE: Downloaded file (${rawBuf.byteLength} bytes) exceeds maxDownloadBytes (${opts.maxDownloadBytes} bytes).`,
+      );
+    }
+    const safeUrl = sanitizePublicUrlForOutput(url) || url;
+    const safeFinalUrl = sanitizePublicUrlForOutput(res.finalUrl) || safeUrl;
+    const effectiveMime =
+      binDet.mimeType ||
+      rawContentTypeHeader?.split(";")[0]?.trim().toLowerCase() ||
+      "application/octet-stream";
+    let savedPath: string | undefined;
+    let filename = inferDownloadFilename(res.finalUrl || url, rawContentDisp, effectiveMime);
+    let sha256 = crypto.createHash("sha256").update(rawBuf).digest("hex");
+    if (wantsBinarySave && res.status >= 200 && res.status < 300) {
+      const saved = writeBinaryFileSafely(
+        rawBuf,
+        {
+          url: safeFinalUrl,
+          contentType: effectiveMime,
+          contentDisposition: rawContentDisp,
+          source: "direct_http",
+        },
+        {
+          saveTo: opts.saveTo,
+          downloadDir: opts.downloadDir,
+          allowedDownloadRoots: opts.allowedDownloadRoots,
+          maxDownloadBytes: opts.maxDownloadBytes,
+        },
+      );
+      savedPath = saved.savedPath;
+      filename = saved.filename;
+      sha256 = saved.sha256;
+    }
+    const hint = savedPath
+      ? `Saved binary file (${effectiveMime}, ${rawBuf.byteLength} bytes) to ${savedPath}`
+      : `Binary file detected (${effectiveMime}, ${rawBuf.byteLength} bytes). Use \`webrail download <url> --out <path>\` or pass --out <path> to save it to disk.`;
+    const binaryState: Omit<PageState, "metrics"> & { metrics: PageMetrics | null } = {
+      schemaVersion: "1.0",
+      url: safeUrl,
+      finalUrl: safeFinalUrl,
+      status: res.status,
+      contentType: effectiveMime,
+      title: filename,
+      pageType: "binary",
+      accessBoundary: res.status >= 400 ? "http_error" : "public_ok",
+      needsBrowser: false,
+      binary: {
+        contentType: effectiveMime,
+        bytes: rawBuf.byteLength,
+        sha256,
+        filename,
+        ...(savedPath ? { savedPath } : {}),
+        hint,
+      },
+      headings: [],
+      mainText: "",
+      sections: [],
+      items: [
+        {
+          title: filename,
+          url: safeFinalUrl,
+          meta: {
+            contentType: effectiveMime,
+            bytes: rawBuf.byteLength,
+            sha256,
+            ...(savedPath ? { savedPath } : {}),
+          },
+        },
+      ],
+      tables: [],
+      forms: [],
+      images: [],
+      links: [],
+      actions: [],
+      completeness: { truncated: false, truncatedFields: [], counts: {} },
+      metrics: null,
+    };
+    return {
+      httpLatencyMs: res.latencyMs,
+      coalesced: Boolean(res.coalesced),
+      pageState: finalizePageStateMetrics(binaryState, {
+        rawHtmlBytes: rawBuf.byteLength,
+        rawHtmlTokensEst: 0,
+        estPlaywrightSnapshotTokens: 150,
+        t0,
+      }),
+    };
+  }
+
+  const rawContentType = rawContentTypeHeader ?? "text/html";
   const state = extractPageState({
     url,
     finalUrl: res.finalUrl,
     status: res.status,
-    contentType: res.headers["content-type"] ?? "text/html",
+    contentType: rawContentType,
     body: res.body,
     compiledBlueprints: opts.compiledBlueprints,
     maxMainTextChars: opts.maxMainTextChars,

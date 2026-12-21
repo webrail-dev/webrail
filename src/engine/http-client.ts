@@ -3,6 +3,7 @@ import http from "node:http";
 import https from "node:https";
 import zlib from "node:zlib";
 import { Impit } from "impit";
+import { detectBinaryContent } from "./binary-download.js";
 import { assertSafePublicUrlWithIps, type VerifiedPublicUrl } from "./net-guard.js";
 import { assertNetworkAllowed } from "./safety-policy.js";
 import {
@@ -58,6 +59,8 @@ export interface HttpRequestOptions {
   policyCheck?: (url: string, actionKind: "read" | "write") => void;
   /** Optional explicit actionKind for policyCheck evaluation (defaults to "read" for GET, "write" otherwise). */
   actionKind?: "read" | "write";
+  /** When true, preserves exact raw response bytes in `rawBody` without UTF-8 binary corruption. */
+  returnRawBytes?: boolean;
 }
 
 /**
@@ -99,6 +102,8 @@ export interface HttpResponse {
   ok: boolean;
   headers: Record<string, string>;
   body: string;
+  /** Exact raw response bytes (populated when `returnRawBytes: true` or when binary content is detected). */
+  rawBody?: Buffer;
   latencyMs: number;
   transport: "impit-chrome" | "impit-firefox" | "native-fetch";
   /** Final URL after following any redirects (used for accurate relative URL resolution). */
@@ -133,11 +138,11 @@ function getImpitClient(browser: "chrome" | "firefox"): Impit {
 
 const DEFAULT_MAX_RESPONSE_BYTES = 4 * 1024 * 1024; // 4MB cap against decompression OOM bombs
 
-async function readResponseBodyWithCap(
+async function readResponseBodyBufferWithCap(
   res: Response,
   maxBytes = DEFAULT_MAX_RESPONSE_BYTES,
   cancelOpts?: { signal?: AbortSignal; getCancelError?: () => Error },
-): Promise<string> {
+): Promise<Buffer> {
   const signal = cancelOpts?.signal;
   const makeCancelErr = () => {
     if (cancelOpts?.getCancelError) return cancelOpts.getCancelError();
@@ -170,11 +175,14 @@ async function readResponseBodyWithCap(
   if (!bodyStream || typeof bodyStream.getReader !== "function") {
     let onAbort: (() => void) | null = null;
     try {
-      const textPromise = res.text();
-      textPromise.catch(() => {});
-      const text = signal
+      const bufPromise =
+        typeof res.arrayBuffer === "function"
+          ? res.arrayBuffer().then((ab) => Buffer.from(ab))
+          : res.text().then((t) => Buffer.from(t, "utf-8"));
+      bufPromise.catch(() => {});
+      const buf = signal
         ? await Promise.race([
-            textPromise,
+            bufPromise,
             new Promise<never>((_, reject) => {
               onAbort = () => {
                 void cancelBodySilently();
@@ -184,15 +192,15 @@ async function readResponseBodyWithCap(
               else signal.addEventListener("abort", onAbort, { once: true });
             }),
           ])
-        : await textPromise;
+        : await bufPromise;
       if (signal?.aborted) {
         await cancelBodySilently();
         throw makeCancelErr();
       }
-      if (Buffer.byteLength(text, "utf-8") > maxBytes) {
+      if (buf.byteLength > maxBytes) {
         throw new Error(`Response body exceeds ${maxBytes} byte safety limit`);
       }
-      return text;
+      return buf;
     } finally {
       if (signal && onAbort) {
         signal.removeEventListener("abort", onAbort);
@@ -259,7 +267,7 @@ async function readResponseBodyWithCap(
   if (signal?.aborted) {
     throw makeCancelErr();
   }
-  return Buffer.concat(chunks).toString("utf-8");
+  return Buffer.concat(chunks);
 }
 
 /**
@@ -490,7 +498,7 @@ export async function executeHttp(
   if (opts.timeoutMs !== undefined && (!Number.isFinite(opts.timeoutMs) || opts.timeoutMs <= 0)) {
     throw new HttpTimeoutError(Math.max(0, Number.isFinite(opts.timeoutMs) ? opts.timeoutMs : 0));
   }
-  if (!opts.policyCheck && canCoalesceHttpRequest(opts)) {
+  if (!opts.policyCheck && !opts.returnRawBytes && canCoalesceHttpRequest(opts)) {
     const strictPin =
       opts.pinResolvedIp ?? process.env.WEBRAIL_ALLOW_UNPINNED_IMPIT !== "true";
     const impersonate = strictPin ? "none" : (opts.impersonate ?? "chrome");
@@ -526,6 +534,7 @@ interface PinnedResponse {
   ok: boolean;
   headers: Headers;
   bodyText: string;
+  rawBody?: Buffer;
 }
 
 /**
@@ -543,6 +552,7 @@ async function executePinnedNativeHop(opts: {
   timeoutMs: number;
   totalTimeoutMs?: number;
   maxResponseBytes: number;
+  returnRawBytes?: boolean;
   signal: AbortSignal;
   isDeadlineTimedOut?: () => boolean;
 }): Promise<PinnedResponse> {
@@ -555,6 +565,7 @@ async function executePinnedNativeHop(opts: {
     timeoutMs,
     totalTimeoutMs = timeoutMs,
     maxResponseBytes,
+    returnRawBytes = false,
     signal,
     isDeadlineTimedOut,
   } = opts;
@@ -704,11 +715,17 @@ async function executePinnedNativeHop(opts: {
         settled = true;
         activeAbortStreams = null;
         signal.removeEventListener("abort", onAbort);
+        const fullBuf = Buffer.concat(chunks);
+        const ct = String(res.headers["content-type"] ?? "");
+        const cd = String(res.headers["content-disposition"] ?? "");
+        const binCheck = detectBinaryContent(ct, cd, fullBuf);
+        const shouldDecodeText = !returnRawBytes || status >= 400 || !binCheck.isBinary;
         resolve({
           status,
           ok: status >= 200 && status < 300,
           headers: outHeaders,
-          bodyText: Buffer.concat(chunks).toString("utf-8"),
+          bodyText: shouldDecodeText ? fullBuf.toString("utf-8") : "",
+          ...(returnRawBytes || binCheck.isBinary ? { rawBody: fullBuf } : {}),
         });
       });
       stream.on("error", (err) => {
@@ -887,6 +904,7 @@ async function executeHttpOnce(
           timeoutMs: remainingMs,
           totalTimeoutMs: timeoutMs,
           maxResponseBytes,
+          returnRawBytes: opts.returnRawBytes,
           signal: controller.signal,
           isDeadlineTimedOut: () => deadlineTimedOut,
         });
@@ -1021,15 +1039,28 @@ async function executeHttpOnce(
     const finalStatus = pinnedRes ? pinnedRes.status : res!.status;
     const finalOk = pinnedRes ? pinnedRes.ok : res!.ok;
     const finalHeadersObj = pinnedRes ? pinnedRes.headers : (res!.headers as unknown as Headers);
-    const body = pinnedRes
-      ? pinnedRes.bodyText
-      : await readResponseBodyWithCap(res!, maxResponseBytes, {
-          signal: controller.signal,
-          getCancelError: () =>
-            deadlineTimedOut
-              ? new HttpTimeoutError(timeoutMs)
-              : makeOuterAbortErr(controller.signal),
-        });
+    let body: string;
+    let rawBody: Buffer | undefined;
+    if (pinnedRes) {
+      body = pinnedRes.bodyText;
+      rawBody = pinnedRes.rawBody;
+    } else {
+      const fullBuf = await readResponseBodyBufferWithCap(res!, maxResponseBytes, {
+        signal: controller.signal,
+        getCancelError: () =>
+          deadlineTimedOut
+            ? new HttpTimeoutError(timeoutMs)
+            : makeOuterAbortErr(controller.signal),
+      });
+      const ct = finalHeadersObj.get("content-type") ?? "";
+      const cd = finalHeadersObj.get("content-disposition") ?? "";
+      const binCheck = detectBinaryContent(ct, cd, fullBuf);
+      const shouldDecodeText = !opts.returnRawBytes || finalStatus >= 400 || !binCheck.isBinary;
+      body = shouldDecodeText ? fullBuf.toString("utf-8") : "";
+      if (opts.returnRawBytes || binCheck.isBinary) {
+        rawBody = fullBuf;
+      }
+    }
     checkCancelled();
     const respHeaders: Record<string, string> = {};
     finalHeadersObj.forEach((v, k) => {
@@ -1043,6 +1074,7 @@ async function executeHttpOnce(
       ok: finalOk,
       headers: respHeaders,
       body,
+      ...(rawBody ? { rawBody } : {}),
       latencyMs: Math.round(performance.now() - start),
       transport:
         impersonate === "none"

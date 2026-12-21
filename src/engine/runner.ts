@@ -30,8 +30,16 @@ import { HttpTimeoutError, isTimeoutError, SingleflightGroup } from "./singlefli
 import {
   executeInTabBrowserPlan,
   executeTier2Dom,
+  isMutatingDomStep,
   prepareInTabBrowserPlan,
 } from "./dom-runner.js";
+import {
+  clampMaxDownloadBytes,
+  stageBinaryFileSafely,
+  validateBinaryPayload,
+  type DownloadedFile,
+  type StagedBinaryDownload,
+} from "./binary-download.js";
 import { resolveConfiguredCdpUrl } from "./cdp-fallback.js";
 import {
   buildRequestUrl,
@@ -289,6 +297,14 @@ export interface ShowBrowserRunOptions {
   fileAttachments?: BrowserFileAttachment[];
   /** Optional explicit directory allowlist constraining where `fileAttachments` may be read from. */
   allowedAttachmentRoots?: string[];
+  /** Explicit output file path or directory for binary/file downloads (Tier-1 responseType="binary" or Tier-2 download step). */
+  saveTo?: string;
+  /** Output directory for binary/file downloads (filename inferred safely from Content-Disposition or URL). */
+  downloadDir?: string;
+  /** Optional allowlist of root directories that download output paths must stay strictly within. */
+  allowedDownloadRoots?: string[];
+  /** Maximum permitted binary download size in bytes (default 25 MiB, capped at 100 MiB). */
+  maxDownloadBytes?: number;
   /** Optional Playwright Frame / FrameLocator target when the form lives inside an embedded iframe in the host tab. */
   targetFrame?: BrowserTargetFrame;
 }
@@ -400,6 +416,8 @@ export interface RunResult {
   llmTokensUsed: number;
   estimatedCostUsd: number;
   items: ExtractedItem[];
+  /** Verified binary files downloaded to disk during this run (Tier-1 responseType="binary" or Tier-2 download steps). */
+  downloads?: DownloadedFile[];
   availableFollowUps?: FollowUpHint[];
   errorCode?: string;
   error?: string;
@@ -1021,6 +1039,10 @@ export class WebRailRunner {
         focusSelector: opts.focusSelector,
         fileAttachments: opts.fileAttachments,
         allowedAttachmentRoots: opts.allowedAttachmentRoots,
+        saveTo: opts.saveTo,
+        downloadDir: opts.downloadDir,
+        allowedDownloadRoots: opts.allowedDownloadRoots,
+        maxDownloadBytes: opts.maxDownloadBytes,
         targetFrame: opts.targetFrame,
         limit: opts.limit,
         limitIsDisplayOnly: opts.limitIsDisplayOnly,
@@ -1065,6 +1087,7 @@ export class WebRailRunner {
         ? inTabResolvedSpend
         : opts.estimatedSpendUsd;
       let inTabWritePolicyBridge: WritePolicyConfig | undefined;
+      let activeInTabPolicyCheck = opts.policyCheck;
       try {
         let inTabPolicyCheck = opts.policyCheck;
         if (!inTabSkipPolicy && !effectiveTenant) {
@@ -1104,10 +1127,14 @@ export class WebRailRunner {
               : postResolveTabChecker;
           }
         }
+        activeInTabPolicyCheck = inTabPolicyCheck;
         if (inTabPolicyCheck) {
           const navKind: "read" | "write" = plan.isEffectiveWrite ? "write" : "read";
           for (const renderedGotoUrl of plan.renderedGotoUrls.values()) {
             inTabPolicyCheck(renderedGotoUrl, navKind);
+          }
+          for (const renderedDownloadUrl of plan.renderedDownloadUrls.values()) {
+            inTabPolicyCheck(renderedDownloadUrl, navKind);
           }
         }
       } catch (polErr) {
@@ -1369,6 +1396,11 @@ export class WebRailRunner {
           limit: opts.limit,
           timeoutMs: opts.timeoutMs,
           debug: opts.debug,
+          saveTo: opts.saveTo,
+          downloadDir: opts.downloadDir,
+          allowedDownloadRoots: opts.allowedDownloadRoots,
+          maxDownloadBytes: opts.maxDownloadBytes,
+          policyCheck: activeInTabPolicyCheck,
           onBeforeTransmit: () => {
             if (willExecuteWrite && idempotencyStorageKey && !idempotencyWireSent) {
               this.ledger.markIdempotencySent(idempotencyStorageKey);
@@ -1529,10 +1561,16 @@ export class WebRailRunner {
     }
     const effectiveTimeoutMs = opts.timeoutMs ?? 15_000;
     const deadlineMono = start + effectiveTimeoutMs;
+    const deadlineEpochAt = Date.now() + effectiveTimeoutMs;
     const remainingBudgetMs = (): number => deadlineMono - performance.now();
-    const raceWithDeadline = async <T>(promise: Promise<T>, label: string): Promise<T> => {
+    const raceWithDeadline = async <T>(
+      promise: Promise<T>,
+      label: string,
+      onTimeout?: () => void,
+    ): Promise<T> => {
       const rem = remainingBudgetMs();
       if (rem <= 0) {
+        onTimeout?.();
         void promise.catch(() => {});
         throw new HttpTimeoutError(
           effectiveTimeoutMs,
@@ -1545,6 +1583,7 @@ export class WebRailRunner {
           promise,
           new Promise<never>((_, reject) => {
             timer = setTimeout(() => {
+              onTimeout?.();
               reject(
                 new HttpTimeoutError(
                   effectiveTimeoutMs,
@@ -2216,8 +2255,35 @@ export class WebRailRunner {
       .filter(Boolean)
       .join("|");
 
+    const tier1DownloadsBinary = bp.tier1_http?.responseType === "binary";
+    const tier2DownloadsBinary = Boolean(
+      bp.tier2_dom?.steps.some((s) => s.action === "download"),
+    );
+    const wantsDownloadOutput = Boolean(opts.saveTo || opts.downloadDir);
+    const bpHasDownloadCapability = tier1DownloadsBinary || tier2DownloadsBinary;
+    const isBinaryDownloadRun = bpHasDownloadCapability || wantsDownloadOutput;
+
     // 0A) Deterministic VCR Replay Mode (0 network, 0 writes, <2ms)
     if (vcrMode === "replay" && vcrStore) {
+      if (isBinaryDownloadRun) {
+        return {
+          ok: false,
+          blueprintId: bp.id,
+          version: bp.version,
+          actionKind: bp.actionKind,
+          mode: "direct",
+          healed: false,
+          fromVcrReplay: true,
+          latencyMs: Math.round(performance.now() - start),
+          llmTokensUsed: 0,
+          estimatedCostUsd: 0,
+          items: [],
+          errorCode: "VCR_REPLAY_UNSUPPORTED_DOWNLOAD",
+          error: `VCR replay cannot recreate binary download files for ${bp.id}. Run live (WEBRAIL_MODE=off) to download files to disk.`,
+          remoteRequestSent: false,
+          recoveryHint: "Disable VCR replay mode when executing binary download actions.",
+        };
+      }
       const fixture = vcrStore.load(bp.domain, bp.intent, params, limit, vcrActorScope || undefined);
       const latencyMs = Math.round(performance.now() - start);
       if (fixture) {
@@ -2416,14 +2482,7 @@ export class WebRailRunner {
       bp.tier1_http?.postActionVerify &&
         (bp.tier1_http.postActionVerify.method as string) !== "GET",
     );
-    const hasMutatingDomStep = Boolean(
-      bp.tier2_dom?.steps.some(
-        (s) =>
-          s.action !== "goto" &&
-          s.action !== "waitForSelector" &&
-          s.action !== "waitMs",
-      ),
-    );
+    const hasMutatingDomStep = Boolean(bp.tier2_dom?.steps.some(isMutatingDomStep));
     const dryRunBlocksMutation = Boolean(
       opts.dryRun &&
         (isEffectiveWrite ||
@@ -2820,7 +2879,11 @@ export class WebRailRunner {
       .digest("hex")
       .slice(0, 24);
     const cKey =
-      !isEffectiveWrite && !isAuthenticatedOrScopedRead && !opts.noCache && cacheTtlMs > 0
+      !isEffectiveWrite &&
+      !isAuthenticatedOrScopedRead &&
+      !isBinaryDownloadRun &&
+      !opts.noCache &&
+      cacheTtlMs > 0
         ? this.cacheKey(
             bp.domain,
             bp.intent,
@@ -2897,20 +2960,30 @@ export class WebRailRunner {
       }
     }
 
-    // Skip wasteful direct probe if site reliably requires browser mode (re-probe every 6h)
+    // Skip wasteful direct probe if site reliably requires browser mode (re-probe every 6h),
+    // OR if the caller requested file download output on a mixed-tier blueprint whose download
+    // lives strictly in tier2_dom (not tier1_http).
+    const skipNonBinaryTier1ForDownload =
+      wantsDownloadOutput && bpHasDownloadCapability && !tier1DownloadsBinary && tier2DownloadsBinary;
     const shouldSkipDirect =
-      !opts.forceDirect &&
-      Boolean(bp.tier2_dom) &&
-      bp.telemetry.preferredMode === "browser" &&
-      bp.telemetry.lastDirectProbeAt !== undefined &&
-      Date.now() - Date.parse(bp.telemetry.lastDirectProbeAt) <
-        DIRECT_REPROBE_INTERVAL_MS;
+      skipNonBinaryTier1ForDownload ||
+      (!opts.forceDirect &&
+        Boolean(bp.tier2_dom) &&
+        bp.telemetry.preferredMode === "browser" &&
+        bp.telemetry.lastDirectProbeAt !== undefined &&
+        Date.now() - Date.parse(bp.telemetry.lastDirectProbeAt) < DIRECT_REPROBE_INTERVAL_MS);
 
     let directFailed = false;
     let directFailureReason = "";
     let directAuthRequired = false;
     let directBotBlocked = false;
     let directServiceUnavailable = false;
+    let directDownloadFailureCode:
+      | "DOWNLOAD_FAILED"
+      | "UNEXPECTED_CONTENT_TYPE"
+      | "DOWNLOAD_TOO_LARGE"
+      | undefined;
+    let lastAttemptedMode: ExecutionMode = bp.tier1_http && !shouldSkipDirect ? "direct" : "browser";
     let browserFinalKind:
       | "auth_required"
       | "service_unavailable"
@@ -2971,6 +3044,7 @@ export class WebRailRunner {
         !effectivePolicyCheck &&
         !isEffectiveWrite &&
         !isAuthenticatedOrScopedRead &&
+        !isBinaryDownloadRun &&
         bp.tier1_http.method === "GET" &&
         !bp.tier1_http.preFlight?.length &&
         !bp.tier1_http.postActionVerify &&
@@ -3108,6 +3182,7 @@ export class WebRailRunner {
         const canRecordVcr =
           vcrMode === "record" &&
           vcrStore &&
+          !isBinaryDownloadRun &&
           (!isAuthenticatedOrScopedRead || process.env.WEBRAIL_ALLOW_AUTH_VCR_RECORD === "true");
         if (canRecordVcr) {
           try {
@@ -3197,6 +3272,7 @@ export class WebRailRunner {
           llmTokensUsed: 0,
           estimatedCostUsd: 0.0002,
           items: outItems,
+          ...(directRes.downloads?.length ? { downloads: directRes.downloads } : {}),
           availableFollowUps: followUps,
           ...(debug ? { diagnostics } : {}),
         };
@@ -3249,12 +3325,21 @@ export class WebRailRunner {
         directBotBlocked = true;
       } else if (directRes.code === "SERVICE_UNAVAILABLE") {
         directServiceUnavailable = true;
+      } else if (
+        directRes.code === "DOWNLOAD_FAILED" ||
+        directRes.code === "UNEXPECTED_CONTENT_TYPE" ||
+        directRes.code === "DOWNLOAD_TOO_LARGE"
+      ) {
+        directDownloadFailureCode = directRes.code;
       }
       if (
         directRes.code === "LEDGER_PERSIST_FAILED" ||
         directRes.code === "ZERO_PCI_BLOCKED" ||
         directRes.code === "PREFLIGHT_PARAM_CONFLICT" ||
         directRes.code === "POLICY_WRITE_BLOCKED" ||
+        directRes.code === "INVALID_DOWNLOAD_PATH" ||
+        directRes.code === "INVALID_DOWNLOAD_LIMIT" ||
+        directRes.code === "DOWNLOAD_TOO_LARGE" ||
         directRes.code?.startsWith("POLICY_")
       ) {
         const abortRes = abortReservedPreSendStrict();
@@ -3380,13 +3465,19 @@ export class WebRailRunner {
       directFailed &&
       ((isEffectiveWrite && directAuthRequired) ||
         (bp.tier1_http && bp.tier1_http.method !== "GET" && hasMutatingDomStep));
+    // When the caller explicitly requested download output (or Tier-1 is a binary download) and
+    // Tier-2 has NO download steps, never fall back to an HTML-only Tier-2 that would falsely succeed with 0 files!
+    const blockNonDownloadTier2Fallback =
+      (wantsDownloadOutput || tier1DownloadsBinary) && !tier2DownloadsBinary;
     if (
       allowBrowser &&
       bp.tier2_dom &&
       !(opts.dryRun && isEffectiveWrite) &&
       !blockBrowserAfterHttpMutation &&
+      !blockNonDownloadTier2Fallback &&
       remainingBudgetMs() > 0
     ) {
+      lastAttemptedMode = "browser";
       let effectiveCdpUrl: string | undefined;
       try {
         effectiveCdpUrl = resolveConfiguredCdpUrl(opts.cdpUrl);
@@ -3456,6 +3547,15 @@ export class WebRailRunner {
             assertZeroPciDomStep(step, renderedVal);
           } else if (step.action === "click" || step.action === "press") {
             assertZeroPciDomStep(step);
+          } else if (step.action === "download") {
+            if (step.urlTemplate) {
+              const renderedDownloadUrl = interpolateTemplate(step.urlTemplate, params, true);
+              assertZeroPciRenderedRequest(renderedDownloadUrl);
+              effectivePolicyCheck?.(renderedDownloadUrl, isEffectiveWrite ? "write" : "read");
+            }
+            if (step.selector) {
+              assertZeroPciDomStep({ action: "click", selector: step.selector });
+            }
           }
         }
         const domExtractLimit = isEffectiveWrite
@@ -3464,6 +3564,7 @@ export class WebRailRunner {
         // Persist durable SENT marker inside `onBeforeSteps` (AFTER browser launch, context/page creation,
         // SSRF guards, and CDP checks pass) and flip `idempotencyWireSent` + `anyRemoteRequestSent`
         // inside `onBeforeTransmit` right before step 0 dispatches!
+        const domAbortController = new AbortController();
         const domPromise = executeTier2Dom(
           bp.tier2_dom,
           params,
@@ -3475,6 +3576,13 @@ export class WebRailRunner {
             useProfile: useProfileSession,
             allowMutatingStepsInCdp: cdpMutationAuthorized,
             offline,
+            saveTo: opts.saveTo,
+            downloadDir: opts.downloadDir,
+            allowedDownloadRoots: opts.allowedDownloadRoots,
+            maxDownloadBytes: opts.maxDownloadBytes,
+            signal: domAbortController.signal,
+            deadlineAt: deadlineEpochAt,
+            stageDownloadsOnly: true,
             policyCheck: effectivePolicyCheck,
             cwd: opts.cwd ?? this.projectDir,
             policyPath: opts.policyPath,
@@ -3498,20 +3606,35 @@ export class WebRailRunner {
             },
           },
         );
-        void domPromise.catch(() => {});
-        const domRes = await raceWithDeadline(domPromise, "Browser fallback");
+        void domPromise
+          .then((lateRes) => {
+            if (domAbortController.signal.aborted && lateRes.stagedDownloads?.length) {
+              for (const s of lateRes.stagedDownloads) s.abort();
+            }
+          })
+          .catch(() => {});
+        const domRes = await raceWithDeadline(domPromise, "Browser fallback", () => {
+          domAbortController.abort();
+        });
+        const abortDomStaged = () => {
+          for (const s of domRes.stagedDownloads ?? []) s.abort();
+        };
         anyRemoteRequestSent = true;
         // Classify the final browser document with the shared failure classifier BEFORE accepting extracted items
         const domHttpStatus = domRes.httpStatus ?? 200;
-        const domFailure = classifyHttpResponseFailure({
-          status: domHttpStatus,
-          body: domRes.html,
-          finalUrl: domRes.finalUrl,
-          contentType: "text/html",
-          blockIndicators: bp.tier1_http?.blockIndicators ?? [],
-          checkLoginAndGeo: true,
-        });
+        const domHasDownloads = Boolean(domRes.downloads && domRes.downloads.length > 0);
+        const domFailure = domHasDownloads
+          ? null
+          : classifyHttpResponseFailure({
+              status: domHttpStatus,
+              body: domRes.html,
+              finalUrl: domRes.finalUrl,
+              contentType: "text/html",
+              blockIndicators: bp.tier1_http?.blockIndicators ?? [],
+              checkLoginAndGeo: true,
+            });
         if (domFailure) {
+          abortDomStaged();
           directFailureReason = domFailure.reason;
           directAuthRequired = domFailure.kind === "auth_required";
           directServiceUnavailable = domFailure.kind === "service_unavailable";
@@ -3524,7 +3647,8 @@ export class WebRailRunner {
                 ? "service_unavailable"
                 : "bot_blocked";
           diagnostics.push(`browser mode rejected (${domFailure.kind}): ${domFailure.reason}`);
-        } else if (domHttpStatus >= 400) {
+        } else if (domHttpStatus >= 400 && !domHasDownloads) {
+          abortDomStaged();
           directFailureReason = `HTTP ${domHttpStatus} error`;
           directAuthRequired = false;
           directServiceUnavailable = false;
@@ -3538,7 +3662,12 @@ export class WebRailRunner {
           const domNegWriteAck = isEffectiveWrite
             ? detectNegativeWriteAck(domRes.items, domRes.html)
             : null;
-          if (check.valid && !domNegWriteAck) {
+          const missingRequiredDownload =
+            (wantsDownloadOutput || tier2DownloadsBinary) && !domHasDownloads;
+          if (check.valid && !domNegWriteAck && !missingRequiredDownload) {
+            const committedDomDownloads = domRes.stagedDownloads?.length
+              ? domRes.stagedDownloads.map((s) => s.commit())
+              : domRes.downloads;
             const displayDomItems =
               limit > 0 && domRes.items.length > limit
                 ? domRes.items.slice(0, limit)
@@ -3600,6 +3729,7 @@ export class WebRailRunner {
             const canRecordVcr =
               vcrMode === "record" &&
               vcrStore &&
+              !isBinaryDownloadRun &&
               (!isAuthenticatedOrScopedRead || process.env.WEBRAIL_ALLOW_AUTH_VCR_RECORD === "true");
             if (canRecordVcr) {
               try {
@@ -3675,15 +3805,21 @@ export class WebRailRunner {
               llmTokensUsed: 0,
               estimatedCostUsd: 0.002,
               items: outItems,
+              ...(committedDomDownloads?.length ? { downloads: committedDomDownloads } : {}),
               availableFollowUps: followUps,
               ...(debug ? { diagnostics } : {}),
             };
           }
+          abortDomStaged();
           browserFinalKind = "execution_failed";
           directAuthRequired = false;
           directServiceUnavailable = false;
           directBotBlocked = false;
-          directFailureReason = domNegWriteAck ?? check.reason ?? "Browser output failed verification";
+          directFailureReason =
+            domNegWriteAck ??
+            (missingRequiredDownload
+              ? "Download blueprint completed without producing any downloaded files"
+              : check.reason ?? "Browser output failed verification");
           diagnostics.push(
             domNegWriteAck
               ? `browser mode write verification failed: ${domNegWriteAck}`
@@ -3731,6 +3867,30 @@ export class WebRailRunner {
             error: msg,
             remoteRequestSent: anyRemoteRequestSent,
             recoveryHint: "Ensure local ledger storage is writable and retry.",
+            ...(debug ? { diagnostics } : {}),
+          };
+        }
+        const domDownloadCode = msg.match(
+          /^(INVALID_DOWNLOAD_PATH|INVALID_DOWNLOAD_LIMIT|DOWNLOAD_TOO_LARGE|UNEXPECTED_CONTENT_TYPE|DOWNLOAD_FAILED):/,
+        )?.[1];
+        if (domDownloadCode) {
+          const abortRes = abortReservedPreSendStrict();
+          if (!abortRes.ok) return abortRes.result;
+          const latencyMs = Math.round(performance.now() - start);
+          return {
+            ok: false,
+            blueprintId: bp.id,
+            version: bp.version,
+            actionKind: bp.actionKind,
+            mode: "browser",
+            healed: false,
+            latencyMs,
+            llmTokensUsed: 0,
+            estimatedCostUsd: 0,
+            items: [],
+            errorCode: domDownloadCode,
+            error: msg,
+            remoteRequestSent: anyRemoteRequestSent,
             ...(debug ? { diagnostics } : {}),
           };
         }
@@ -4049,7 +4209,7 @@ export class WebRailRunner {
           ? "SERVICE_UNAVAILABLE"
           : isBotBlocked
             ? "BOT_BLOCKED"
-            : "EXECUTION_FAILED";
+            : directDownloadFailureCode ?? "EXECUTION_FAILED";
     const finalError = isUncertainWriteOutcome
       ? `Write request was transmitted, but remote confirmation failed or remained uncertain (${directFailureReason || "unverified outcome"}). Do not blindly retry.`
       : isAuthBlocked
@@ -4058,7 +4218,9 @@ export class WebRailRunner {
           ? `Target ${bp.domain} is temporarily unavailable (${directFailureReason || "HTTP 502/503/504"}).`
           : isBotBlocked
             ? `Target ${bp.domain} returned an anti-bot, geo-restriction, or rate-limit block. webrail stops cleanly without bypassing protections.`
-            : "Action failed verification across all execution modes.";
+            : directDownloadFailureCode && directFailureReason
+              ? directFailureReason
+              : "Action failed verification across all execution modes.";
     const finalHint = isUncertainWriteOutcome
       ? "Verify remote state manually before issuing a new write with a fresh idempotencyKey."
       : isAuthBlocked
@@ -4076,7 +4238,7 @@ export class WebRailRunner {
       domain: bp.domain,
       intent: bp.intent,
       actionKind: bp.actionKind,
-      mode: "browser",
+      mode: lastAttemptedMode,
       ok: false,
       healed: false,
       latencyMs,
@@ -4091,7 +4253,7 @@ export class WebRailRunner {
       blueprintId: bp.id,
       version: bp.version,
       actionKind: bp.actionKind,
-      mode: "browser",
+      mode: lastAttemptedMode,
       healed: false,
       latencyMs,
       llmTokensUsed: failedHealTokensUsed,
@@ -4288,6 +4450,7 @@ export class WebRailRunner {
     | {
         ok: true;
         items: ExtractedItem[];
+        downloads?: DownloadedFile[];
         httpMs: number;
         transport: string;
         postActionVerified?: boolean;
@@ -4309,6 +4472,11 @@ export class WebRailRunner {
     let preFlightWriteTransmitted = false;
     let writeTransmitted = false;
     let anyRequestSent = false;
+    const directStagedDownloads: StagedBinaryDownload[] = [];
+    const abortDirectStaged = () => {
+      for (const s of directStagedDownloads) s.abort();
+      directStagedDownloads.length = 0;
+    };
     try {
       // Local encrypted credential vault symbolic resolution (strictly in-memory)
       let vaultHeaders: Record<string, string> = {};
@@ -4491,6 +4659,10 @@ export class WebRailRunner {
             `POLICY_WRITE_BLOCKED: Rendered ${t1.method.toUpperCase()} request resolved to a mutating operation without write policy approval.`,
           );
         }
+        const isBinaryResponseType = t1.responseType === "binary";
+        const effectiveMaxBytes = isBinaryResponseType
+          ? clampMaxDownloadBytes(opts.maxDownloadBytes ?? opts.maxResponseBytes)
+          : opts.maxResponseBytes;
         const scopedCookieHeader = selectTransientCookieHeader(cookieJar, url);
         const resp = await executeHttp({
           method: t1.method,
@@ -4499,7 +4671,8 @@ export class WebRailRunner {
           body,
           impersonate: t1.impersonate,
           timeoutMs: opts.timeoutMs,
-          maxResponseBytes: opts.maxResponseBytes,
+          maxResponseBytes: effectiveMaxBytes,
+          returnRawBytes: isBinaryResponseType,
           ephemeralCookieHeader: scopedCookieHeader,
           passport: opts.passport,
           retryOnThrottle: !isWriteRequest && t1.method === "GET",
@@ -4579,7 +4752,82 @@ export class WebRailRunner {
         }
 
         let items: ExtractedItem[];
-        if (resp.status === 204 || (resp.ok && resp.body.trim().length === 0)) {
+        if (t1.responseType === "binary") {
+          const rawBuf = resp.rawBody ?? Buffer.from(resp.body, "utf-8");
+          if (resp.status === 204 || rawBuf.byteLength === 0) {
+            return {
+              ok: false as const,
+              code: "DOWNLOAD_FAILED" as const,
+              reason: `Binary download returned empty response body (HTTP ${resp.status})`,
+            };
+          }
+          const respDisp = resp.headers["content-disposition"];
+          let effectiveContentType: string;
+          try {
+            const validated = validateBinaryPayload(rawBuf, {
+              contentType: respContentType,
+              contentDisposition: respDisp,
+              expectedContentTypes: t1.expectedContentTypes,
+              url: effectiveBaseUrl,
+              status: resp.status,
+              classifyHtmlFailure: (htmlSample) =>
+                classifyHttpResponseFailure({
+                  status: resp.status,
+                  body: htmlSample,
+                  finalUrl: effectiveBaseUrl,
+                  contentType: respContentType,
+                  blockIndicators: t1.blockIndicators,
+                  checkLoginAndGeo: true,
+                }),
+            });
+            effectiveContentType = validated.effectiveContentType;
+          } catch (valErr) {
+            const valMsg = valErr instanceof Error ? valErr.message : String(valErr);
+            const valCode = valMsg.match(
+              /^(AUTH_REQUIRED|BOT_BLOCKED|UNEXPECTED_CONTENT_TYPE|DOWNLOAD_FAILED|INVALID_ARGS):/,
+            )?.[1];
+            return {
+              ok: false as const,
+              code: valCode ?? ("UNEXPECTED_CONTENT_TYPE" as const),
+              reason: valMsg,
+            };
+          }
+          const filenameHint = t1.filenameTemplate
+            ? interpolateTemplate(t1.filenameTemplate, pageParams, false)
+            : undefined;
+          const staged = stageBinaryFileSafely(
+            rawBuf,
+            {
+              url: effectiveBaseUrl,
+              contentType: effectiveContentType,
+              contentDisposition: respDisp,
+              source: "direct_http",
+              fallbackBase: bp.intent,
+            },
+            {
+              saveTo: opts.saveTo,
+              downloadDir: opts.downloadDir,
+              allowedDownloadRoots: opts.allowedDownloadRoots,
+              maxDownloadBytes: opts.maxDownloadBytes,
+              filenameHint,
+              signal: internal?.signal,
+            },
+          );
+          directStagedDownloads.push(staged);
+          const dl = staged.file;
+          items = [
+            {
+              title: dl.filename,
+              url: dl.url,
+              savedPath: dl.savedPath,
+              filename: dl.filename,
+              contentType: dl.contentType,
+              bytes: dl.bytes,
+              sha256: dl.sha256,
+              source: dl.source,
+            },
+          ];
+        } else if (resp.status === 204 || (resp.ok && resp.body.trim().length === 0)) {
           items = [{ status: "ok", httpStatus: resp.status }];
         } else if (t1.responseType === "json") {
           items = extractFromJson(
@@ -4652,8 +4900,14 @@ export class WebRailRunner {
       let allItems = [...firstPage.items];
       let totalHttpMs = firstPage.resp.latencyMs;
 
-      // Adaptive Multi-Page Pagination (never paginate write actions to prevent duplicate mutations)
-      if (t1.pagination && !isWriteRequest && allItems.length < limit && firstPage.items.length > 0) {
+      // Adaptive Multi-Page Pagination (never paginate write actions or binary downloads)
+      if (
+        t1.pagination &&
+        !isWriteRequest &&
+        t1.responseType !== "binary" &&
+        allItems.length < limit &&
+        firstPage.items.length > 0
+      ) {
         const pg = t1.pagination;
         const seenKeys = new Set<string>(
           allItems.map((it) =>
@@ -4718,6 +4972,7 @@ export class WebRailRunner {
         preserveContractMinItems: isWriteRequest,
       });
       if (!check.valid) {
+        abortDirectStaged();
         return {
           ok: false,
           ...(isWriteRequest && firstPage.resp.ok
@@ -4730,6 +4985,7 @@ export class WebRailRunner {
       if (isWriteRequest) {
         const negWriteAck = detectNegativeWriteAck(allItems, firstPage.resp.body);
         if (negWriteAck) {
+          abortDirectStaged();
           return {
             ok: false,
             ...(firstPage.resp.ok
@@ -4967,14 +5223,22 @@ export class WebRailRunner {
         }
       }
 
+      const committedDirectDownloads =
+        directStagedDownloads.length > 0
+          ? directStagedDownloads.map((s) => s.commit())
+          : undefined;
+      directStagedDownloads.length = 0;
+
       return {
         ok: true,
         items: allItems,
+        ...(committedDirectDownloads?.length ? { downloads: committedDirectDownloads } : {}),
         httpMs: totalHttpMs,
         transport: firstPage.resp.transport,
         postActionVerified,
       };
     } catch (err) {
+      abortDirectStaged();
       const msg = err instanceof Error ? err.message : String(err);
       if (
         internal?.rethrowTimeoutForCoalesce &&
@@ -5003,6 +5267,14 @@ export class WebRailRunner {
       const isZeroPci = msg.startsWith("ZERO_PCI_BLOCKED:");
       const isPreflightConflict = msg.startsWith("PREFLIGHT_PARAM_CONFLICT:");
       const policyCodeMatch = msg.match(/^(POLICY_[A-Z0-9_]+):/)?.[1];
+      const downloadCodeMatch =
+        msg.match(
+          /^(INVALID_DOWNLOAD_PATH|INVALID_DOWNLOAD_LIMIT|DOWNLOAD_TOO_LARGE|UNEXPECTED_CONTENT_TYPE|DOWNLOAD_FAILED):/,
+        )?.[1] ??
+        (t1.responseType === "binary" &&
+        /^BODY_TOO_LARGE:|Response body exceeds \d+ byte safety limit/i.test(msg)
+          ? "DOWNLOAD_TOO_LARGE"
+          : undefined);
       return {
         ok: false,
         ...(writeTransmitted
@@ -5013,13 +5285,15 @@ export class WebRailRunner {
               ? { code: "PREFLIGHT_PARAM_CONFLICT" }
               : policyCodeMatch
                 ? { code: policyCodeMatch }
-                : isLedgerFailed
-                  ? { code: "LEDGER_PERSIST_FAILED" }
-                  : isOfflineBlocked
-                    ? { code: "OFFLINE_BLOCKED" }
-                    : isHostBlocked
-                      ? { code: "VAULT_HOST_BLOCKED" }
-                      : {}),
+                : downloadCodeMatch
+                  ? { code: downloadCodeMatch }
+                  : isLedgerFailed
+                    ? { code: "LEDGER_PERSIST_FAILED" }
+                    : isOfflineBlocked
+                      ? { code: "OFFLINE_BLOCKED" }
+                      : isHostBlocked
+                        ? { code: "VAULT_HOST_BLOCKED" }
+                        : {}),
         anyRequestSent,
         ...(isTimeoutError(err) ? { timedOut: true } : {}),
         reason: redactSecrets(msg, redactionValues),

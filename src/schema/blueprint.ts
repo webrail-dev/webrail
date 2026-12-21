@@ -280,7 +280,11 @@ export const Tier1HttpSchema = z.object({
   headers: z.record(z.string(), z.string().max(512)).optional(),
   bodyTemplate: z.string().max(16_384).optional(),
   impersonate: z.enum(["chrome", "firefox", "none"]).default("chrome"),
-  responseType: z.enum(["json", "html", "jsonld", "nextdata"]).default("json"),
+  responseType: z.enum(["json", "html", "jsonld", "nextdata", "binary"]).default("json"),
+  /** Optional allowlist of expected MIME types for binary downloads (e.g. ["application/pdf", "image/*"]). */
+  expectedContentTypes: z.array(z.string().min(1).max(120)).max(10).optional(),
+  /** Optional output filename template for binary downloads (sanitized via path.basename). */
+  filenameTemplate: z.string().min(1).max(200).optional(),
   preFlight: z.array(PreFlightStepSchema).max(5).optional(),
   pagination: PaginationSchema.optional(),
   vaultBindings: z.array(VaultBindingSchema).max(8).optional(),
@@ -332,7 +336,7 @@ export const Tier1HttpSchema = z.object({
           "Unsafe prototype key rejected in fields map",
         ),
       FieldExtractRuleSchema,
-    ),
+    ).default({}),
   ),
 });
 
@@ -396,21 +400,58 @@ export const DomStepSchema = z.discriminatedUnion("action", [
     action: z.literal("waitMs"),
     ms: z.number().int().positive().max(10000),
   }),
+  z.object({
+    action: z.literal("download"),
+    /** Optional CSS selector to click while capturing a Playwright download or binary response. */
+    selector: z
+      .string()
+      .min(1)
+      .max(200)
+      .refine(isSafeCssSelector, "Unsafe or overly complex CSS selector rejected")
+      .optional(),
+    /** Optional direct URL template to download inside the authenticated browser context. */
+    urlTemplate: z.string().min(1).max(2048).optional(),
+    /** Optional output filename template (sanitized via path.basename). */
+    filenameTemplate: z.string().min(1).max(200).optional(),
+    /** Optional allowlist of expected MIME types (e.g. ["application/pdf", "image/png"]). */
+    expectedContentTypes: z.array(z.string().min(1).max(120)).max(10).optional(),
+    /** Timeout waiting for download event or response in ms (default 15000). */
+    timeoutMs: z.number().int().positive().max(60_000).default(15_000),
+    /** Optional explicit submit annotation for showBrowser draft gating. */
+    isSubmit: z.boolean().optional(),
+  }),
 ]);
 
-export const Tier2DomSchema = z.object({
-  steps: z.array(DomStepSchema).min(1).max(50),
-  itemSelector: z
-    .string()
-    .max(200)
-    .refine(isSafeCssSelector, "Unsafe or overly complex itemSelector rejected"),
-  fallbackItemSelectors: z
-    .array(z.string().max(200).refine(isSafeCssSelector, "Unsafe itemSelector rejected"))
-    .max(5)
-    .optional(),
-  dedupeBy: z.string().optional(),
-  fields: z.record(z.string(), FieldExtractRuleSchema),
-});
+export const Tier2DomSchema = z
+  .object({
+    steps: z.array(DomStepSchema).min(1).max(50),
+    itemSelector: z
+      .string()
+      .max(200)
+      .refine(
+        (sel) => sel === "" || isSafeCssSelector(sel),
+        "Unsafe or overly complex itemSelector rejected",
+      )
+      .default(""),
+    fallbackItemSelectors: z
+      .array(z.string().max(200).refine(isSafeCssSelector, "Unsafe itemSelector rejected"))
+      .max(5)
+      .optional(),
+    dedupeBy: z.string().optional(),
+    fields: z.record(z.string(), FieldExtractRuleSchema).default({}),
+  })
+  .superRefine((val, ctx) => {
+    for (let i = 0; i < val.steps.length; i++) {
+      const s = val.steps[i];
+      if (s && s.action === "download" && !s.selector && !s.urlTemplate) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ["steps", i],
+          message: 'Download step requires either "selector" or "urlTemplate".',
+        });
+      }
+    }
+  });
 
 export const OutputContractSchema = z.object({
   minItems: z.number().int().min(1).default(1),

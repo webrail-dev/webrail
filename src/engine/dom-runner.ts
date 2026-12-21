@@ -45,6 +45,20 @@ import {
   type ParamsMap,
 } from "./extractor.js";
 import type { VcrMode } from "./vcr.js";
+import {
+  clampMaxDownloadBytes,
+  detectBinaryContent,
+  isAttachmentContentDisposition,
+  isContentTypeAllowed,
+  normalizeMimeType,
+  stageBinaryFileSafely,
+  stagePlaywrightDownload,
+  validateBinaryPayload,
+  type BinaryDownloadOptions,
+  type DownloadedFile,
+  type PlaywrightDownloadLike,
+  type StagedBinaryDownload,
+} from "./binary-download.js";
 import type {
   BrowserFileAttachment,
   BrowserTargetFrame,
@@ -124,17 +138,18 @@ export async function getSharedBrowser(): Promise<Browser> {
  * IndexedDB, and session state are NEVER shared across sequential runs or tenants.
  * Only the Chromium process itself is reused for speed.
  */
-async function createIsolatedContext(): Promise<BrowserContext> {
+async function createIsolatedContext(opts: { allowImages?: boolean } = {}): Promise<BrowserContext> {
   const browser = await getSharedBrowser();
   const ctx = await browser.newContext({
     userAgent: CHROME_UA,
     viewport: { width: 1280, height: 800 },
     locale: "en-US",
+    acceptDownloads: true,
   });
   try {
     await ctx.route("**/*", (route) => {
       const type = route.request().resourceType();
-      if (type === "image" || type === "font" || type === "media") {
+      if (type === "font" || type === "media" || (!opts.allowImages && type === "image")) {
         return route.abort();
       }
       return route.continue();
@@ -163,6 +178,9 @@ export async function closeSharedBrowser(target?: Browser): Promise<void> {
 
 export interface DomRunResult {
   items: ExtractedItem[];
+  downloads?: DownloadedFile[];
+  /** Present when caller requested `stageDownloadsOnly: true`; caller commits after contract validation or aborts on failure. */
+  stagedDownloads?: StagedBinaryDownload[];
   html: string;
   finalUrl: string;
   httpStatus?: number;
@@ -185,6 +203,20 @@ export interface ExecuteTier2DomOptions {
   allowMutatingStepsInCdp?: boolean;
   /** Explicit offline flag (defaults to WEBRAIL_OFFLINE env). Blocks all browser egress when true. */
   offline?: boolean;
+  /** Explicit output file path or directory for Tier-2 download steps. */
+  saveTo?: string;
+  /** Output directory for Tier-2 download steps. */
+  downloadDir?: string;
+  /** Optional allowlist of root directories that download output paths must stay strictly within. */
+  allowedDownloadRoots?: string[];
+  /** Maximum permitted download size in bytes (default 25 MiB, capped at 100 MiB). */
+  maxDownloadBytes?: number;
+  /** Optional cancellation signal (aborted when outer runner deadline expires) checked before committing files. */
+  signal?: AbortSignal;
+  /** Optional absolute epoch ms deadline propagated from outer runner. */
+  deadlineAt?: number;
+  /** When true, stages downloaded files in temp files and returns `stagedDownloads` for caller-controlled atomic commit. */
+  stageDownloadsOnly?: boolean;
   /** Invoked on the FIRST dispatch-capable step (after browser setup & any leading local `waitMs`) to persist durable `SENT` marker. */
   onBeforeSteps?: () => void;
   /** Invoked if step 0 async DNS/SSRF validation rejects BEFORE any browser navigation/action is dispatched. */
@@ -201,6 +233,663 @@ export interface ExecuteTier2DomOptions {
   skipPolicy?: boolean;
   /** Action kind context ("read" | "write") for browser policy enforcement. */
   actionKind?: "read" | "write";
+}
+
+/**
+ * Shared mutation classifier across runner & DOM layers:
+ * URL-only GET download steps do NOT mutate page DOM, while selector clicks/fills/selects/presses do.
+ */
+export function isMutatingDomStep(step: DomStep): boolean {
+  if (
+    step.action === "fill" ||
+    step.action === "select" ||
+    step.action === "click" ||
+    step.action === "press"
+  ) {
+    return true;
+  }
+  if (step.action === "download") {
+    return Boolean(step.selector);
+  }
+  return false;
+}
+
+export interface PlaywrightDownloadStepInput extends BinaryDownloadOptions {
+  page: Page;
+  target?: Page | BrowserTargetFrame;
+  url?: string;
+  selector?: string;
+  expectedContentTypes?: string[];
+  timeoutMs?: number;
+  deadlineAt?: number;
+  allowLocalhost?: boolean;
+  policyCheck?: (url: string, actionKind: "read" | "write") => void;
+  actionKind?: "read" | "write";
+  checkSubmitRisk?: boolean;
+  onBeforeTransmit?: () => void;
+}
+
+const MAX_DOWNLOAD_REDIRECTS = 5;
+
+// Serialize selector-triggered Webrail downloads per Playwright Page so concurrent calls
+// never cross-capture each other's download events, while external caller listeners stay untouched.
+const pageSelectorDownloadQueues = new WeakMap<Page, Promise<void>>();
+
+async function withSerializedPageDownload<T>(page: Page, fn: () => Promise<T>): Promise<T> {
+  const prev = pageSelectorDownloadQueues.get(page) ?? Promise.resolve();
+  let release!: () => void;
+  const current = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const chained = prev.then(() => current);
+  pageSelectorDownloadQueues.set(page, chained);
+  await prev;
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (pageSelectorDownloadQueues.get(page) === chained) {
+      pageSelectorDownloadQueues.delete(page);
+    }
+  }
+}
+
+function toDownloadItem(dl: DownloadedFile): ExtractedItem {
+  return {
+    title: dl.filename,
+    url: dl.url,
+    savedPath: dl.savedPath,
+    filename: dl.filename,
+    contentType: dl.contentType,
+    bytes: dl.bytes,
+    sha256: dl.sha256,
+    source: dl.source,
+  };
+}
+
+function normalizeUrlForCorrelation(rawUrl?: string): string {
+  if (!rawUrl) return "";
+  try {
+    const u = new URL(rawUrl);
+    u.hash = "";
+    return u.toString();
+  } catch {
+    return rawUrl.split("#")[0] ?? rawUrl;
+  }
+}
+
+async function validateBrowserDownloadUrl(
+  rawUrl: string,
+  allowLocalhost: boolean,
+  policyCheck?: (url: string, actionKind: "read" | "write") => void,
+  actionKind: "read" | "write" = "read",
+): Promise<void> {
+  if (!rawUrl) return;
+  const trimmed = rawUrl.trim();
+  if (trimmed.startsWith("data:")) {
+    return;
+  }
+  if (trimmed.startsWith("blob:")) {
+    const inner = trimmed.slice(5);
+    if (/^https?:\/\//i.test(inner)) {
+      assertSafePublicUrlSync(inner, { allowLocalhost });
+      policyCheck?.(inner, actionKind);
+      await assertSafePublicUrl(inner, { allowLocalhost });
+    }
+    return;
+  }
+  assertZeroPciRenderedRequest(trimmed);
+  assertSafePublicUrlSync(trimmed, { allowLocalhost });
+  policyCheck?.(trimmed, actionKind);
+  await assertSafePublicUrl(trimmed, { allowLocalhost });
+}
+
+function makeHtmlFailureClassifier(finalUrl: string, status: number, contentType: string) {
+  return (htmlSample: string) =>
+    classifyHttpResponseFailure({
+      status,
+      body: htmlSample,
+      finalUrl,
+      contentType,
+      blockIndicators: DEFAULT_BLOCK_INDICATORS,
+      checkLoginAndGeo: true,
+    });
+}
+
+function computeRemainingDownloadBudget(timeoutMs: number, deadlineAt?: number): number {
+  const clamped = Math.max(1, Math.min(timeoutMs, 60_000));
+  if (deadlineAt === undefined) return clamped;
+  const rem = deadlineAt - Date.now();
+  if (rem <= 0) {
+    throw new Error("DOWNLOAD_FAILED: Download deadline exceeded before completion.");
+  }
+  return Math.max(1, Math.min(clamped, rem));
+}
+
+function throwIfAborted(signal?: AbortSignal): void {
+  if (signal?.aborted) {
+    throw new Error("DOWNLOAD_FAILED: Download cancelled because execution timed out or was aborted.");
+  }
+}
+
+async function stageDownloadFromPlaywrightPageCore(
+  input: PlaywrightDownloadStepInput,
+): Promise<StagedBinaryDownload> {
+  throwIfAborted(input.signal);
+  const maxBytes = clampMaxDownloadBytes(input.maxDownloadBytes);
+  const baseTimeoutMs = Math.max(1, Math.min(input.timeoutMs ?? 15_000, 60_000));
+  const allowLocalhost =
+    input.allowLocalhost ??
+    (process.env.VITEST === "true" || process.env.WEBRAIL_ALLOW_LOCALHOST === "true");
+  const actionKind = input.actionKind ?? "read";
+  const dlOpts: BinaryDownloadOptions = {
+    saveTo: input.saveTo,
+    downloadDir: input.downloadDir,
+    allowedDownloadRoots: input.allowedDownloadRoots,
+    maxDownloadBytes: maxBytes,
+    filenameHint: input.filenameHint,
+    usedPaths: input.usedPaths,
+    signal: input.signal,
+  };
+
+  if (input.url) {
+    let currentUrl = input.url.trim();
+    const apiReq =
+      typeof input.page.context === "function" ? input.page.context()?.request : undefined;
+
+    if (apiReq && typeof apiReq.get === "function") {
+      for (let hop = 0; hop <= MAX_DOWNLOAD_REDIRECTS; hop++) {
+        throwIfAborted(input.signal);
+        const hopTimeout = computeRemainingDownloadBudget(baseTimeoutMs, input.deadlineAt);
+        assertZeroPciRenderedRequest(currentUrl);
+        assertSafePublicUrlSync(currentUrl, { allowLocalhost });
+        input.policyCheck?.(currentUrl, actionKind);
+        await assertSafePublicUrl(currentUrl, { allowLocalhost });
+        throwIfAborted(input.signal);
+        if (hop === 0) {
+          input.onBeforeTransmit?.();
+        }
+        const apiRes = await apiReq.get(currentUrl, {
+          timeout: hopTimeout,
+          maxRedirects: 0,
+        });
+        throwIfAborted(input.signal);
+        const status = apiRes.status();
+        const hdrs = apiRes.headers();
+        if (
+          (status === 301 || status === 302 || status === 303 || status === 307 || status === 308) &&
+          hdrs.location
+        ) {
+          if (hop >= MAX_DOWNLOAD_REDIRECTS) {
+            throw new Error(
+              `DOWNLOAD_FAILED: Exceeded maximum redirect hops (${MAX_DOWNLOAD_REDIRECTS}).`,
+            );
+          }
+          currentUrl = new URL(hdrs.location, currentUrl).toString();
+          continue;
+        }
+        if (status === 204) {
+          throw new Error("DOWNLOAD_FAILED: Binary download returned HTTP 204 No Content.");
+        }
+        const ct = hdrs["content-type"] ?? "";
+        const cd = hdrs["content-disposition"];
+        if (status >= 400) {
+          const errSample = await apiRes
+            .text()
+            .then((t) => t.slice(0, 16_384))
+            .catch(() => "");
+          const failure = classifyHttpResponseFailure({
+            status,
+            body: errSample,
+            finalUrl: currentUrl,
+            contentType: ct,
+            blockIndicators: DEFAULT_BLOCK_INDICATORS,
+            checkLoginAndGeo: true,
+          });
+          if (failure?.kind === "auth_required") {
+            throw new Error(`AUTH_REQUIRED: ${failure.reason}`);
+          }
+          if (failure?.kind === "bot_blocked" || failure?.kind === "geo_restricted") {
+            throw new Error(`BOT_BLOCKED: ${failure.reason}`);
+          }
+          throw new Error(`DOWNLOAD_FAILED: HTTP ${status} while downloading ${currentUrl}.`);
+        }
+        const declaredLen = Number(hdrs["content-length"]);
+        if (Number.isFinite(declaredLen) && declaredLen > maxBytes) {
+          throw new Error(
+            `DOWNLOAD_TOO_LARGE: Upstream Content-Length (${declaredLen} bytes) exceeds maxDownloadBytes (${maxBytes} bytes).`,
+          );
+        }
+        const bodyBuf = await apiRes.body();
+        throwIfAborted(input.signal);
+        if (bodyBuf.byteLength > maxBytes) {
+          throw new Error(
+            `DOWNLOAD_TOO_LARGE: Downloaded file (${bodyBuf.byteLength} bytes) exceeds maxDownloadBytes (${maxBytes} bytes).`,
+          );
+        }
+        const { effectiveContentType } = validateBinaryPayload(bodyBuf, {
+          contentType: ct,
+          contentDisposition: cd,
+          expectedContentTypes: input.expectedContentTypes,
+          url: currentUrl,
+          status,
+          classifyHtmlFailure: makeHtmlFailureClassifier(currentUrl, status, ct),
+        });
+        return stageBinaryFileSafely(
+          bodyBuf,
+          {
+            url: currentUrl,
+            contentType: effectiveContentType,
+            contentDisposition: cd,
+            source: "playwright_response",
+          },
+          dlOpts,
+        );
+      }
+      throw new Error("DOWNLOAD_FAILED: Redirect loop while downloading binary file.");
+    }
+
+    // Fallback when page.context().request is unavailable (e.g. mocked page)
+    await validateBrowserDownloadUrl(currentUrl, allowLocalhost, input.policyCheck, actionKind);
+    const stepTimeout = computeRemainingDownloadBudget(baseTimeoutMs, input.deadlineAt);
+    let onDl: ((dl: unknown) => void) | null = null;
+    let onAbort: (() => void) | null = null;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const dlPromise = new Promise<PlaywrightDownloadLike>((resolve, reject) => {
+      onDl = (dl: unknown) => resolve(dl as PlaywrightDownloadLike);
+      if (typeof input.page.on === "function") {
+        input.page.on("download", onDl);
+      }
+      timer = setTimeout(
+        () => reject(new Error(`DOWNLOAD_FAILED: Timed out waiting for download from ${currentUrl}.`)),
+        stepTimeout,
+      );
+      if (typeof timer.unref === "function") timer.unref();
+      if (input.signal) {
+        onAbort = () => reject(new Error("DOWNLOAD_FAILED: Download cancelled."));
+        if (input.signal.aborted) onAbort();
+        else input.signal.addEventListener("abort", onAbort, { once: true });
+      }
+    });
+    // Prevent unhandledRejection if goto throws before dlPromise is awaited
+    dlPromise.catch(() => {});
+    try {
+      input.onBeforeTransmit?.();
+      const [dl] = await Promise.all([
+        dlPromise,
+        input.page.goto(currentUrl, { timeout: stepTimeout }).catch(() => null),
+      ]);
+      await validateBrowserDownloadUrl(
+        typeof dl.url === "function" ? dl.url() : currentUrl,
+        allowLocalhost,
+        input.policyCheck,
+        actionKind,
+      );
+      return await stagePlaywrightDownload(
+        dl,
+        {
+          fallbackUrl: currentUrl,
+          expectedContentTypes: input.expectedContentTypes,
+          classifyHtmlFailure: makeHtmlFailureClassifier(currentUrl, 200, ""),
+        },
+        dlOpts,
+      );
+    } finally {
+      if (timer) clearTimeout(timer);
+      if (onAbort && input.signal) input.signal.removeEventListener("abort", onAbort);
+      if (onDl && typeof input.page.off === "function") {
+        try {
+          input.page.off("download", onDl);
+        } catch {
+          // ignore
+        }
+      }
+    }
+  }
+
+  if (!input.selector || !input.selector.trim()) {
+    throw new Error("DOWNLOAD_FAILED: Download step requires either url or selector.");
+  }
+  const cleanSelector = input.selector.trim();
+  if (!isSafeCssSelector(cleanSelector)) {
+    throw new Error(`INVALID_SELECTOR: Unsafe download CSS selector "${cleanSelector}".`);
+  }
+  assertZeroPciDomStep({ action: "click", selector: cleanSelector });
+
+  const target = input.target ?? input.page;
+  const stepTimeout = computeRemainingDownloadBudget(baseTimeoutMs, input.deadlineAt);
+  if (input.checkSubmitRisk && typeof target.locator === "function") {
+    await inspectResolvedDomControl(target, cleanSelector, {
+      checkSubmitRisk: true,
+      timeoutMs: Math.min(stepTimeout, 8000),
+    });
+  }
+
+  // Best-effort resolve clicked element's target href for accurate inline response correlation
+  // so background images (e.g. logo.png) never hijack a clicked report.png link.
+  let expectedHrefNorm = "";
+  let targetFrameRef: Frame | null = null;
+  if (typeof (target as unknown as { url?: () => string; page?: () => Page }).url === "function" && target !== input.page) {
+    targetFrameRef = target as unknown as Frame;
+  }
+  if (typeof target.locator === "function") {
+    try {
+      const loc = target.locator(cleanSelector).first();
+      if (typeof loc.evaluate === "function") {
+        const rawHref = await loc
+          .evaluate((el: Element) => {
+            const anchor =
+              el.tagName?.toLowerCase() === "a" ? el : el.closest?.("a");
+            return anchor ? (anchor as HTMLAnchorElement).href || anchor.getAttribute("href") : null;
+          })
+          .catch(() => null);
+        if (typeof rawHref === "string" && rawHref.trim()) {
+          const baseHref =
+            targetFrameRef?.url?.() ||
+            (typeof input.page.url === "function" ? input.page.url() : "") ||
+            "";
+          try {
+            expectedHrefNorm = normalizeUrlForCorrelation(
+              baseHref ? new URL(rawHref.trim(), baseHref).toString() : rawHref.trim(),
+            );
+          } catch {
+            expectedHrefNorm = normalizeUrlForCorrelation(rawHref.trim());
+          }
+        }
+      }
+    } catch {
+      // ignore element inspection fallback on mocks/detached elements
+    }
+  }
+
+  type DownloadRaceOutcome =
+    | { kind: "download"; download: PlaywrightDownloadLike }
+    | { kind: "response"; response: import("playwright").Response };
+
+  let settled = false;
+  let inlineGraceTimer: ReturnType<typeof setTimeout> | null = null;
+  let overallTimer: ReturnType<typeof setTimeout> | null = null;
+  let onResponse: ((res: import("playwright").Response) => void) | null = null;
+  let onDownload: ((dl: unknown) => void) | null = null;
+  let onAbort: (() => void) | null = null;
+  let bestInlineCandidate: { response: import("playwright").Response; priority: number } | null = null;
+  // Retain attachment response metadata (Content-Type + Content-Disposition) so native Playwright
+  // downloads of magic-less formats (like text/csv) pass expectedContentTypes cleanly!
+  const attachmentResponseMeta = new Map<string, { contentType: string; contentDisposition?: string }>();
+  let lastAttachmentMeta: { contentType: string; contentDisposition?: string } | null = null;
+
+  let resolveRace!: (v: DownloadRaceOutcome) => void;
+  let rejectRace!: (e: Error) => void;
+  const racePromise = new Promise<DownloadRaceOutcome>((resolve, reject) => {
+    resolveRace = resolve;
+    rejectRace = reject;
+  });
+  // Attach immediate rejection sink so an early timeout while click() is still pending NEVER
+  // produces an unhandledRejection!
+  racePromise.catch(() => {});
+
+  const finishWith = (outcome: DownloadRaceOutcome) => {
+    if (settled) return;
+    settled = true;
+    resolveRace(outcome);
+  };
+  const failWith = (err: Error) => {
+    if (settled) return;
+    settled = true;
+    rejectRace(err);
+  };
+
+  const cleanup = () => {
+    if (inlineGraceTimer) {
+      clearTimeout(inlineGraceTimer);
+      inlineGraceTimer = null;
+    }
+    if (overallTimer) {
+      clearTimeout(overallTimer);
+      overallTimer = null;
+    }
+    if (onAbort && input.signal) {
+      input.signal.removeEventListener("abort", onAbort);
+      onAbort = null;
+    }
+    if (onDownload && typeof input.page.off === "function") {
+      try {
+        input.page.off("download", onDownload);
+      } catch {
+        // ignore closed page listener cleanup errors
+      }
+      onDownload = null;
+    }
+    if (onResponse && typeof input.page.off === "function") {
+      try {
+        input.page.off("response", onResponse);
+      } catch {
+        // ignore closed page listener cleanup errors
+      }
+      onResponse = null;
+    }
+  };
+
+  // Register a named native download listener via page.on() (NOT un-cancellable waitForEvent)
+  // so inline downloads cleanly remove the listener in finally with zero leaked waiters!
+  if (typeof input.page.on === "function") {
+    onDownload = (dl: unknown) => {
+      finishWith({ kind: "download", download: dl as PlaywrightDownloadLike });
+    };
+    input.page.on("download", onDownload);
+
+    onResponse = (res: import("playwright").Response) => {
+      if (settled) return;
+      try {
+        const status = res.status();
+        if (status < 200 || status >= 300 || status === 204) return;
+        const hdrs = typeof res.headers === "function" ? res.headers() : {};
+        const ct = hdrs["content-type"] ?? hdrs["Content-Type"] ?? "";
+        const cd = hdrs["content-disposition"] ?? hdrs["Content-Disposition"];
+        const resUrl = typeof res.url === "function" ? res.url() : "";
+        const normResUrl = normalizeUrlForCorrelation(resUrl);
+
+        // Attachment responses trigger Playwright's native download event: record their MIME metadata
+        // for finalizePlaywrightDownload, and let onDownload claim the file!
+        if (isAttachmentContentDisposition(cd)) {
+          const meta = { contentType: ct, contentDisposition: cd };
+          if (normResUrl) attachmentResponseMeta.set(normResUrl, meta);
+          lastAttachmentMeta = meta;
+          return;
+        }
+
+        const mime = normalizeMimeType(ct);
+        const req = typeof res.request === "function" ? res.request() : null;
+        const isNav = Boolean(req && typeof req.isNavigationRequest === "function" && req.isNavigationRequest());
+        const resType = req && typeof req.resourceType === "function" ? req.resourceType() : "";
+        const resFrame = typeof res.frame === "function" ? res.frame() : null;
+        if (targetFrameRef && resFrame && resFrame !== targetFrameRef) {
+          return;
+        }
+
+        // Record metadata for octet-stream/binary navigations too in case Chromium turns them into download events
+        if (isNav && (mime === "application/octet-stream" || detectBinaryContent(ct, cd).isBinary)) {
+          const meta = { contentType: ct, contentDisposition: cd };
+          if (normResUrl) attachmentResponseMeta.set(normResUrl, meta);
+          lastAttachmentMeta = meta;
+        }
+
+        const binaryCheck = detectBinaryContent(ct, cd);
+        const matchesExpected = Boolean(
+          input.expectedContentTypes?.length && isContentTypeAllowed(mime, input.expectedContentTypes),
+        );
+        const matchesClickedHref = Boolean(expectedHrefNorm && normResUrl && normResUrl === expectedHrefNorm);
+        const isFetchOrXhr = resType === "fetch" || resType === "xhr";
+        const isUnrelatedSubresource =
+          !matchesClickedHref &&
+          !isNav &&
+          resType !== "document" &&
+          !isFetchOrXhr &&
+          (resType === "image" ||
+            resType === "font" ||
+            resType === "media" ||
+            resType === "stylesheet" ||
+            resType === "script");
+
+        // Never let background page images (e.g. logo.png) hijack a clicked download!
+        if (isUnrelatedSubresource) return;
+
+        const isPrimaryBinary =
+          matchesClickedHref ||
+          ((isNav || resType === "document") && (binaryCheck.isBinary || matchesExpected)) ||
+          (isFetchOrXhr &&
+            (mime === "application/pdf" ||
+              mime === "application/x-pdf" ||
+              mime === "application/octet-stream" ||
+              mime === "application/zip" ||
+              matchesExpected)) ||
+          (!resType &&
+            (mime === "application/pdf" ||
+              mime === "application/x-pdf" ||
+              mime === "application/octet-stream" ||
+              mime === "application/zip" ||
+              matchesExpected));
+
+        if (!isPrimaryBinary) return;
+
+        const priority = matchesClickedHref ? 3 : isNav || resType === "document" ? 2 : 1;
+        if (!bestInlineCandidate || priority > bestInlineCandidate.priority) {
+          bestInlineCandidate = { response: res, priority };
+        }
+
+        // Give Playwright's download event (or a higher-priority navigation/href match) 300ms priority
+        if (!inlineGraceTimer) {
+          inlineGraceTimer = setTimeout(() => {
+            const chosen = bestInlineCandidate?.response ?? res;
+            finishWith({ kind: "response", response: chosen });
+          }, 300);
+          if (typeof inlineGraceTimer.unref === "function") inlineGraceTimer.unref();
+        }
+      } catch {
+        // ignore detached response inspection errors
+      }
+    };
+    input.page.on("response", onResponse);
+  }
+
+  overallTimer = setTimeout(() => {
+    failWith(
+      new Error(
+        `DOWNLOAD_FAILED: Timed out after ${stepTimeout}ms waiting for browser download from "${cleanSelector}".`,
+      ),
+    );
+  }, stepTimeout);
+  if (typeof overallTimer.unref === "function") overallTimer.unref();
+
+  if (input.signal) {
+    onAbort = () => failWith(new Error("DOWNLOAD_FAILED: Download cancelled."));
+    if (input.signal.aborted) onAbort();
+    else input.signal.addEventListener("abort", onAbort, { once: true });
+  }
+
+  try {
+    input.onBeforeTransmit?.();
+    const clickBudget = Math.min(stepTimeout, 10_000);
+    const clickPromise =
+      typeof target.locator === "function"
+        ? target.locator(cleanSelector).first().click({ timeout: clickBudget })
+        : typeof (input.page as unknown as { click?: (s: string, o?: { timeout?: number }) => Promise<void> }).click === "function"
+          ? input.page.click(cleanSelector, { timeout: clickBudget })
+          : Promise.reject(new Error("DOWNLOAD_FAILED: Page/target does not support click."));
+
+    // Await click AND race together cleanly via Promise.all so neither can leave an unhandled rejection!
+    const [, winner] = await Promise.all([clickPromise, racePromise]);
+    cleanup();
+    throwIfAborted(input.signal);
+
+    if (winner.kind === "download") {
+      const dlUrl = typeof winner.download.url === "function" ? winner.download.url() : "";
+      await validateBrowserDownloadUrl(dlUrl, allowLocalhost, input.policyCheck, actionKind);
+      const normDlUrl = normalizeUrlForCorrelation(dlUrl);
+      const respMeta =
+        (normDlUrl ? attachmentResponseMeta.get(normDlUrl) : undefined) ?? lastAttachmentMeta;
+      return await stagePlaywrightDownload(
+        winner.download,
+        {
+          contentType: respMeta?.contentType,
+          contentDisposition: respMeta?.contentDisposition,
+          fallbackUrl: input.page.url?.() || "",
+          expectedContentTypes: input.expectedContentTypes,
+          classifyHtmlFailure: makeHtmlFailureClassifier(
+            dlUrl || input.page.url?.() || "",
+            200,
+            respMeta?.contentType ?? "",
+          ),
+        },
+        dlOpts,
+      );
+    }
+
+    const res = winner.response;
+    const resUrl = typeof res.url === "function" ? res.url() : input.page.url?.() || "";
+    await validateBrowserDownloadUrl(resUrl, allowLocalhost, input.policyCheck, actionKind);
+    const hdrs = typeof res.headers === "function" ? res.headers() : {};
+    const ct = hdrs["content-type"] ?? hdrs["Content-Type"] ?? "";
+    const cd = hdrs["content-disposition"] ?? hdrs["Content-Disposition"];
+    const declaredLen = Number(hdrs["content-length"]);
+    if (Number.isFinite(declaredLen) && declaredLen > maxBytes) {
+      throw new Error(
+        `DOWNLOAD_TOO_LARGE: Upstream Content-Length (${declaredLen} bytes) exceeds maxDownloadBytes (${maxBytes} bytes).`,
+      );
+    }
+    const bodyBuf = await res.body();
+    throwIfAborted(input.signal);
+    if (bodyBuf.byteLength > maxBytes) {
+      throw new Error(
+        `DOWNLOAD_TOO_LARGE: Downloaded file (${bodyBuf.byteLength} bytes) exceeds maxDownloadBytes (${maxBytes} bytes).`,
+      );
+    }
+    const { effectiveContentType } = validateBinaryPayload(bodyBuf, {
+      contentType: ct,
+      contentDisposition: cd,
+      expectedContentTypes: input.expectedContentTypes,
+      url: resUrl,
+      status: res.status(),
+      classifyHtmlFailure: makeHtmlFailureClassifier(resUrl, res.status(), ct),
+    });
+    return stageBinaryFileSafely(
+      bodyBuf,
+      {
+        url: resUrl,
+        contentType: effectiveContentType,
+        contentDisposition: cd,
+        source: "playwright_response",
+      },
+      dlOpts,
+    );
+  } finally {
+    cleanup();
+  }
+}
+
+export async function stageDownloadFromPlaywrightPage(
+  input: PlaywrightDownloadStepInput,
+): Promise<StagedBinaryDownload> {
+  // Serialize selector-based downloads per page; URL-only APIRequestContext fetches are independent.
+  if (!input.url && input.selector) {
+    return withSerializedPageDownload(input.page, () => stageDownloadFromPlaywrightPageCore(input));
+  }
+  return stageDownloadFromPlaywrightPageCore(input);
+}
+
+/**
+ * Downloads a binary file (PDF, PNG, CSV, ZIP, etc.) using an active Playwright page/context.
+ * Supports BOTH:
+ * 1) Authenticated URL fetch via `page.context().request.get()` with per-hop SSRF/policy redirect checks
+ *    (works for inline PDFs and images that Chromium would otherwise display inside its viewer).
+ * 2) Clicking a DOM selector with simultaneous named native download listener (`saveAs()`) AND
+ *    correlated inline binary response capture fallback.
+ */
+export async function downloadFromPlaywrightPage(
+  input: PlaywrightDownloadStepInput,
+): Promise<DownloadedFile> {
+  const staged = await stageDownloadFromPlaywrightPage(input);
+  return staged.commit();
 }
 
 export async function executeTier2Dom(
@@ -225,7 +914,11 @@ export async function executeTier2Dom(
   let page: import("playwright").Page | null = null;
   let onNavResponse: ((res: import("playwright").Response) => void) | null = null;
   let onMainFrameNavigated: ((frame: Frame) => void) | null = null;
+  let onNavDownload: ((dl: unknown) => void) | null = null;
   let browserMode: "playwright" | "cdp" | "profile" = "playwright";
+  const stagedDownloads: StagedBinaryDownload[] = [];
+  let handOffStagedToCaller = false;
+  let committedAllStaged = false;
 
   try {
     if (cdpUrl) {
@@ -239,7 +932,8 @@ export async function executeTier2Dom(
       page = profileConn.page;
       browserMode = "profile";
     } else {
-      isolatedContext = await createIsolatedContext();
+      const hasDownloadStep = tier2.steps.some((s) => s.action === "download");
+      isolatedContext = await createIsolatedContext({ allowImages: hasDownloadStep });
       page = await isolatedContext.newPage();
     }
 
@@ -256,13 +950,7 @@ export async function executeTier2Dom(
       actionKind: opts.actionKind,
     });
 
-    const hasMutatingStep = tier2.steps.some(
-      (s) =>
-        s.action === "fill" ||
-        s.action === "select" ||
-        s.action === "click" ||
-        s.action === "press",
-    );
+    const hasMutatingStep = tier2.steps.some(isMutatingDomStep);
     if (isAuthenticatedSession && hasMutatingStep && !opts.allowMutatingStepsInCdp) {
       throw new Error(
         "CDP_MUTATION_BLOCKED: Refused to run mutating DOM steps (click/fill/press) on a read blueprint inside a logged-in browser session. Mark actionKind='write' with explicit write-policy confirmation or run without --cdp/--profile.",
@@ -305,6 +993,12 @@ export async function executeTier2Dom(
         const req = typeof res.request === "function" ? res.request() : null;
         if (req && req.isNavigationRequest() && res.frame() === activePage.mainFrame()) {
           const st = res.status();
+          const hdrs = typeof res.headers === "function" ? res.headers() : {};
+          const cd = hdrs["content-disposition"] ?? hdrs["Content-Disposition"];
+          // Attachment downloads and 204 responses never commit a document to mainFrame
+          if (st === 204 || isAttachmentContentDisposition(cd)) {
+            return;
+          }
           if (st < 300 || st >= 400) {
             navState.navSeq++;
             const resUrl =
@@ -349,6 +1043,20 @@ export async function executeTier2Dom(
     };
     if (typeof activePage.on === "function") {
       activePage.on("framenavigated", onMainFrameNavigated);
+      // Clear pendingNav if Chromium converts a main-frame navigation (e.g. application/octet-stream
+      // without Content-Disposition: attachment) into a native download event!
+      onNavDownload = (dl: unknown) => {
+        try {
+          const dlObj = dl as { url?: () => string } | null;
+          const dlUrl = normalizeNavUrl(typeof dlObj?.url === "function" ? dlObj.url() : "");
+          if (navState.pendingNav && (!dlUrl || navState.pendingNav.url === dlUrl)) {
+            navState.pendingNav = null;
+          }
+        } catch {
+          // ignore
+        }
+      };
+      activePage.on("download", onNavDownload);
     }
     // Persist durable ledger SENT marker strictly on the FIRST dispatch-capable step (NEVER during
     // browser launch or leading local `waitMs` steps).
@@ -366,7 +1074,18 @@ export async function executeTier2Dom(
         opts.onBeforeTransmit?.();
       }
     };
+    const usedPaths = new Set<string>();
+    const baseDlOpts: BinaryDownloadOptions = {
+      saveTo: opts.saveTo,
+      downloadDir: opts.downloadDir,
+      allowedDownloadRoots: opts.allowedDownloadRoots,
+      maxDownloadBytes: opts.maxDownloadBytes,
+      usedPaths,
+      signal: opts.signal,
+    };
+
     for (const step of tier2.steps) {
+      throwIfAborted(opts.signal);
       switch (step.action) {
         case "goto": {
           const url = interpolateTemplate(step.urlTemplate, params, true);
@@ -434,6 +1153,34 @@ export async function executeTier2Dom(
         }
         case "waitMs": {
           await activePage.waitForTimeout(step.ms);
+          break;
+        }
+        case "download": {
+          const renderedUrl = step.urlTemplate
+            ? interpolateTemplate(step.urlTemplate, params, true)
+            : undefined;
+          const filenameHint = step.filenameTemplate
+            ? interpolateTemplate(step.filenameTemplate, params, false)
+            : undefined;
+          const staged = await stageDownloadFromPlaywrightPage({
+            page: activePage,
+            target: activePage,
+            url: renderedUrl,
+            selector: step.selector,
+            expectedContentTypes: step.expectedContentTypes,
+            timeoutMs: step.timeoutMs,
+            deadlineAt: opts.deadlineAt,
+            allowLocalhost: allowLocal,
+            policyCheck: opts.policyCheck,
+            actionKind: opts.actionKind ?? "read",
+            onBeforeTransmit: () => {
+              notifyPersistSent();
+              notifyBeforeStep();
+            },
+            ...baseDlOpts,
+            ...(filenameHint ? { filenameHint } : {}),
+          });
+          stagedDownloads.push(staged);
           break;
         }
       }
@@ -521,24 +1268,48 @@ export async function executeTier2Dom(
       return baseOrigin;
     })();
 
-    const items = extractFromHtml(
-      html,
-      tier2.itemSelector,
-      tier2.fallbackItemSelectors,
-      tier2.fields,
-      effectiveDocUrl,
-      limit,
-      tier2.dedupeBy,
-      { pageUrl: effectiveDocUrl },
-    );
+    throwIfAborted(opts.signal);
+    const hasDomExtraction =
+      Boolean(tier2.itemSelector && tier2.itemSelector.trim()) &&
+      Object.keys(tier2.fields ?? {}).length > 0;
+    const domItems = hasDomExtraction
+      ? extractFromHtml(
+          html,
+          tier2.itemSelector,
+          tier2.fallbackItemSelectors,
+          tier2.fields,
+          effectiveDocUrl,
+          limit,
+          tier2.dedupeBy,
+          { pageUrl: effectiveDocUrl },
+        )
+      : [];
+
+    let downloads: DownloadedFile[];
+    if (opts.stageDownloadsOnly) {
+      downloads = stagedDownloads.map((s) => s.file);
+      handOffStagedToCaller = true;
+    } else {
+      downloads = stagedDownloads.map((s) => s.commit());
+      committedAllStaged = true;
+    }
+
+    const items =
+      domItems.length > 0
+        ? domItems
+        : downloads.length > 0
+          ? downloads.map(toDownloadItem)
+          : [];
 
     const axSnapshot =
-      opts.captureAxSnapshot || items.length === 0
+      opts.captureAxSnapshot || (items.length === 0 && downloads.length === 0)
         ? await captureCompactAxTree(activePage).catch(() => undefined)
         : undefined;
 
     return {
       items,
+      ...(downloads.length > 0 ? { downloads } : {}),
+      ...(opts.stageDownloadsOnly && stagedDownloads.length > 0 ? { stagedDownloads } : {}),
       html,
       finalUrl,
       httpStatus: snapshotStatus,
@@ -547,6 +1318,11 @@ export async function executeTier2Dom(
       ...(axSnapshot ? { axSnapshot } : {}),
     };
   } finally {
+    if (!handOffStagedToCaller && !committedAllStaged) {
+      for (const s of stagedDownloads) {
+        s.abort();
+      }
+    }
     if (page && onNavResponse) {
       try {
         page.off("response", onNavResponse);
@@ -557,6 +1333,13 @@ export async function executeTier2Dom(
     if (page && onMainFrameNavigated) {
       try {
         page.off("framenavigated", onMainFrameNavigated);
+      } catch {
+        // ignore closed page listener cleanup errors
+      }
+    }
+    if (page && onNavDownload) {
+      try {
+        page.off("download", onNavDownload);
       } catch {
         // ignore closed page listener cleanup errors
       }
@@ -705,6 +1488,10 @@ export function findSubmitStepIndex(steps: DomStep[]): number {
       ) {
         return i;
       }
+    } else if (step.action === "download") {
+      if (step.isSubmit === true) {
+        return i;
+      }
     }
   }
   return -1;
@@ -727,6 +1514,14 @@ export interface InTabBrowserOptions {
   fileAttachments?: BrowserFileAttachment[];
   /** Optional explicit directory allowlist constraining where `fileAttachments` may be read from. */
   allowedAttachmentRoots?: string[];
+  /** Explicit output file path or directory for Tier-2 download steps. */
+  saveTo?: string;
+  /** Output directory for Tier-2 download steps. */
+  downloadDir?: string;
+  /** Optional allowlist of root directories that download output paths must stay strictly within. */
+  allowedDownloadRoots?: string[];
+  /** Maximum permitted download size in bytes (default 25 MiB, capped at 100 MiB). */
+  maxDownloadBytes?: number;
   targetFrame?: BrowserTargetFrame;
   limit?: number;
   limitIsDisplayOnly?: boolean;
@@ -762,6 +1557,8 @@ export interface PreparedInTabBrowserPlan {
   validatedAttachments: ValidatedFileAttachment[];
   renderedGotoUrls: Map<number, string>;
   renderedStepValues: Map<number, string>;
+  renderedDownloadUrls: Map<number, string>;
+  renderedDownloadFilenames: Map<number, string>;
   allowLocal: boolean;
   isCustomFrame: boolean;
   /** True when the effective plan contains any write-capable DOM click/press/submit or is a write blueprint. */
@@ -870,6 +1667,13 @@ export async function prepareInTabBrowserPlan(
       for (const name of collectTemplateParamNames(step.urlTemplate)) bucket.add(name);
     } else if (step.action === "fill" || step.action === "select") {
       for (const name of collectTemplateParamNames(step.valueTemplate)) bucket.add(name);
+    } else if (step.action === "download") {
+      if (step.urlTemplate) {
+        for (const name of collectTemplateParamNames(step.urlTemplate)) bucket.add(name);
+      }
+      if (step.filenameTemplate) {
+        for (const name of collectTemplateParamNames(step.filenameTemplate)) bucket.add(name);
+      }
     }
   }
 
@@ -1137,6 +1941,8 @@ export async function prepareInTabBrowserPlan(
     process.env.VITEST === "true" || process.env.WEBRAIL_ALLOW_LOCALHOST === "true";
   const renderedGotoUrls = new Map<number, string>();
   const renderedStepValues = new Map<number, string>();
+  const renderedDownloadUrls = new Map<number, string>();
+  const renderedDownloadFilenames = new Map<number, string>();
   const activeStepCount = autoSubmit || submitStepIndex < 0 ? tier2.steps.length : submitStepIndex;
 
   for (let idx = 0; idx < activeStepCount; idx++) {
@@ -1179,6 +1985,44 @@ export async function prepareInTabBrowserPlan(
           error: err instanceof Error ? err.message : String(err),
         };
       }
+    } else if (step.action === "download") {
+      if (step.selector) {
+        if (!isSafeCssSelector(step.selector.trim())) {
+          return {
+            ok: false,
+            errorCode: "INVALID_SELECTOR",
+            error: `Unsafe or overly complex download selector "${step.selector}".`,
+          };
+        }
+        try {
+          assertZeroPciDomStep({ action: "click", selector: step.selector });
+        } catch (err) {
+          return {
+            ok: false,
+            errorCode: "ZERO_PCI_BLOCKED",
+            error: err instanceof Error ? err.message : String(err),
+          };
+        }
+      }
+      if (step.urlTemplate) {
+        const renderedUrl = interpolateTemplate(step.urlTemplate, resolvedParams, true);
+        try {
+          await validateGotoUrlForBlueprint(renderedUrl, bp.domain, allowLocal);
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          const errorCode = msg.includes("ZERO_PCI_BLOCKED")
+            ? "ZERO_PCI_BLOCKED"
+            : "UNSAFE_GOTO_URL";
+          return { ok: false, errorCode, error: msg };
+        }
+        renderedDownloadUrls.set(idx, renderedUrl);
+      }
+      if (step.filenameTemplate) {
+        renderedDownloadFilenames.set(
+          idx,
+          interpolateTemplate(step.filenameTemplate, resolvedParams, false),
+        );
+      }
     }
   }
 
@@ -1198,6 +2042,8 @@ export async function prepareInTabBrowserPlan(
       validatedAttachments,
       renderedGotoUrls,
       renderedStepValues,
+      renderedDownloadUrls,
+      renderedDownloadFilenames,
       allowLocal,
       isCustomFrame,
       isEffectiveWrite,
@@ -1212,7 +2058,7 @@ function sanitizeBrowserError(
   const raw = err instanceof Error ? err.message : String(err);
   // Preserve explicit Webrail policy error prefixes cleanly
   if (
-    /^(?:ZERO_PCI_BLOCKED|LEDGER_PERSIST_FAILED|UNSAFE_GOTO_URL|SSRF_BLOCKED|INVALID_TARGET_FRAME|DRAFT_SUBMIT_BLOCKED|DOM_TIMEOUT|WRITE_OUTCOME_UNCERTAIN):/.test(
+    /^(?:ZERO_PCI_BLOCKED|LEDGER_PERSIST_FAILED|UNSAFE_GOTO_URL|SSRF_BLOCKED|INVALID_TARGET_FRAME|DRAFT_SUBMIT_BLOCKED|DOM_TIMEOUT|WRITE_OUTCOME_UNCERTAIN|INVALID_DOWNLOAD_PATH|INVALID_DOWNLOAD_LIMIT|DOWNLOAD_TOO_LARGE|UNEXPECTED_CONTENT_TYPE|DOWNLOAD_FAILED|AUTH_REQUIRED|BOT_BLOCKED):/.test(
       raw,
     )
   ) {
@@ -1499,6 +2345,11 @@ export async function executeInTabBrowserPlan(
     limit?: number;
     timeoutMs?: number;
     debug?: boolean;
+    saveTo?: string;
+    downloadDir?: string;
+    allowedDownloadRoots?: string[];
+    maxDownloadBytes?: number;
+    policyCheck?: (url: string, actionKind: "read" | "write") => void;
     /** Invoked synchronously right before a potentially mutating/submit transmission hits the wire. */
     onBeforeTransmit?: () => void;
   } = {},
@@ -1525,6 +2376,16 @@ export async function executeInTabBrowserPlan(
   let transmittedNotified = false;
   let navBlockReason: string | null = null;
   let activeStepCtx: { index?: number; action?: string; selector?: string } | undefined;
+  const stagedInTabDownloads: StagedBinaryDownload[] = [];
+  let committedInTabDownloads = false;
+  const inTabUsedPaths = new Set<string>();
+  const baseInTabDlOpts: BinaryDownloadOptions = {
+    saveTo: opts.saveTo,
+    downloadDir: opts.downloadDir,
+    allowedDownloadRoots: opts.allowedDownloadRoots,
+    maxDownloadBytes: opts.maxDownloadBytes,
+    usedPaths: inTabUsedPaths,
+  };
 
   const notifyTransmit = () => {
     if (!transmittedNotified) {
@@ -1619,9 +2480,14 @@ export async function executeInTabBrowserPlan(
       }
       if (isNav && (!mainFrame || !resFrame || resFrame === mainFrame)) {
         const st = res.status();
+        const hdrs = typeof res.headers === "function" ? res.headers() : {};
+        const cd = hdrs["content-disposition"] ?? hdrs["Content-Disposition"];
+        // Attachment downloads and 204 responses never commit a document to mainFrame
+        if (st === 204 || isAttachmentContentDisposition(cd)) {
+          return;
+        }
         if (st < 300 || st >= 400) {
           inTabNavState.navSeq++;
-          const hdrs = typeof res.headers === "function" ? res.headers() : {};
           const ct = hdrs["content-type"] ?? hdrs["Content-Type"] ?? "text/html";
           const resUrl =
             typeof res.url === "function"
@@ -1685,11 +2551,23 @@ export async function executeInTabBrowserPlan(
       // ignore
     }
   };
+  const onInTabNavDownload = (dl: unknown) => {
+    try {
+      const dlObj = dl as { url?: () => string } | null;
+      const dlUrl = normalizeInTabNavUrl(typeof dlObj?.url === "function" ? dlObj.url() : "");
+      if (inTabNavState.pendingNav && (!dlUrl || inTabNavState.pendingNav.url === dlUrl)) {
+        inTabNavState.pendingNav = null;
+      }
+    } catch {
+      // ignore
+    }
+  };
   if (typeof page.on === "function") {
     page.on("request", onInTabRequest);
     page.on("response", onInTabNavResponse);
     page.on("framenavigated", onInTabFrameNavigated);
     page.on("requestfailed", onInTabRequestFailed);
+    page.on("download", onInTabNavDownload);
   }
 
   let frameGuard: ResolvedFrameGuard | null = null;
@@ -1833,6 +2711,36 @@ export async function executeInTabBrowserPlan(
           stepsExecuted++;
           break;
         }
+        case "download": {
+          if (frameGuard) await frameGuard.verifyOrigin();
+          const renderedUrl = plan.renderedDownloadUrls.get(stepIndex);
+          const filenameHint = plan.renderedDownloadFilenames.get(stepIndex);
+          const staged = await stageDownloadFromPlaywrightPage({
+            page,
+            target,
+            url: renderedUrl,
+            selector: step.selector,
+            expectedContentTypes: step.expectedContentTypes,
+            timeoutMs: Math.min(step.timeoutMs ?? 15_000, budget),
+            deadlineAt: overallDeadline,
+            allowLocalhost: plan.allowLocal,
+            policyCheck: opts.policyCheck,
+            actionKind: plan.isEffectiveWrite ? "write" : "read",
+            checkSubmitRisk: !autoSubmit && Boolean(step.selector),
+            onBeforeTransmit: () => {
+              remoteRequestSent = true;
+              if (autoSubmit && step.isSubmit) {
+                notifyTransmit();
+                writeDispatched = true;
+              }
+            },
+            ...baseInTabDlOpts,
+            ...(filenameHint ? { filenameHint } : {}),
+          });
+          stagedInTabDownloads.push(staged);
+          stepsExecuted++;
+          break;
+        }
       }
     };
 
@@ -1928,12 +2836,14 @@ export async function executeInTabBrowserPlan(
     // 6) Inspect final document status/classification, extract items, and verify confirmation
     // contract + negative write acknowledgements when submitted or on read-only recipes.
     let items: ExtractedItem[] = [];
+    const hasInTabDownloads = stagedInTabDownloads.length > 0;
     const shouldVerifyFinalDocument = autoSubmit || submitStepIndex < 0;
     const hasFieldsToExtract = Boolean(tier2.itemSelector) && Object.keys(tier2.fields ?? {}).length > 0;
     const mustVerifyWriteContract = Boolean(
       writeDispatched && plan.isEffectiveWrite && bp.outputContract && bp.outputContract.minItems > 0,
     );
-    const shouldExtract = shouldVerifyFinalDocument && (hasFieldsToExtract || mustVerifyWriteContract);
+    const shouldExtract =
+      shouldVerifyFinalDocument && (hasFieldsToExtract || mustVerifyWriteContract || hasInTabDownloads);
     if (shouldVerifyFinalDocument) {
       let finalHtml = "";
       let finalDocUrl = `https://${bp.domain}`;
@@ -2123,15 +3033,25 @@ export async function executeInTabBrowserPlan(
         );
       }
 
-      const docFailure = classifyHttpResponseFailure({
-        status: finalStatus,
-        finalUrl: finalDocUrl,
-        body: finalHtml,
-        contentType: finalContentType || "text/html",
-        blockIndicators: bp.tier1_http?.blockIndicators ?? DEFAULT_BLOCK_INDICATORS,
-        checkLoginAndGeo: true,
-      });
-      const httpStatusFailure = finalStatus >= 400 ? `HTTP ${finalStatus} error` : null;
+      if (items.length === 0 && hasInTabDownloads) {
+        items = stagedInTabDownloads.map((s) => toDownloadItem(s.file));
+      }
+
+      const docFailure = hasInTabDownloads && !hasFieldsToExtract
+        ? null
+        : classifyHttpResponseFailure({
+            status: finalStatus,
+            finalUrl: finalDocUrl,
+            body: finalHtml,
+            contentType: finalContentType || "text/html",
+            blockIndicators: bp.tier1_http?.blockIndicators ?? DEFAULT_BLOCK_INDICATORS,
+            checkLoginAndGeo: true,
+          });
+      const httpStatusFailure = hasInTabDownloads && !hasFieldsToExtract
+        ? null
+        : finalStatus >= 400
+          ? `HTTP ${finalStatus} error`
+          : null;
       const negWriteAck =
         writeDispatched && plan.isEffectiveWrite
           ? detectNegativeWriteAck(items, finalHtml)
@@ -2181,17 +3101,35 @@ export async function executeInTabBrowserPlan(
         };
       }
 
-      // Enforce full outputContract on dispatched writes (NEVER silently drop requiredFields).
+      // Enforce full outputContract on dispatched writes & download-only recipes (NEVER silently drop requiredFields).
       if (shouldExtract && bp.outputContract && bp.outputContract.minItems > 0) {
         const declaredFields = new Set(Object.keys(tier2.fields ?? {}));
-        const effectiveContract = isWriteVerify
-          ? bp.outputContract
-          : {
-              ...bp.outputContract,
-              requiredFields: bp.outputContract.requiredFields.filter((f) => declaredFields.has(f)),
-            };
+        const downloadReceiptFields = new Set([
+          "title",
+          "url",
+          "savedPath",
+          "filename",
+          "contentType",
+          "bytes",
+          "sha256",
+          "source",
+        ]);
+        const effectiveContract =
+          isWriteVerify || (hasInTabDownloads && !hasFieldsToExtract)
+            ? {
+                ...bp.outputContract,
+                requiredFields: isWriteVerify
+                  ? bp.outputContract.requiredFields
+                  : bp.outputContract.requiredFields.filter(
+                      (f) => declaredFields.has(f) || downloadReceiptFields.has(f),
+                    ),
+              }
+            : {
+                ...bp.outputContract,
+                requiredFields: bp.outputContract.requiredFields.filter((f) => declaredFields.has(f)),
+              };
         const check = verifyOutput(items, effectiveContract, effectiveReadLimit, {
-          preserveContractMinItems: isWriteVerify,
+          preserveContractMinItems: isWriteVerify || (hasInTabDownloads && !hasFieldsToExtract),
         });
         if (!check.valid) {
           if (writeDispatched && plan.isEffectiveWrite) {
@@ -2228,6 +3166,13 @@ export async function executeInTabBrowserPlan(
       }
     }
 
+    // Commit all staged downloads atomically ONLY after all steps and outputContract checks passed!
+    const committedDownloads = stagedInTabDownloads.map((s) => s.commit());
+    committedInTabDownloads = true;
+
+    if (items.length === 0 && committedDownloads.length > 0) {
+      items = committedDownloads.map(toDownloadItem);
+    }
     if (opts.limit !== undefined && opts.limit > 0) {
       const clampedOptLimit = Math.min(opts.limit, MAX_EXTRACTION_LIMIT);
       if (items.length > clampedOptLimit) {
@@ -2247,6 +3192,7 @@ export async function executeInTabBrowserPlan(
       llmTokensUsed: 0,
       estimatedCostUsd: 0,
       items,
+      ...(committedDownloads.length > 0 ? { downloads: committedDownloads } : {}),
       stepsExecuted,
       filesAttached,
       submitted,
@@ -2271,9 +3217,23 @@ export async function executeInTabBrowserPlan(
                   ? "INVALID_TARGET_FRAME"
                   : rawMsg.includes("DRAFT_SUBMIT_BLOCKED")
                     ? "DRAFT_SUBMIT_BLOCKED"
-                    : rawMsg.includes("DOM_TIMEOUT")
-                      ? "DOM_TIMEOUT"
-                      : "DOM_STEP_FAILED";
+                    : rawMsg.includes("INVALID_DOWNLOAD_PATH")
+                      ? "INVALID_DOWNLOAD_PATH"
+                      : rawMsg.includes("INVALID_DOWNLOAD_LIMIT")
+                        ? "INVALID_DOWNLOAD_LIMIT"
+                        : rawMsg.includes("DOWNLOAD_TOO_LARGE")
+                          ? "DOWNLOAD_TOO_LARGE"
+                          : rawMsg.includes("UNEXPECTED_CONTENT_TYPE")
+                            ? "UNEXPECTED_CONTENT_TYPE"
+                            : rawMsg.includes("DOWNLOAD_FAILED")
+                              ? "DOWNLOAD_FAILED"
+                              : rawMsg.includes("AUTH_REQUIRED")
+                                ? "AUTH_REQUIRED"
+                                : rawMsg.includes("BOT_BLOCKED")
+                                  ? "BOT_BLOCKED"
+                                  : rawMsg.includes("DOM_TIMEOUT")
+                                    ? "DOM_TIMEOUT"
+                                    : "DOM_STEP_FAILED";
     return {
       ok: false,
       blueprintId: bp.id,
@@ -2294,12 +3254,18 @@ export async function executeInTabBrowserPlan(
       ...(opts.debug ? { diagnostics } : {}),
     };
   } finally {
+    if (!committedInTabDownloads) {
+      for (const s of stagedInTabDownloads) {
+        s.abort();
+      }
+    }
     if (typeof page.off === "function") {
       page.off("popup", onPopup);
       page.off("request", onInTabRequest);
       page.off("response", onInTabNavResponse);
       page.off("framenavigated", onInTabFrameNavigated);
       page.off("requestfailed", onInTabRequestFailed);
+      page.off("download", onInTabNavDownload);
     }
     if (popupClosePromises.length > 0) {
       await Promise.allSettled(popupClosePromises);

@@ -131,9 +131,25 @@ try {
     showBrowser: true,
     autoSubmit: false,
   });
+
+  // Download PDFs, PNGs, or CSVs using the authenticated page context (or selector click + native saveAs)
+  const pdf = await fast.download("https://portal.example.com/report.pdf", {
+    saveTo: "./report.pdf",
+    expectedContentTypes: ["application/pdf"],
+  });
 } finally {
   await browser.close();
 }
+```
+
+### Binary & PDF/PNG downloads (CLI & blueprints)
+
+```bash
+# Download any PDF, PNG, CSV, or ZIP directly to disk (verifies magic bytes + SHA-256, rejects HTML login walls)
+npx -y webrail download https://example.com/report.pdf --out ./report.pdf --expect application/pdf
+
+# Or inspect / save binary URLs cleanly via `webrail read` (never dumps raw binary garbage)
+npx -y webrail read https://example.com/report.pdf --out ./report.pdf
 ```
 
 ## Local Studio, Flight Replay & Agent Report Card

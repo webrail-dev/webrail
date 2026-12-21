@@ -1671,6 +1671,7 @@ export function createWebRailMcpServer(
         try {
           const ctx = await watchBrowser.newContext({
             viewport: { width: 1280, height: 860 },
+            acceptDownloads: true,
           });
           const watchPage = await ctx.newPage();
           const sbRes = await sbResolved.activeRunner.runInTabBrowser(
@@ -1823,6 +1824,33 @@ export function createWebRailMcpServer(
       const targetBp = resolved.targetBp;
       const effectiveDomain = resolved.projectTool?.domain ?? targetBp?.domain ?? domain;
       const effectiveIntent = resolved.projectTool?.intent ?? targetBp?.intent ?? intent;
+
+      // Hosted MCP endpoints must never download binary files to shared server disk
+      if (
+        isHosted &&
+        targetBp &&
+        (targetBp.tier1_http?.responseType === "binary" ||
+          Boolean(targetBp.tier2_dom?.steps.some((s) => s.action === "download")))
+      ) {
+        return {
+          isError: true,
+          content: [
+            {
+              type: "text",
+              text: JSON.stringify({
+                ok: false,
+                blueprintId: targetBp.id,
+                version: targetBp.version,
+                actionKind: targetBp.actionKind,
+                mode: "direct",
+                errorCode: "HOSTED_DOWNLOAD_UNAVAILABLE",
+                error:
+                  "Binary file downloads to local disk are only available in local stdio MCP (`npx -y webrail mcp`) or local CLI/SDK, not on hosted MCP endpoints.",
+              }),
+            },
+          ],
+        };
+      }
 
       // Compute authoritative upstream limit for optional-limit READ blueprints during local ranking scans
       // so Cold auto-discovery and Warm replay fetch the exact same scan window, while
