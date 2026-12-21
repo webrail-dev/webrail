@@ -186,16 +186,37 @@ npx -y webrail policy init
 npx -y webrail policy check example.com write --amount 50 --idempotency-key order-123
 ```
 
-## Logged-in portals, human handoff & Python sidecar
+## Logged-in portals, persistent sessions & Python sidecar
 
 ```bash
-# Sign in once in a local browser (stored locally in ~/.webrail/chrome-profile, mode 0700)
+# Sign in once in a local browser (saves both ~/.webrail/chrome-profile and encrypted portal cookies)
 npx -y webrail login https://app.example.com
+
+# Reuse encrypted portal cookies over 0-RAM direct HTTP (automatically captures rotated cookies and recovers on 401)
+npx -y webrail run app.example.com list_records --session
+npx -y webrail download https://app.example.com/report.pdf --session --out ./report.pdf
+
+# Import an existing Playwright storageState.json or inspect session health & expiry
+npx -y webrail session import app.example.com --from ./storageState.json
+npx -y webrail session status app.example.com
+npx -y webrail session list
+
+# Configure 4-layer persistence: background keepalive, SSO parent re-jump, Vault+TOTP auto-reauth, and MFA webhook alerts
+npx -y webrail session configure app.example.com \
+  --keepalive-url https://app.example.com/api/ping --keepalive-interval 600 \
+  --reauth-strategy http_form --login-url https://app.example.com/login \
+  --vault-profile app_portal --totp-vault-field totp \
+  --webhook-url https://hooks.slack.com/services/... --webhook-format slack
+npx -y webrail session keepalive app.example.com --daemon
+
+# Or sync cookies between live Playwright contexts and 0-RAM direct HTTP in code:
+# await fast.syncSession("app.example.com");
+# await fast.restoreSession("app.example.com");
 
 # Or attach to an already-open local Chrome session and reuse the active tab
 npx -y webrail run example.com fill_form --cdp http://127.0.0.1:9222 --reuse-tab
 
-# Resume cleanly after completing a login or human verification step in Chrome
+# Resume cleanly after completing a login or human MFA verification step in Chrome
 npx -y webrail resume
 
 # Local-only HTTP sidecar (127.0.0.1:8787) for Python Playwright or other languages
@@ -205,7 +226,7 @@ npx -y webrail serve --port 8787 --token "$WEBRAIL_SIDECAR_TOKEN"
 ## Safe by default
 
 - **Zero-PCI (policy guardrail, not PCI DSS certification)**: Payment card fields and checkout flows are hard-blocked before any network call.
-- **Local only**: Cookies, sessions, credentials, and traces stay on your machine (`0 bytes uploaded` in local mode). Local config (`~/.webrail/config.json`), encrypted credentials (`~/.webrail/vault.enc.json`, AES-256-GCM), and optional browser profile state (`~/.webrail/chrome-profile`, mode 0700) are stored locally under `~/.webrail/`. Flight traces are stored locally in project-local `.webrail/traces/` when running inside a project (detected via `webrail.lock`, `webrail.policy.json`, `.webrail`, or `package.json`) and in `~/.webrail/traces/` outside a project (or overridden via `WEBRAIL_TRACES_DIR`).
+- **Local only**: Cookies, sessions, credentials, and traces stay on your machine (`0 bytes uploaded` in local mode). Local config (`~/.webrail/config.json`), encrypted credentials (`~/.webrail/vault.enc.json`, AES-256-GCM), encrypted portal sessions (`~/.webrail/sessions/`, AES-256-GCM, mode 0600), and optional browser profile state (`~/.webrail/chrome-profile`, mode 0700) are stored locally under `~/.webrail/`. Flight traces are stored locally in project-local `.webrail/traces/` when running inside a project (detected via `webrail.lock`, `webrail.policy.json`, `.webrail`, or `package.json`) and in `~/.webrail/traces/` outside a project (or overridden via `WEBRAIL_TRACES_DIR`).
 - **Write guardrails**: Supports `--dry-run`, `--idempotency-key` duplicate protection, per-run spend and write caps, and post-action receipt checks.
 - **Watch in browser**: Flip `--show-browser` (or the Studio toggle) anytime to watch or take over live in your own browser; stops before final submit unless `--auto-submit` is explicitly set.
 - **Zero-Eval & Strict SSRF Guard**: Saved workflows are declarative JSON only (no untrusted code execution). Private/LAN IPs, cloud metadata hosts (`169.254.169.254`, `metadata.google.internal`), and plaintext external `http://` navigations are blocked.

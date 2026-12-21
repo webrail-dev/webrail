@@ -29,7 +29,7 @@ function readPackageVersion(): string {
   } catch {
     // fall back cleanly
   }
-  return "1.3.0";
+  return "1.4.0";
 }
 
 const PACKAGE_VERSION = readPackageVersion();

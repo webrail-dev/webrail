@@ -521,6 +521,8 @@ export const BlueprintSchema = z.object({
   intent: z.string().min(1).max(80),
   actionKind: z.enum(["read", "write"]).default("read"),
   visibility: z.enum(["public", "private"]).default("public"),
+  /** When true, automatically binds saved encrypted portal session cookies and enables 4-layer session auto-recovery on AUTH_REQUIRED. */
+  sessionRequired: z.boolean().optional(),
   orgId: z.string().max(80).optional(),
   canonicalInterface: CanonicalInterfaceSchema.optional(),
   verifiedPublisher: z.union([z.boolean(), VerifiedPublisherSchema]).optional(),

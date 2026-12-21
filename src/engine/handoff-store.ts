@@ -83,6 +83,10 @@ export interface HumanHandoffRecord {
   createdAt: string;
   expiresAt: string;
   resolvedAt?: string;
+  /** Optional portal domain bound to this handoff for exact session capture on resume. */
+  sessionDomain?: string;
+  /** Optional named session profile bound to this handoff (e.g. "work"). */
+  sessionProfile?: string;
 }
 
 export function getDefaultHandoffsDir(): string {
@@ -136,6 +140,8 @@ export async function createHumanHandoff(opts: {
   allowLocalhost?: boolean;
   ttlMs?: number;
   dir?: string;
+  sessionDomain?: string;
+  sessionProfile?: string;
 }): Promise<HumanHandoffRecord> {
   const sanitizedUrl = sanitizeHandoffUrl(opts.url);
   await assertSafePublicUrl(sanitizedUrl, { allowLocalhost: opts.allowLocalhost ?? false });
@@ -155,6 +161,8 @@ export async function createHumanHandoff(opts: {
     kind: opts.kind,
     createdAt: new Date(now).toISOString(),
     expiresAt: new Date(now + ttl).toISOString(),
+    ...(opts.sessionDomain ? { sessionDomain: opts.sessionDomain } : {}),
+    ...(opts.sessionProfile ? { sessionProfile: opts.sessionProfile } : {}),
   };
 
   const fp = path.join(dir, `${id}.json`);

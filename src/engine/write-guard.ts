@@ -84,6 +84,7 @@ const UNCERTAIN_IDEMPOTENCY_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7d
 export function computeWriteRequestFingerprint(input: {
   tenantScope?: string;
   actorScope?: string;
+  sessionScope?: string | null;
   projectOverlayScope?: string;
   blueprintId: string;
   blueprintVersion?: number;
@@ -131,6 +132,7 @@ export function computeWriteRequestFingerprint(input: {
       JSON.stringify({
         tenant: input.tenantScope ?? "local",
         actor: input.actorScope ?? "default",
+        ...(input.sessionScope ? { sessionScope: input.sessionScope } : {}),
         projectOverlayScope: input.projectOverlayScope ?? "registry",
         blueprintId: input.blueprintId,
         blueprintVersion: input.blueprintVersion ?? 0,

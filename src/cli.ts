@@ -162,6 +162,7 @@ const RUN_BOOLEAN_FLAGS = new Set([
   "no-cache",
   "no-discover",
   "no-llm",
+  "no-auto-recover",
   "debug",
   "force-direct",
   "dry-run",
@@ -223,6 +224,7 @@ function parseFlags(
 interface SubcommandOptionSpec {
   booleans: Set<string>;
   values: Set<string>;
+  optionalValues?: Set<string>;
 }
 
 function hasHelpFlag(args: string[]): boolean {
@@ -266,7 +268,9 @@ function hasJsonFlag(args: string[]): boolean {
 
 function emitCliValidationError(
   message: string,
-  opts: { wantJson: boolean; helpText?: string; errorCode?: string } = { wantJson: false },
+  opts: { wantJson: boolean; helpText?: string; errorCode?: string; hint?: string } = {
+    wantJson: false,
+  },
 ): never {
   if (opts.wantJson) {
     console.log(
@@ -275,13 +279,15 @@ function emitCliValidationError(
           ok: false,
           errorCode: opts.errorCode ?? "INVALID_ARGS",
           error: message,
+          ...(opts.hint ? { hint: opts.hint } : {}),
         },
         null,
         2,
       ),
     );
   } else {
-    console.error(opts.helpText ? `Error: ${message}\n\n${opts.helpText}` : `Error: ${message}`);
+    const base = opts.helpText ? `Error: ${message}\n\n${opts.helpText}` : `Error: ${message}`;
+    console.error(opts.hint ? `${base}\nHint: ${opts.hint}` : base);
   }
   process.exit(1);
 }
@@ -372,14 +378,224 @@ function openBrowserUrl(url: string): void {
   child.unref();
 }
 
+const CLI_SAFE_PROFILE_RE = /^[a-zA-Z0-9_-]{1,48}$/;
+
+function validateCliSessionProfile(raw: string): string {
+  const clean = raw.trim();
+  if (!CLI_SAFE_PROFILE_RE.test(clean)) {
+    throw new Error(
+      `INVALID_SESSION_PROFILE: Profile "${clean}" must match /^[a-zA-Z0-9_-]{1,48}$/.`,
+    );
+  }
+  return clean;
+}
+
+function extractRunSessionOption(args: string[]): {
+  useSession: boolean;
+  sessionProfile?: string;
+  remainingArgs: string[];
+} {
+  let useSession = false;
+  let sessionProfile: string | undefined;
+  const remainingArgs: string[] = [];
+  let afterDoubleDash = false;
+  for (let i = 0; i < args.length; i++) {
+    const token = args[i]!;
+    if (afterDoubleDash) {
+      remainingArgs.push(token);
+      continue;
+    }
+    if (token === "--") {
+      afterDoubleDash = true;
+      remainingArgs.push(token);
+      continue;
+    }
+    if (token.startsWith("--session=")) {
+      const inlineVal = token.slice("--session=".length);
+      if (!inlineVal.trim()) {
+        throw new Error(
+          'Flag --session requires a non-empty profile name when "=" is provided (or omit "=" to use the default profile).',
+        );
+      }
+      useSession = true;
+      sessionProfile = validateCliSessionProfile(inlineVal);
+      continue;
+    }
+    if (token === "--session") {
+      useSession = true;
+      const next = args[i + 1];
+      if (next !== undefined && !next.startsWith("-") && !/^https?:\/\//i.test(next)) {
+        sessionProfile = validateCliSessionProfile(next);
+        i++;
+      } else {
+        sessionProfile = undefined;
+      }
+      continue;
+    }
+    remainingArgs.push(token);
+  }
+  return { useSession, sessionProfile, remainingArgs };
+}
+
+function createLiveBrowserSessionCapture(opts: {
+  context: import("playwright").BrowserContext;
+  initialPage: import("playwright").Page;
+  getTargetDomain: () => string;
+  onMainFrameNavigate?: (url: string) => void;
+  profile: string;
+  sessionManager: import("./engine/session-manager.js").SessionManager;
+  intervalMs?: number;
+}) {
+  let disposed = false;
+  let inFlight: Promise<void> | null = null;
+  let liveSnapshotCompleted = false;
+  let lastCaptured:
+    | { domain: string; profile: string; capturedCount: number; liveCookieCount: number }
+    | undefined;
+  const trackedPages = new Set<import("playwright").Page>();
+  const pageCleanups: Array<() => void> = [];
+
+  const captureSnapshotOnce = async (): Promise<void> => {
+    if (disposed) return;
+    if (inFlight) {
+      await inFlight.catch(() => {});
+      return;
+    }
+    const targetDomain = opts.getTargetDomain().trim();
+    if (!targetDomain || targetDomain === "(unknown host)") return;
+    const task = (async () => {
+      try {
+        const cap = await Promise.race([
+          opts.sessionManager.captureFromPlaywrightContext(opts.context, targetDomain, {
+            profile: opts.profile,
+            verify: false,
+            reconcileDeletions: true,
+          }),
+          new Promise<null>((r) => {
+            const t = setTimeout(() => r(null), 1500);
+            if (typeof t.unref === "function") t.unref();
+          }),
+        ]);
+        if (cap) {
+          liveSnapshotCompleted = true;
+          if (cap.capturedCount > 0) {
+            lastCaptured = {
+              domain: cap.metadata.domain,
+              profile: cap.metadata.profile,
+              capturedCount: cap.capturedCount,
+              liveCookieCount: cap.liveCookieCount,
+            };
+          }
+        }
+      } catch {
+        // context may already be closing or closed; preserve previous live snapshot
+      }
+    })();
+    inFlight = task.finally(() => {
+      if (inFlight === task) inFlight = null;
+    });
+    await inFlight;
+  };
+
+  const attachPage = (p: import("playwright").Page) => {
+    if (disposed || trackedPages.has(p)) return;
+    trackedPages.add(p);
+    const onNav = (frame: import("playwright").Frame) => {
+      try {
+        if (frame === p.mainFrame()) {
+          opts.onMainFrameNavigate?.(frame.url());
+          void captureSnapshotOnce();
+        }
+      } catch {
+        // ignore detached frame
+      }
+    };
+    const onLoad = () => {
+      void captureSnapshotOnce();
+    };
+    p.on("framenavigated", onNav);
+    p.on("load", onLoad);
+    pageCleanups.push(() => {
+      try {
+        p.off("framenavigated", onNav);
+        p.off("load", onLoad);
+      } catch {
+        // ignore closed page cleanup
+      }
+    });
+  };
+
+  attachPage(opts.initialPage);
+  const onNewPage = (p: import("playwright").Page) => attachPage(p);
+  opts.context.on("page", onNewPage);
+
+  const timer = setInterval(() => {
+    void captureSnapshotOnce();
+  }, opts.intervalMs ?? 1500);
+  if (typeof timer.unref === "function") timer.unref();
+
+  return {
+    captureNow: captureSnapshotOnce,
+    async finalize(optsFinalize: { markVerified?: boolean } = {}): Promise<{
+      captured?: { domain: string; profile: string; capturedCount: number };
+      liveSnapshotCompleted: boolean;
+    }> {
+      clearInterval(timer);
+      try {
+        opts.context.off("page", onNewPage);
+      } catch {
+        // ignore
+      }
+      for (const fn of pageCleanups) fn();
+      pageCleanups.length = 0;
+
+      if (inFlight) {
+        await Promise.race([
+          inFlight.catch(() => {}),
+          new Promise<void>((r) => {
+            const t = setTimeout(r, 1500);
+            if (typeof t.unref === "function") t.unref();
+          }),
+        ]);
+      }
+      await captureSnapshotOnce();
+      disposed = true;
+
+      if (optsFinalize.markVerified !== false && lastCaptured && lastCaptured.capturedCount > 0) {
+        try {
+          opts.sessionManager.markVerified(lastCaptured.domain, lastCaptured.profile);
+        } catch {
+          // non-fatal
+        }
+      }
+      return {
+        captured: lastCaptured
+          ? {
+              domain: lastCaptured.domain,
+              profile: lastCaptured.profile,
+              capturedCount: lastCaptured.capturedCount,
+            }
+          : undefined,
+        liveSnapshotCompleted,
+      };
+    },
+  };
+}
+
 function parseCommandOptions(
   args: string[],
   spec: SubcommandOptionSpec,
-): { flags: Record<string, string>; positionals: string[]; help: boolean } {
+): {
+  flags: Record<string, string>;
+  explicitOptionalValues: Record<string, string | null>;
+  positionals: string[];
+  help: boolean;
+} {
   if (hasHelpFlag(args)) {
-    return { flags: {}, positionals: [], help: true };
+    return { flags: {}, explicitOptionalValues: {}, positionals: [], help: true };
   }
   const flags: Record<string, string> = {};
+  const explicitOptionalValues: Record<string, string | null> = {};
   const positionals: string[] = [];
   let help = false;
   let afterDoubleDash = false;
@@ -432,6 +648,33 @@ function parseCommandOptions(
         }
         continue;
       }
+      if (spec.optionalValues?.has(key)) {
+        if (inlineVal !== undefined) {
+          if (!inlineVal.trim()) {
+            throw new Error(
+              `Flag --${key} requires a non-empty value when "=" is provided (or omit "=" to use the default value).`,
+            );
+          }
+          flags[key] = inlineVal;
+          explicitOptionalValues[key] = inlineVal;
+        } else {
+          const next = args[i + 1];
+          if (
+            next !== undefined &&
+            !next.startsWith("-") &&
+            !/^https?:\/\//i.test(next) &&
+            CLI_SAFE_PROFILE_RE.test(next)
+          ) {
+            flags[key] = next;
+            explicitOptionalValues[key] = next;
+            i++;
+          } else {
+            flags[key] = "true";
+            explicitOptionalValues[key] = null;
+          }
+        }
+        continue;
+      }
       throw new Error(`Unknown flag "--${key}"`);
     }
     if (token.startsWith("-") && token.length > 1) {
@@ -439,7 +682,7 @@ function parseCommandOptions(
     }
     positionals.push(token);
   }
-  return { flags, positionals, help };
+  return { flags, explicitOptionalValues, positionals, help };
 }
 
 function parseStrictNumericFlag(
@@ -715,6 +958,8 @@ const DOWNLOAD_HELP = [
   "  --expect <mime>       Expected MIME type or comma-separated list (e.g. application/pdf,image/png)",
   "  --max-bytes <n>       Maximum file size in bytes (default: 25 MiB, max: 100 MiB)",
   "  --timeout <ms>        HTTP request timeout in ms (500-60000, default: 15000)",
+  "  --session [profile]   Send encrypted saved session cookies and auto-recover on 401 (default: default)",
+  "  --no-auto-recover     Disable automatic session recovery on 401/403",
   "  --json                Output download receipt as JSON",
   "  --pretty              Pretty-print JSON output (implies --json)",
   "  --quiet               Suppress quiet trace footer",
@@ -886,6 +1131,8 @@ const RUN_HELP = [
   "  --show-browser        Run visibly in a local browser window for review",
   "  --cdp <url>           Reuse an existing local Chrome CDP session",
   "  --profile             Reuse saved local browser profile from `webrail login`",
+  "  --session [profile]   Bind encrypted portal session cookies and auto-recover on 401",
+  "  --no-auto-recover     Disable automatic Layer 3/4 session recovery on AUTH_REQUIRED",
   "  --no-cache            Bypass the read cache",
   "  --offline             Disable outbound network calls",
   "  -h, --help            Show this help message",
@@ -934,16 +1181,50 @@ const DOCTOR_HELP = [
   "  -h, --help        Show this help message",
 ].join("\n");
 
+const SESSION_HELP = [
+  "Usage: webrail session <subcommand> [options]",
+  "",
+  "Manage 4-layer encrypted local portal sessions (AES-256-GCM, 0600).",
+  "Cookies and secrets stay strictly on your machine and never touch LLMs or remote servers.",
+  "",
+  "Subcommands:",
+  "  webrail session list [--json]",
+  "  webrail session status <domain> [--profile <name>] [--json]",
+  "  webrail session import <domain> --from <storageState.json> [--profile <name>] [--json]",
+  "  webrail session configure <domain> [--profile <name>] [config options] [--json]",
+  "  webrail session keepalive <domain> [--profile <name>] [--daemon] [--interval <sec>] [--json]",
+  "  webrail session recover <domain> [--profile <name>] [--force] [--json]",
+  "  webrail session totp [<secret-or-otpauth-uri> | --stdin | --vault-ref <ref>] [--json]",
+  "  webrail session delete <domain> [--profile <name>] [--json]",
+  "",
+  "Configure options:",
+  "  --keepalive-url <url>          Heartbeat URL to prevent idle timeouts (Layer 2)",
+  "  --keepalive-interval <sec>     Seconds between keepalive pings (10-86400, default: 600)",
+  "  --keepalive-method <m>         GET, HEAD, or POST (default: GET)",
+  "  --sso-parent <domain>          Parent portal domain for SSO child re-jumps (Layer 3A)",
+  "  --sso-jump-url <url>           Parent/IdP redirect URL that mints child cookies",
+  "  --reauth-strategy <mode>       http_form, http_json, or browser_form (Layer 3B)",
+  "  --login-url <url>              Portal login endpoint URL for auto-reauth",
+  "  --vault-profile <name>         LocalBlindVault ref prefix (<name>.username / <name>.password)",
+  "  --totp-vault-field <field>     Vault field or ref storing the Base32 TOTP secret or otpauth:// URI",
+  "  --username-ref <ref>           Explicit vault ref for username",
+  "  --password-ref <ref>           Explicit vault ref for password",
+  "  --totp-ref <ref>               Explicit vault ref for TOTP secret",
+  "  --webhook-url <url>            SSRF-checked webhook URL for zero-secret MFA alerts (Layer 4)",
+  "  --webhook-format <fmt>         slack, discord, or generic (default: generic)",
+  "  -h, --help                     Show this help message",
+].join("\n");
+
 async function main() {
   const [, , cmd, ...rest] = process.argv;
 
   if (cmd === "--version" || cmd === "-v" || cmd === "version") {
-    console.log("1.3.0");
+    console.log("1.4.0");
     return;
   }
 
   const usageText = [
-    "webrail CLI v1.3.0",
+    "webrail CLI v1.4.0",
     "",
     "Quickstart:",
     "  webrail read https://en.wikipedia.org/wiki/HTTP     Read any public page over direct HTTP (0 browser RAM)",
@@ -952,11 +1233,11 @@ async function main() {
     "",
     "Core:",
     "  webrail read <url> [--out <path>] [--max-items <n>] [--json]       Extract structured page content (or save binary PDF/PNG)",
-    "  webrail download <url> [--out <path>] [--dir <dir>] [--json]       Download binary PDF/PNG/file directly to disk with SHA-256",
+    "  webrail download <url> [--out <path>] [--session] [--json]         Download binary PDF/PNG/file directly to disk with SHA-256",
     "  webrail report <url> [--svg <path>] [--json]                       Grade Agent-Readiness (A+ to F) and compare browser vs direct HTTP",
     "  webrail scan <url> [--verify] [--save] [--json]                    Discover endpoints and candidate actions (0 Chrome)",
     "  webrail discover [--domain <d>] [--query <q>] [--intent <i>]       Search compiled catalog and project actions",
-    "  webrail run <domain> <intent> [--dry-run] [--show-browser]         Run a compiled action or promoted project tool",
+    "  webrail run <domain> <intent> [--show-browser] [--session]         Run a compiled action or promoted project tool",
     "  webrail compile <url> <intent> [--actionKind read|write]           Compile a reusable direct-HTTP action from a URL",
     "",
     "Project & Replay:",
@@ -978,9 +1259,10 @@ async function main() {
     "  webrail doctor [--json] [--offline] [--policy <p>] [--lock <p>]    Run fast environment, MCP, permissions, and contract diagnostics",
     "",
     "Auth & Vault:",
-    "  webrail login [url] [--status]                                     One-time local browser sign-in (~/.webrail/chrome-profile)",
-    "  webrail resume [handoffId]                                         Complete human verification/login, then resume agent",
+    "  webrail login [url] [--status] [--profile <name>]                  One-time local browser sign-in (~/.webrail/chrome-profile)",
+    "  webrail resume [handoffId] [--profile <name>]                      Complete human verification/login, then resume agent",
     "  webrail logout                                                     Wipe saved local browser profile cookies",
+    "  webrail session <subcommand> [options]                             Manage encrypted portal sessions (4-layer persistence)",
     "  webrail vault <set|list|delete> ...                                Store host-scoped credentials in local encrypted vault",
     "  webrail dashboard [--tab usage|private|writes|team]                Open web account dashboard",
     "  webrail whoami | webrail upgrade pro                               Inspect account identity or upgrade to Pro",
@@ -1063,8 +1345,9 @@ async function main() {
       let parsedOpts: ReturnType<typeof parseCommandOptions>;
       try {
         parsedOpts = parseCommandOptions(rest, {
-          booleans: new Set(["json", "pretty", "offline", "debug", "quiet"]),
+          booleans: new Set(["json", "pretty", "offline", "debug", "quiet", "no-auto-recover"]),
           values: new Set(["out", "dir", "download-dir", "expect", "max-bytes", "timeout"]),
+          optionalValues: new Set(["session"]),
         });
       } catch (err) {
         emitCliValidationError(err instanceof Error ? err.message : String(err), {
@@ -1180,6 +1463,23 @@ async function main() {
         }
         expectedContentTypes = parsedExpect;
       }
+      const hasDlSessionFlag = Object.prototype.hasOwnProperty.call(
+        parsedOpts.explicitOptionalValues,
+        "session",
+      );
+      const dlUseSession = hasDlSessionFlag;
+      let dlSessionProfile: string | undefined;
+      if (hasDlSessionFlag && parsedOpts.explicitOptionalValues.session !== null) {
+        try {
+          dlSessionProfile = validateCliSessionProfile(parsedOpts.explicitOptionalValues.session!);
+        } catch (err) {
+          emitCliValidationError(err instanceof Error ? err.message : String(err), {
+            wantJson,
+            helpText: DOWNLOAD_HELP,
+          });
+        }
+      }
+      const dlNoAutoRecover = flags["no-auto-recover"] === "true";
       const dlPolicyCheck = await buildCliPolicyChecker(process.cwd());
       const { WebRailClient } = await import("./adapter/playwright-dropin.js");
       const dlClient = new WebRailClient({ registryDir: DEFAULT_BLUEPRINTS_DIR });
@@ -1194,6 +1494,13 @@ async function main() {
         offline: cliOffline,
         cwd: process.cwd(),
         policyCheck: dlPolicyCheck,
+        ...(dlUseSession ? { useSession: true } : {}),
+        ...(dlSessionProfile ? { sessionProfile: dlSessionProfile } : {}),
+        ...(dlNoAutoRecover
+          ? { autoRecoverSession: false }
+          : dlUseSession
+            ? { autoRecoverSession: true }
+            : {}),
       });
 
       const finalDomain =
@@ -1244,9 +1551,13 @@ async function main() {
           .trim();
         console.error(`Download failed (${code}): ${cleanMsg}`);
         if (code === "AUTH_REQUIRED") {
-          console.error(
-            `Hint:        Sign in once locally with \`npx webrail login ${sanitizeSingleLineDisplay(targetUrl)}\` or call \`fast.download(url, { saveTo })\` inside your authenticated Playwright page.`,
-          );
+          if (dlResult.resumeCommand) {
+            console.error(`Resume:      ${dlResult.resumeCommand}`);
+          } else {
+            console.error(
+              `Hint:        Sign in once locally with \`npx webrail login ${sanitizeSingleLineDisplay(targetUrl)}\`, pass \`--session\`, or call \`fast.download(url, { saveTo })\` inside your authenticated Playwright page.`,
+            );
+          }
         } else if (code === "UNEXPECTED_CONTENT_TYPE") {
           console.error(
             "Hint:        The server did not return the expected binary file (for example, an HTML login/error page or a different file type). Check the URL or adjust --expect.",
@@ -1267,7 +1578,9 @@ async function main() {
       console.log(`Type:        ${d.contentType}`);
       console.log(`Size:        ${d.bytes.toLocaleString("en-US")} bytes`);
       console.log(`SHA-256:     ${d.sha256}`);
-      console.log(`Performance: ${dlResult.latencyMs}ms | 0 MB Browser RAM`);
+      console.log(
+        `Performance: ${dlResult.latencyMs}ms | 0 MB Browser RAM${dlResult.sessionRecovered ? " | session auto-recovered" : ""}`,
+      );
       if (flags.quiet !== "true") {
         console.log(`\n${hook.footerLine}`);
       }
@@ -3936,6 +4249,779 @@ async function main() {
       process.exit(1);
     }
 
+    if (cmd === "session") {
+      const [sub, ...subRest] = rest;
+      const preWantJson = hasJsonFlag(rest);
+      if (!sub || sub === "--help" || sub === "-h" || sub === "help") {
+        console.log(SESSION_HELP);
+        return;
+      }
+      const {
+        SessionManager,
+        MIN_KEEPALIVE_INTERVAL_SECONDS,
+        validateKeepaliveIntervalSeconds,
+      } = await import("./engine/session-manager.js");
+      const { generateTotp } = await import("./engine/totp.js");
+      const testMinKeepaliveMsRaw =
+        process.env.VITEST === "true" && process.env.WEBRAIL_TEST_MIN_KEEPALIVE_MS
+          ? Number(process.env.WEBRAIL_TEST_MIN_KEEPALIVE_MS)
+          : undefined;
+      const cliMinKeepaliveMs =
+        testMinKeepaliveMsRaw !== undefined &&
+        Number.isFinite(testMinKeepaliveMsRaw) &&
+        testMinKeepaliveMsRaw >= 50
+          ? Math.floor(testMinKeepaliveMsRaw)
+          : undefined;
+      const cliMinKeepaliveSec =
+        cliMinKeepaliveMs !== undefined
+          ? cliMinKeepaliveMs / 1000
+          : MIN_KEEPALIVE_INTERVAL_SECONDS;
+      const sessionMgr = new SessionManager(
+        cliMinKeepaliveMs !== undefined ? { minKeepaliveIntervalMs: cliMinKeepaliveMs } : {},
+      );
+      const allowLocal =
+        process.env.VITEST === "true" || process.env.WEBRAIL_ALLOW_LOCALHOST === "true";
+
+      if (sub === "list") {
+        let parsed: ReturnType<typeof parseCommandOptions>;
+        try {
+          parsed = parseCommandOptions(subRest, {
+            booleans: new Set(["json", "pretty"]),
+            values: new Set([]),
+          });
+        } catch (err) {
+          emitCliValidationError(err instanceof Error ? err.message : String(err), {
+            wantJson: preWantJson,
+            helpText: SESSION_HELP,
+          });
+        }
+        if (parsed.help) {
+          console.log(SESSION_HELP);
+          return;
+        }
+        const wantJson = parsed.flags.json === "true" || parsed.flags.pretty === "true";
+        if (parsed.positionals.length > 0) {
+          emitCliValidationError(
+            `Unexpected positional argument "${parsed.positionals[0]}" for \`webrail session list\`.`,
+            {
+              wantJson,
+              hint: "Run `webrail session list [--json]` with no extra arguments.",
+            },
+          );
+        }
+        const sessions = sessionMgr.list();
+        if (wantJson) {
+          console.log(JSON.stringify({ ok: true, count: sessions.length, sessions }, null, 2));
+          return;
+        }
+        if (sessions.length === 0) {
+          console.log("No encrypted portal sessions saved yet.");
+          console.log("Sign in with `webrail login <url>` or import with `webrail session import <domain> --from <storageState.json>`.");
+          return;
+        }
+        for (const s of sessions) {
+          const exp = s.earliestExpiryAt ? ` | expires ${s.earliestExpiryAt}` : "";
+          console.log(
+            `${s.domain} (${s.profile}) [${s.status}] ${s.liveCookieCount}/${s.cookieCount} live cookies${exp}`,
+          );
+        }
+        return;
+      }
+
+      if (sub === "status") {
+        let parsed: ReturnType<typeof parseCommandOptions>;
+        try {
+          parsed = parseCommandOptions(subRest, {
+            booleans: new Set(["json", "pretty"]),
+            values: new Set(["profile"]),
+          });
+        } catch (err) {
+          emitCliValidationError(err instanceof Error ? err.message : String(err), {
+            wantJson: preWantJson,
+            helpText: SESSION_HELP,
+          });
+        }
+        if (parsed.help) {
+          console.log(SESSION_HELP);
+          return;
+        }
+        const wantJson = parsed.flags.json === "true" || parsed.flags.pretty === "true";
+        if (parsed.positionals.length !== 1) {
+          const msg =
+            parsed.positionals.length === 0
+              ? "Usage: webrail session status <domain> [--profile <name>] [--json]"
+              : `Unexpected extra argument "${parsed.positionals[1]}" for \`webrail session status\`.`;
+          emitCliValidationError(msg, {
+            wantJson,
+            hint: "Pass a single portal domain, e.g. `webrail session status app.example.com`.",
+          });
+        }
+        const domainArg = parsed.positionals[0]!;
+        const profile = parsed.flags.profile ?? "default";
+        try {
+          const meta = sessionMgr.getStatus(domainArg, profile);
+          if (!meta) {
+            const hint = `Sign in locally with \`webrail login https://${sanitizeSingleLineDisplay(domainArg)}\` or import cookies via \`webrail session import ${sanitizeSingleLineDisplay(domainArg)} --from <storageState.json>\`.`;
+            if (wantJson) {
+              console.log(
+                JSON.stringify(
+                  {
+                    ok: false,
+                    errorCode: "SESSION_NOT_FOUND",
+                    error: `No saved session for ${domainArg} (profile: ${profile}).`,
+                    hint,
+                  },
+                  null,
+                  2,
+                ),
+              );
+            } else {
+              console.error(`No saved session for ${domainArg} (profile: ${profile}).`);
+              console.error(`Hint: ${hint}`);
+            }
+            process.exitCode = 1;
+            return;
+          }
+          if (wantJson) {
+            console.log(JSON.stringify({ ok: true, session: meta }, null, 2));
+            return;
+          }
+          console.log(`Domain:       ${meta.domain}`);
+          console.log(`Profile:      ${meta.profile}`);
+          console.log(`Status:       ${meta.status}`);
+          console.log(`Cookies:      ${meta.liveCookieCount} live / ${meta.cookieCount} stored`);
+          if (meta.earliestExpiryAt) console.log(`Next Expiry:  ${meta.earliestExpiryAt}`);
+          if (meta.lastVerifiedAt) console.log(`Verified At:  ${meta.lastVerifiedAt}`);
+          if (meta.lastKeepaliveAt) console.log(`Keepalive At: ${meta.lastKeepaliveAt}`);
+          if (meta.lastReauthAt) console.log(`Reauth At:    ${meta.lastReauthAt}`);
+          if (meta.config.keepaliveUrl) {
+            const ivSec = Math.round((meta.config.keepaliveIntervalMs ?? 600_000) / 1000);
+            console.log(
+              `Keepalive:    ${meta.config.keepaliveMethod ?? "GET"} ${meta.config.keepaliveUrl} (every ${ivSec}s)`,
+            );
+          }
+          if (meta.config.ssoParentDomain) {
+            console.log(`SSO Parent:   ${meta.config.ssoParentDomain}`);
+          }
+          if (meta.config.reauthUrl) {
+            console.log(
+              `Auto-Reauth:  ${meta.config.reauthMode ?? "http_form"} ${meta.config.reauthUrl}`,
+            );
+          }
+          if (meta.pendingHandoffId) {
+            console.log(`Pending MFA:  webrail resume ${meta.pendingHandoffId}`);
+          }
+          return;
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          emitCliValidationError(msg, { wantJson });
+        }
+      }
+
+      if (sub === "import") {
+        let parsed: ReturnType<typeof parseCommandOptions>;
+        try {
+          parsed = parseCommandOptions(subRest, {
+            booleans: new Set(["json", "pretty"]),
+            values: new Set(["from", "profile"]),
+          });
+        } catch (err) {
+          emitCliValidationError(err instanceof Error ? err.message : String(err), {
+            wantJson: preWantJson,
+            helpText: SESSION_HELP,
+          });
+        }
+        if (parsed.help) {
+          console.log(SESSION_HELP);
+          return;
+        }
+        const wantJson = parsed.flags.json === "true" || parsed.flags.pretty === "true";
+        const fromPath = parsed.flags.from;
+        if (parsed.positionals.length !== 1 || !fromPath) {
+          const msg =
+            parsed.positionals.length > 1
+              ? `Unexpected extra argument "${parsed.positionals[1]}" for \`webrail session import\`.`
+              : "Usage: webrail session import <domain> --from <storageState.json> [--profile <name>] [--json]";
+          emitCliValidationError(msg, {
+            wantJson,
+            hint: "Pass one domain and `--from <path/to/storageState.json>`.",
+          });
+        }
+        const domainArg = parsed.positionals[0]!;
+        const profile = parsed.flags.profile ?? "default";
+        try {
+          const res = sessionMgr.importStorageState(domainArg, fromPath, profile);
+          if (wantJson) {
+            console.log(
+              JSON.stringify(
+                {
+                  ok: true,
+                  importedCount: res.importedCount,
+                  acceptedCount: res.acceptedCount,
+                  expiredCount: res.expiredCount,
+                  invalidCount: res.invalidCount,
+                  unmatchedCount: res.unmatchedCount,
+                  liveCookieCount: res.liveCookieCount,
+                  session: res.metadata,
+                },
+                null,
+                2,
+              ),
+            );
+            return;
+          }
+          console.log(
+            `Imported ${res.importedCount} cookies for ${res.metadata.domain} (profile: ${res.metadata.profile}, status: ${res.metadata.status}).`,
+          );
+          return;
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          emitCliValidationError(msg, { wantJson });
+        }
+      }
+
+      if (sub === "configure") {
+        let parsed: ReturnType<typeof parseCommandOptions>;
+        try {
+          parsed = parseCommandOptions(subRest, {
+            booleans: new Set(["json", "pretty"]),
+            values: new Set([
+              "profile",
+              "keepalive-url",
+              "keepalive-interval",
+              "keepalive-method",
+              "sso-parent",
+              "sso-parent-profile",
+              "sso-jump-url",
+              "sso-refresh-url",
+              "reauth-strategy",
+              "reauth-mode",
+              "login-url",
+              "reauth-url",
+              "vault-profile",
+              "totp-vault-field",
+              "username-ref",
+              "password-ref",
+              "totp-ref",
+              "username-field",
+              "password-field",
+              "totp-field",
+              "csrf-selector",
+              "csrf-field",
+              "username-selector",
+              "password-selector",
+              "totp-selector",
+              "submit-selector",
+              "post-login-selector",
+              "webhook-url",
+              "webhook-format",
+            ]),
+          });
+        } catch (err) {
+          emitCliValidationError(err instanceof Error ? err.message : String(err), {
+            wantJson: preWantJson,
+            helpText: SESSION_HELP,
+          });
+        }
+        if (parsed.help) {
+          console.log(SESSION_HELP);
+          return;
+        }
+        const wantJson = parsed.flags.json === "true" || parsed.flags.pretty === "true";
+        if (parsed.positionals.length !== 1) {
+          const msg =
+            parsed.positionals.length === 0
+              ? "Usage: webrail session configure <domain> [--keepalive-url <url>] [--reauth-strategy ...] [--webhook-url <url>] [--json]"
+              : `Unexpected extra argument "${parsed.positionals[1]}" for \`webrail session configure\`.`;
+          emitCliValidationError(msg, {
+            wantJson,
+            hint: "Pass one portal domain followed by configuration flags.",
+          });
+        }
+        const domainArg = parsed.positionals[0]!;
+        const f = parsed.flags;
+        const profile = f.profile ?? "default";
+        const patch: import("./engine/session-manager.js").PortalSessionConfig = {};
+
+        try {
+          if (f["keepalive-url"]) patch.keepaliveUrl = f["keepalive-url"];
+          if (f["keepalive-interval"] !== undefined) {
+            const rawSec = Number(f["keepalive-interval"].trim());
+            const sec = validateKeepaliveIntervalSeconds(rawSec, {
+              minSeconds: cliMinKeepaliveSec,
+            });
+            patch.keepaliveIntervalMs = Math.round(sec * 1000);
+          }
+          if (f["keepalive-method"]) {
+            const m = f["keepalive-method"].trim().toUpperCase();
+            if (m !== "GET" && m !== "HEAD" && m !== "POST") {
+              throw new Error('Invalid --keepalive-method (expected GET, HEAD, or POST).');
+            }
+            patch.keepaliveMethod = m;
+          }
+          if (f["sso-parent"]) patch.ssoParentDomain = f["sso-parent"];
+          if (f["sso-parent-profile"]) patch.ssoParentProfile = f["sso-parent-profile"];
+          if (f["sso-jump-url"] || f["sso-refresh-url"]) {
+            patch.ssoRefreshUrl = f["sso-jump-url"] ?? f["sso-refresh-url"];
+          }
+          const rawStrat = f["reauth-strategy"] ?? f["reauth-mode"];
+          if (rawStrat) {
+            const s = rawStrat.trim().toLowerCase();
+            if (s !== "http_form" && s !== "http_json" && s !== "browser_form") {
+              throw new Error(
+                'Invalid --reauth-strategy (expected http_form, http_json, or browser_form).',
+              );
+            }
+            patch.reauthMode = s;
+          }
+          if (f["login-url"] || f["reauth-url"]) {
+            patch.reauthUrl = f["login-url"] ?? f["reauth-url"];
+          }
+          const vaultRefs: NonNullable<typeof patch.vaultRefs> = {};
+          if (f["vault-profile"]) {
+            const vp = f["vault-profile"].trim();
+            vaultRefs.usernameRef = `${vp}.username`;
+            vaultRefs.passwordRef = `${vp}.password`;
+            if (f["totp-vault-field"]) {
+              const tf = f["totp-vault-field"].trim();
+              vaultRefs.totpRef = tf.includes(".") ? tf : `${vp}.${tf}`;
+            }
+          } else if (f["totp-vault-field"]) {
+            vaultRefs.totpRef = f["totp-vault-field"].trim();
+          }
+          if (f["username-ref"]) vaultRefs.usernameRef = f["username-ref"].trim();
+          if (f["password-ref"]) vaultRefs.passwordRef = f["password-ref"].trim();
+          if (f["totp-ref"]) vaultRefs.totpRef = f["totp-ref"].trim();
+          if (Object.keys(vaultRefs).length > 0) {
+            patch.vaultRefs = vaultRefs;
+          }
+
+          const reauthFields: NonNullable<typeof patch.reauthFields> = {};
+          if (f["username-field"]) reauthFields.usernameField = f["username-field"];
+          if (f["password-field"]) reauthFields.passwordField = f["password-field"];
+          if (f["totp-field"]) reauthFields.totpField = f["totp-field"];
+          if (f["csrf-selector"]) reauthFields.csrfSelector = f["csrf-selector"];
+          if (f["csrf-field"]) reauthFields.csrfField = f["csrf-field"];
+          if (f["username-selector"]) reauthFields.usernameSelector = f["username-selector"];
+          if (f["password-selector"]) reauthFields.passwordSelector = f["password-selector"];
+          if (f["totp-selector"]) reauthFields.totpSelector = f["totp-selector"];
+          if (f["submit-selector"]) reauthFields.submitSelector = f["submit-selector"];
+          if (f["post-login-selector"]) reauthFields.postLoginSelector = f["post-login-selector"];
+          if (Object.keys(reauthFields).length > 0) {
+            patch.reauthFields = reauthFields;
+          }
+
+          if (f["webhook-url"]) patch.webhookUrl = f["webhook-url"];
+          if (f["webhook-format"]) {
+            const fmt = f["webhook-format"].trim().toLowerCase();
+            if (fmt !== "slack" && fmt !== "discord" && fmt !== "generic") {
+              throw new Error('Invalid --webhook-format (expected slack, discord, or generic).');
+            }
+            patch.webhookFormat = fmt;
+          }
+
+          const meta = sessionMgr.configure(domainArg, patch, profile);
+          if (wantJson) {
+            console.log(JSON.stringify({ ok: true, session: meta }, null, 2));
+            return;
+          }
+          const effIvInfo = meta.config.keepaliveIntervalMs
+            ? `, keepaliveInterval=${meta.config.keepaliveIntervalMs / 1000}s`
+            : "";
+          console.log(
+            `Configured session persistence for ${meta.domain} (profile: ${meta.profile}, status: ${meta.status}${effIvInfo}).`,
+          );
+          return;
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          emitCliValidationError(msg, { wantJson });
+        }
+      }
+
+      if (sub === "keepalive") {
+        let parsed: ReturnType<typeof parseCommandOptions>;
+        try {
+          parsed = parseCommandOptions(subRest, {
+            booleans: new Set(["json", "pretty", "daemon", "offline", "no-auto-recover"]),
+            values: new Set(["profile", "interval", "timeout"]),
+          });
+        } catch (err) {
+          emitCliValidationError(err instanceof Error ? err.message : String(err), {
+            wantJson: preWantJson,
+            helpText: SESSION_HELP,
+          });
+        }
+        if (parsed.help) {
+          console.log(SESSION_HELP);
+          return;
+        }
+        const wantJson = parsed.flags.json === "true" || parsed.flags.pretty === "true";
+        if (parsed.positionals.length !== 1) {
+          const msg =
+            parsed.positionals.length === 0
+              ? "Usage: webrail session keepalive <domain> [--profile <name>] [--daemon] [--interval <sec>] [--json]"
+              : `Unexpected extra argument "${parsed.positionals[1]}" for \`webrail session keepalive\`.`;
+          emitCliValidationError(msg, {
+            wantJson,
+            hint: "Pass a single portal domain, e.g. `webrail session keepalive app.example.com --daemon`.",
+          });
+        }
+        const domainArg = parsed.positionals[0]!;
+        const profile = parsed.flags.profile ?? "default";
+        let intervalMs: number | undefined;
+        let timeoutMs: number | undefined;
+        try {
+          if (parsed.flags.interval !== undefined) {
+            const rawSec = Number(parsed.flags.interval.trim());
+            const sec = validateKeepaliveIntervalSeconds(rawSec, {
+              minSeconds: cliMinKeepaliveSec,
+            });
+            intervalMs = Math.round(sec * 1000);
+          }
+          if (parsed.flags.timeout) {
+            timeoutMs = parseStrictNumericFlag(parsed.flags.timeout, "timeout", {
+              min: 500,
+              max: 60_000,
+            });
+          }
+        } catch (err) {
+          emitCliValidationError(err instanceof Error ? err.message : String(err), { wantJson });
+        }
+        const autoRecover = parsed.flags["no-auto-recover"] !== "true";
+        const isDaemon = parsed.flags.daemon === "true";
+
+        if (isDaemon) {
+          let daemon: ReturnType<typeof sessionMgr.startKeepalive>;
+          try {
+            daemon = sessionMgr.startKeepalive([domainArg], {
+              profile,
+              intervalMs,
+              timeoutMs,
+              allowLocalhost: allowLocal,
+              offline: cliOffline,
+              autoRecover,
+              unref: false,
+              onTick: (tickRes) => {
+                if (wantJson) {
+                  console.log(JSON.stringify(tickRes));
+                } else {
+                  console.log(
+                    `[keepalive] ${tickRes.domain} (${tickRes.profile}): ${tickRes.ok ? "ok" : tickRes.errorCode ?? "failed"} (status=${tickRes.status}, rotated=${tickRes.rotatedCookies}, ${tickRes.latencyMs}ms)`,
+                  );
+                }
+              },
+            });
+          } catch (err) {
+            emitCliValidationError(err instanceof Error ? err.message : String(err), { wantJson });
+          }
+          const effIntervals = Object.entries(daemon.effectiveIntervalsMs);
+          if (effIntervals.length > 0 && !wantJson) {
+            const [dName, effMs] = effIntervals[0]!;
+            console.error(
+              `[keepalive] Daemon running for ${dName} (profile=${profile}, interval=${effMs / 1000}s). Press Ctrl+C to stop.`,
+            );
+          }
+          await daemon.tickNow(domainArg);
+          await new Promise<void>((resolve) => {
+            let stopping = false;
+            const stopAll = () => {
+              if (stopping) return;
+              stopping = true;
+              process.off("SIGINT", stopAll);
+              process.off("SIGTERM", stopAll);
+              void daemon.stopAndWait().finally(() => resolve());
+            };
+            process.once("SIGINT", stopAll);
+            process.once("SIGTERM", stopAll);
+          });
+          process.exitCode = 0;
+          return;
+        }
+
+        const res = await sessionMgr.keepaliveOnce(domainArg, {
+          profile,
+          timeoutMs,
+          allowLocalhost: allowLocal,
+          offline: cliOffline,
+          autoRecover,
+        });
+        if (wantJson) {
+          console.log(JSON.stringify(res, null, 2));
+        } else if (res.ok) {
+          console.log(
+            `Keepalive OK for ${res.domain} (${res.profile}): status=${res.status}, rotated=${res.rotatedCookies}${res.recovered ? `, recovered via ${res.recoveryMethod}` : ""} (${res.latencyMs}ms)`,
+          );
+        } else {
+          console.error(
+            `Keepalive failed for ${res.domain} (${res.errorCode ?? "KEEPALIVE_FAILED"}): ${res.error ?? "Unknown error"}`,
+          );
+        }
+        process.exitCode = res.ok ? 0 : 1;
+        return;
+      }
+
+      if (sub === "recover") {
+        let parsed: ReturnType<typeof parseCommandOptions>;
+        try {
+          parsed = parseCommandOptions(subRest, {
+            booleans: new Set(["json", "pretty", "force", "offline"]),
+            values: new Set(["profile", "timeout", "webhook-url"]),
+          });
+        } catch (err) {
+          emitCliValidationError(err instanceof Error ? err.message : String(err), {
+            wantJson: preWantJson,
+            helpText: SESSION_HELP,
+          });
+        }
+        if (parsed.help) {
+          console.log(SESSION_HELP);
+          return;
+        }
+        const wantJson = parsed.flags.json === "true" || parsed.flags.pretty === "true";
+        if (parsed.positionals.length !== 1) {
+          const msg =
+            parsed.positionals.length === 0
+              ? "Usage: webrail session recover <domain> [--profile <name>] [--force] [--json]"
+              : `Unexpected extra argument "${parsed.positionals[1]}" for \`webrail session recover\`.`;
+          emitCliValidationError(msg, {
+            wantJson,
+            hint: "Pass a single portal domain, e.g. `webrail session recover app.example.com`.",
+          });
+        }
+        const domainArg = parsed.positionals[0]!;
+        const profile = parsed.flags.profile ?? "default";
+        let timeoutMs: number | undefined;
+        try {
+          if (parsed.flags.timeout) {
+            timeoutMs = parseStrictNumericFlag(parsed.flags.timeout, "timeout", {
+              min: 500,
+              max: 60_000,
+            });
+          }
+        } catch (err) {
+          emitCliValidationError(err instanceof Error ? err.message : String(err), { wantJson });
+        }
+        const res = await sessionMgr.recoverSession(domainArg, {
+          profile,
+          force: parsed.flags.force === "true",
+          timeoutMs,
+          webhookUrl: parsed.flags["webhook-url"],
+          allowLocalhost: allowLocal,
+          offline: cliOffline,
+        });
+        if (wantJson) {
+          console.log(JSON.stringify(res, null, 2));
+        } else if (res.ok) {
+          console.log(
+            `Recovered session for ${res.domain} (${res.profile}) via ${res.method ?? "auto"} (${res.rotatedCookies} cookies, ${res.latencyMs}ms).`,
+          );
+        } else {
+          console.error(
+            `Recovery stopped for ${res.domain} (${res.errorCode ?? "REAUTH_FAILED"}): ${res.error ?? "Unknown error"}`,
+          );
+          if (res.resumeCommand) {
+            console.error(`Resume: ${res.resumeCommand}`);
+            console.error(
+              `Hint: Complete sign-in/MFA locally with \`${res.resumeCommand}\` to refresh this encrypted session.`,
+            );
+          } else if (res.errorCode === "SESSION_RECOVERY_COOLDOWN") {
+            console.error(
+              "Hint: Wait for cooldown to expire or re-run with `--force` after verifying credentials.",
+            );
+          } else {
+            console.error(
+              `Hint: Configure auto-reauth via \`webrail session configure ${sanitizeSingleLineDisplay(res.domain)} --reauth-strategy http_form --login-url <url> --vault-profile <name>\` or sign in via \`webrail login https://${sanitizeSingleLineDisplay(res.domain)}\`.`,
+            );
+          }
+        }
+        process.exitCode = res.ok ? 0 : 1;
+        return;
+      }
+
+      if (sub === "totp") {
+        let parsed: ReturnType<typeof parseCommandOptions>;
+        try {
+          parsed = parseCommandOptions(subRest, {
+            booleans: new Set(["json", "pretty", "stdin"]),
+            values: new Set(["vault-ref"]),
+          });
+        } catch (err) {
+          emitCliValidationError(err instanceof Error ? err.message : String(err), {
+            wantJson: preWantJson,
+            helpText: SESSION_HELP,
+          });
+        }
+        if (parsed.help) {
+          console.log(SESSION_HELP);
+          return;
+        }
+        const wantJson = parsed.flags.json === "true" || parsed.flags.pretty === "true";
+        const useStdinFlag = parsed.flags.stdin === "true";
+        const vaultRefFlag = parsed.flags["vault-ref"];
+        const totpHint =
+          "Pass a Base32 TOTP secret or otpauth://totp/... URI, pipe via `--stdin` (or `-`), or read from local vault via `--vault-ref <ref>`.";
+
+        if (useStdinFlag && vaultRefFlag) {
+          emitCliValidationError(
+            "Cannot combine `--stdin` and `--vault-ref` on `webrail session totp`.",
+            { wantJson, hint: totpHint },
+          );
+        }
+
+        let secretInput = "";
+        if (vaultRefFlag) {
+          if (parsed.positionals.length > 0) {
+            emitCliValidationError(
+              `Unexpected positional argument "${parsed.positionals[0]}" when using \`--vault-ref\`.`,
+              { wantJson, hint: totpHint },
+            );
+          }
+          try {
+            const { LocalBlindVault } = await import("./vault/local-vault.js");
+            const v = new LocalBlindVault();
+            const val = v.get(vaultRefFlag.trim());
+            if (!val) {
+              emitCliValidationError(`Vault reference "${vaultRefFlag}" not found.`, {
+                wantJson,
+                errorCode: "VAULT_SECRET_MISSING",
+                hint: `Store your TOTP secret first with \`webrail vault set ${sanitizeSingleLineDisplay(vaultRefFlag)} --host <domain> <secret>\`.`,
+              });
+            }
+            secretInput = val;
+          } catch (err) {
+            emitCliValidationError(err instanceof Error ? err.message : String(err), {
+              wantJson,
+              errorCode: "VAULT_SECRET_MISSING",
+              hint: totpHint,
+            });
+          }
+        } else if (
+          useStdinFlag ||
+          (parsed.positionals.length === 1 && parsed.positionals[0] === "-")
+        ) {
+          if (
+            useStdinFlag &&
+            parsed.positionals.length > 0 &&
+            !(parsed.positionals.length === 1 && parsed.positionals[0] === "-")
+          ) {
+            emitCliValidationError(
+              `Unexpected positional argument "${parsed.positionals[0]}" when using \`--stdin\`.`,
+              { wantJson, hint: totpHint },
+            );
+          }
+          try {
+            secretInput = fs.readFileSync(0, "utf-8").trim();
+          } catch (err) {
+            emitCliValidationError(
+              `Failed to read TOTP secret from stdin: ${err instanceof Error ? err.message : String(err)}`,
+              { wantJson, errorCode: "INVALID_TOTP_SECRET", hint: totpHint },
+            );
+          }
+          if (!secretInput) {
+            emitCliValidationError("No TOTP secret received on stdin.", {
+              wantJson,
+              errorCode: "INVALID_TOTP_SECRET",
+              hint: totpHint,
+            });
+          }
+        } else {
+          if (parsed.positionals.length !== 1) {
+            const msg =
+              parsed.positionals.length === 0
+                ? "Usage: webrail session totp [<secret-or-otpauth-uri> | --stdin | --vault-ref <ref>] [--json]"
+                : `Unexpected extra argument "${parsed.positionals[1]}" for \`webrail session totp\`.`;
+            emitCliValidationError(msg, { wantJson, hint: totpHint });
+          }
+          secretInput = parsed.positionals[0]!;
+        }
+
+        try {
+          const totp = generateTotp(secretInput);
+          if (wantJson) {
+            console.log(
+              JSON.stringify(
+                {
+                  ok: true,
+                  code: totp.code,
+                  remainingSec: totp.remainingSec,
+                  periodSec: totp.periodSec,
+                  digits: totp.digits,
+                  algorithm: totp.algorithm,
+                },
+                null,
+                2,
+              ),
+            );
+            return;
+          }
+          console.log(`${totp.code} (valid for ${totp.remainingSec}s)`);
+          return;
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : "Invalid TOTP secret.";
+          emitCliValidationError(msg, {
+            wantJson,
+            errorCode: "INVALID_TOTP_SECRET",
+            hint: totpHint,
+          });
+        }
+      }
+
+      if (sub === "delete") {
+        let parsed: ReturnType<typeof parseCommandOptions>;
+        try {
+          parsed = parseCommandOptions(subRest, {
+            booleans: new Set(["json", "pretty"]),
+            values: new Set(["profile"]),
+          });
+        } catch (err) {
+          emitCliValidationError(err instanceof Error ? err.message : String(err), {
+            wantJson: preWantJson,
+            helpText: SESSION_HELP,
+          });
+        }
+        if (parsed.help) {
+          console.log(SESSION_HELP);
+          return;
+        }
+        const wantJson = parsed.flags.json === "true" || parsed.flags.pretty === "true";
+        if (parsed.positionals.length !== 1) {
+          const msg =
+            parsed.positionals.length === 0
+              ? "Usage: webrail session delete <domain> [--profile <name>] [--json]"
+              : `Unexpected extra argument "${parsed.positionals[1]}" for \`webrail session delete\`.`;
+          emitCliValidationError(msg, {
+            wantJson,
+            hint: "Pass a single portal domain, e.g. `webrail session delete app.example.com`.",
+          });
+        }
+        const domainArg = parsed.positionals[0]!;
+        const profile = parsed.flags.profile ?? "default";
+        try {
+          const deleted = sessionMgr.delete(domainArg, profile);
+          if (wantJson) {
+            console.log(
+              JSON.stringify({ ok: true, domain: domainArg, profile, deleted }, null, 2),
+            );
+            return;
+          }
+          console.log(
+            deleted
+              ? `Deleted encrypted session for ${domainArg} (profile: ${profile}).`
+              : `No saved session found for ${domainArg} (profile: ${profile}).`,
+          );
+          return;
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          emitCliValidationError(msg, { wantJson });
+        }
+      }
+
+      emitCliValidationError(`Unknown session subcommand "${sub}".`, {
+        wantJson: preWantJson,
+        helpText: SESSION_HELP,
+      });
+    }
+
     if (cmd === "serve") {
       const { startLocalSidecarServer } = await import("./server/local-sidecar.js");
       const flags = parseFlags(rest);
@@ -4183,7 +5269,41 @@ async function main() {
     if (cmd === "login" || cmd === "resume") {
       mayUseSharedBrowser = true;
       if (cmd === "login") {
-        const flags = parseFlags(rest);
+        const preWantJson = hasJsonFlag(rest);
+        let parsedLogin: ReturnType<typeof parseCommandOptions>;
+        try {
+          parsedLogin = parseCommandOptions(rest, {
+            booleans: new Set(["status", "force", "offline", "json", "pretty"]),
+            values: new Set(["profile", "session-profile"]),
+          });
+        } catch (err) {
+          emitCliValidationError(err instanceof Error ? err.message : String(err), {
+            wantJson: preWantJson,
+          });
+        }
+        if (parsedLogin.help) {
+          console.log(
+            "Usage: webrail login [url] [--profile <name>] [--status] [--force]\n\nSign into portals locally and sync encrypted session cookies.",
+          );
+          return;
+        }
+        const flags = parsedLogin.flags;
+        const wantJson = flags.json === "true" || flags.pretty === "true";
+        if (parsedLogin.positionals.length > 1) {
+          emitCliValidationError(
+            `Unexpected extra argument "${parsedLogin.positionals[1]}". Pass at most one starting URL.`,
+            { wantJson },
+          );
+        }
+        let loginSessionProfile = "default";
+        try {
+          const rawProfile = flags.profile ?? flags["session-profile"];
+          if (rawProfile !== undefined) {
+            loginSessionProfile = validateCliSessionProfile(rawProfile);
+          }
+        } catch (err) {
+          emitCliValidationError(err instanceof Error ? err.message : String(err), { wantJson });
+        }
         const {
           getDefaultChromeProfileDir,
           hasSavedChromeProfile,
@@ -4219,7 +5339,7 @@ async function main() {
           );
           process.exit(1);
         }
-        const startUrl = rest.find((t) => !t.startsWith("--"));
+        const startUrl = parsedLogin.positionals[0];
         if (startUrl) {
           const allowLocal =
             process.env.VITEST === "true" || process.env.WEBRAIL_ALLOW_LOCALHOST === "true";
@@ -4230,18 +5350,44 @@ async function main() {
             `Sign into the sites you want your local agent to access, then close the browser window (or press Enter / Ctrl+C here when done).\n` +
             `Cookies stay strictly on your machine and are reused headlessly by webrail_act / webrail_learn.`,
         );
+        const { SessionManager } = await import("./engine/session-manager.js");
+        const sessMgr = new SessionManager();
         const conn = await launchPersistentProfilePage({ headless: false, profileDir });
         const closeWatcher = watchInteractiveProfileClose(conn.context);
         let closedBy: Awaited<typeof closeWatcher.promise> | undefined;
+        let sessionCaptured: { domain: string; capturedCount: number; profile: string } | undefined;
+        let lastVisitedDomain = startUrl ? extractDomainFromUrl(startUrl) : "";
+        const liveCapture = createLiveBrowserSessionCapture({
+          context: conn.context,
+          initialPage: conn.page,
+          profile: loginSessionProfile,
+          sessionManager: sessMgr,
+          getTargetDomain: () => (startUrl ? extractDomainFromUrl(startUrl) : lastVisitedDomain),
+          onMainFrameNavigate: (navUrl) => {
+            try {
+              const u = new URL(navUrl);
+              if (u.protocol === "http:" || u.protocol === "https:") {
+                lastVisitedDomain = u.hostname.toLowerCase();
+              }
+            } catch {
+              // ignore non-http URLs
+            }
+          },
+        });
         try {
           if (startUrl) {
             await Promise.race([
               conn.page.goto(startUrl, { waitUntil: "domcontentloaded", timeout: 30_000 }).catch(() => {}),
               closeWatcher.promise,
             ]);
+            await liveCapture.captureNow();
           }
           closedBy = await closeWatcher.promise;
         } finally {
+          const finalCap = await liveCapture.finalize({ markVerified: true });
+          if (finalCap.captured) {
+            sessionCaptured = finalCap.captured;
+          }
           closeWatcher.dispose();
           await conn.release();
         }
@@ -4255,7 +5401,11 @@ async function main() {
               ? "Finished from terminal (Enter)"
               : "Finished from terminal";
         console.error(
-          `${closeSummary}: local session ${saved ? "saved" : "closed"} (${profileDir}).`,
+          `${closeSummary}: local browser profile ${saved ? "saved" : "closed"} (${profileDir})${
+            sessionCaptured
+              ? ` + ${sessionCaptured.capturedCount} encrypted cookies synced for ${sessionCaptured.domain} (profile: ${sessionCaptured.profile})`
+              : " (0 encrypted session cookies captured)"
+          }.`,
         );
         console.log(
           JSON.stringify(
@@ -4264,8 +5414,11 @@ async function main() {
               profileDir,
               saved,
               closedBy,
-              nextStep:
-                "Your local MCP/CLI agents now reuse this session headlessly (0 popups, private schemas only). Wipe anytime with: npx webrail logout",
+              sessionCaptureStatus: sessionCaptured ? "captured" : "profile_only",
+              ...(sessionCaptured ? { sessionCaptured } : {}),
+              nextStep: sessionCaptured
+                ? "Your local MCP/CLI agents now reuse this session headlessly (pass --session for 0-RAM direct HTTP). Wipe anytime with: npx webrail logout"
+                : "Browser profile saved locally (no encrypted session cookies were captured). Retry `webrail login <url>` after signing in or import cookies via `webrail session import <domain> --from <storageState.json>`.",
             },
             null,
             2,
@@ -4275,7 +5428,41 @@ async function main() {
       }
 
       if (cmd === "resume") {
-        const flags = parseFlags(rest);
+        const preWantJson = hasJsonFlag(rest);
+        let parsedResume: ReturnType<typeof parseCommandOptions>;
+        try {
+          parsedResume = parseCommandOptions(rest, {
+            booleans: new Set(["force", "offline", "json", "pretty"]),
+            values: new Set(["profile", "session-profile"]),
+          });
+        } catch (err) {
+          emitCliValidationError(err instanceof Error ? err.message : String(err), {
+            wantJson: preWantJson,
+          });
+        }
+        if (parsedResume.help) {
+          console.log(
+            "Usage: webrail resume [handoffId] [--profile <name>] [--force]\n\nComplete pending human verification or MFA sign-in and sync cookies locally.",
+          );
+          return;
+        }
+        const flags = parsedResume.flags;
+        const wantJson = flags.json === "true" || flags.pretty === "true";
+        if (parsedResume.positionals.length > 1) {
+          emitCliValidationError(
+            `Unexpected extra argument "${parsedResume.positionals[1]}". Pass at most one handoff ID.`,
+            { wantJson },
+          );
+        }
+        let explicitProfileOverride: string | undefined;
+        try {
+          const rawProfile = flags.profile ?? flags["session-profile"];
+          if (rawProfile !== undefined) {
+            explicitProfileOverride = validateCliSessionProfile(rawProfile);
+          }
+        } catch (err) {
+          emitCliValidationError(err instanceof Error ? err.message : String(err), { wantJson });
+        }
         if (cliOffline) {
           console.error(
             "Offline mode (--offline / WEBRAIL_OFFLINE=1): refused to open interactive verification browser.",
@@ -4303,7 +5490,7 @@ async function main() {
         }
         const allowLocal =
           process.env.VITEST === "true" || process.env.WEBRAIL_ALLOW_LOCALHOST === "true";
-        const explicitId = rest.find((t) => !t.startsWith("--"));
+        const explicitId = parsedResume.positionals[0];
         const handoff = explicitId
           ? await loadHumanHandoff(explicitId, { allowLocalhost: allowLocal })
           : await loadLatestPendingHandoff({ allowLocalhost: allowLocal });
@@ -4322,14 +5509,26 @@ async function main() {
         } catch {
           displayHost = "(unknown host)";
         }
+        const resumeSessionDomain =
+          handoff.sessionDomain?.trim() ||
+          (displayHost && displayHost !== "(unknown host)" ? displayHost : "");
+        const resumeSessionProfile =
+          explicitProfileOverride ?? handoff.sessionProfile?.trim() ?? "default";
+        const isSessionBoundHandoff = Boolean(handoff.sessionDomain);
+
         const profileDir = getDefaultChromeProfileDir();
         console.error(
           `Opening local webrail browser (${profileDir}, mode 0700, no debug port) for human ${handoff.kind}:\n` +
-            `  Host  : ${displayHost} (verify this is the site you expect before signing in)\n` +
-            `  URL   : ${displayUrl}\n` +
-            `  Reason: ${handoff.reason}\n` +
+            `  Host   : ${displayHost} (verify this is the site you expect before signing in)\n` +
+            (resumeSessionDomain
+              ? `  Session: ${resumeSessionDomain} (profile: ${resumeSessionProfile})\n`
+              : "") +
+            `  URL    : ${displayUrl}\n` +
+            `  Reason : ${handoff.reason}\n` +
             `Complete the check/login in the browser window, then close the window (or press Enter / Ctrl+C here) to save cookies locally and let your agent resume.`,
         );
+        const { SessionManager } = await import("./engine/session-manager.js");
+        const sessMgr = new SessionManager();
         const conn = await launchPersistentProfilePage({ headless: false, profileDir });
         let ssrfBlockReason: string | null = null;
         let gotoFailed = false;
@@ -4343,6 +5542,17 @@ async function main() {
           },
         });
         const closeWatcher = watchInteractiveProfileClose(conn.context);
+        let resumeSessionCaptured:
+          | { domain: string; profile: string; capturedCount: number }
+          | undefined;
+        let liveSnapshotCompleted = false;
+        const liveCapture = createLiveBrowserSessionCapture({
+          context: conn.context,
+          initialPage: conn.page,
+          profile: resumeSessionProfile,
+          sessionManager: sessMgr,
+          getTargetDomain: () => resumeSessionDomain,
+        });
         try {
           const gotoOutcome = conn.page
             .goto(handoff.url, { waitUntil: "domcontentloaded", timeout: 30_000 })
@@ -4366,9 +5576,17 @@ async function main() {
             gotoError = firstOutcome.error;
           }
           if (!ssrfBlockReason && !gotoFailed) {
+            await liveCapture.captureNow();
             await closeWatcher.promise;
           }
         } finally {
+          const finalCap = await liveCapture.finalize({
+            markVerified: !ssrfBlockReason && !gotoFailed,
+          });
+          liveSnapshotCompleted = finalCap.liveSnapshotCompleted;
+          if (!ssrfBlockReason && !gotoFailed && finalCap.captured) {
+            resumeSessionCaptured = finalCap.captured;
+          }
           ssrfGuard.dispose();
           closeWatcher.dispose();
           await conn.release();
@@ -4390,6 +5608,30 @@ async function main() {
           );
           process.exit(1);
         }
+        if (isSessionBoundHandoff && !resumeSessionCaptured) {
+          console.log(
+            JSON.stringify(
+              {
+                ok: false,
+                errorCode: "SESSION_CAPTURE_EMPTY",
+                error: `No live session cookies were captured for ${resumeSessionDomain} (profile: ${resumeSessionProfile}) before the browser closed; handoff ${handoff.id} remains unresolved.`,
+                handoffId: handoff.id,
+                url: displayUrl,
+                sessionDomain: resumeSessionDomain,
+                sessionProfile: resumeSessionProfile,
+                profileDir,
+                saved: hasSavedChromeProfile(profileDir),
+                liveSnapshotCompleted,
+                resolved: false,
+                nextStep: `Retry \`npx webrail resume ${handoff.id}\` and complete sign-in before closing the browser window.`,
+              },
+              null,
+              2,
+            ),
+          );
+          process.exitCode = 1;
+          return;
+        }
         const resolved = markHumanHandoffResolved(handoff.id);
         console.log(
           JSON.stringify(
@@ -4397,11 +5639,16 @@ async function main() {
               ok: resolved,
               handoffId: handoff.id,
               url: displayUrl,
+              ...(resumeSessionDomain ? { sessionDomain: resumeSessionDomain } : {}),
+              sessionProfile: resumeSessionProfile,
               profileDir,
               saved: hasSavedChromeProfile(profileDir),
               resolved,
-              nextStep:
-                "Verification saved locally in ~/.webrail/chrome-profile. Tell your agent to retry: webrail_act / webrail_learn will now reuse this session headlessly.",
+              sessionCaptureStatus: resumeSessionCaptured ? "captured" : "profile_only",
+              ...(resumeSessionCaptured ? { sessionCaptured: resumeSessionCaptured } : {}),
+              nextStep: resumeSessionCaptured
+                ? "Verification saved locally in ~/.webrail/chrome-profile and encrypted session store. Retry with --session for 0-RAM direct HTTP."
+                : "Browser profile saved locally in ~/.webrail/chrome-profile (0 encrypted session cookies captured). Retry your command to continue.",
             },
             null,
             2,
@@ -4592,7 +5839,16 @@ async function main() {
           : "Usage: webrail run <domain> <intent> [--query '...'] [--limit 5] [--no-cache] [--dry-run] [--idempotency-key <k>] [--llm]";
         emitCliValidationError(msg, { wantJson: wantJsonRunErr, helpText: RUN_HELP });
       }
-      const flags = parseFlags(flagArgs, RUN_BOOLEAN_FLAGS);
+      let parsedRunSession: ReturnType<typeof extractRunSessionOption>;
+      try {
+        parsedRunSession = extractRunSessionOption(flagArgs);
+      } catch (err) {
+        emitCliValidationError(err instanceof Error ? err.message : String(err), {
+          wantJson: wantJsonRunErr,
+          helpText: RUN_HELP,
+        });
+      }
+      const flags = parseFlags(parsedRunSession.remainingArgs, RUN_BOOLEAN_FLAGS);
       const hasExplicitLimitFlag = flags.limit !== undefined;
       const limit = hasExplicitLimitFlag ? Number(flags.limit) : 5;
       const autoHeal = flags["no-heal"] !== "true";
@@ -4605,6 +5861,9 @@ async function main() {
       const reuseExistingPage =
         flags["reuse-tab"] === "true" || flags["reuse-existing-page"] === "true";
       const useProfile = flags.profile === "true";
+      const runUseSession = parsedRunSession.useSession;
+      const runSessionProfile = parsedRunSession.sessionProfile;
+      const runNoAutoRecover = flags["no-auto-recover"] === "true";
       const showBrowser =
         forceDirect || flags["no-show-browser"] === "true" || flags["show-browser"] === "false"
           ? false
@@ -4672,6 +5931,8 @@ async function main() {
         "no-show-browser",
         "auto-submit",
         "profile",
+        "session",
+        "no-auto-recover",
         "llm",
         "max-writes",
         "quiet",
@@ -5012,6 +6273,13 @@ async function main() {
                     cwd: process.cwd(),
                     policyCheck: sbPolicyCheck,
                     writePolicy: sbMergedWritePolicy,
+                    ...(runUseSession ? { useSession: true } : {}),
+                    ...(runSessionProfile ? { sessionProfile: runSessionProfile } : {}),
+                    ...(runNoAutoRecover
+                      ? { autoRecoverSession: false }
+                      : runUseSession
+                        ? { autoRecoverSession: true }
+                        : {}),
                   });
                 } finally {
                   await cdpConn.release();
@@ -5041,6 +6309,13 @@ async function main() {
                     cwd: process.cwd(),
                     policyCheck: sbPolicyCheck,
                     writePolicy: sbMergedWritePolicy,
+                    ...(runUseSession ? { useSession: true } : {}),
+                    ...(runSessionProfile ? { sessionProfile: runSessionProfile } : {}),
+                    ...(runNoAutoRecover
+                      ? { autoRecoverSession: false }
+                      : runUseSession
+                        ? { autoRecoverSession: true }
+                        : {}),
                   });
                   // In interactive human-review mode (autoSubmit=false outside tests), keep the visible window
                   // open until the user closes it or sends SIGINT so they can review & submit.
@@ -5185,6 +6460,13 @@ async function main() {
         cdpUrl,
         reuseExistingPage,
         useProfile,
+        ...(runUseSession ? { useSession: true } : {}),
+        ...(runSessionProfile ? { sessionProfile: runSessionProfile } : {}),
+        ...(runNoAutoRecover
+          ? { autoRecoverSession: false }
+          : runUseSession
+            ? { autoRecoverSession: true }
+            : {}),
         offline: cliOffline,
         allowLlmAssist,
         autoTier15OnMiss: flags["no-discover"] !== "true",

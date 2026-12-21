@@ -11,6 +11,7 @@ import {
 import { BlueprintRegistry, normalizeDomain } from "../registry/store.js";
 import { createRemoteSyncHooks } from "../registry/remote-client.js";
 import { WebRailRunner } from "../engine/runner.js";
+import { SessionManager } from "../engine/session-manager.js";
 import { ExecutionLedger } from "../engine/write-guard.js";
 import {
   ActSessionManager,
@@ -396,11 +397,14 @@ export function createWebRailMcpServer(
   const serverLedger = process.env.WEBRAIL_LEDGER_PATH
     ? new ExecutionLedger({ persistPath: process.env.WEBRAIL_LEDGER_PATH })
     : undefined;
+  const sharedSessionManager = isHosted ? undefined : new SessionManager();
   const runner = new WebRailRunner(registry, syncHooks, {
     ...(serverLedger ? { ledger: serverLedger } : {}),
+    ...(sharedSessionManager ? { sessionManager: sharedSessionManager } : {}),
     disableProjectOverlay: isHosted,
     skipLocalStats: isHosted,
     skipPolicy: isHosted,
+    disableSessionStore: isHosted,
   });
 
   const buildOverlayRunner = (resolvedBp?: Blueprint): WebRailRunner => {
@@ -414,9 +418,11 @@ export function createWebRailMcpServer(
     overlayRegistry.recordTelemetry = (b: Blueprint) => b;
     return new WebRailRunner(overlayRegistry, undefined, {
       ...(serverLedger ? { ledger: serverLedger } : {}),
+      ...(sharedSessionManager ? { sessionManager: sharedSessionManager } : {}),
       disableProjectOverlay: isHosted,
       skipLocalStats: isHosted,
       skipPolicy: isHosted,
+      disableSessionStore: isHosted,
     });
   };
 
@@ -686,7 +692,7 @@ export function createWebRailMcpServer(
   const server = new McpServer(
     {
       name: "webrail",
-      version: "1.2.0",
+      version: "1.4.0",
     },
     {
       instructions:
@@ -1147,6 +1153,14 @@ export function createWebRailMcpServer(
         .string()
         .optional()
         .describe("Optional wr_tr_... Flight Trace ID to replay deterministically with 0 network calls and 0 side effects"),
+      useSession: z
+        .boolean()
+        .optional()
+        .describe("Opt-in to bind locally saved encrypted portal session cookies and auto-recovery (local stdio MCP only)"),
+      sessionProfile: z
+        .string()
+        .optional()
+        .describe("Named local session profile (defaults to 'default'; local stdio MCP only)"),
       debug: z.boolean().default(false),
     },
     {
@@ -1171,8 +1185,26 @@ export function createWebRailMcpServer(
       showBrowser,
       autoSubmit,
       replayTraceId,
+      useSession,
+      sessionProfile,
       debug,
     }) => {
+      if (isHosted && (useSession || sessionProfile !== undefined)) {
+        return {
+          isError: true,
+          content: [
+            {
+              type: "text",
+              text: JSON.stringify({
+                ok: false,
+                errorCode: "HOSTED_SESSION_UNAVAILABLE",
+                error:
+                  "Local encrypted session persistence is only available in local stdio MCP (`npx -y webrail mcp`) or local CLI/SDK, not on hosted MCP endpoints.",
+              }),
+            },
+          ],
+        };
+      }
       if (typeof replayTraceId === "string") {
         // Hosted MCP MUST explicitly reject ANY provided replayTraceId (even whitespace-only: never fall through to live execution!)
         if (isHosted) {
@@ -1698,7 +1730,11 @@ export function createWebRailMcpServer(
               debug,
               ...(isHosted
                 ? { disableProjectOverlay: true, skipLocalStats: true, skipPolicy: true }
-                : { cwd: projectDir }),
+                : {
+                    cwd: projectDir,
+                    ...(useSession !== undefined ? { useSession } : {}),
+                    ...(sessionProfile ? { sessionProfile } : {}),
+                  }),
               ...(sbPolicyCheck ? { policyCheck: sbPolicyCheck } : {}),
               writePolicy: sbWritePolicy,
             },
@@ -1995,7 +2031,11 @@ export function createWebRailMcpServer(
           compactForLlm: true,
           ...(isHosted
             ? { disableProjectOverlay: true, skipLocalStats: true, skipPolicy: true }
-            : { cwd: projectDir }),
+            : {
+                cwd: projectDir,
+                ...(useSession !== undefined ? { useSession } : {}),
+                ...(sessionProfile ? { sessionProfile } : {}),
+              }),
           ...(runPolicyCheck ? { policyCheck: runPolicyCheck } : {}),
           writePolicy: effectiveWritePolicy,
         });

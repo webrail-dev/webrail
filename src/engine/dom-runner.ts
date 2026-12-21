@@ -59,6 +59,7 @@ import {
   type PlaywrightDownloadLike,
   type StagedBinaryDownload,
 } from "./binary-download.js";
+import type { PinnedDeviceFingerprint, SessionManager } from "./session-manager.js";
 import type {
   BrowserFileAttachment,
   BrowserTargetFrame,
@@ -138,12 +139,16 @@ export async function getSharedBrowser(): Promise<Browser> {
  * IndexedDB, and session state are NEVER shared across sequential runs or tenants.
  * Only the Chromium process itself is reused for speed.
  */
-async function createIsolatedContext(opts: { allowImages?: boolean } = {}): Promise<BrowserContext> {
+async function createIsolatedContext(
+  opts: { allowImages?: boolean; fingerprint?: PinnedDeviceFingerprint } = {},
+): Promise<BrowserContext> {
   const browser = await getSharedBrowser();
+  const fp = opts.fingerprint;
   const ctx = await browser.newContext({
-    userAgent: CHROME_UA,
-    viewport: { width: 1280, height: 800 },
-    locale: "en-US",
+    userAgent: fp?.userAgent ?? CHROME_UA,
+    viewport: fp?.viewport ?? { width: 1280, height: 800 },
+    locale: fp?.locale ?? "en-US",
+    ...(fp?.timezoneId ? { timezoneId: fp.timezoneId } : {}),
     acceptDownloads: true,
   });
   try {
@@ -187,6 +192,8 @@ export interface DomRunResult {
   latencyMs: number;
   browserMode: "playwright" | "cdp" | "profile";
   axSnapshot?: CompactAxSnapshot;
+  /** Session revision after optional post-execution cookie capture (for guarded markVerified). */
+  sessionRevision?: number;
 }
 
 export interface ExecuteTier2DomOptions {
@@ -233,6 +240,12 @@ export interface ExecuteTier2DomOptions {
   skipPolicy?: boolean;
   /** Action kind context ("read" | "write") for browser policy enforcement. */
   actionKind?: "read" | "write";
+  /** Optional encrypted session manager for injecting pinned fingerprint + stored cookies and capturing rotated cookies. */
+  sessionManager?: SessionManager;
+  /** Target portal domain for SessionManager cookie injection/capture. */
+  sessionDomain?: string;
+  /** Optional SessionManager profile name (defaults to "default"). */
+  sessionProfile?: string;
 }
 
 /**
@@ -608,6 +621,7 @@ async function stageDownloadFromPlaywrightPageCore(
 
   let settled = false;
   let inlineGraceTimer: ReturnType<typeof setTimeout> | null = null;
+  let authGraceTimer: ReturnType<typeof setTimeout> | null = null;
   let overallTimer: ReturnType<typeof setTimeout> | null = null;
   let onResponse: ((res: import("playwright").Response) => void) | null = null;
   let onDownload: ((dl: unknown) => void) | null = null;
@@ -643,6 +657,10 @@ async function stageDownloadFromPlaywrightPageCore(
     if (inlineGraceTimer) {
       clearTimeout(inlineGraceTimer);
       inlineGraceTimer = null;
+    }
+    if (authGraceTimer) {
+      clearTimeout(authGraceTimer);
+      authGraceTimer = null;
     }
     if (overallTimer) {
       clearTimeout(overallTimer);
@@ -682,12 +700,55 @@ async function stageDownloadFromPlaywrightPageCore(
       if (settled) return;
       try {
         const status = res.status();
-        if (status < 200 || status >= 300 || status === 204) return;
         const hdrs = typeof res.headers === "function" ? res.headers() : {};
         const ct = hdrs["content-type"] ?? hdrs["Content-Type"] ?? "";
         const cd = hdrs["content-disposition"] ?? hdrs["Content-Disposition"];
         const resUrl = typeof res.url === "function" ? res.url() : "";
         const normResUrl = normalizeUrlForCorrelation(resUrl);
+        const req = typeof res.request === "function" ? res.request() : null;
+        const isNav = Boolean(req && typeof req.isNavigationRequest === "function" && req.isNavigationRequest());
+        const resType = req && typeof req.resourceType === "function" ? req.resourceType() : "";
+        const resFrame = typeof res.frame === "function" ? res.frame() : null;
+        if (targetFrameRef && resFrame && resFrame !== targetFrameRef) {
+          return;
+        }
+        const matchesClickedHref = Boolean(expectedHrefNorm && normResUrl && normResUrl === expectedHrefNorm);
+        const isFetchOrXhr = resType === "fetch" || resType === "xhr";
+
+        // Classify 401/403 responses triggered by the download click immediately so selector downloads
+        // surface AUTH_REQUIRED / BOT_BLOCKED instead of waiting until stepTimeout.
+        if (
+          (status === 401 || status === 403) &&
+          (matchesClickedHref || isNav || resType === "document" || isFetchOrXhr)
+        ) {
+          void (typeof res.text === "function" ? res.text().catch(() => "") : Promise.resolve(""))
+            .then((errSample) => {
+              if (settled) return;
+              const failure = classifyHttpResponseFailure({
+                status,
+                body: errSample.slice(0, 16_384),
+                finalUrl: resUrl,
+                contentType: ct,
+                blockIndicators: DEFAULT_BLOCK_INDICATORS,
+                checkLoginAndGeo: true,
+              });
+              const isBlocked =
+                failure?.kind === "bot_blocked" ||
+                failure?.kind === "rate_limited" ||
+                failure?.kind === "geo_restricted";
+              if (!isBlocked && (failure?.kind === "auth_required" || status === 401)) {
+                failWith(
+                  new Error(`AUTH_REQUIRED: ${failure?.reason ?? `HTTP ${status} while downloading ${resUrl}`}`),
+                );
+              } else if (isBlocked) {
+                failWith(new Error(`BOT_BLOCKED: ${failure.reason}`));
+              }
+            })
+            .catch(() => {});
+          return;
+        }
+
+        if (status < 200 || status >= 300 || status === 204) return;
 
         // Attachment responses trigger Playwright's native download event: record their MIME metadata
         // for finalizePlaywrightDownload, and let onDownload claim the file!
@@ -699,12 +760,29 @@ async function stageDownloadFromPlaywrightPageCore(
         }
 
         const mime = normalizeMimeType(ct);
-        const req = typeof res.request === "function" ? res.request() : null;
-        const isNav = Boolean(req && typeof req.isNavigationRequest === "function" && req.isNavigationRequest());
-        const resType = req && typeof req.resourceType === "function" ? req.resourceType() : "";
-        const resFrame = typeof res.frame === "function" ? res.frame() : null;
-        if (targetFrameRef && resFrame && resFrame !== targetFrameRef) {
-          return;
+
+        // If clicking a download link redirected/navigated to an HTML login wall (HTTP 200 text/html),
+        // fail cleanly with AUTH_REQUIRED after a brief grace window if no native download fires.
+        if ((isNav || resType === "document") && mime === "text/html") {
+          void (typeof res.text === "function" ? res.text().catch(() => "") : Promise.resolve(""))
+            .then((htmlSample) => {
+              if (settled) return;
+              const failure = classifyHttpResponseFailure({
+                status,
+                body: htmlSample.slice(0, 16_384),
+                finalUrl: resUrl,
+                contentType: ct,
+                blockIndicators: DEFAULT_BLOCK_INDICATORS,
+                checkLoginAndGeo: true,
+              });
+              if (failure?.kind === "auth_required" && !authGraceTimer) {
+                authGraceTimer = setTimeout(() => {
+                  failWith(new Error(`AUTH_REQUIRED: ${failure.reason}`));
+                }, 300);
+                if (typeof authGraceTimer.unref === "function") authGraceTimer.unref();
+              }
+            })
+            .catch(() => {});
         }
 
         // Record metadata for octet-stream/binary navigations too in case Chromium turns them into download events
@@ -718,8 +796,6 @@ async function stageDownloadFromPlaywrightPageCore(
         const matchesExpected = Boolean(
           input.expectedContentTypes?.length && isContentTypeAllowed(mime, input.expectedContentTypes),
         );
-        const matchesClickedHref = Boolean(expectedHrefNorm && normResUrl && normResUrl === expectedHrefNorm);
-        const isFetchOrXhr = resType === "fetch" || resType === "xhr";
         const isUnrelatedSubresource =
           !matchesClickedHref &&
           !isNav &&
@@ -919,6 +995,39 @@ export async function executeTier2Dom(
   const stagedDownloads: StagedBinaryDownload[] = [];
   let handOffStagedToCaller = false;
   let committedAllStaged = false;
+  let didTransmitDomStep = false;
+  let injectedSessionCookieKeys: string[] | undefined;
+  let observedSessionRevision: number | undefined;
+  let capturedSessionRevision: number | undefined;
+  let sessionCaptured = false;
+
+  const captureIsolatedSession = async (): Promise<void> => {
+    if (sessionCaptured) return;
+    if (!isolatedContext || !didTransmitDomStep || !opts.sessionManager || !opts.sessionDomain) {
+      return;
+    }
+    sessionCaptured = true;
+    try {
+      const cap = await opts.sessionManager.captureFromPlaywrightContext(
+        isolatedContext,
+        opts.sessionDomain,
+        {
+          profile: opts.sessionProfile,
+          verify: false,
+          reconcileDeletions: true,
+          baselineCookieKeys: injectedSessionCookieKeys,
+          ...(observedSessionRevision !== undefined
+            ? { expectedRevision: observedSessionRevision }
+            : {}),
+        },
+      );
+      if (cap?.metadata?.revision) {
+        capturedSessionRevision = cap.metadata.revision;
+      }
+    } catch {
+      // non-fatal capture failure
+    }
+  };
 
   try {
     if (cdpUrl) {
@@ -933,7 +1042,25 @@ export async function executeTier2Dom(
       browserMode = "profile";
     } else {
       const hasDownloadStep = tier2.steps.some((s) => s.action === "download");
-      isolatedContext = await createIsolatedContext({ allowImages: hasDownloadStep });
+      const sessStatus =
+        opts.sessionManager && opts.sessionDomain
+          ? opts.sessionManager.getStatus(opts.sessionDomain, opts.sessionProfile)
+          : null;
+      isolatedContext = await createIsolatedContext({
+        allowImages: hasDownloadStep,
+        fingerprint: sessStatus?.config.fingerprint,
+      });
+      if (opts.sessionManager && opts.sessionDomain) {
+        const injected = await opts.sessionManager.injectIntoPlaywrightContext(
+          isolatedContext,
+          opts.sessionDomain,
+          opts.sessionProfile,
+        );
+        injectedSessionCookieKeys = injected.injectedCookieKeys;
+        if (injected.revision > 0) {
+          observedSessionRevision = injected.revision;
+        }
+      }
       page = await isolatedContext.newPage();
     }
 
@@ -1069,6 +1196,7 @@ export async function executeTier2Dom(
     };
     let transmitNotified = false;
     const notifyBeforeStep = () => {
+      didTransmitDomStep = true;
       if (!transmitNotified) {
         transmitNotified = true;
         opts.onBeforeTransmit?.();
@@ -1306,6 +1434,9 @@ export async function executeTier2Dom(
         ? await captureCompactAxTree(activePage).catch(() => undefined)
         : undefined;
 
+    await captureIsolatedSession();
+    const effectiveSessionRevision = capturedSessionRevision ?? observedSessionRevision;
+
     return {
       items,
       ...(downloads.length > 0 ? { downloads } : {}),
@@ -1316,6 +1447,9 @@ export async function executeTier2Dom(
       latencyMs: Math.round(performance.now() - start),
       browserMode,
       ...(axSnapshot ? { axSnapshot } : {}),
+      ...(effectiveSessionRevision !== undefined
+        ? { sessionRevision: effectiveSessionRevision }
+        : {}),
     };
   } finally {
     if (!handOffStagedToCaller && !committedAllStaged) {
@@ -1350,6 +1484,7 @@ export async function executeTier2Dom(
     } else if (profileConn) {
       await profileConn.release();
     } else {
+      await captureIsolatedSession();
       if (page) {
         await page.close().catch(() => {});
       }

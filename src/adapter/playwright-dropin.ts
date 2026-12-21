@@ -24,8 +24,10 @@ import {
   type DownloadedFile,
 } from "../engine/binary-download.js";
 import { downloadFromPlaywrightPage } from "../engine/dom-runner.js";
+import { executeHttp } from "../engine/http-client.js";
 import { checkRobotsAllowed, fetchPinnedPublicHttp } from "../engine/public-fetch.js";
 import { classifyHttpResponseFailure } from "../engine/extractor.js";
+import { SessionManager, type SessionMetadata } from "../engine/session-manager.js";
 import {
   composePolicyUrlCheckers,
   createPolicyUrlChecker,
@@ -61,6 +63,12 @@ export interface DirectDownloadOptions extends BinaryDownloadOptions {
   policyPath?: string;
   skipPolicy?: boolean;
   policyCheck?: (url: string, actionKind: "read" | "write") => void;
+  /** Opt-in to bind encrypted portal session cookies and automatic Layer 3/4 session recovery. */
+  useSession?: boolean;
+  /** Optional named session profile (defaults to "default"; implies useSession: true). */
+  sessionProfile?: string;
+  /** Enable automatic Layer 3/4 session recovery on AUTH_REQUIRED (default: true when session is active). */
+  autoRecoverSession?: boolean;
 }
 
 export interface PageDownloadOptions extends BinaryDownloadOptions {
@@ -78,6 +86,12 @@ export interface PageDownloadOptions extends BinaryDownloadOptions {
   policyCheck?: (url: string, actionKind: "read" | "write") => void;
   /** Optional Playwright Frame / FrameLocator target when clicking inside an iframe. */
   targetFrame?: BrowserTargetFrame;
+  /** Opt-in to bind encrypted portal session cookies and automatic Layer 3/4 session recovery. */
+  useSession?: boolean;
+  /** Optional named session profile (defaults to "default"; implies useSession: true). */
+  sessionProfile?: string;
+  /** Enable automatic Layer 3/4 session recovery on AUTH_REQUIRED (default: true when session is active). */
+  autoRecoverSession?: boolean;
 }
 
 export interface DownloadActionResult {
@@ -85,6 +99,14 @@ export interface DownloadActionResult {
   mode: "direct" | "browser";
   latencyMs: number;
   download?: DownloadedFile;
+  /** True when an expired portal session was automatically recovered and transparently retried. */
+  sessionRecovered?: boolean;
+  /** Human handoff ID (`ho_...`) created when Layer 4 MFA/human verification is required. */
+  handoffId?: string;
+  /** One-command local CLI command to complete human verification and resume (`npx webrail resume ho_...`). */
+  resumeCommand?: string;
+  /** True when a zero-secret MFA alert webhook was delivered during Layer 4 handoff. */
+  webhookDelivered?: boolean;
   errorCode?: string;
   error?: string;
 }
@@ -155,7 +177,7 @@ import {
 } from "../schema/blueprint.js";
 import type { ParamsMap } from "../engine/extractor.js";
 import { createCanonicalNamespaces } from "../canonical/interfaces.js";
-import { LocalBlindVault } from "../vault/local-vault.js";
+import { LocalBlindVault, redactSecrets } from "../vault/local-vault.js";
 import type { SavingsSummary } from "../engine/write-guard.js";
 import { estimateRunSavings } from "../config/local-stats.js";
 
@@ -167,6 +189,10 @@ export interface WebRailConfig {
   /** Enable passive background observation on accelerate(page) so 2nd run hits 0.3s direct mode. */
   passiveAutoCompile?: boolean;
   vault?: LocalBlindVault;
+  /** Optional custom directory for encrypted per-portal session files (`~/.webrail/sessions` by default). */
+  sessionsDir?: string;
+  /** Optional shared SessionManager instance. */
+  sessionManager?: SessionManager;
 }
 
 export interface AccelerationStats {
@@ -283,6 +309,24 @@ export interface AcceleratedPage {
   fanout: ReturnType<typeof createCanonicalNamespaces>["fanout"];
   /** Local encrypted credential vault for zero-knowledge local secret bindings. */
   vault: LocalBlindVault;
+  /** 4-Layer encrypted session persistence manager shared across direct HTTP and Playwright. */
+  readonly sessions: SessionManager;
+  /** Captures live cookies for `domain` from this Playwright page's context into the encrypted session store. */
+  syncSession(
+    domain: string,
+    opts?: {
+      profile?: string;
+      includeSubdomains?: boolean;
+      extraDomains?: string[];
+      reconcileDeletions?: boolean;
+      baselineCookieKeys?: string[];
+    },
+  ): Promise<{ metadata: SessionMetadata; capturedCount: number; deletedCount: number; liveCookieCount: number }>;
+  /** Injects persisted unexpired cookies for `domain` from the encrypted session store into this Playwright page's context. */
+  restoreSession(
+    domain: string,
+    opts?: { profile?: string },
+  ): Promise<{ injectedCount: number; injectedCookieKeys: string[]; revision: number }>;
   /** Stateful interactive first-run browser act manager (interactive browser elements + auto-compile on finish). */
   act: ActSessionManager;
   /** Capture an ultra-compact [e1]..[e80] accessibility snapshot (~500-1500 tokens) of this Playwright page. */
@@ -330,6 +374,7 @@ export class WebRailClient {
   readonly registry: BlueprintRegistry;
   readonly runner: WebRailRunner;
   readonly vault: LocalBlindVault;
+  readonly sessions: SessionManager;
   readonly sync?: ReturnType<typeof createRemoteSyncHooks>;
   readonly commerce: ReturnType<typeof createCanonicalNamespaces>["commerce"];
   readonly jobs: ReturnType<typeof createCanonicalNamespaces>["jobs"];
@@ -343,6 +388,12 @@ export class WebRailClient {
       config.registryDir ?? resolveDefaultBlueprintsDir(),
     );
     this.vault = config.vault ?? new LocalBlindVault();
+    this.sessions =
+      config.sessionManager ??
+      new SessionManager({
+        ...(config.sessionsDir ? { sessionsDir: config.sessionsDir } : {}),
+        vault: this.vault,
+      });
     const offline = isOfflineEnv();
     const conn =
       config.registryUrl === undefined && !config.registryDir
@@ -364,7 +415,10 @@ export class WebRailClient {
           readOnly: this.autoProvisioned || isShareDisabledEnv(),
         })
       : undefined;
-    this.runner = new WebRailRunner(this.registry, this.sync, { vault: this.vault });
+    this.runner = new WebRailRunner(this.registry, this.sync, {
+      vault: this.vault,
+      sessionManager: this.sessions,
+    });
     const canonical = createCanonicalNamespaces(this.registry, this.runner);
     this.commerce = canonical.commerce;
     this.jobs = canonical.jobs;
@@ -572,9 +626,40 @@ export class WebRailClient {
         (process.env.VITEST === "true" || process.env.WEBRAIL_ALLOW_LOCALHOST === "true");
       const effectivePolicyCheck = buildEffectiveDownloadPolicyChecker(opts);
 
+      const effectiveTimeoutMs =
+        opts.timeoutMs !== undefined && Number.isFinite(opts.timeoutMs)
+          ? Math.max(1, opts.timeoutMs)
+          : 15_000;
+      const deadlineMs = Date.now() + effectiveTimeoutMs;
+      const remainingDlMs = (): number => deadlineMs - Date.now();
+      const raceDlWithDeadline = async <T>(promise: Promise<T>, label: string): Promise<T> => {
+        const rem = remainingDlMs();
+        if (rem <= 0) {
+          void promise.catch(() => {});
+          throw new Error(`HTTP_TIMEOUT: ${label} timed out (${effectiveTimeoutMs}ms budget exceeded).`);
+        }
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        try {
+          return await Promise.race([
+            promise,
+            new Promise<never>((_, reject) => {
+              timer = setTimeout(() => {
+                reject(
+                  new Error(`HTTP_TIMEOUT: ${label} timed out (${effectiveTimeoutMs}ms budget exceeded).`),
+                );
+              }, Math.max(1, Math.ceil(rem)));
+              if (typeof timer.unref === "function") timer.unref();
+            }),
+          ]);
+        } finally {
+          if (timer) clearTimeout(timer);
+        }
+      };
+
       if (opts.respectRobots) {
+        const robotsBudget = Math.min(Math.max(1, remainingDlMs()), 6000);
         const robots = await checkRobotsAllowed(url, {
-          timeoutMs: Math.min(opts.timeoutMs ?? 15_000, 6000),
+          timeoutMs: robotsBudget,
           allowLocalhost,
           offline: isOfflineMode(opts.offline),
           policyCheck: effectivePolicyCheck,
@@ -586,6 +671,284 @@ export class WebRailClient {
             latencyMs: Math.round(performance.now() - start),
             errorCode: "ROBOTS_DISALLOWED",
             error: `ROBOTS_DISALLOWED: Download blocked by robots.txt for ${url}${robots.reason ? ` (${robots.reason})` : ""}`,
+          };
+        }
+      }
+
+      const sessionActive = Boolean(opts.useSession || opts.sessionProfile);
+      if (sessionActive) {
+        const parsedUrl = new URL(url);
+        const dlDomain = normalizeDomain(parsedUrl.hostname);
+        const sessionProfile = opts.sessionProfile ?? "default";
+        const redactions: string[] = [];
+
+        const attemptSessionDownload = async (): Promise<
+          | { ok: true; download: DownloadedFile }
+          | { ok: false; isAuth: boolean; errorCode: string; error: string }
+        > => {
+          const hopBudget = remainingDlMs();
+          if (hopBudget <= 0) {
+            return {
+              ok: false,
+              isAuth: false,
+              errorCode: "HTTP_TIMEOUT",
+              error: `HTTP_TIMEOUT: Direct download timed out (${effectiveTimeoutMs}ms budget exceeded).`,
+            };
+          }
+          const sel = this.sessions.selectCookiesForUrl(dlDomain, url, sessionProfile);
+          const observedRevision = sel.sessionExisted ? sel.revision : undefined;
+          if (sel.redactionValues.length > 0) {
+            redactions.push(...sel.redactionValues);
+          }
+          const resp = await executeHttp({
+            method: "GET",
+            url,
+            impersonate: "none",
+            timeoutMs: hopBudget,
+            maxResponseBytes: maxBytes,
+            returnRawBytes: true,
+            ephemeralCookieHeader: sel.cookieHeader,
+            ...(sel.cookieJar.length > 0 ? { initialCookieJar: sel.cookieJar } : {}),
+            enforcePublicHost: !allowLocalhost,
+            offline: isOfflineMode(opts.offline),
+            coalesce: false,
+            policyCheck: effectivePolicyCheck,
+            actionKind: "read",
+          });
+          const finalUrl = resp.finalUrl ?? url;
+          const ct = resp.headers["content-type"] ?? "";
+          const cd = resp.headers["content-disposition"];
+
+          if (resp.status >= 400) {
+            const failure = classifyHttpResponseFailure({
+              status: resp.status,
+              body: resp.body,
+              finalUrl,
+              contentType: ct,
+              checkLoginAndGeo: true,
+            });
+            const isBotOrRateBlocked =
+              failure?.kind === "bot_blocked" ||
+              failure?.kind === "rate_limited" ||
+              failure?.kind === "geo_restricted";
+            const isAuth =
+              !isBotOrRateBlocked && (failure?.kind === "auth_required" || resp.status === 401);
+            if (resp.ephemeralCookies && resp.ephemeralCookies.length > 0) {
+              this.sessions.ingestTransientCookies(dlDomain, resp.ephemeralCookies, {
+                profile: sessionProfile,
+                verify: false,
+                ...(observedRevision !== undefined ? { expectedRevision: observedRevision } : {}),
+              });
+            }
+            return {
+              ok: false,
+              isAuth,
+              errorCode: isAuth
+                ? "AUTH_REQUIRED"
+                : isBotOrRateBlocked
+                  ? "BOT_BLOCKED"
+                  : failure?.kind === "service_unavailable"
+                    ? "SERVICE_UNAVAILABLE"
+                    : "DOWNLOAD_FAILED",
+              error: redactSecrets(
+                failure?.reason ?? `HTTP ${resp.status} while downloading ${finalUrl}`,
+                redactions,
+              ),
+            };
+          }
+
+          const rawBuf = resp.rawBody ?? Buffer.from(resp.body, "utf-8");
+          if (resp.status === 204 || rawBuf.byteLength === 0) {
+            return {
+              ok: false,
+              isAuth: false,
+              errorCode: "DOWNLOAD_FAILED",
+              error: `Binary download returned empty response body (HTTP ${resp.status})`,
+            };
+          }
+
+          let effectiveContentType: string;
+          try {
+            const validated = validateBinaryPayload(rawBuf, {
+              contentType: ct,
+              contentDisposition: cd,
+              expectedContentTypes: opts.expectedContentTypes,
+              url: finalUrl,
+              status: resp.status,
+              classifyHtmlFailure: (htmlSample) =>
+                classifyHttpResponseFailure({
+                  status: resp.status,
+                  body: htmlSample,
+                  finalUrl,
+                  contentType: ct,
+                  checkLoginAndGeo: true,
+                }),
+            });
+            effectiveContentType = validated.effectiveContentType;
+          } catch (valErr) {
+            const valMsg = redactSecrets(
+              valErr instanceof Error ? valErr.message : String(valErr),
+              redactions,
+            );
+            const valCode = mapDownloadErrorCode(valMsg);
+            const isAuth = valCode === "AUTH_REQUIRED";
+            if (resp.ephemeralCookies && resp.ephemeralCookies.length > 0) {
+              this.sessions.ingestTransientCookies(dlDomain, resp.ephemeralCookies, {
+                profile: sessionProfile,
+                verify: false,
+                ...(observedRevision !== undefined ? { expectedRevision: observedRevision } : {}),
+              });
+            }
+            return {
+              ok: false,
+              isAuth,
+              errorCode: valCode,
+              error: valMsg,
+            };
+          }
+
+          let verifiedRevision = observedRevision;
+          if (resp.ephemeralCookies && resp.ephemeralCookies.length > 0) {
+            const ingested = this.sessions.ingestTransientCookies(dlDomain, resp.ephemeralCookies, {
+              profile: sessionProfile,
+              verify: false,
+              ...(observedRevision !== undefined ? { expectedRevision: observedRevision } : {}),
+            });
+            if (!ingested.staleSkipped && ingested.revision > 0) {
+              verifiedRevision = ingested.revision;
+            }
+          }
+          try {
+            this.sessions.markVerified(dlDomain, sessionProfile, {
+              ...(verifiedRevision !== undefined ? { expectedRevision: verifiedRevision } : {}),
+            });
+          } catch {
+            // non-fatal
+          }
+
+          const download = writeBinaryFileSafely(
+            rawBuf,
+            {
+              url: finalUrl,
+              contentType: effectiveContentType,
+              contentDisposition: cd,
+              source: "direct_http",
+            },
+            {
+              saveTo: opts.saveTo,
+              downloadDir: opts.downloadDir,
+              allowedDownloadRoots: opts.allowedDownloadRoots,
+              maxDownloadBytes: maxBytes,
+              filenameHint: opts.filenameHint,
+            },
+          );
+          return { ok: true, download };
+        };
+
+        try {
+          let attempt = await attemptSessionDownload();
+          let sessionRecovered = false;
+          if (!attempt.ok && attempt.isAuth && opts.autoRecoverSession !== false && remainingDlMs() > 0) {
+            const initialErrMsg = attempt.error;
+            try {
+              const recP = Promise.resolve().then(() =>
+                this.sessions.recoverSession(dlDomain, {
+                  profile: sessionProfile,
+                  timeoutMs: Math.max(1, remainingDlMs()),
+                  deadlineMs,
+                  allowLocalhost,
+                  offline: isOfflineMode(opts.offline),
+                  policyCheck: effectivePolicyCheck,
+                }),
+              );
+              void recP.catch(() => {});
+              const rec = await raceDlWithDeadline(recP, "Session recovery");
+              if (rec.ok) {
+                if (remainingDlMs() <= 0) {
+                  return {
+                    ok: false,
+                    mode: "direct",
+                    latencyMs: Math.round(performance.now() - start),
+                    errorCode: "HTTP_TIMEOUT",
+                    error: `HTTP_TIMEOUT: Download timed out (${effectiveTimeoutMs}ms budget exceeded after session recovery).`,
+                  };
+                }
+                attempt = await attemptSessionDownload();
+                if (attempt.ok) {
+                  sessionRecovered = true;
+                }
+              } else if (rec.needsMfa) {
+                return {
+                  ok: false,
+                  mode: "direct",
+                  latencyMs: Math.round(performance.now() - start),
+                  errorCode: "AUTH_REQUIRED",
+                  error: rec.error ?? initialErrMsg,
+                  ...(rec.handoff?.id ? { handoffId: rec.handoff.id } : {}),
+                  ...(rec.resumeCommand ? { resumeCommand: rec.resumeCommand } : {}),
+                  ...(rec.webhookDelivered !== undefined
+                    ? { webhookDelivered: rec.webhookDelivered }
+                    : {}),
+                };
+              } else if (rec.errorCode === "SESSION_RECOVERY_TIMEOUT") {
+                return {
+                  ok: false,
+                  mode: "direct",
+                  latencyMs: Math.round(performance.now() - start),
+                  errorCode: "HTTP_TIMEOUT",
+                  error: redactSecrets(rec.error ?? "Session recovery timed out.", redactions),
+                };
+              }
+            } catch (recErr) {
+              const recMsg = redactSecrets(
+                recErr instanceof Error ? recErr.message : String(recErr),
+                redactions,
+              );
+              const recCode = mapDownloadErrorCode(recMsg);
+              if (recCode === "HTTP_TIMEOUT") {
+                return {
+                  ok: false,
+                  mode: "direct",
+                  latencyMs: Math.round(performance.now() - start),
+                  errorCode: "HTTP_TIMEOUT",
+                  error: recMsg,
+                };
+              }
+              attempt = {
+                ok: false,
+                isAuth: true,
+                errorCode: "AUTH_REQUIRED",
+                error: `${initialErrMsg}; session recovery error: ${recMsg}`,
+              };
+            }
+          }
+          if (attempt.ok) {
+            return {
+              ok: true,
+              mode: "direct",
+              latencyMs: Math.round(performance.now() - start),
+              download: attempt.download,
+              ...(sessionRecovered ? { sessionRecovered: true } : {}),
+            };
+          }
+          return {
+            ok: false,
+            mode: "direct",
+            latencyMs: Math.round(performance.now() - start),
+            errorCode: attempt.errorCode,
+            error: redactSecrets(attempt.error, redactions),
+          };
+        } catch (sessErr) {
+          const msg = redactSecrets(
+            sessErr instanceof Error ? sessErr.message : String(sessErr),
+            redactions,
+          );
+          return {
+            ok: false,
+            mode: "direct",
+            latencyMs: Math.round(performance.now() - start),
+            errorCode: mapDownloadErrorCode(msg),
+            error: msg,
           };
         }
       }
@@ -712,6 +1075,7 @@ export function accelerate(
   const compiledKeys = new Set<string>();
   const compiledBlueprintsSet = new Set<string>();
   const htmlPagesByDomain = new Map<string, RecordedHtmlPage[]>();
+  const restoredCookieBaselines = new Map<string, { keys: string[]; revision: number }>();
   let activeFallback: { domain: string; intent: string } | null = null;
   let directCalls = 0;
   let browserCalls = 0;
@@ -1320,30 +1684,195 @@ export function accelerate(
         typeof urlOrOpts === "string"
           ? { ...(opts ?? {}), url: urlOrOpts }
           : { ...(opts ?? {}), ...urlOrOpts };
+      const sessionActive = Boolean(merged.useSession || merged.sessionProfile);
+      if (merged.url && !merged.selector && sessionActive) {
+        return client.download(merged.url, merged);
+      }
+      const effectiveTimeoutMs =
+        merged.timeoutMs !== undefined && Number.isFinite(merged.timeoutMs)
+          ? Math.max(1, merged.timeoutMs)
+          : 15_000;
+      const deadlineMs = Date.now() + effectiveTimeoutMs;
+      const remainingPageDlMs = (): number => deadlineMs - Date.now();
+      const sessionProfile = merged.sessionProfile ?? "default";
       try {
         assertNetworkAllowed("browser page download", merged.offline);
         const effectivePolicyCheck = buildEffectiveDownloadPolicyChecker(merged);
-        const download = await downloadFromPlaywrightPage({
-          page,
-          target: merged.targetFrame ?? page,
-          url: merged.url,
-          selector: merged.selector,
-          expectedContentTypes: merged.expectedContentTypes,
-          timeoutMs: merged.timeoutMs,
-          allowLocalhost: merged.allowLocalhost,
-          policyCheck: effectivePolicyCheck,
-          actionKind: "read",
-          saveTo: merged.saveTo,
-          downloadDir: merged.downloadDir,
-          allowedDownloadRoots: merged.allowedDownloadRoots,
-          maxDownloadBytes: merged.maxDownloadBytes,
-          filenameHint: merged.filenameHint,
-        });
+        const initialPageUrl = typeof page.url === "function" ? page.url() : "";
+        let sessionDomainForPage: string | undefined;
+        if (sessionActive && initialPageUrl) {
+          try {
+            const parsedPageUrl = new URL(initialPageUrl);
+            if (parsedPageUrl.protocol === "http:" || parsedPageUrl.protocol === "https:") {
+              sessionDomainForPage = normalizeDomain(parsedPageUrl.hostname);
+            }
+          } catch {
+            // ignore non-http page url
+          }
+        }
+        let injectedKeys: string[] | undefined;
+        let observedRev: number | undefined;
+        const injectPageSession = async (): Promise<void> => {
+          if (!sessionActive || !sessionDomainForPage || typeof page.context !== "function") return;
+          const ctx = page.context();
+          if (ctx && typeof ctx.addCookies === "function") {
+            const injected = await client.sessions
+              .injectIntoPlaywrightContext(ctx, sessionDomainForPage, sessionProfile)
+              .catch(() => null);
+            if (injected) {
+              injectedKeys = injected.injectedCookieKeys;
+              if (injected.revision > 0) observedRev = injected.revision;
+              restoredCookieBaselines.set(`${sessionDomainForPage}::${sessionProfile}`, {
+                keys: injected.injectedCookieKeys,
+                revision: injected.revision,
+              });
+            }
+          }
+        };
+        const captureAndVerifyPageSession = async (): Promise<void> => {
+          if (!sessionActive || !sessionDomainForPage || typeof page.context !== "function") return;
+          const ctx = page.context();
+          let capturedRev = observedRev;
+          if (ctx && typeof ctx.cookies === "function") {
+            const cap = await client.sessions
+              .captureFromPlaywrightContext(ctx, sessionDomainForPage, {
+                profile: sessionProfile,
+                verify: false,
+                reconcileDeletions: true,
+                baselineCookieKeys: injectedKeys,
+                ...(observedRev !== undefined ? { expectedRevision: observedRev } : {}),
+              })
+              .catch(() => null);
+            if (cap?.metadata?.revision) {
+              capturedRev = cap.metadata.revision;
+            }
+            restoredCookieBaselines.delete(`${sessionDomainForPage}::${sessionProfile}`);
+          }
+          try {
+            client.sessions.markVerified(sessionDomainForPage, sessionProfile, {
+              ...(capturedRev !== undefined ? { expectedRevision: capturedRev } : {}),
+            });
+          } catch {
+            // non-fatal
+          }
+        };
+        const runPageDownloadAttempt = () =>
+          downloadFromPlaywrightPage({
+            page,
+            target: merged.targetFrame ?? page,
+            url: merged.url,
+            selector: merged.selector,
+            expectedContentTypes: merged.expectedContentTypes,
+            timeoutMs: Math.max(1, remainingPageDlMs()),
+            deadlineAt: deadlineMs,
+            allowLocalhost: merged.allowLocalhost,
+            policyCheck: effectivePolicyCheck,
+            actionKind: "read",
+            saveTo: merged.saveTo,
+            downloadDir: merged.downloadDir,
+            allowedDownloadRoots: merged.allowedDownloadRoots,
+            maxDownloadBytes: merged.maxDownloadBytes,
+            filenameHint: merged.filenameHint,
+          });
+
+        await injectPageSession();
+        let sessionRecovered = false;
+        let download: DownloadedFile;
+        try {
+          download = await runPageDownloadAttempt();
+        } catch (firstErr) {
+          const firstMsg = firstErr instanceof Error ? firstErr.message : String(firstErr);
+          const firstCode = mapDownloadErrorCode(firstMsg);
+          if (
+            firstCode === "AUTH_REQUIRED" &&
+            sessionActive &&
+            sessionDomainForPage &&
+            merged.autoRecoverSession !== false &&
+            remainingPageDlMs() > 0
+          ) {
+            let rec: Awaited<ReturnType<SessionManager["recoverSession"]>>;
+            try {
+              const recP = Promise.resolve().then(() =>
+                client.sessions.recoverSession(sessionDomainForPage!, {
+                  profile: sessionProfile,
+                  timeoutMs: Math.max(1, remainingPageDlMs()),
+                  deadlineMs,
+                  allowLocalhost: merged.allowLocalhost,
+                  offline: isOfflineMode(merged.offline),
+                  policyCheck: effectivePolicyCheck,
+                }),
+              );
+              void recP.catch(() => {});
+              let recTimer: ReturnType<typeof setTimeout> | undefined;
+              try {
+                rec = await Promise.race([
+                  recP,
+                  new Promise<never>((_, reject) => {
+                    recTimer = setTimeout(() => {
+                      reject(new Error(`HTTP_TIMEOUT: Session recovery timed out (${effectiveTimeoutMs}ms budget exceeded).`));
+                    }, Math.max(1, Math.ceil(remainingPageDlMs())));
+                    if (typeof recTimer.unref === "function") recTimer.unref();
+                  }),
+                ]);
+              } finally {
+                if (recTimer) clearTimeout(recTimer);
+              }
+            } catch (recErr) {
+              const recMsg = recErr instanceof Error ? recErr.message : String(recErr);
+              return {
+                ok: false,
+                mode: "browser",
+                latencyMs: Math.round(performance.now() - start),
+                errorCode: mapDownloadErrorCode(recMsg) === "HTTP_TIMEOUT" ? "HTTP_TIMEOUT" : "AUTH_REQUIRED",
+                error: recMsg,
+              };
+            }
+            if (rec.ok && remainingPageDlMs() > 0) {
+              await injectPageSession();
+              const reloadBudget = Math.max(1, Math.min(10_000, remainingPageDlMs()));
+              const curUrl = typeof page.url === "function" ? page.url() : "";
+              if (initialPageUrl && /^https?:\/\//i.test(initialPageUrl) && curUrl !== initialPageUrl) {
+                if (typeof page.goto === "function") {
+                  await page.goto(initialPageUrl, {
+                    waitUntil: "domcontentloaded",
+                    timeout: reloadBudget,
+                  });
+                }
+              } else if (typeof page.reload === "function") {
+                await page.reload({
+                  waitUntil: "domcontentloaded",
+                  timeout: reloadBudget,
+                });
+              }
+              download = await runPageDownloadAttempt();
+              sessionRecovered = true;
+            } else if (rec.needsMfa) {
+              return {
+                ok: false,
+                mode: "browser",
+                latencyMs: Math.round(performance.now() - start),
+                errorCode: "AUTH_REQUIRED",
+                error: rec.error ?? firstMsg,
+                ...(rec.handoff?.id ? { handoffId: rec.handoff.id } : {}),
+                ...(rec.resumeCommand ? { resumeCommand: rec.resumeCommand } : {}),
+                ...(rec.webhookDelivered !== undefined
+                  ? { webhookDelivered: rec.webhookDelivered }
+                  : {}),
+              };
+            } else {
+              throw firstErr;
+            }
+          } else {
+            throw firstErr;
+          }
+        }
+        await captureAndVerifyPageSession();
         return {
           ok: true,
           mode: "browser",
           latencyMs: Math.round(performance.now() - start),
           download,
+          ...(sessionRecovered ? { sessionRecovered: true } : {}),
         };
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
@@ -1360,6 +1889,36 @@ export function accelerate(
     jobs: client.jobs,
     fanout: client.fanout,
     vault: client.vault,
+    sessions: client.sessions,
+    async syncSession(domain, syncOpts) {
+      const profile = syncOpts?.profile ?? "default";
+      const key = `${normalizeDomain(domain)}::${profile}`;
+      const baseline = restoredCookieBaselines.get(key);
+      const res = await client.sessions.captureFromPlaywrightContext(page.context(), domain, {
+        ...syncOpts,
+        reconcileDeletions: syncOpts?.reconcileDeletions ?? true,
+        ...(syncOpts?.baselineCookieKeys
+          ? { baselineCookieKeys: syncOpts.baselineCookieKeys }
+          : baseline
+            ? { baselineCookieKeys: baseline.keys }
+            : {}),
+      });
+      restoredCookieBaselines.delete(key);
+      return res;
+    },
+    async restoreSession(domain, restoreOpts) {
+      const profile = restoreOpts?.profile ?? "default";
+      const res = await client.sessions.injectIntoPlaywrightContext(
+        page.context(),
+        domain,
+        profile,
+      );
+      restoredCookieBaselines.set(`${normalizeDomain(domain)}::${profile}`, {
+        keys: res.injectedCookieKeys,
+        revision: res.revision,
+      });
+      return res;
+    },
     act: client.act,
     snapshot: (opts) => captureCompactAxTree(page, opts),
     savings: () => client.savings(),

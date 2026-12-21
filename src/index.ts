@@ -49,6 +49,8 @@ export * from "./engine/vcr.js";
 export * from "./engine/write-guard.js";
 export * from "./engine/flight-recorder.js";
 export * from "./engine/runtime-hook.js";
+export * from "./engine/totp.js";
+export * from "./engine/session-manager.js";
 export * from "./engine/runner.js";
 export * from "./policy/policy-engine.js";
 export * from "./vault/local-vault.js";

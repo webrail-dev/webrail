@@ -35,6 +35,7 @@ export interface CoalesceableHttpOptions {
   lookupFn?: unknown;
   dnsLookup?: unknown;
   ephemeralCookieHeader?: string;
+  initialCookieJar?: unknown[];
   passport?: unknown;
   vaultHeaderNames?: string[];
   vaultQueryParamNames?: string[];
@@ -71,6 +72,7 @@ export function canCoalesceHttpRequest(opts: CoalesceableHttpOptions): boolean {
   if (opts.onBeforeTransport) return false;
   if (opts.lookupFn || opts.dnsLookup) return false;
   if (opts.ephemeralCookieHeader || opts.passport) return false;
+  if ((opts.initialCookieJar?.length ?? 0) > 0) return false;
   if ((opts.vaultHeaderNames?.length ?? 0) > 0) return false;
   if ((opts.vaultQueryParamNames?.length ?? 0) > 0) return false;
   if (hasRawUrlUserinfo(opts.url)) return false;

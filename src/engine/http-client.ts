@@ -21,7 +21,7 @@ export interface AgentPassportConfig {
 }
 
 export interface HttpRequestOptions {
-  method: "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
+  method: "GET" | "HEAD" | "POST" | "PUT" | "PATCH" | "DELETE";
   url: string;
   headers?: Record<string, string>;
   body?: string;
@@ -29,6 +29,8 @@ export interface HttpRequestOptions {
   timeoutMs?: number;
   /** Strictly transient in-memory cookie header for chaining a single pre-flight/write -> post-action verify step. Never persisted. */
   ephemeralCookieHeader?: string;
+  /** Optional origin-scoped initial cookie jar seeded for multi-hop redirects (e.g. SSO re-jumps). Disables singleflight coalescing. */
+  initialCookieJar?: TransientCookie[];
   /** Optional signed agent identity header (Webrail-Agent-Passport) for verified publisher rails. */
   passport?: AgentPassportConfig;
   /** Polite 429/503 single retry with jitter (default true for GET). */
@@ -95,6 +97,10 @@ export interface TransientCookie {
   domain?: string;
   path: string;
   secure: boolean;
+  httpOnly?: boolean;
+  sameSite?: "Strict" | "Lax" | "None";
+  /** Unix epoch seconds (0 means delete immediately; -1 or undefined means session cookie). */
+  expires?: number;
 }
 
 export interface HttpResponse {
@@ -320,7 +326,76 @@ function stripVaultQueryParamsFromUrl(
   }
 }
 
-function parseTransientCookies(
+/** Maximum safely representable Unix epoch seconds for cookie expiry (9999-12-31T23:59:59Z). */
+export const MAX_COOKIE_EXPIRES_SEC = 253_402_300_799;
+
+export function clampCookieExpiresSec(rawExpires: number): number {
+  if (!Number.isFinite(rawExpires)) return -1;
+  if (rawExpires < 0) return -1;
+  if (rawExpires === 0) return 0;
+  return Math.min(Math.floor(rawExpires), MAX_COOKIE_EXPIRES_SEC);
+}
+
+/**
+ * RFC 6265 section 5.1.4 default-path calculation from the request URI pathname.
+ */
+export function computeDefaultCookiePath(requestPathname: string): string {
+  if (!requestPathname || !requestPathname.startsWith("/")) {
+    return "/";
+  }
+  const lastSlash = requestPathname.lastIndexOf("/");
+  if (lastSlash <= 0) {
+    return "/";
+  }
+  return requestPathname.slice(0, lastSlash);
+}
+
+export function getTransientCookieCanonicalDomain(
+  c: Pick<TransientCookie, "host" | "domain">,
+): string {
+  return (c.domain ?? c.host).replace(/^\.+/, "").toLowerCase();
+}
+
+export function getTransientCookieKey(
+  c: Pick<TransientCookie, "name" | "host" | "domain" | "path">,
+): string {
+  return `${c.name}\0${getTransientCookieCanonicalDomain(c)}\0${c.path || "/"}`;
+}
+
+/**
+ * Applies incoming cookie updates and deletion tombstones (expires === 0 or <= nowSec)
+ * to a transient cookie jar keyed by RFC 6265 tuple `(name, canonicalDomain, path)`.
+ * Deleting a cookie on one path or domain never removes an unrelated same-name cookie.
+ */
+export function applyCookieMutations(
+  jar: TransientCookie[],
+  incoming: TransientCookie[],
+  nowSec = Math.floor(Date.now() / 1000),
+): TransientCookie[] {
+  const map = new Map<string, TransientCookie>();
+  const applyOne = (c: TransientCookie) => {
+    if (!c.name) return;
+    const key = getTransientCookieKey(c);
+    const expired = c.expires !== undefined && c.expires >= 0 && c.expires <= nowSec;
+    if (expired) {
+      map.delete(key);
+      return;
+    }
+    const normalized: TransientCookie = {
+      ...c,
+      host: c.host.toLowerCase(),
+      ...(c.domain ? { domain: c.domain.replace(/^\.+/, "").toLowerCase() } : {}),
+      path: c.path && c.path.startsWith("/") ? c.path : "/",
+      ...(c.expires !== undefined ? { expires: clampCookieExpiresSec(c.expires) } : {}),
+    };
+    map.set(key, normalized);
+  };
+  for (const c of jar) applyOne(c);
+  for (const c of incoming) applyOne(c);
+  return Array.from(map.values());
+}
+
+export function parseTransientCookies(
   headers: Headers,
   responseUrl: string,
 ): TransientCookie[] {
@@ -337,6 +412,7 @@ function parseTransientCookies(
     return [];
   }
   const respHost = parsedUrl.hostname.toLowerCase();
+  const defaultPath = computeDefaultCookiePath(parsedUrl.pathname);
   const cookies: TransientCookie[] = [];
   for (const raw of rawList) {
     const parts = raw.split(";").map((p) => p.trim()).filter(Boolean);
@@ -349,22 +425,55 @@ function parseTransientCookies(
     if (!name) continue;
 
     let domain: string | undefined;
-    let cookiePath = "/";
+    let domainRejected = false;
+    let cookiePath = defaultPath;
     let secure = false;
+    let httpOnly = false;
+    let sameSite: "Strict" | "Lax" | "None" | undefined;
+    let maxAgeExpires: number | undefined;
+    let parsedExpires: number | undefined;
     for (let i = 1; i < parts.length; i++) {
       const attr = parts[i];
       const aEq = attr.indexOf("=");
       const aKey = (aEq === -1 ? attr : attr.slice(0, aEq)).trim().toLowerCase();
       const aVal = aEq === -1 ? "" : attr.slice(aEq + 1).trim();
       if (aKey === "secure") secure = true;
-      else if (aKey === "path" && aVal.startsWith("/")) cookiePath = aVal;
-      else if (aKey === "domain" && aVal) {
+      else if (aKey === "httponly") httpOnly = true;
+      else if (aKey === "path") {
+        cookiePath = aVal.startsWith("/") ? aVal : defaultPath;
+      } else if (aKey === "domain" && aVal) {
         const cleanDom = aVal.replace(/^\.+/, "").toLowerCase();
         if (cleanDom && (respHost === cleanDom || respHost.endsWith(`.${cleanDom}`))) {
           domain = cleanDom;
+        } else {
+          domainRejected = true;
+        }
+      } else if (aKey === "samesite" && aVal) {
+        const lowerSs = aVal.toLowerCase();
+        if (lowerSs === "strict") sameSite = "Strict";
+        else if (lowerSs === "lax") sameSite = "Lax";
+        else if (lowerSs === "none") sameSite = "None";
+      } else if (aKey === "max-age" && aVal && /^-?\d+$/.test(aVal)) {
+        if (aVal.startsWith("-") || /^0+$/.test(aVal)) {
+          maxAgeExpires = 0;
+        } else {
+          const maxAgeSec = Number(aVal);
+          const nowSec = Math.floor(Date.now() / 1000);
+          const rawTarget = Number.isFinite(maxAgeSec)
+            ? nowSec + Math.floor(maxAgeSec)
+            : MAX_COOKIE_EXPIRES_SEC;
+          maxAgeExpires = Math.min(rawTarget, MAX_COOKIE_EXPIRES_SEC);
+        }
+      } else if (aKey === "expires" && aVal) {
+        const parsedMs = Date.parse(aVal);
+        if (Number.isFinite(parsedMs)) {
+          parsedExpires =
+            parsedMs <= 0 ? 0 : Math.min(Math.floor(parsedMs / 1000), MAX_COOKIE_EXPIRES_SEC);
         }
       }
     }
+    if (domainRejected) continue;
+    const expires = maxAgeExpires !== undefined ? maxAgeExpires : parsedExpires;
     cookies.push({
       name,
       value,
@@ -372,6 +481,9 @@ function parseTransientCookies(
       domain,
       path: cookiePath,
       secure,
+      ...(httpOnly ? { httpOnly: true } : {}),
+      ...(sameSite ? { sameSite } : {}),
+      ...(expires !== undefined ? { expires } : {}),
     });
   }
   return cookies;
@@ -391,38 +503,73 @@ export function selectTransientCookieHeader(
   const targetHost = u.hostname.toLowerCase();
   const isHttps = u.protocol === "https:";
   const targetPath = u.pathname || "/";
-  const selected = new Map<string, string>();
+  const nowSec = Math.floor(Date.now() / 1000);
+
+  // Reduce jar entries in arrival order by RFC 6265 tuple (name, canonicalDomain, path)
+  // so tombstones only remove their exact tuple and never wipe unrelated same-name cookies.
+  const effective = new Map<string, { cookie: TransientCookie; order: number }>();
+  let seq = 0;
   for (const c of jar) {
-    if (c.secure && !isHttps) continue;
-    const hostOk = c.domain
-      ? targetHost === c.domain || targetHost.endsWith(`.${c.domain}`)
-      : targetHost === c.host;
-    if (!hostOk) continue;
-    const pathOk =
-      targetPath === c.path ||
-      c.path === "/" ||
-      targetPath.startsWith(c.path.endsWith("/") ? c.path : `${c.path}/`);
-    if (!pathOk) continue;
-    selected.set(c.name, `${c.name}=${c.value}`);
+    if (!c.name) continue;
+    const key = getTransientCookieKey(c);
+    if (c.expires !== undefined && c.expires >= 0 && c.expires <= nowSec) {
+      effective.delete(key);
+      continue;
+    }
+    const prev = effective.get(key);
+    effective.set(key, { cookie: c, order: prev ? prev.order : seq++ });
   }
-  return selected.size > 0 ? Array.from(selected.values()).join("; ") : undefined;
+
+  const matched: Array<{ cookie: TransientCookie; order: number }> = [];
+  for (const entry of effective.values()) {
+    const c = entry.cookie;
+    const cleanDom = c.domain ? c.domain.replace(/^\.+/, "").toLowerCase() : undefined;
+    const cleanHost = c.host.toLowerCase();
+    const hostOk = cleanDom
+      ? targetHost === cleanDom || targetHost.endsWith(`.${cleanDom}`)
+      : targetHost === cleanHost;
+    if (!hostOk) continue;
+    const cp = c.path || "/";
+    const pathOk =
+      targetPath === cp ||
+      cp === "/" ||
+      targetPath.startsWith(cp.endsWith("/") ? cp : `${cp}/`);
+    if (!pathOk) continue;
+    if (c.secure && !isHttps) continue;
+    matched.push(entry);
+  }
+
+  if (matched.length === 0) return undefined;
+
+  // RFC 6265 section 5.4: sort by descending path length, preserving creation/insertion order for ties.
+  matched.sort(
+    (a, b) => (b.cookie.path || "/").length - (a.cookie.path || "/").length || a.order - b.order,
+  );
+  return matched.map((m) => `${m.cookie.name}=${m.cookie.value}`).join("; ");
 }
 
-function extractTransientCookiePairs(headers: Headers): string | undefined {
-  const rawList: string[] =
-    typeof headers.getSetCookie === "function"
-      ? headers.getSetCookie()
-      : headers.get("set-cookie")
-        ? [headers.get("set-cookie")!]
-        : [];
-  const pairs: string[] = [];
-  for (const raw of rawList) {
-    const first = raw.split(";")[0]?.trim();
-    if (first && first.includes("=")) {
-      pairs.push(first);
-    }
+function seedJarFromCookieHeader(header: string | undefined, requestUrl: string): TransientCookie[] {
+  if (!header) return [];
+  let host: string;
+  let isHttps: boolean;
+  try {
+    const u = new URL(requestUrl);
+    host = u.hostname.toLowerCase();
+    isHttps = u.protocol === "https:";
+  } catch {
+    return [];
   }
-  return pairs.length > 0 ? pairs.join("; ") : undefined;
+  const seeded: TransientCookie[] = [];
+  for (const pair of header.split(";")) {
+    const trimmed = pair.trim();
+    const eq = trimmed.indexOf("=");
+    if (eq <= 0) continue;
+    const name = trimmed.slice(0, eq).trim();
+    const value = trimmed.slice(eq + 1).trim();
+    if (!name) continue;
+    seeded.push({ name, value, host, path: "/", secure: isHttps });
+  }
+  return seeded;
 }
 
 export const httpClientSingleflight = new SingleflightGroup<HttpResponse>();
@@ -486,7 +633,44 @@ async function executeHttpWithThrottleRetry(
     if (remAfterSleep <= 0) {
       throw new HttpTimeoutError(totalTimeoutMs);
     }
-    return executeHttpOnce({ ...opts, timeoutMs: remAfterSleep });
+    const firstCookies = first.ephemeralCookies ?? [];
+    if (firstCookies.length === 0) {
+      return executeHttpOnce({ ...opts, timeoutMs: remAfterSleep });
+    }
+    let headerCookieVal: string | undefined;
+    let strippedHeaders: Record<string, string> | undefined = opts.headers;
+    if (opts.headers) {
+      const nextHeaders: Record<string, string> = {};
+      for (const [k, v] of Object.entries(opts.headers)) {
+        if (k.toLowerCase() === "cookie") {
+          headerCookieVal = v;
+        } else {
+          nextHeaders[k] = v;
+        }
+      }
+      strippedHeaders = nextHeaders;
+    }
+    const baseJar =
+      opts.initialCookieJar && opts.initialCookieJar.length > 0
+        ? opts.initialCookieJar
+        : seedJarFromCookieHeader(opts.ephemeralCookieHeader ?? headerCookieVal, opts.url);
+    const retryJar = applyCookieMutations(baseJar, firstCookies);
+    const retryHeader = selectTransientCookieHeader(retryJar, opts.url);
+    const second = await executeHttpOnce({
+      ...opts,
+      headers: strippedHeaders,
+      timeoutMs: remAfterSleep,
+      initialCookieJar: retryJar,
+      ephemeralCookieHeader: retryHeader,
+    });
+    const combinedMutations = [...firstCookies, ...(second.ephemeralCookies ?? [])];
+    const finalJar = applyCookieMutations(retryJar, second.ephemeralCookies ?? []);
+    const finalHeader = selectTransientCookieHeader(finalJar, second.finalUrl ?? opts.url);
+    return {
+      ...second,
+      ephemeralCookieHeader: finalHeader,
+      ephemeralCookies: combinedMutations,
+    };
   }
   return first;
 }
@@ -498,7 +682,12 @@ export async function executeHttp(
   if (opts.timeoutMs !== undefined && (!Number.isFinite(opts.timeoutMs) || opts.timeoutMs <= 0)) {
     throw new HttpTimeoutError(Math.max(0, Number.isFinite(opts.timeoutMs) ? opts.timeoutMs : 0));
   }
-  if (!opts.policyCheck && !opts.returnRawBytes && canCoalesceHttpRequest(opts)) {
+  if (
+    !opts.policyCheck &&
+    !opts.returnRawBytes &&
+    !(opts.initialCookieJar && opts.initialCookieJar.length > 0) &&
+    canCoalesceHttpRequest(opts)
+  ) {
     const strictPin =
       opts.pinResolvedIp ?? process.env.WEBRAIL_ALLOW_UNPINNED_IMPIT !== "true";
     const impersonate = strictPin ? "none" : (opts.impersonate ?? "chrome");
@@ -653,19 +842,25 @@ async function executePinnedNativeHop(opts: {
         }
       }
 
+      // Redirect, HEAD, 204, and 304 responses do not have a response body to read or decompress.
+      // RFC 9110 section 9.3.2: HEAD Content-Length describes representation size, not transmitted bytes.
+      if ((status >= 300 && status < 400) || method === "HEAD" || status === 204 || status === 304) {
+        res.resume();
+        settled = true;
+        signal.removeEventListener("abort", onAbort);
+        resolve({
+          status,
+          ok: status >= 200 && status < 300,
+          headers: outHeaders,
+          bodyText: "",
+        });
+        return;
+      }
+
       const contentLen = Number(res.headers["content-length"] ?? "0");
       if (Number.isFinite(contentLen) && contentLen > maxResponseBytes) {
         res.destroy();
         finishErr(new Error(`Response body exceeds ${maxResponseBytes} byte safety limit`));
-        return;
-      }
-
-      // Redirect responses do not need full decompression; drain immediately
-      if (status >= 300 && status < 400) {
-        res.resume();
-        settled = true;
-        signal.removeEventListener("abort", onAbort);
-        resolve({ status, ok: false, headers: outHeaders, bodyText: "" });
         return;
       }
 
@@ -759,6 +954,21 @@ async function executePinnedNativeHop(opts: {
   });
 }
 
+function resolveRedirectMethod(
+  currentMethod: HttpRequestOptions["method"],
+  hopStatus: number,
+  isCrossOrigin: boolean,
+): { nextMethod: HttpRequestOptions["method"]; dropBody: boolean } {
+  // RFC 9110 section 9.3.2: HEAD is safe and bodyless; preserve HEAD across redirects.
+  if (currentMethod === "HEAD") {
+    return { nextMethod: "HEAD", dropBody: true };
+  }
+  if (hopStatus === 301 || hopStatus === 302 || hopStatus === 303 || isCrossOrigin) {
+    return { nextMethod: "GET", dropBody: true };
+  }
+  return { nextMethod: currentMethod, dropBody: false };
+}
+
 async function executeHttpOnce(
   opts: HttpRequestOptions,
 ): Promise<HttpResponse> {
@@ -812,7 +1022,7 @@ async function executeHttpOnce(
 
   try {
     const initialActionKind: "read" | "write" =
-      opts.actionKind ?? (opts.method === "GET" ? "read" : "write");
+      opts.actionKind ?? (opts.method === "GET" || opts.method === "HEAD" ? "read" : "write");
     opts.policyCheck?.(opts.url, initialActionKind);
     let verifiedHop: Awaited<ReturnType<typeof assertSafePublicUrlWithIps>>;
     try {
@@ -846,6 +1056,11 @@ async function executeHttpOnce(
     const hasExplicitAccept = Object.keys(opts.headers ?? {}).some(
       (k) => k.toLowerCase() === "accept",
     );
+    const initialCookieHeader =
+      opts.ephemeralCookieHeader ??
+      (opts.initialCookieJar && opts.initialCookieJar.length > 0
+        ? selectTransientCookieHeader(opts.initialCookieJar, opts.url)
+        : undefined);
     let headers: Record<string, string> = {
       ...(hasExplicitAccept
         ? {}
@@ -854,15 +1069,24 @@ async function executeHttpOnce(
       ...(impersonate === "none" ? { "user-agent": buildHonestUserAgent(domainForUa) } : {}),
       ...(opts.headers ?? {}),
       ...passportHeaders,
-      ...(opts.ephemeralCookieHeader ? { cookie: opts.ephemeralCookieHeader } : {}),
     };
+    if (initialCookieHeader) {
+      for (const hk of Object.keys(headers)) {
+        if (hk.toLowerCase() === "cookie") delete headers[hk];
+      }
+      headers.cookie = initialCookieHeader;
+    }
 
     let currentUrl = opts.url;
     let currentMethod: HttpRequestOptions["method"] = opts.method;
-    let currentBody = opts.method !== "GET" ? opts.body : undefined;
+    let currentBody = opts.method !== "GET" && opts.method !== "HEAD" ? opts.body : undefined;
     let res: Response | null = null;
     let pinnedRes: PinnedResponse | null = null;
-    const accumulatedCookies: TransientCookie[] = [];
+    let accumulatedCookies: TransientCookie[] = applyCookieMutations(
+      [],
+      opts.initialCookieJar ?? [],
+    );
+    const responseCookies: TransientCookie[] = [];
     const maxHops = Math.max(0, Math.min(opts.maxRedirects ?? 5, 10));
 
     // Explicit hop-by-hop redirect loop (both Impit and pinned native HTTP run with manual redirects!):
@@ -875,7 +1099,12 @@ async function executeHttpOnce(
       if (hop === 0) {
         opts.onBeforeTransport?.();
       }
-      if (hop > 0 && accumulatedCookies.length > 0) {
+      if (
+        hop > 0 &&
+        (accumulatedCookies.length > 0 ||
+          responseCookies.length > 0 ||
+          (opts.initialCookieJar && opts.initialCookieJar.length > 0))
+      ) {
         const hopCookie = selectTransientCookieHeader(accumulatedCookies, currentUrl);
         if (hopCookie) {
           headers = { ...headers, cookie: hopCookie };
@@ -967,12 +1196,16 @@ async function executeHttpOnce(
         : (res!.headers as unknown as Headers);
       const hopCookies = parseTransientCookies(hopHeaders, currentUrl);
       if (hopCookies.length > 0) {
-        accumulatedCookies.push(...hopCookies);
+        accumulatedCookies = applyCookieMutations(accumulatedCookies, hopCookies);
+        responseCookies.push(...hopCookies);
       }
 
       if (hopStatus >= 300 && hopStatus < 400) {
         const loc = hopHeaders.get("location");
         if (!loc) break;
+        if (res?.body) {
+          void res.body.cancel?.().catch(() => {});
+        }
         if (hop === maxHops) {
           throw new Error(`Exceeded maximum redirect hops (${maxHops})`);
         }
@@ -981,16 +1214,15 @@ async function executeHttpOnce(
         let nextUrl = new URL(loc, currentUrl).toString();
         const nextOriginPreCheck = new URL(nextUrl).origin;
         const isCrossOriginPreCheck = nextOriginPreCheck !== prevOrigin;
-        const isMethodDowngrade =
-          hopStatus === 301 || hopStatus === 302 || hopStatus === 303 || isCrossOriginPreCheck;
-        const nextMethodUpper = isMethodDowngrade ? "GET" : currentMethod.toUpperCase();
+        const { nextMethod: preNextMethod } = resolveRedirectMethod(
+          currentMethod,
+          hopStatus,
+          isCrossOriginPreCheck,
+        );
         // Recompute hopActionKind from the effective outgoing method so a 302/303
         // downgrade to GET followed by a same-origin 307/308 never reuses stale "write".
         const hopActionKind: "read" | "write" =
-          isMethodDowngrade ||
-          nextMethodUpper === "GET" ||
-          nextMethodUpper === "HEAD" ||
-          nextMethodUpper === "OPTIONS"
+          preNextMethod === "GET" || preNextMethod === "HEAD"
             ? "read"
             : (opts.actionKind ?? "write");
         // Enforce policy on EVERY 3xx redirect hop BEFORE DNS lookup or TCP connect
@@ -1007,9 +1239,11 @@ async function executeHttpOnce(
         const nextOrigin = new URL(nextUrl).origin;
         const isCrossOrigin = nextOrigin !== prevOrigin;
         if (isCrossOrigin) {
+          const isReadOnlyMethod = currentMethod === "GET" || currentMethod === "HEAD";
           if (
             !opts.allowCrossOriginWriteRedirect &&
-            (currentBody !== undefined || (currentMethod !== "GET" && (hopStatus === 307 || hopStatus === 308)))
+            (currentBody !== undefined ||
+              (!isReadOnlyMethod && (hopStatus === 307 || hopStatus === 308)))
           ) {
             throw new Error(
               `CROSS_ORIGIN_WRITE_REDIRECT_BLOCKED: Refused to forward ${currentMethod} request body across origin boundary (${prevOrigin} -> ${nextOrigin}) on HTTP ${hopStatus}.`,
@@ -1020,10 +1254,15 @@ async function executeHttpOnce(
           verifiedHop = { ...verifiedHop, url: new URL(nextUrl) };
         }
         currentUrl = nextUrl;
-        if (hopStatus === 301 || hopStatus === 302 || hopStatus === 303 || isCrossOrigin) {
-          currentMethod = "GET";
+        const { nextMethod, dropBody } = resolveRedirectMethod(
+          currentMethod,
+          hopStatus,
+          isCrossOrigin,
+        );
+        currentMethod = nextMethod;
+        if (dropBody) {
           currentBody = undefined;
-          // Drop content-type when method downgrades to GET or crosses origin
+          // Drop content-type when method drops body or crosses origin
           for (const hk of Object.keys(headers)) {
             if (hk.toLowerCase() === "content-type") delete headers[hk];
           }
@@ -1044,6 +1283,14 @@ async function executeHttpOnce(
     if (pinnedRes) {
       body = pinnedRes.bodyText;
       rawBody = pinnedRes.rawBody;
+    } else if (currentMethod === "HEAD" || finalStatus === 204 || finalStatus === 304) {
+      // RFC 9110 section 9.3.2: HEAD/204/304 responses carry no body; skip Content-Length cap.
+      try {
+        await res!.body?.cancel?.();
+      } catch {
+        // ignore cancel errors
+      }
+      body = "";
     } else {
       const fullBuf = await readResponseBodyBufferWithCap(res!, maxResponseBytes, {
         signal: controller.signal,
@@ -1066,9 +1313,7 @@ async function executeHttpOnce(
     finalHeadersObj.forEach((v, k) => {
       respHeaders[k.toLowerCase()] = v;
     });
-    const combinedCookieHeader =
-      selectTransientCookieHeader(accumulatedCookies, currentUrl) ??
-      extractTransientCookiePairs(finalHeadersObj);
+    const combinedCookieHeader = selectTransientCookieHeader(accumulatedCookies, currentUrl);
     return {
       status: finalStatus,
       ok: finalOk,
@@ -1084,7 +1329,7 @@ async function executeHttpOnce(
             : "impit-firefox",
       finalUrl: currentUrl,
       ephemeralCookieHeader: combinedCookieHeader,
-      ephemeralCookies: accumulatedCookies,
+      ephemeralCookies: responseCookies,
     };
   } finally {
     clearTimeout(timer);
