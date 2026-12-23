@@ -16,6 +16,8 @@ export interface SettleOptions {
 
 export interface PageActivity {
   settle: (opts?: SettleOptions) => Promise<void>;
+  /** For how long the page has asked for nothing. 0 while an answer is still to come. */
+  quietFor: () => number;
   dispose: () => void;
 }
 
@@ -72,6 +74,10 @@ export function trackPageActivity(page: Page): PageActivity {
         await page.waitForTimeout(POLL_MS);
       }
     },
+    quietFor: () => {
+      const now = Date.now();
+      return [...open.values()].some((since) => now - since < LONG_POLL_MS) ? 0 : now - lastChange;
+    },
     dispose: () => {
       page.off("request", onRequest);
       page.off("requestfinished", onDone);
@@ -79,4 +85,30 @@ export function trackPageActivity(page: Page): PageActivity {
       open.clear();
     },
   };
+}
+
+/**
+ * The page as it is drawn, as text. A script can put a link inside a link, which HTML has no words for:
+ * read again, the outer one ends where the inner one begins, and every row of a list falls apart. So the
+ * inner one is written as a plain element.
+ */
+export async function drawnHtml(page: Page): Promise<string> {
+  const whole =
+    typeof page.evaluate !== "function"
+      ? null
+      : await page
+          .evaluate(() => {
+            if (!document.querySelector("a a, button button")) return null;
+            // A document of its own, where nothing is loaded and no element of the page starts to work.
+            const copy = document.implementation.createHTMLDocument("").importNode(document.documentElement, true);
+            for (const inner of Array.from(copy.querySelectorAll("a a, button button"))) {
+              const plain = copy.ownerDocument.createElement("span");
+              for (const attribute of Array.from(inner.attributes)) plain.setAttributeNode(attribute.cloneNode() as Attr);
+              plain.append(...Array.from(inner.childNodes));
+              inner.replaceWith(plain);
+            }
+            return `<!DOCTYPE html>${copy.outerHTML}`;
+          })
+          .catch(() => null);
+  return typeof whole === "string" ? whole : page.content();
 }

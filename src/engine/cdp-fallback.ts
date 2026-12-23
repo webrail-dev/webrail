@@ -13,10 +13,13 @@ import {
 } from "./net-guard.js";
 import { redactUrlForLog } from "./handoff-store.js";
 import {
+  addressNamesChange,
+  bodyNamesChange,
   isLikelyReadOnlySearchPost,
   isReplaySafeHttpRequest,
   isStateChangingGetUrl,
 } from "./safety-policy.js";
+import { isSameSiteHost } from "./public-suffix.js";
 import { stripInvisibleText } from "./text-sanitize.js";
 import {
   createPolicyUrlChecker,
@@ -107,10 +110,30 @@ function isPidAlive(pid: number): boolean {
   }
 }
 
-function acquireProfileLock(profileDir: string): () => void {
+/** A sign-in check holds the browser for seconds and lets go by itself, unlike a window a person has open. */
+const BRIEF_WAIT_MS = 30_000;
+class ProfileBusy extends Error {
+  constructor(message: string, readonly briefly: boolean) {
+    super(message);
+  }
+}
+
+async function lockProfile(profileDir: string, brief: boolean): Promise<() => void> {
+  const until = Date.now() + BRIEF_WAIT_MS;
+  for (;;) {
+    try {
+      return acquireProfileLock(profileDir, brief);
+    } catch (err) {
+      if (!(err instanceof ProfileBusy) || !err.briefly || Date.now() > until) throw err;
+      await new Promise((r) => setTimeout(r, 250));
+    }
+  }
+}
+
+function acquireProfileLock(profileDir: string, brief: boolean): () => void {
   const lockPath = path.join(profileDir, PROFILE_LOCK_FILE);
   const nonce = crypto.randomBytes(8).toString("hex");
-  const payload = JSON.stringify({ pid: process.pid, nonce, at: Date.now() });
+  const payload = JSON.stringify({ pid: process.pid, nonce, at: Date.now(), ...(brief ? { brief: true } : {}) });
 
   // Atomic publish: write full PID+nonce payload to a private temp file first, then link()
   // into lockPath so no concurrent caller ever observes an empty/partial lock file.
@@ -136,20 +159,23 @@ function acquireProfileLock(profileDir: string): () => void {
     // Inspect lock holder safely; never unlink a newly created unreadable lock
     let rawText = "";
     let holderPid = 0;
+    let briefly = false;
     let mtimeMs = Date.now();
     try {
       const st = fs.statSync(lockPath);
       mtimeMs = st.mtimeMs;
       rawText = fs.readFileSync(lockPath, "utf-8");
-      const parsed = JSON.parse(rawText) as { pid?: number };
+      const parsed = JSON.parse(rawText) as { pid?: number; brief?: boolean };
       holderPid = Number(parsed.pid ?? 0);
+      briefly = parsed.brief === true;
     } catch {
       holderPid = 0;
     }
     const isFreshCorrupt = holderPid <= 0 && Date.now() - mtimeMs < 5000;
     if ((holderPid > 0 && isPidAlive(holderPid)) || isFreshCorrupt) {
-      throw new Error(
+      throw new ProfileBusy(
         `PROFILE_IN_USE: The webrail browser profile (${profileDir}) is already open${holderPid > 0 ? ` (pid ${holderPid})` : ""}. Close the active session or 'webrail login' window and retry.`,
+        briefly,
       );
     }
     // Stale lock from a dead process; re-verify unchanged before removing and retrying once
@@ -296,7 +322,7 @@ export function wipeSavedChromeProfile(profileDir?: string): { wiped: boolean; p
     );
   }
   // Ensure profile is not actively locked by a running browser session before removing it
-  const releaseLock = acquireProfileLock(dir);
+  const releaseLock = acquireProfileLock(dir, false);
   try {
     fs.rmSync(dir, { recursive: true, force: true });
     return { wiped: true, profileDir: dir };
@@ -330,6 +356,8 @@ export async function launchPersistentProfilePage(opts: {
   profileDir?: string;
   /** When true, fails closed with PROFILE_NOT_FOUND instead of creating an empty profile folder. */
   requireExisting?: boolean;
+  /** For a check of a few seconds: whoever needs the browser meanwhile waits for it instead of failing. */
+  brief?: boolean;
 } = {}): Promise<PersistentProfileConnection> {
   const profileDir = opts.profileDir ? path.resolve(opts.profileDir) : getDefaultChromeProfileDir();
   if (opts.requireExisting && !hasSavedChromeProfile(profileDir)) {
@@ -351,7 +379,7 @@ export async function launchPersistentProfilePage(opts: {
     // ignore on platforms without POSIX chmod
   }
 
-  const releaseLock = acquireProfileLock(profileDir);
+  const releaseLock = await lockProfile(profileDir, opts.brief === true);
   if (wasEmptyOrNew) {
     try {
       const markerPath = path.join(profileDir, PROFILE_MARKER_FILE);
@@ -1302,6 +1330,12 @@ export interface OutgoingBrowserRequest {
   /** The request carries a body that could not be read (file uploads, blobs). */
   hasUnreadableBody?: boolean;
   isDocument: boolean;
+  /** Sent to report something, without waiting for an answer. */
+  isBeacon?: boolean;
+  /** Asked for by a script of the page, and not a file the page is made of. */
+  isData?: boolean;
+  /** The address of the frame or the worker that sends it, when that is known. */
+  from?: string;
 }
 
 const STATIC_FILE_SEGMENT_RE =
@@ -1328,7 +1362,7 @@ function multipartToFormPairs(body: string): string | null {
 export function isStateChangingBrowserRequest(req: OutgoingBrowserRequest): boolean {
   const method = req.method.toUpperCase();
   if (method === "GET" || method === "HEAD") {
-    return req.isDocument && isStateChangingBrowserGet(req.url);
+    return (req.isDocument || req.isData === true) && isStateChangingBrowserGet(req.url);
   }
   if (method === "OPTIONS") return false;
   if (method !== "POST" || req.hasUnreadableBody) return true;
@@ -1338,6 +1372,8 @@ export function isStateChangingBrowserRequest(req: OutgoingBrowserRequest): bool
     if (pairs === null) return true;
     body = pairs;
   }
+  // An address with `list` in it can hold a second call, and a search can be named beside something else.
+  if (addressNamesChange(req.url) || bodyNamesChange(body)) return true;
   return !(
     isReplaySafeHttpRequest({
       method,
@@ -1346,6 +1382,22 @@ export function isStateChangingBrowserRequest(req: OutgoingBrowserRequest): bool
       bodyTemplate: body,
     }) || isLikelyReadOnlySearchPost({ url: req.url, bodyTemplate: body })
   );
+}
+
+/**
+ * A question of the page to its own site, while the page is only being opened. A frame of another site
+ * asks nothing here, and neither does a request that says by its address or its body that it changes
+ * something. What the first of the two checks of a request cannot see is left to the second (`isLast`).
+ */
+function isAskedByOwnPage(req: OutgoingBrowserRequest, host: string, isLast: boolean): boolean {
+  // What nobody waits for shows nothing on the page.
+  if (req.method.toUpperCase() !== "POST" || req.isDocument || req.isBeacon || !URL.canParse(req.url)) return false;
+  if (!isSameSiteHost(new URL(req.url).hostname, host) || addressNamesChange(req.url)) return false;
+  if (req.from === undefined ? isLast : !URL.canParse(req.from) || !isSameSiteHost(new URL(req.from).hostname, host)) return false;
+  if (req.hasUnreadableBody) return !isLast;
+  const isMultipart = /^multipart\/form-data/i.test(req.contentType ?? "");
+  const body = isMultipart ? multipartToFormPairs(req.body ?? "") : (req.body ?? "");
+  return body !== null && !bodyNamesChange(body);
 }
 
 export function mutationBlockedReason(url: string, method: string): string {
@@ -1357,6 +1409,9 @@ export function mutationBlockedReason(url: string, method: string): string {
   }
   return `${DOM_MUTATION_BLOCKED}: This action is declared as a read, but it tried to send a state-changing ${method.toUpperCase()} request to ${host}. If that is intended, declare actionKind "write".`;
 }
+
+/** How long an answer to a service worker may take. A stream that never ends is no part of a page. */
+const WORKER_ANSWER_MS = 30_000;
 
 /** The parts of a paused CDP `Fetch` request that the mutation check needs. */
 export function describePausedRequest(ev: {
@@ -1377,6 +1432,9 @@ export function describePausedRequest(ev: {
     contentType: headers.find(([k]) => k.toLowerCase() === "content-type")?.[1],
     hasUnreadableBody: ev.request?.hasPostData === true && ev.request.postData === undefined,
     isDocument: ev.resourceType === "Document",
+    isBeacon: ev.resourceType === "Ping",
+    isData: ev.resourceType === "XHR" || ev.resourceType === "Fetch",
+    from: headers.find(([k]) => k.toLowerCase() === "origin")?.[1],
   };
 }
 
@@ -1384,7 +1442,8 @@ export function describeRoutedRequest(
   req: import("playwright").Request,
 ): OutgoingBrowserRequest {
   const body = req.postData();
-  const contentType = req.headers()["content-type"];
+  const headers = req.headers();
+  const contentType = headers["content-type"];
   return {
     url: req.url(),
     method: req.method(),
@@ -1392,7 +1451,24 @@ export function describeRoutedRequest(
     contentType,
     hasUnreadableBody: body === null && Boolean(contentType),
     isDocument: req.isNavigationRequest(),
+    isBeacon: req.resourceType() === "ping",
+    isData: /^(?:xhr|fetch)$/.test(req.resourceType()),
+    from: senderOf(req) ?? headers["origin"] ?? headers["referer"],
   };
+}
+
+/** A frame without an address of its own belongs to the one around it. A worker has the address of its script. */
+function senderOf(req: import("playwright").Request): string | undefined {
+  try {
+    const worker = typeof req.serviceWorker === "function" ? req.serviceWorker() : null;
+    if (worker) return worker.url();
+    for (let frame: import("playwright").Frame | null = req.frame(); frame; frame = frame.parentFrame()) {
+      if (/^https?:/i.test(frame.url())) return frame.url();
+    }
+  } catch {
+    // The request belongs to no frame.
+  }
+  return undefined;
 }
 
 /**
@@ -1505,10 +1581,29 @@ export async function installPageSsrfGuards(
      * analytics beacon does not fail an otherwise valid read.
      */
     blockStateChanges?: boolean;
+    /**
+     * The host of the page while it is only being opened, before anything is pressed or typed. Its scripts
+     * may then ask their own site by POST, as they do when somebody opens the page: many sites read that
+     * way. What is named as a change stays blocked, and so does every other site. Only for the person's own
+     * page, and for a visitor in a browser that holds no sign-in.
+     */
+    ownVisit?: () => string | undefined;
+    /**
+     * True once a button was pressed that belongs to no search. What the page then sends over an open
+     * connection cannot be read, so in a run that only reads it is held back, and so is every request of a
+     * script to an address that names a change.
+     */
+    hasPressed?: () => boolean;
+    /**
+     * Told why, when a request of a script was held back, and what it carried. `isNamed`: it says itself
+     * that it changes something.
+     */
+    onHeld?: (reason: string, isNamed: boolean, body: string) => void;
   },
 ): Promise<{ dispose: () => void }> {
   const allowLocal = opts.allowLocalhost;
   const allowSafePopups = opts.allowSafePopups === true;
+  let routeAttached = false;
   let loadedBrowserPolicy: LoadedPolicy | null = getLoadedPolicyFromChecker(opts.policyCheck);
   let effectivePolicyCheck = opts.policyCheck;
   if (!loadedBrowserPolicy && !opts.skipPolicy) {
@@ -1581,10 +1676,20 @@ export async function installPageSsrfGuards(
   const isForbiddenStateChange = (
     describe: () => OutgoingBrowserRequest,
     isMainFrame: boolean,
+    /** A second check of the same request follows, which sees its frame and its whole body. */
+    isCheckedAgain = false,
   ): boolean => {
     if (!opts.blockStateChanges) return false;
     const req = describe();
+    // A button without a word about searching was pressed. What it asks for by address may be the change itself.
+    if (req.isData && opts.hasPressed?.() && (addressNamesChange(req.url, req.method) || bodyNamesChange(req.body ?? ""))) {
+      opts.onHeld?.(mutationBlockedReason(req.url, req.method), true, req.body ?? "");
+      return true;
+    }
+    const visited = opts.ownVisit?.();
+    if (visited && isAskedByOwnPage(req, visited, !isCheckedAgain)) return false;
     if (!isStateChangingBrowserRequest(req)) return false;
+    if (req.isData) opts.onHeld?.(mutationBlockedReason(req.url, req.method), false, req.body ?? "");
     if (req.isDocument && isMainFrame) {
       opts.onNavigationBlock?.(mutationBlockedReason(req.url, req.method));
     }
@@ -1729,7 +1834,7 @@ export async function installPageSsrfGuards(
           recordSessionOrigin(reqUrl);
         }
         const isMainFrame = !pageTargetId || targetPage !== page || ev.frameId === pageTargetId;
-        if (isForbiddenStateChange(() => describePausedRequest(ev), isMainFrame)) {
+        if (isForbiddenStateChange(() => describePausedRequest(ev), isMainFrame, routeAttached)) {
           await failRequest(ev.requestId);
           return;
         }
@@ -1779,9 +1884,12 @@ export async function installPageSsrfGuards(
           const { url, remoteIPAddress, remotePort } = ev.response;
           discardIfPrivate(targetPage, url, remoteIPAddress, remotePort);
         });
-        // Only the address is needed, so keep Chrome from buffering bodies for this session.
-        await cdp.send("Network.enable", { maxTotalBufferSize: 1, maxResourceBufferSize: 1 });
       }
+      // Only addresses are needed, so keep Chrome from buffering bodies for this session.
+      await cdp.send("Network.enable", { maxTotalBufferSize: 1, maxResourceBufferSize: 1 });
+      // A service worker asks in the name of the page, and nobody is told where its requests are sent on
+      // to. Without it the page asks for itself, and every step of the way passes the check above.
+      await cdp.send("Network.setBypassServiceWorker", { bypass: true });
       return true;
     } catch {
       attachedPages.delete(targetPage);
@@ -2145,12 +2253,15 @@ export async function installPageSsrfGuards(
     }
 
     // 3) Unattached request (`reqPage === null`): could be initial popup navigation OR a Service Worker fetch.
-    if (!opts.isolatedContext && !req.isNavigationRequest()) {
+    // A site whose worker was registered on an earlier visit loads its whole page through that worker,
+    // so its requests are held to the rules for the page itself and are not taken for a popup.
+    if (!req.isNavigationRequest()) {
       const headers = req.headers();
       const callerOrigin =
         safeOriginOf(headers["origin"]) ?? safeOriginOf(headers["referer"]);
       const reqOrigin = safeOriginOf(reqUrl);
       const isStrictlyExemptUserSw =
+        !opts.isolatedContext &&
         Boolean(callerOrigin) &&
         (exemptUserOrigins.has(callerOrigin!) || exemptUserSWOrigins.has(callerOrigin!)) &&
         !sessionOrigins.has(callerOrigin!);
@@ -2171,6 +2282,7 @@ export async function installPageSsrfGuards(
       // If this SW fetch originates from (or targets) an agent session origin, inspect 3xx redirects
       // hop-by-hop with maxRedirects=0 so a public URL redirecting to loopback/metadata is blocked cleanly!
       const isAgentOriginSw =
+        opts.isolatedContext === true ||
         (callerOrigin !== null && sessionOrigins.has(callerOrigin)) ||
         (reqOrigin !== null && sessionOrigins.has(reqOrigin) && !exemptUserOrigins.has(reqOrigin) && !exemptUserSWOrigins.has(reqOrigin));
       if (!isAgentOriginSw) {
@@ -2180,6 +2292,7 @@ export async function installPageSsrfGuards(
       // A service worker shared with one of the user's own tabs is left alone: its requests cannot
       // be told apart from theirs.
       const isSharedWithUserTab =
+        !opts.isolatedContext &&
         callerOrigin !== null &&
         (exemptUserOrigins.has(callerOrigin) || exemptUserSWOrigins.has(callerOrigin));
       if (
@@ -2189,23 +2302,25 @@ export async function installPageSsrfGuards(
         await route.abort("blockedbyclient").catch(() => {});
         return;
       }
+      // No further check follows for a redirect of a worker, so where it leads is looked at beforehand. The
+      // browser then goes there itself: handed over by us, the page could read what another site answers.
       try {
-        let currentUrl = reqUrl;
-        let currentResp = await route.fetch({ maxRedirects: 0 });
-        for (let hop = 0; hop < 5; hop++) {
-          const st = currentResp.status();
-          const loc = currentResp.headers()["location"];
-          if (st >= 300 && st < 400 && loc) {
-            const nextUrl = new URL(loc, currentUrl).toString();
-            await assertSafePublicUrl(nextUrl, { allowLocalhost: allowLocal });
-            enforceBrowserPolicy(nextUrl, "GET", true);
-            currentUrl = nextUrl;
-            currentResp = await route.fetch({ url: nextUrl, maxRedirects: 0 });
-            continue;
-          }
-          break;
+        const first = await route.fetch({ maxRedirects: 0, timeout: WORKER_ANSWER_MS });
+        const isRedirect = (r: typeof first) => r.status() >= 300 && r.status() < 400 && Boolean(r.headers()["location"]);
+        const asked = describeRoutedRequest(req);
+        const isRead = /^(?:GET|HEAD)$/i.test(asked.method);
+        let answer = first;
+        let at = reqUrl;
+        for (let hop = 0; isRedirect(answer); hop++) {
+          // Sent on with its body, a request would arrive somewhere that nobody has looked at.
+          if (hop >= 5 || (!isRead && /^30[78]$/.test(String(answer.status())))) throw new Error("REDIRECT_BLOCKED");
+          at = new URL(answer.headers()["location"]!, at).toString();
+          await assertSafePublicUrl(at, { allowLocalhost: allowLocal });
+          enforceBrowserPolicy(at, "GET", false, req.resourceType());
+          if (!isSharedWithUserTab && isForbiddenStateChange(() => ({ ...asked, url: at, method: "GET", body: null }), false)) throw new Error(DOM_MUTATION_BLOCKED);
+          answer = await route.fetch({ url: at, method: "GET", postData: "", maxRedirects: 0, timeout: WORKER_ANSWER_MS });
         }
-        await route.fulfill({ response: currentResp }).catch(() => {});
+        await route.fulfill({ response: first }).catch(() => {});
       } catch {
         await route.abort("blockedbyclient").catch(() => {});
       }
@@ -2277,7 +2392,6 @@ export async function installPageSsrfGuards(
       await route.abort("blockedbyclient").catch(() => {});
     }
   };
-  let routeAttached = false;
   let routeAttachedOn: "context" | "page" | null = null;
   try {
     await context.route("**/*", ctxRouteHandler);
@@ -2311,7 +2425,12 @@ export async function installPageSsrfGuards(
         const httpEquiv = wsUrl.replace(/^ws:/i, "http:").replace(/^wss:/i, "https:");
         try {
           await assertSafePublicUrl(httpEquiv, { allowLocalhost: allowLocal });
-          ws.connectToServer();
+          const site = ws.connectToServer();
+          if (opts.blockStateChanges && opts.hasPressed) {
+            ws.onMessage((message) => {
+              if (!opts.hasPressed!()) site.send(message);
+            });
+          }
         } catch {
           ws.close({ code: 1008, reason: "SSRF_BLOCKED" }).catch(() => {});
         }

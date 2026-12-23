@@ -23,6 +23,7 @@ import {
   type PersistentProfileConnection,
   PAYMENT_IFRAME_HOST_RE,
 } from "./cdp-fallback.js";
+import { trackPageActivity, type PageActivity } from "./page-settle.js";
 import { assertSafePublicUrl, hasRawUrlUserinfo, isLocalhostAllowedByEnv } from "./net-guard.js";
 import { isProfileDomain, profileDomainRefusal } from "./profile-domains.js";
 import { isSameSiteHost } from "./public-suffix.js";
@@ -44,6 +45,7 @@ import { isLikelyPaymentCard } from "../vault/local-vault.js";
 import { createHumanHandoff, redactUrlForLog } from "./handoff-store.js";
 import {
   createSessionRecorder,
+  withSignIn,
   hasSessionAuthCookie,
   hasSessionSetCookie,
   type CompiledRecordingResult,
@@ -1363,7 +1365,7 @@ export function auditPageAuth(page: Page, initialUrl: string): PageAuthAudit {
 /** A selector that finds this element again on a later visit, and whether it takes a secret. */
 export async function extractStableElementSelector(
   loc: import("playwright").Locator,
-): Promise<{ selector: string | null; label?: string; isSensitive: boolean }> {
+): Promise<{ selector: string | null; label?: string; isSensitive: boolean; names: string[] }> {
   try {
     const raw = await loc.evaluate((el) => {
       const tag = el.tagName.toLowerCase();
@@ -1476,10 +1478,11 @@ export async function extractStableElementSelector(
       selector: cleanSelector,
       label: raw.label || undefined,
       isSensitive,
+      names: [raw.name, raw.id].filter(Boolean),
     };
   } catch {
     // It could be a password field, so what goes into it is not recorded.
-    return { selector: null, isSensitive: true };
+    return { selector: null, isSensitive: true, names: [] };
   }
 }
 
@@ -1568,6 +1571,7 @@ interface ActiveActSession extends Omit<AutoCompileSession, "cookies" | "look"> 
   profileConn: PersistentProfileConnection | null;
   popups: Set<Page>;
   disposeSsrfGuard: () => void;
+  activity: PageActivity;
   lastNavBlock: { code: string; reason: string } | null;
   opQueue: Promise<void>;
   offline?: boolean;
@@ -1953,6 +1957,7 @@ export class ActSessionManager {
     let recorder: ReturnType<typeof createSessionRecorder> | null = null;
     let disposeAuthAuditFn: (() => void) | null = null;
     let disposeSsrfGuardFn: (() => void) | null = null;
+    let activity: PageActivity | null = null;
     const popups = new Set<Page>();
     let registered = false;
     const tierUsed: "tier2_cdp" | "tier2_profile" | "tier2_playwright" = resolvedCdp
@@ -2050,13 +2055,15 @@ export class ActSessionManager {
       });
       disposeSsrfGuardFn = ssrfGuard.dispose;
 
+      activity = trackPageActivity(page);
       try {
         await page.goto(opts.url, { waitUntil: "domcontentloaded", timeout: 20_000 });
         recorder.noteActionStep({ action: "goto", url: opts.url });
         if (navBlockState.error) {
           throw new Error(navBlockState.error);
         }
-        await page.waitForTimeout(450);
+        // An app draws itself after the document has arrived. Half of it is worth nothing to an agent.
+        await activity.settle({ minMs: 300, maxMs: 5_000 });
       } catch (err) {
         const navErr = navBlockState.error;
         const navErrPolicyCode = navErr ? navErr.match(/^(POLICY_[A-Z_]+):/)?.[1] : undefined;
@@ -2113,6 +2120,7 @@ export class ActSessionManager {
         recorder,
         popups,
         disposeSsrfGuard: ssrfGuard.dispose,
+        activity,
         audit,
         lastNavBlock: null,
         opQueue: Promise.resolve(),
@@ -2152,6 +2160,7 @@ export class ActSessionManager {
           // ignore
         }
         try {
+          activity?.dispose();
           disposeSsrfGuardFn?.();
         } catch {
           // ignore
@@ -2266,6 +2275,8 @@ export class ActSessionManager {
     let domActionExecuted = false;
 
     try {
+      // A person can have typed a password in the window since the last step.
+      if (opts.action !== "scroll") await recorder.notePasswordFields();
       if (opts.action === "click" || opts.action === "type" || opts.action === "select") {
         const ref = opts.ref?.trim() ?? "";
         if (!SAFE_REF_RE.test(ref)) {
@@ -2308,6 +2319,8 @@ export class ActSessionManager {
             return { ok: false, sessionId: session.id, ...fieldRefusal };
           }
           const selInfo = await extractStableElementSelector(loc);
+          selInfo.isSensitive ||= recorder.isPasswordField(selInfo.names);
+          if (selInfo.isSensitive) recorder.noteSecret(text, await page.content().catch(() => ""));
           await loc.fill(text, { timeout: 8000 });
           if (!isLikelyPaymentCard(text) && !selInfo.isSensitive) {
             session.recorder.noteTypedInput(text);
@@ -2354,6 +2367,7 @@ export class ActSessionManager {
           }
           const selectSelInfo = await extractStableElementSelector(loc);
           const val = opts.value ?? opts.text ?? "";
+          if (selectSelInfo.isSensitive) recorder.noteSecret(val, await page.content().catch(() => ""));
           await loc.selectOption(val, { timeout: 8000 });
           if (selectSelInfo.selector && !selectSelInfo.isSensitive) {
             session.recorder.noteActionStep({
@@ -2398,8 +2412,7 @@ export class ActSessionManager {
       }
 
       if (opts.action !== "snapshot") {
-        await page.waitForLoadState("networkidle", { timeout: 1500 }).catch(() => {});
-        await page.waitForTimeout(250);
+        await session.activity.settle({ minMs: 300, maxMs: 4_000 });
       }
       await recorder.flush();
 
@@ -2865,6 +2878,7 @@ export class ActSessionManager {
           } else {
             compiled = compileOutcome.value;
             if (compiled) {
+              if (tierUsed === "tier2_profile") compiled = withSignIn(compiled);
               compiled.tierUsed = tierUsed;
             }
           }
@@ -2877,8 +2891,8 @@ export class ActSessionManager {
         ok: true,
         sessionId: opts.sessionId,
         tierUsed,
-        finalUrl,
-        finalTitle,
+        finalUrl: session.recorder.withoutSecrets(finalUrl),
+        finalTitle: session.recorder.holdsSecret(finalTitle) ? "" : finalTitle,
         exchangesCaptured,
         compiled,
       };
@@ -3223,6 +3237,7 @@ export class ActSessionManager {
         // ignore
       }
       try {
+        session.activity.dispose();
         session.disposeSsrfGuard();
       } catch {
         // ignore

@@ -12,6 +12,7 @@ import {
   type FieldExtractRule,
   type InputParam,
   type PreFlightStep,
+  type SecretParts,
 } from "../schema/blueprint.js";
 import { isLikelyPaymentCard } from "../vault/local-vault.js";
 import type { DomTextCue, RecordedInferenceContext } from "./learn-types.js";
@@ -345,6 +346,26 @@ function looksLikeSinglePostPiiValue(val: string): boolean {
   );
 }
 
+/**
+ * Tells whether a value of a request is what somebody entered. A short one, such as "1", also stands for other
+ * things, so it counts only where it stands once.
+ */
+export function enteredIn(entered: ReadonlySet<string>, request: string): (value: string | number) => boolean {
+  const flat = (v: string | number) => String(v).replace(/\s+/g, " ").trim();
+  const known = new Set([...entered].map(flat).filter(Boolean));
+  const standsOnce = new Map<string, boolean>();
+  return (value) => {
+    const v = flat(value);
+    if (!known.has(v)) return false;
+    if (v.length > 2) return true;
+    if (!standsOnce.has(v)) {
+      const word = new RegExp(`(?<![\\w.])${v.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![\\w.])`);
+      standsOnce.set(v, request.split(word).length === 2);
+    }
+    return standsOnce.get(v)!;
+  };
+}
+
 export interface GeneralizeRecordedBodyOptions {
   bodyTemplate: string;
   isWriteCandidate: boolean;
@@ -364,6 +385,10 @@ export interface GeneralizeRecordedBodyOptions {
   allowWriteIdParams?: boolean;
   /** Optional typed search values from interactive HTML capture. */
   typedSearchValues?: readonly string[];
+  /** Everything that was typed or chosen on the page. It is what the next run gives anew, whatever the field is called. */
+  enteredValues?: ReadonlySet<string>;
+  /** What went into password fields. It is left as it is here, and `scrubBlueprintCredentials` makes the input. */
+  secrets?: SecretParts;
   /** Optional runtime verify param map populated for HTML read forms. */
   runtimeVerifyParams?: Record<string, string>;
 }
@@ -393,9 +418,12 @@ export function generalizeRecordedRequestBody(
     compilerTemplatedFormKeys = new Set<string>(),
     sharedSearchValToParam = new Map<string, string>(),
     typedSearchValues = [],
+    enteredValues = new Set<string>(),
+    secrets,
     runtimeVerifyParams,
     allowWriteIdParams = false,
   } = opts;
+  const isEntered = enteredIn(enteredValues, bodyTemplate);
   const rawCt = (opts.requestContentType ?? "").trim().toLowerCase();
   const explicitJsonCt = rawCt.includes("application/json") || rawCt.includes("+json");
   const explicitFormCt = rawCt.includes("application/x-www-form-urlencoded");
@@ -498,7 +526,7 @@ export function generalizeRecordedRequestBody(
 
         // Handle root JSON primitives (`"Article title"`, `42`, `true`) cleanly
         if (depth === 0 && (node === null || typeof node !== "object")) {
-          if (typeof node === "string" && node.length > 0) {
+          if (typeof node === "string" && node.length > 0 && !secrets?.isSecret("", node)) {
             if (isPaymentCardText(node)) {
               inlineScrubbedCount++;
               const pName = allocateParamName("content");
@@ -547,6 +575,7 @@ export function generalizeRecordedRequestBody(
             if (isCompilerGeneratedLeaf(el, elPath)) {
               continue;
             }
+            if (typeof el === "string" && secrets?.isSecret(effectiveKey, el)) continue;
             if (typeof el === "string" && isPaymentCardText(el)) {
               inlineScrubbedCount++;
               const pName = allocateParamName(effectiveKey);
@@ -576,7 +605,7 @@ export function generalizeRecordedRequestBody(
                 const pName = allocateParamName(effectiveKey);
                 node[idx] = `{{${pName}}}`;
                 inputs[pName] = { type: "string", required: true };
-              } else if (isSearchOrWriteContext) {
+              } else if (isSearchOrWriteContext || isEntered(el)) {
                 const pName = allocateParamName(effectiveKey);
                 node[idx] = `{{${pName}}}`;
                 inputs[pName] = {
@@ -601,6 +630,13 @@ export function generalizeRecordedRequestBody(
         }
 
         const obj = node as Record<string, unknown>;
+        const scalarInput = (k: string, v: string | number | boolean): unknown => {
+          const pName = allocateParamName(k);
+          const type = typeof v === "number" ? "number" : typeof v === "boolean" ? "boolean" : "string";
+          inputs[pName] = { type, required: true, ...(!isWriteCandidate && type === "string" && isSafeRecordedDefaultValue(String(v)) ? { default: v } : {}) };
+          if (runtimeVerifyParams && !isWriteCandidate) runtimeVerifyParams[pName] = String(v);
+          return type === "string" ? `{{${pName}}}` : `${typedSentinelPrefix}${pName}${typedSentinelSuffix}`;
+        };
         for (const [k, v] of Object.entries(obj)) {
           const childPath = `${jsonPath}/${escapeJsonPtrSeg(k)}`;
           if (
@@ -614,8 +650,15 @@ export function generalizeRecordedRequestBody(
           if (isCompilerGeneratedLeaf(v, childPath)) {
             continue;
           }
+          if ((typeof v === "string" || typeof v === "number") && secrets?.isSecret(k, String(v))) continue;
           if (v && typeof v === "object") {
             obj[k] = generalizeJsonNode(v, depth + 1, k, childPath);
+            continue;
+          }
+          if (
+            typeof v === "number" && Number.isFinite(v) && isEntered(v) && !MIRRORED_SEARCH_FIELD_KEY_RE.test(k)
+          ) {
+            obj[k] = scalarInput(k, v);
             continue;
           }
           if (
@@ -696,7 +739,7 @@ export function generalizeRecordedRequestBody(
             inputs[pName] = { type: "string", required: true };
             continue;
           }
-          if (!isGraphQlDoc && (SAFE_RECORDED_DEFAULT_KEY_RE.test(k) || isWriteContentField)) {
+          if (!isGraphQlDoc && (SAFE_RECORDED_DEFAULT_KEY_RE.test(k) || isWriteContentField || isEntered(v))) {
             const pName = allocateParamName(k);
             obj[k] = `{{${pName}}}`;
             inputs[pName] = {
@@ -778,13 +821,20 @@ export function generalizeRecordedRequestBody(
             outParts.push(`${encodeURIComponent(k)}=${v}`);
             continue;
           }
+          if (secrets?.isSecret(k, v)) {
+            outParts.push(`${encodeURIComponent(k)}=${encodeURIComponent(v)}`);
+            continue;
+          }
           const trimmedVal = v.trim();
           const isTypedMatch =
             trimmedVal.length > 0 && typedSearchValues.includes(trimmedVal);
           const isMirroredSearchKey = MIRRORED_SEARCH_FIELD_KEY_RE.test(k);
+          // What is typed into a form that sends something is no search: it keeps the name of its field.
+          const isSearched = isMirroredSearchKey || (isTypedMatch && !isWriteCandidate);
           const isFilterOrSearchKey =
             isTypedMatch || isMirroredSearchKey || SAFE_RECORDED_DEFAULT_KEY_RE.test(k);
           const isWriteContentKey =
+            isEntered(v) ||
             isWriteCandidate &&
             (SINGLE_POST_WRITE_CONTENT_KEY_RE.test(k) ||
               WRITE_SCALAR_CONTENT_KEY_RE.test(k) ||
@@ -808,7 +858,7 @@ export function generalizeRecordedRequestBody(
                 }
                 continue;
               }
-              const pName = allocateParamName(k, true);
+              const pName = allocateParamName(k, isSearched);
               outParts.push(`${encodeURIComponent(k)}={{${pName}}}`);
               inputs[pName] = { type: "string", required: true };
               sharedSearchValToParam.set(trimmedVal, pName);
@@ -840,7 +890,7 @@ export function generalizeRecordedRequestBody(
               outParts.push(`${encodeURIComponent(k)}={{${sharedName}}}`);
               continue;
             }
-            const pName = allocateParamName(k, isMirroredSearchKey || isTypedMatch);
+            const pName = allocateParamName(k, isSearched);
             outParts.push(`${encodeURIComponent(k)}={{${pName}}}`);
             inputs[pName] = {
               type: "string",

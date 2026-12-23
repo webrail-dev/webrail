@@ -15,6 +15,7 @@ import {
   isInSharedCatalog,
 } from "../registry/remote-client.js";
 import { addSitesPrompt, buildHome, homeForAgent, sitesForAgent, sitesForTool } from "../sites/home.js";
+import { addRepairTool, modelOfAgent, repairFromVisits, repairJobs, repairStep, type AgentRepairDeps } from "../sites/agent-repair.js";
 import { startSiteChecks, withSiteNotices } from "../sites/my-sites.js";
 import { WebRailRunner } from "../engine/runner.js";
 import type { PageStepRunner } from "../engine/page-steps.js";
@@ -61,6 +62,7 @@ import { isLikelyPaymentCard } from "../vault/local-vault.js";
 import { redactUrlForLog } from "../engine/handoff-store.js";
 import {
   fetchPageState,
+  watchPublicPages,
   type FetchPageStateOptions,
   type PageStateFetchResult,
 } from "../engine/page-state.js";
@@ -71,6 +73,7 @@ import {
   type ActionBotReport,
 } from "../compiler/action-bot.js";
 import { isWriteIntentName } from "../compiler/recorder.js";
+import { firstRun, type FirstRun } from "../sites/first-run.js";
 import { replayFlightTrace, type FlightReplayResult } from "../engine/flight-recorder.js";
 import {
   RuntimeHook,
@@ -657,9 +660,19 @@ export function createWebRailMcpServer(
     },
   );
 
+  let stopWatching: (() => void) | undefined;
   if (local) {
-    withSiteNotices(server);
+    const repairs: AgentRepairDeps = {
+      registry: () => registry,
+      sync: () => (syncIsAutoProvisioned || isShareDisabledEnv() ? undefined : syncHooks),
+      sessionManager: sharedSessionManager,
+      policyCheck: () => buildMcpPolicyChecker(),
+      offline: isMcpOffline,
+    };
+    withSiteNotices(server, repairJobs(repairs.registry));
+    stopWatching = watchPublicPages(repairFromVisits(repairs));
     addSitesPrompt(server, homeOf);
+    addRepairTool(server, repairs);
   }
 
   server.tool(
@@ -2011,6 +2024,7 @@ export function createWebRailMcpServer(
                 cwd: projectDir,
                 ...(useSession !== undefined ? { useSession } : {}),
                 ...(sessionProfile ? { sessionProfile } : {}),
+                askModel: modelOfAgent(server.server),
               }),
           ...(runPolicyCheck ? { policyCheck: runPolicyCheck } : {}),
           writePolicy: effectiveWritePolicy,
@@ -2102,6 +2116,7 @@ export function createWebRailMcpServer(
           ...buildCompactWebRailEnvelope(runHook),
         };
       }
+      if (local && res.needsRepair) payload = { nextStep: repairStep(res.needsRepair), ...payload };
       return {
         content: [
           {
@@ -2986,6 +3001,14 @@ export function createWebRailMcpServer(
                 tracesDir,
               })
             : null;
+          // What was not proven while it was saved is asked once more at once, with the sign-in it was made with.
+          const first =
+            !isHosted && !compiled.verifiedDirect && saved.actionKind === "read" && (saved.sessionRequired || !compiled.authRequiredForDirect) && !isMcpOffline()
+              ? await firstRun(saved, compiled, async (params, { browserOnly }) => {
+                  if (browserOnly) registry.save({ ...saved, telemetry: { ...saved.telemetry, preferredMode: "browser", directFailStreak: 3, lastDirectProbeAt: new Date().toISOString() } });
+                  return runner.run(saved.domain, saved.intent, params, { noCache: true, autoHeal: false, limit: 10, limitIsDisplayOnly: true, allowBrowserFallback: browserOnly, noShare: true });
+                }).catch((err): FirstRun => ({ ok: false, reason: err instanceof Error ? err.message : String(err) }))
+              : undefined;
           // Return clean input parameter schema without echoing raw literal user search/input defaults
           const redactedInputs = formatCompiledInputsSchema(saved.inputs);
           const inputEntries = Object.entries(redactedInputs);
@@ -3000,8 +3023,11 @@ export function createWebRailMcpServer(
             inputEntries.length > 0
               ? `webrail_run(domain='${saved.domain}', intent='${saved.intent}', params={ ${exampleParamsText} })`
               : `webrail_run(domain='${saved.domain}', intent='${saved.intent}')`;
-          const nextRunHint =
-            compiled.verifiedDirect && !compiled.authRequiredForDirect
+          const nextRunHint = first?.ok
+            ? `Works: ${nextRunCall} returned the same list ${first.mode === "browser" ? "by opening the page without a window" : "without a browser"} in ${first.latencyMs} ms${saved.sessionRequired ? ", with the saved sign-in" : ""}.`
+            : first
+              ? `Saved ${saved.domain}/${saved.intent}, not proven yet: ${first.reason ?? "it could not be asked again."} Call ${nextRunCall} to try it.`
+            : compiled.verifiedDirect && !compiled.authRequiredForDirect
               ? `Future runs of ${saved.domain}/${saved.intent} can call ${nextRunCall} directly (~0.2s, 0 browser, $0 AI).`
               : compiled.authRequiredForDirect
                 ? `Saved ${saved.domain}/${saved.intent}. Direct HTTPS replay requires local credentials or browser session auth; call ${nextRunCall} with saved local auth or browser fallback.`
@@ -3023,7 +3049,9 @@ export function createWebRailMcpServer(
                   actionKind: saved.actionKind,
                   visibility: saved.visibility,
                   inputs: redactedInputs,
-                  tier1Verified: compiled.verifiedDirect,
+                  tier1Verified: compiled.verifiedDirect || (first?.ok === true && first.mode !== "browser"),
+                  ...(first ? { works: first.ok } : {}),
+                  ...(saved.sessionRequired ? { usesSavedSignIn: true } : {}),
                   llmTokensUsed: compiled.llmTokensUsed ?? 0,
                   ...(compiled.authRequiredForDirect ? { authRequiredForDirect: true } : {}),
                   ...(compiled.vaultSetupHint ? { vaultSetupHint: compiled.vaultSetupHint } : {}),
@@ -3796,23 +3824,66 @@ export function createWebRailMcpServer(
 
   const stopSiteChecks =
     local
-      ? startSiteChecks({ registry, sync: syncHooks, sessionManager: sharedSessionManager })
+      ? startSiteChecks({ registry, sync: syncHooks, sessionManager: sharedSessionManager, askModel: () => modelOfAgent(server.server) })
       : undefined;
   const prevOnClose = server.server.onclose;
   server.server.onclose = () => {
+    stopWatching?.();
     stopSiteChecks?.();
-    void actSessions.closeAll().catch(() => {});
-    void closeAllWatchBrowsers().catch(() => {});
+    closing.set(server, Promise.allSettled([actSessions.closeAll(), closeAllWatchBrowsers()]));
     prevOnClose?.();
   };
 
   return server;
 }
 
+const closing = new WeakMap<McpServer, Promise<unknown>>();
+/** How long the last answers may take once the input has ended. No longer than a run takes without a sign-in. */
+const LAST_ANSWER_MS = 15_000;
+
+/**
+ * Serves one agent over standard input and ends with it. An agent that is killed says no goodbye, and a
+ * server left behind would keep the person's browser to itself.
+ */
+export async function serveOverStdio(server: McpServer): Promise<void> {
+  const transport = new StdioServerTransport();
+  /** Questions that have no answer yet. */
+  const open = new Set<string | number>();
+  let ending = false;
+  let mayAnswer = true;
+  const end = async () => {
+    if (ending) return;
+    ending = true;
+    // Input can end right after a question, as in `echo ... | webrail mcp`. Its answer is still wanted.
+    for (const until = Date.now() + LAST_ANSWER_MS; mayAnswer && open.size > 0 && Date.now() < until; ) await new Promise((r) => setTimeout(r, 50));
+    setTimeout(() => process.exit(0), 8_000).unref();
+    await server.close().catch(() => {});
+    await closing.get(server);
+    process.exit(0);
+  };
+  const endNow = () => {
+    mayAnswer = false;
+    void end();
+  };
+  process.stdin.once("end", () => void end());
+  process.stdin.once("close", () => void end());
+  process.once("SIGTERM", endNow);
+  process.once("SIGINT", endNow);
+  await server.connect(transport);
+  const { onmessage } = transport;
+  transport.onmessage = (message) => {
+    if ("method" in message && "id" in message) open.add(message.id);
+    onmessage?.(message);
+  };
+  const send = transport.send.bind(transport);
+  transport.send = async (message) => {
+    await send(message);
+    if (!("method" in message) && "id" in message && message.id !== undefined) open.delete(message.id);
+  };
+}
+
 if (import.meta.url === `file://${process.argv[1]}`) {
   void (async () => {
-    const server = createWebRailMcpServer(undefined, { siteChecks: true });
-    const transport = new StdioServerTransport();
-    await server.connect(transport);
+    await serveOverStdio(createWebRailMcpServer(undefined, { siteChecks: true }));
   })();
 }

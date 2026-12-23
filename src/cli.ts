@@ -3631,17 +3631,13 @@ async function main() {
         );
         process.exit(1);
       }
-      const [{ StdioServerTransport }, { createWebRailMcpServer }] = await Promise.all([
-        import("@modelcontextprotocol/sdk/server/stdio.js"),
-        import("./mcp/server.js"),
-      ]);
+      const { createWebRailMcpServer, serveOverStdio } = await import("./mcp/server.js");
       const server = createWebRailMcpServer(DEFAULT_BLUEPRINTS_DIR, {
         disableRemoteSync: cliOffline,
         offline: cliOffline,
         siteChecks: true,
       });
-      const transport = new StdioServerTransport();
-      await server.connect(transport);
+      await serveOverStdio(server);
       if (!cliOffline) await keepSessionsWhileRunning();
       return;
     }
@@ -4700,15 +4696,18 @@ async function main() {
           });
         }
         const domain = parsed.positionals[0]!;
-        const forgotten = sessionMgr.forgetSignIn(domain, parsed.flags.profile);
+        const wayForgotten = sessionMgr.forgetSignIn(domain, parsed.flags.profile);
+        const savedUnused = sessionMgr.stopUsingSignInSecrets(domain, parsed.flags.profile);
+        const forgotten = wayForgotten || savedUnused;
         const shown = sanitizeSingleLineDisplay(domain);
-        if (wantJson) console.log(JSON.stringify({ ok: true, domain, forgotten }, null, 2));
+        if (wantJson) console.log(JSON.stringify({ ok: true, domain, forgotten, savedUnused }, null, 2));
         else {
           console.log(
             forgotten
               ? `Forgot how you signed in to ${shown}. You stay signed in, and are asked when the site ends the session.`
               : `Nothing was remembered about how you signed in to ${shown}.`,
           );
+          if (savedUnused) console.log(`What you saved to sign in is not used any more. To delete it, together with the session: webrail session delete ${shown}`);
         }
         return;
       }
@@ -5394,6 +5393,7 @@ async function main() {
           targetHost: () => (startUrl ? new URL(startUrl).hostname : lastVisitedDomain),
           ...(startUrl ? { startUrl } : {}),
           collectCredentials: savePassword,
+          saved: startUrl ? sessMgr.savedSignIn(new URL(startUrl).hostname, loginSessionProfile) : undefined,
           tickStaySignedIn: flags["no-stay-signed-in"] !== "true",
         });
         const createdPasskeys: import("./engine/passkey.js").StoredPasskey[] = [];
@@ -5469,9 +5469,15 @@ async function main() {
           recordProfileDomain(signedInUrl, loginSessionProfile);
         }
         let care: { keeps: string[]; canSignInAgain: boolean } | undefined;
+        let signedInAnotherWay = false;
         const typed = observer.credentials();
         if (sessionCaptured) {
           const { domain, profile } = sessionCaptured;
+          const waysBack = () => {
+            const config = sessMgr.getStatus(domain, profile)?.config;
+            return [config?.ssoParentDomain, config?.vaultRefs?.passwordRef, config?.vaultRefs?.passkeyRef];
+          };
+          const waysBefore = waysBack();
           console.error("Learning how this site keeps you signed in...");
           await sessMgr
             .learnFromLogin(domain, observer.observation(), {
@@ -5480,6 +5486,8 @@ async function main() {
               policyCheck: await buildCliPolicyChecker(process.cwd()),
             })
             .catch(() => null);
+          const waysNow = waysBack();
+          signedInAnotherWay = waysBefore.some((way, i) => way !== undefined && way !== waysNow[i]);
           if (addPasskey && createdPasskeys.length > 0) {
             sessMgr.saveSignInPasskeys(
               domain,
@@ -5514,6 +5522,9 @@ async function main() {
           notes.push(
             "No passkey was created. Run the command again and press the site's own button to add a passkey before you close the window.",
           );
+        }
+        if (signedInAnotherWay) {
+          notes.push("You signed in another way than before, so webrail no longer uses what it knew about the way before.");
         }
         if (care && !care.canSignInAgain) {
           notes.push(
@@ -5666,6 +5677,7 @@ async function main() {
         const observer = observeLogin(conn.context, {
           targetHost: () => resumeSessionDomain,
           startUrl: handoff.url,
+          saved: sessMgr.savedSignIn(resumeSessionDomain, resumeSessionProfile),
         });
         const liveCapture = createLiveBrowserSessionCapture({
           context: conn.context,
@@ -6709,6 +6721,11 @@ async function main() {
           }
         } else if (result.errorCode === "BLUEPRINT_NOT_FOUND") {
           console.error(noActionHint(effectiveDomain, effectiveIntent));
+        } else if (result.needsRepair) {
+          console.error(`[webrail] The page changed too much to be repaired without looking at it. Your agent (Claude Code, Codex, Cursor) repairs it when it next uses webrail. To do it right here with your own model key, add --llm.`);
+        }
+        if (result.ok && result.mode === "browser") {
+          for (const bp of await runner.finishRepairs()) console.error(`[webrail] The page changed; repaired ${bp.id} to version ${bp.version}. The next run is direct again.`);
         }
         const { takeSiteNotices } = await import("./sites/my-sites.js");
         for (const notice of takeSiteNotices()) console.error(`[webrail] ${notice}`);

@@ -475,6 +475,8 @@ export const Tier1HttpSchema = z.object({
   itemsPath: z.string().optional(),
   /** Stable embedded-state source discriminator (e.g. "__NEXT_DATA__", "id:state", "assign:window.__DATA__", "json#2"). */
   embeddedSource: z.string().max(160).optional(),
+  /** The numbers in `itemsPath` name one part of the page. Without this, a part with more records may be taken. */
+  isExactPath: z.boolean().optional(),
   jsonLdType: z.string().optional(),
   // HTML list extraction
   itemSelector: z
@@ -965,6 +967,10 @@ export function isPaymentPciParamKey(rawKey: string): boolean {
   return PAYMENT_PCI_KEY_TOKEN_RE.test(normalized);
 }
 
+/** What a password field is called in other languages, or as a part of a longer word. */
+const PASSWORD_WORD_RE =
+  /passw(?:or[dt]|d)(?!less)|passphrase|kennwort|wachtwoord|mot_?de_?passe|contrasen|losenord|salasana|비밀번호|密码|密碼|パスワード|暗証番号|парол|(?:^|[_.-])(?:(?:user|login|new|old)?pass_?\d?$|(?:mdp|senha|parola(?!_?chiave)|heslo|haslo|sifre)(?:$|[_.-]))/;
+
 const SENSITIVE_KEY_SUFFIX_RE =
   /^(?:api|session|auth|access|secret|private|client|signing|token|app|master|admin|user)_key$|^key$|^at$/;
 
@@ -1007,6 +1013,20 @@ const BENIGN_CODE_PARAM_KEYS = new Set([
   "hs_code",
 ]);
 
+function namesPassword(rawKey: string): boolean {
+  // Without accents, and with the letters that are not Latin
+  const word = rawKey
+    .slice(0, 200)
+    .replace(/([a-z0-9])([A-Z])/g, "$1_$2")
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .normalize("NFC")
+    .toLowerCase()
+    .replace(/ł/g, "l")
+    .replace(/[^\p{L}\p{N}_.-]+/gu, "_");
+  return PASSWORD_WORD_RE.test(word.replace(/_$/, ""));
+}
+
 export function isSensitiveParamKey(rawKey: string): boolean {
   const normalized = rawKey
     .trim()
@@ -1014,9 +1034,26 @@ export function isSensitiveParamKey(rawKey: string): boolean {
     .replace(/[^a-zA-Z0-9_.-]+/g, "_")
     .replace(/^_+|(?<!_)_+$/g, "")
     .toLowerCase();
+  if (namesPassword(rawKey)) return true;
   if (!normalized) return false;
   if (BENIGN_CODE_PARAM_KEYS.has(normalized)) return false;
   return SENSITIVE_KEY_TOKEN_RE.test(normalized) || SENSITIVE_KEY_SUFFIX_RE.test(normalized);
+}
+
+/** What a recording knows of the secrets typed in it. */
+export interface SecretParts {
+  isSecret(name: string, value: string): boolean;
+  isSecretPath(part: string): boolean;
+}
+
+function isSecretPart(name: string, value: string, typed?: SecretParts): boolean {
+  return isSensitiveParamKey(name) || isSensitiveSecretValue(value) || (typed?.isSecret(name, value) ?? false);
+}
+
+/** The input for a secret. The name of a typed one says so, and no log keeps what a run is given for it. */
+function secretInputName(rawKey: string, value: string, typed?: SecretParts): string {
+  const name = toSafeTemplateParamName(rawKey, namesPassword(rawKey) ? "password" : "token");
+  return isSensitiveParamKey(name) || !typed?.isSecret(rawKey, value) ? name : `${name.slice(0, 40)}_secret`;
 }
 
 export function isSensitiveSecretValue(rawVal: string): boolean {
@@ -1075,7 +1112,7 @@ function decodeMultiSafe(raw: string, maxPasses = 3): string {
   return cur;
 }
 
-export function scrubUrlPathTokens(urlTemplate: string): {
+export function scrubUrlPathTokens(urlTemplate: string, typed?: SecretParts): {
   urlTemplate: string;
   scrubbed: string[];
   pciScrubbedCount: number;
@@ -1113,7 +1150,7 @@ export function scrubUrlPathTokens(urlTemplate: string): {
       (trimDec.startsWith("{") && trimDec.endsWith("}")) ||
       (trimDec.startsWith("[") && trimDec.endsWith("]"))
     ) {
-      const nested = scrubBodyCredentials(trimDec, () => {});
+      const nested = scrubBodyCredentials(trimDec, () => {}, typed);
       if (nested.count > 0) {
         pciScrubbedCount += nested.count;
         return nested.body && nested.body !== "{}" && nested.body !== "[]"
@@ -1121,7 +1158,7 @@ export function scrubUrlPathTokens(urlTemplate: string): {
           : "redacted";
       }
     }
-    if (precededBySensitive || isSensitiveSecretValue(decoded)) {
+    if (precededBySensitive || isSensitiveSecretValue(decoded) || typed?.isSecretPath(decoded)) {
       const name = toSafeTemplateParamName(
         precededBySensitive ? `${prevSeg}_token` : "path_token",
         "path_token",
@@ -1142,14 +1179,15 @@ export function scrubUrlPathTokens(urlTemplate: string): {
 function scrubInlineGraphqlSecrets(
   queryStr: string,
   registerInput: (name: string) => void,
+  typed?: SecretParts,
 ): { query: string; count: number } {
   let count = 0;
   const scrubbed = queryStr.replace(
     /(\b[a-zA-Z_][a-zA-Z0-9_]*\s*:\s*)"([^"{][^"]*)"/g,
     (full, prefix: string, val: string) => {
       const keyName = prefix.replace(/\s*:\s*$/, "").trim();
-      if (isSensitiveParamKey(keyName) || isSensitiveSecretValue(val)) {
-        const param = toSafeTemplateParamName(keyName, "token");
+      if (isSecretPart(keyName, val, typed)) {
+        const param = secretInputName(keyName, val, typed);
         registerInput(param);
         count++;
         return `${prefix}"{{${param}}}"`;
@@ -1163,6 +1201,7 @@ function scrubInlineGraphqlSecrets(
 function scrubBodyCredentials(
   body: string | undefined,
   registerInput: (name: string) => void,
+  typed?: SecretParts,
 ): { body: string | undefined; count: number } {
   if (!body) return { body, count: 0 };
   let count = 0;
@@ -1193,7 +1232,7 @@ function scrubBodyCredentials(
           if (k === "operationName") {
             out[k] = v;
           } else if (k === "query" && typeof v === "string" && /^\s*(?:query|mutation)\b/i.test(v)) {
-            const gql = scrubInlineGraphqlSecrets(v, registerInput);
+            const gql = scrubInlineGraphqlSecrets(v, registerInput, typed);
             count += gql.count;
             out[k] = gql.query;
           } else if (typeof v === "string") {
@@ -1203,28 +1242,28 @@ function scrubBodyCredentials(
               ((decStr.startsWith("{") && decStr.endsWith("}")) ||
                 (decStr.startsWith("[") && decStr.endsWith("]")))
             ) {
-              const nested = scrubBodyCredentials(decStr, registerInput);
+              const nested = scrubBodyCredentials(decStr, registerInput, typed);
               if (nested.count > 0) {
                 count += nested.count;
                 out[k] = nested.body ?? "";
-              } else if (isSensitiveParamKey(k) || isSensitiveSecretValue(v)) {
-                const param = toSafeTemplateParamName(k, "token");
+              } else if (isSecretPart(k, v, typed)) {
+                const param = secretInputName(k, v, typed);
                 registerInput(param);
                 count++;
                 out[k] = `{{${param}}}`;
               } else {
                 out[k] = v;
               }
-            } else if (!v.includes("{{") && (isSensitiveParamKey(k) || isSensitiveSecretValue(v))) {
-              const param = toSafeTemplateParamName(k, "token");
+            } else if (!v.includes("{{") && isSecretPart(k, v, typed)) {
+              const param = secretInputName(k, v, typed);
               registerInput(param);
               count++;
               out[k] = `{{${param}}}`;
             } else {
               out[k] = v;
             }
-          } else if (typeof v === "number" && isSensitiveParamKey(k)) {
-            const param = toSafeTemplateParamName(k, "token");
+          } else if (typeof v === "number" && (isSensitiveParamKey(k) || typed?.isSecret(k, String(v)))) {
+            const param = secretInputName(k, String(v), typed);
             registerInput(param);
             count++;
             out[k] = `{{${param}}}`;
@@ -1239,8 +1278,8 @@ function scrubBodyCredentials(
           count++;
           return "";
         }
-        if (isSensitiveParamKey(parentKey) || isSensitiveSecretValue(node)) {
-          const param = toSafeTemplateParamName(parentKey, "token");
+        if (isSecretPart(parentKey, node, typed)) {
+          const param = secretInputName(parentKey, node, typed);
           registerInput(param);
           count++;
           return `{{${param}}}`;
@@ -1267,15 +1306,15 @@ function scrubBodyCredentials(
           ((decVal.startsWith("{") && decVal.endsWith("}")) ||
             (decVal.startsWith("[") && decVal.endsWith("]")))
         ) {
-          const nested = scrubBodyCredentials(decVal, registerInput);
+          const nested = scrubBodyCredentials(decVal, registerInput, typed);
           if (nested.count > 0) {
             count += nested.count;
             parts.push(`${encodeURIComponent(k)}=${encodeURIComponent(nested.body ?? "")}`);
             continue;
           }
         }
-        if (!v.includes("{{") && (isSensitiveParamKey(k) || isSensitiveSecretValue(v))) {
-          const param = toSafeTemplateParamName(k, "token");
+        if (!v.includes("{{") && isSecretPart(k, v, typed)) {
+          const param = secretInputName(k, v, typed);
           registerInput(param);
           count++;
           parts.push(`${encodeURIComponent(k)}={{${param}}}`);
@@ -1296,8 +1335,8 @@ function scrubBodyCredentials(
           count++;
           return "";
         }
-        if (!val.includes("{{") && (isSensitiveParamKey(keyName) || isSensitiveSecretValue(val))) {
-          const param = toSafeTemplateParamName(keyName, "token");
+        if (!val.includes("{{") && isSecretPart(keyName, val, typed)) {
+          const param = secretInputName(keyName, val, typed);
           registerInput(param);
           count++;
           return `${prefix}{{${param}}}`;
@@ -1311,6 +1350,7 @@ function scrubBodyCredentials(
 
 function scrubCredentialsFromHeaders(
   headers?: Record<string, string>,
+  typed?: SecretParts,
 ): { headers: Record<string, string> | undefined; count: number } {
   if (!headers) return { headers: undefined, count: 0 };
   const clean: Record<string, string> = {};
@@ -1322,7 +1362,7 @@ function scrubCredentialsFromHeaders(
       isPaymentPciParamKey(k) ||
       isPaymentCardText(v) ||
       isSensitiveParamKey(k) ||
-      (!v.includes("{{") && isSensitiveSecretValue(v))
+      (!v.includes("{{") && (isSensitiveSecretValue(v) || typed?.isSecret(k, v)))
     ) {
       count++;
       continue;
@@ -1335,6 +1375,7 @@ function scrubCredentialsFromHeaders(
 function scrubUrlFragment(
   rawFrag: string,
   registerInput: (name: string) => void,
+  typed?: SecretParts,
 ): { fragment: string; count: number } {
   if (!rawFrag) return { fragment: "", count: 0 };
   const dec = decodeMultiSafe(rawFrag, 5).trim();
@@ -1342,7 +1383,7 @@ function scrubUrlFragment(
     return { fragment: "", count: 1 };
   }
   if ((dec.startsWith("{") && dec.endsWith("}")) || (dec.startsWith("[") && dec.endsWith("]"))) {
-    const nested = scrubBodyCredentials(dec, registerInput);
+    const nested = scrubBodyCredentials(dec, registerInput, typed);
     if (nested.count > 0) return { fragment: "", count: nested.count };
   }
   if (rawFrag.includes("=") || dec.includes("=")) {
@@ -1365,7 +1406,7 @@ function scrubUrlFragment(
         ((decFv.startsWith("{") && decFv.endsWith("}")) ||
           (decFv.startsWith("[") && decFv.endsWith("]")))
       ) {
-        const nested = scrubBodyCredentials(decFv, registerInput);
+        const nested = scrubBodyCredentials(decFv, registerInput, typed);
         if (nested.count > 0) {
           count += nested.count;
           if (nested.body && nested.body !== "{}" && nested.body !== "[]") {
@@ -1374,7 +1415,7 @@ function scrubUrlFragment(
           continue;
         }
       }
-      if (!fv.includes("{{") && (isSensitiveParamKey(decFk) || isSensitiveSecretValue(decFv))) {
+      if (!fv.includes("{{") && isSecretPart(decFk, decFv, typed)) {
         count++;
         continue;
       }
@@ -1407,9 +1448,10 @@ function scrubUrlFragment(
 function scrubCredentialsFromUrl(
   urlTemplate: string,
   registerInput: (name: string) => void,
+  typed?: SecretParts,
 ): { urlTemplate: string; count: number } {
   let count = 0;
-  const pathScrubbed = scrubUrlPathTokens(urlTemplate);
+  const pathScrubbed = scrubUrlPathTokens(urlTemplate, typed);
   count += pathScrubbed.pciScrubbedCount;
   for (const p of pathScrubbed.scrubbed) {
     registerInput(p);
@@ -1419,7 +1461,7 @@ function scrubCredentialsFromUrl(
   const hashIdx = currentFull.indexOf("#");
   const current = hashIdx === -1 ? currentFull : currentFull.slice(0, hashIdx);
   const rawFrag = hashIdx === -1 ? "" : currentFull.slice(hashIdx + 1);
-  const fragRes = scrubUrlFragment(rawFrag, registerInput);
+  const fragRes = scrubUrlFragment(rawFrag, registerInput, typed);
   count += fragRes.count;
 
   const qIdx = current.indexOf("?");
@@ -1445,7 +1487,7 @@ function scrubCredentialsFromUrl(
       ((trimDec.startsWith("{") && trimDec.endsWith("}")) ||
         (trimDec.startsWith("[") && trimDec.endsWith("]")))
     ) {
-      const nested = scrubBodyCredentials(trimDec, registerInput);
+      const nested = scrubBodyCredentials(trimDec, registerInput, typed);
       if (nested.count > 0) {
         count += nested.count;
         kept.push(`${rawKey}=${encodeURIComponent(nested.body ?? "")}`);
@@ -1456,7 +1498,7 @@ function scrubCredentialsFromUrl(
       !decodedVal.includes("{{") &&
       (trimDec.startsWith("/") || trimDec.startsWith("?") || trimDec.startsWith("#") || /^https?:\/\//i.test(trimDec))
     ) {
-      const nestedUrl = scrubCredentialsFromUrl(trimDec, registerInput);
+      const nestedUrl = scrubCredentialsFromUrl(trimDec, registerInput, typed);
       if (nestedUrl.count > 0) {
         count += nestedUrl.count;
         kept.push(`${rawKey}=${encodeURIComponent(nestedUrl.urlTemplate)}`);
@@ -1465,9 +1507,9 @@ function scrubCredentialsFromUrl(
     }
     if (
       !decodedVal.includes("{{") &&
-      (isSensitiveParamKey(decodedKey) || isSensitiveSecretValue(decodedVal))
+      isSecretPart(decodedKey, decodedVal, typed)
     ) {
-      const param = toSafeTemplateParamName(decodedKey, "token");
+      const param = secretInputName(decodedKey, decodedVal, typed);
       registerInput(param);
       count++;
       kept.push(`${rawKey}={{${param}}}`);
@@ -1484,6 +1526,7 @@ function scrubCredentialsFromUrl(
 function scrubCredentialsFromQueryMap(
   qp: Record<string, string> | undefined,
   registerInput: (name: string) => void,
+  typed?: SecretParts,
 ): { queryParams: Record<string, string> | undefined; count: number } {
   if (!qp) return { queryParams: undefined, count: 0 };
   let count = 0;
@@ -1500,7 +1543,7 @@ function scrubCredentialsFromQueryMap(
       ((trimDec.startsWith("{") && trimDec.endsWith("}")) ||
         (trimDec.startsWith("[") && trimDec.endsWith("]")))
     ) {
-      const nested = scrubBodyCredentials(trimDec, registerInput);
+      const nested = scrubBodyCredentials(trimDec, registerInput, typed);
       if (nested.count > 0) {
         count += nested.count;
         out[k] = nested.body ?? "";
@@ -1511,15 +1554,15 @@ function scrubCredentialsFromQueryMap(
       !v.includes("{{") &&
       (trimDec.startsWith("/") || trimDec.startsWith("?") || trimDec.startsWith("#") || /^https?:\/\//i.test(trimDec))
     ) {
-      const nestedUrl = scrubCredentialsFromUrl(trimDec, registerInput);
+      const nestedUrl = scrubCredentialsFromUrl(trimDec, registerInput, typed);
       if (nestedUrl.count > 0) {
         count += nestedUrl.count;
         out[k] = nestedUrl.urlTemplate;
         continue;
       }
     }
-    if (!v.includes("{{") && (isSensitiveParamKey(k) || isSensitiveSecretValue(v))) {
-      const param = toSafeTemplateParamName(k, "token");
+    if (!v.includes("{{") && isSecretPart(k, v, typed)) {
+      const param = secretInputName(k, v, typed);
       registerInput(param);
       count++;
       out[k] = `{{${param}}}`;
@@ -1535,7 +1578,7 @@ function scrubCredentialsFromQueryMap(
  * sensitive custom headers, and secret input defaults from ANY blueprint (private OR public)
  * so session secrets never rest in local blueprints or get uploaded via `pushPrivate` / `propose`.
  */
-export function scrubBlueprintCredentials(bp: Blueprint): {
+export function scrubBlueprintCredentials(bp: Blueprint, typed?: SecretParts): {
   blueprint: Blueprint;
   scrubbedCount: number;
 } {
@@ -1553,14 +1596,16 @@ export function scrubBlueprintCredentials(bp: Blueprint): {
       scrubbedCount++;
       continue;
     }
+    const wasTyped = [def.default, def.example].some((v) => v !== undefined && typed?.isSecret("", String(v)));
     if (
+      wasTyped ||
       isSensitiveParamKey(k) ||
       (defaultStr !== undefined && isSensitiveSecretValue(defaultStr)) ||
       (exampleStr !== undefined && isSensitiveSecretValue(exampleStr))
     ) {
       if (def.default !== undefined || def.example !== undefined) scrubbedCount++;
       const { default: _omitted, example: _omittedEx, ...rest } = def;
-      nextInputs[k] = rest;
+      nextInputs[k] = wasTyped ? { ...rest, required: true } : rest;
     } else {
       nextInputs[k] = { ...def };
     }
@@ -1582,17 +1627,17 @@ export function scrubBlueprintCredentials(bp: Blueprint): {
 
   let nextTier1 = bp.tier1_http;
   if (nextTier1) {
-    const urlRes = scrubCredentialsFromUrl(nextTier1.urlTemplate, registerSensitiveInput);
-    const qpRes = scrubCredentialsFromQueryMap(nextTier1.queryParams, registerSensitiveInput);
-    const hdrRes = scrubCredentialsFromHeaders(nextTier1.headers);
-    const bodyRes = scrubBodyCredentials(nextTier1.bodyTemplate, registerSensitiveInput);
+    const urlRes = scrubCredentialsFromUrl(nextTier1.urlTemplate, registerSensitiveInput, typed);
+    const qpRes = scrubCredentialsFromQueryMap(nextTier1.queryParams, registerSensitiveInput, typed);
+    const hdrRes = scrubCredentialsFromHeaders(nextTier1.headers, typed);
+    const bodyRes = scrubBodyCredentials(nextTier1.bodyTemplate, registerSensitiveInput, typed);
     scrubbedCount += urlRes.count + qpRes.count + hdrRes.count + bodyRes.count;
 
     const nextPreFlight = nextTier1.preFlight?.map((step) => {
-      const sUrl = scrubCredentialsFromUrl(step.urlTemplate, registerSensitiveInput);
-      const sQp = scrubCredentialsFromQueryMap(step.queryParams, registerSensitiveInput);
-      const sHdr = scrubCredentialsFromHeaders(step.headers);
-      const sBody = scrubBodyCredentials(step.bodyTemplate, registerSensitiveInput);
+      const sUrl = scrubCredentialsFromUrl(step.urlTemplate, registerSensitiveInput, typed);
+      const sQp = scrubCredentialsFromQueryMap(step.queryParams, registerSensitiveInput, typed);
+      const sHdr = scrubCredentialsFromHeaders(step.headers, typed);
+      const sBody = scrubBodyCredentials(step.bodyTemplate, registerSensitiveInput, typed);
       scrubbedCount += sUrl.count + sQp.count + sHdr.count + sBody.count;
       return {
         ...step,
@@ -1608,8 +1653,9 @@ export function scrubBlueprintCredentials(bp: Blueprint): {
           const pUrl = scrubCredentialsFromUrl(
             nextTier1.postActionVerify.urlTemplate,
             registerSensitiveInput,
+            typed,
           );
-          const pHdr = scrubCredentialsFromHeaders(nextTier1.postActionVerify.headers);
+          const pHdr = scrubCredentialsFromHeaders(nextTier1.postActionVerify.headers, typed);
           scrubbedCount += pUrl.count + pHdr.count;
           return {
             ...nextTier1.postActionVerify,
@@ -1624,6 +1670,7 @@ export function scrubBlueprintCredentials(bp: Blueprint): {
           const cUrl = scrubCredentialsFromUrl(
             nextTier1.checkoutHandoffUrlTemplate,
             registerSensitiveInput,
+            typed,
           );
           scrubbedCount += cUrl.count;
           return cUrl.urlTemplate;
@@ -1733,14 +1780,14 @@ export function scrubBlueprintCredentials(bp: Blueprint): {
         })
         .map((step) => {
           if (step.action === "goto") {
-            const gUrl = scrubCredentialsFromUrl(step.urlTemplate, registerSensitiveInput);
+            const gUrl = scrubCredentialsFromUrl(step.urlTemplate, registerSensitiveInput, typed);
             scrubbedCount += gUrl.count;
             return { ...step, urlTemplate: gUrl.urlTemplate };
           }
           if (
             (step.action === "fill" || step.action === "select") &&
             !step.valueTemplate.includes("{{") &&
-            isSensitiveSecretValue(step.valueTemplate)
+            (isSensitiveSecretValue(step.valueTemplate) || typed?.isSecret("", step.valueTemplate))
           ) {
             registerSensitiveInput("secret_input");
             scrubbedCount++;
@@ -1756,7 +1803,7 @@ export function scrubBlueprintCredentials(bp: Blueprint): {
     // Scrub embedded URL/path tokens or query tokens that may have been copied into description text
     const scrubbedDesc = nextDescription.replace(/\/[^\s)'"`]+/g, (pathMatch) => {
       const fakeUrl = `https://placeholder.local${pathMatch}`;
-      const res = scrubCredentialsFromUrl(fakeUrl, () => {});
+      const res = scrubCredentialsFromUrl(fakeUrl, () => {}, typed);
       if (res.count > 0) {
         scrubbedCount += res.count;
         return res.urlTemplate.replace(/^https:\/\/placeholder\.local/, "");
@@ -1776,6 +1823,13 @@ export function scrubBlueprintCredentials(bp: Blueprint): {
     },
     scrubbedCount,
   };
+}
+
+/** The action without a password in plain text, as older versions could save one. The same object if it holds none. */
+export function withoutPlainPassword(bp: Blueprint): Blueprint {
+  const clean = scrubBlueprintCredentials(bp).blueprint;
+  const asked = Object.entries(clean.inputs).filter(([name]) => namesPassword(name));
+  return asked.some(([name, def]) => !bp.inputs[name] || Object.keys(def).length < Object.keys(bp.inputs[name]).length) ? clean : bp;
 }
 
 /**

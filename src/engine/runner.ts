@@ -72,7 +72,10 @@ import {
 import { redactUrlForLog } from "./handoff-store.js";
 import { isProfileDomain, profileDomainRefusal } from "./profile-domains.js";
 import { recordLocalExecutionStat } from "../config/local-stats.js";
-import { noteSiteUse } from "../sites/site-log.js";
+import { isSameList } from "../compiler/find-records.js";
+import { movedTo, PAGE_CHANGED_RE } from "../compiler/repair-proposal.js";
+import { noteBroken, noteMoved, noteSiteUse } from "../sites/site-log.js";
+import { lostFields, recallRun, rememberRun } from "../sites/site-memory.js";
 import { reportLocalWrite } from "../registry/write-reports.js";
 import { itemKey } from "./paging.js";
 import {
@@ -109,6 +112,27 @@ type RunnerHealOptions = HealOptions & {
   policyPath?: string;
   skipPolicy?: boolean;
 };
+
+export function describeRepair(bp: Blueprint, params: Record<string, string | number | boolean>): NeedsRepair {
+  const goto = bp.tier2_dom?.steps.find((s) => s.action === "goto");
+  const template = goto?.action === "goto" ? goto.urlTemplate : bp.tier1_http?.urlTemplate;
+  const query = goto || bp.tier1_http?.responseType === "json" ? undefined : bp.tier1_http?.queryParams;
+  let lookAt = `https://${bp.domain}/`;
+  try {
+    const url = template ? buildRequestUrl(template, query, { limit: 10, ...params }) : lookAt;
+    // An address for programs shows an agent nothing it could read a list from.
+    if (!url.includes("{{") && (goto || bp.tier1_http?.responseType !== "json")) lookAt = url;
+  } catch {
+    // keep the home page
+  }
+  const inputs = Object.fromEntries(Object.entries(params).filter(([k]) => k !== "limit" && k in bp.inputs));
+  return {
+    action: bp.id,
+    lookAt,
+    fields: Object.keys(bp.tier1_http?.fields ?? bp.tier2_dom?.fields ?? {}),
+    ...(Object.keys(inputs).length > 0 ? { inputs } : {}),
+  };
+}
 
 async function loadHealer(): Promise<
   | ((
@@ -152,6 +176,18 @@ import {
   type WriteReservation,
 } from "./write-guard.js";
 
+/** A search word that an action has no place for must not look as if it had been searched for. */
+function unusedInputs(bp: Blueprint, given: ParamsMap): string[] {
+  const asks = JSON.stringify([bp.tier1_http, bp.tier2_dom]);
+  return Object.entries(given)
+    .filter(([name, value]) => name !== "limit" && value !== undefined && String(value).trim() !== "" && !bp.inputs[name] && !new RegExp(`[{:]\\s*${name.replace(/[^\w]/g, "\\$&")}\\s*\\}\\}`).test(asks))
+    .map(([name]) => name);
+}
+
+/** The slowest sign-ins through a provider were measured at 47 s. An agent waits a minute for an answer. */
+const SIGN_IN_AGAIN_MS = 52_000;
+/** How long the saved browser is waited for while another check uses it. */
+const BROWSER_BUSY_MS = 20_000;
 const DIRECT_REPROBE_INTERVAL_MS = 6 * 60 * 60 * 1000; // 6 hours
 const DEFAULT_READ_CACHE_TTL_MS = 30_000; // 30s SWR read cache
 const MAX_READ_CACHE_ENTRIES = 500;
@@ -278,7 +314,8 @@ export interface RemoteCatalogSummary {
 }
 
 export interface RemoteSyncHooks {
-  pull?: (domain: string, intent: string) => Promise<Blueprint | null>;
+  /** `isBroken`: the action just failed here, so whoever keeps it should have a look. */
+  pull?: (domain: string, intent: string, about?: { isBroken?: boolean }) => Promise<Blueprint | null>;
   list?: (filter?: {
     domain?: string;
     intent?: string;
@@ -288,7 +325,8 @@ export interface RemoteSyncHooks {
     includeInputs?: boolean;
   }) => Promise<RemoteActionSummary[]>;
   summary?: () => Promise<RemoteCatalogSummary | null>;
-  push?: (bp: Blueprint, sampleItems: ExtractedItem[]) => Promise<boolean>;
+  /** `movedByAgent`: a person has to look at the new address before others get it. */
+  push?: (bp: Blueprint, sampleItems: ExtractedItem[], about?: { movedByAgent?: boolean }) => Promise<boolean>;
   /** Same upload as `push`, but reports what the registry did with it. */
   share?: (bp: Blueprint, sampleItems: ExtractedItem[]) => Promise<ContributionReceipt>;
   /** Syncs a private/authenticated blueprint strictly to the caller's org-isolated Private Vault. */
@@ -399,6 +437,8 @@ export interface RunOptions extends ShowBrowserRunOptions {
   autoTier15OnMiss?: boolean;
   /** Opt-in: allow verified LLM Blueprint Synthesizer fallback during auto-heal (0 tokens on runtime direct hits). */
   allowLlmAssist?: boolean;
+  /** Answers questions about a changed page, for example the model of the agent that called. */
+  askModel?: HealOptions["askModel"];
   /** Explicit offline mode override (defaults to WEBRAIL_OFFLINE env). Blocks ALL outbound network calls. */
   offline?: boolean;
   /** Explicit authorization required before running mutating DOM steps inside a logged-in --cdp/--profile session. */
@@ -428,6 +468,14 @@ export interface SuggestedNextCall {
   intent: string;
   params?: Record<string, string>;
   reason: string;
+}
+
+/** What an agent needs to finish the repair of an action. */
+export interface NeedsRepair {
+  action: string;
+  lookAt: string;
+  fields: string[];
+  inputs?: Record<string, string | number | boolean>;
 }
 
 export interface FollowUpHint {
@@ -478,6 +526,8 @@ export interface RunResult {
   authenticated?: boolean;
   /** True when an expired portal session was automatically recovered and transparently retried. */
   sessionRecovered?: boolean;
+  /** Inputs that were given but have no place in this action, so the answer is the same without them. */
+  unusedInputs?: string[];
   /** Human handoff ID (`ho_...`) created when Layer 4 MFA/human verification is required. */
   handoffId?: string;
   /** One-command local CLI command to complete human verification and resume (`npx webrail resume ho_...`). */
@@ -485,6 +535,8 @@ export interface RunResult {
   /** True when a zero-secret MFA alert webhook was delivered during Layer 4 handoff. */
   webhookDelivered?: boolean;
   suggestedNextCall?: SuggestedNextCall;
+  /** Set when the page changed and the list could not be found without someone looking at the page. */
+  needsRepair?: NeedsRepair;
   /** Trace of this run on disk, for `webrail replay <id>` and `webrail promote <id>`. */
   traceId?: string;
   diagnostics?: string[];
@@ -514,9 +566,22 @@ const LONG_TEXT_FIELDS = new Set([
   "bio",
 ]);
 
+/** True when the answer has the list the action reads and it is empty: no orders today, no such product. */
+function isEmptyList(body: string, itemsPath: string | undefined): boolean {
+  try {
+    const list = getByPath(JSON.parse(body), itemsPath ?? "$");
+    return Array.isArray(list) && list.length === 0;
+  } catch {
+    return false;
+  }
+}
+
+/** The records before long texts were cut for a model, to remember them as the site gives them. */
+const fullItems = new WeakMap<ExtractedItem[], ExtractedItem[]>();
+
 function compactItemsForLlm(items: ExtractedItem[]): ExtractedItem[] {
   const isSingleDetail = items.length === 1;
-  return items.map((item) => {
+  const compact = items.map((item) => {
     const out: ExtractedItem = {};
     for (const [k, v] of Object.entries(item)) {
       if (v === null || v === undefined || v === "") continue;
@@ -549,6 +614,8 @@ function compactItemsForLlm(items: ExtractedItem[]): ExtractedItem[] {
     }
     return out;
   });
+  fullItems.set(compact, items);
+  return compact;
 }
 
 /** Session cookies also hold plain settings ("dark", "en-US"); only token-like values are secrets. */
@@ -617,11 +684,16 @@ function withoutHeaders(
 export const OFF_SITE_ERROR = "OFF_SITE_REQUEST";
 
 /**
- * False when the saved data comes from an API while the recorded browser steps only read the page as a
- * whole. The browser would then answer with the page heading and call that a success.
+ * False when the recorded browser steps read something else than the saved request: the page as a whole
+ * where the data comes from an API, or the same page whatever was asked for.
  */
-export function browserReadsSameData(bp: Pick<Blueprint, "tier1_http" | "tier2_dom">): boolean {
-  return !(bp.tier1_http?.responseType === "json" && bp.tier2_dom?.itemSelector === "body");
+export function browserReadsSameData(bp: Pick<Blueprint, "tier1_http" | "tier2_dom"> & Partial<Pick<Blueprint, "inputs">>): boolean {
+  if (bp.tier1_http?.responseType === "json" && bp.tier2_dom?.itemSelector === "body") return false;
+  if (!bp.tier1_http || !bp.tier2_dom) return true;
+  // A search whose browser steps do not know the words searched for answers with whatever the page shows.
+  const asked = new Set([...JSON.stringify([bp.tier1_http.urlTemplate, bp.tier1_http.queryParams, bp.tier1_http.bodyTemplate]).matchAll(/\{\{\s*(?:json:)?(\w+)\s*\}\}/g)].map((m) => m[1]!));
+  const steps = JSON.stringify(bp.tier2_dom.steps);
+  return Object.entries(bp.inputs ?? {}).every(([name, def]) => name === "limit" || !def.required || !asked.has(name) || steps.includes(`{{${name}}}`));
 }
 
 /** Vault names that stand for a sign-in which the saved session of this run already provides. */
@@ -1034,7 +1106,7 @@ export class WebRailRunner {
           !res.fromCache &&
           !res.idempotentReplay
         ) {
-          this.countUse(res, domain, opts.cwd);
+          this.countUse(res, domain, opts.cwd, providedParams);
         }
         return res;
       } finally {
@@ -1051,13 +1123,27 @@ export class WebRailRunner {
       !res.fromCache &&
       !res.idempotentReplay
     ) {
-      this.countUse(res, domain, opts.cwd);
+      this.countUse(res, domain, opts.cwd, providedParams);
     }
     return res;
   }
 
+  private readonly pendingRepairs = new Set<Promise<Blueprint | undefined>>();
+
+  /** Waits for repairs that go on after an answer was given, for programs that would end before them. */
+  async finishRepairs(maxMs = 45_000): Promise<Blueprint[]> {
+    if (this.pendingRepairs.size === 0) return [];
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const repairs = Promise.all(this.pendingRepairs).then((all) => all.flatMap((bp) => (bp ? [bp] : [])));
+    const late = new Promise<Blueprint[]>((resolve) => (timer = setTimeout(() => resolve([]), maxMs)));
+    const done = await Promise.race([repairs, late]);
+    clearTimeout(timer);
+    return done;
+  }
+
   /** Adds a finished run to the person's own figures on this machine. */
-  private countUse(res: RunResult, domain: string, cwd?: string): void {
+  private countUse(res: RunResult, domain: string, cwd?: string, params?: Record<string, unknown>): void {
+    if (params && res.actionKind === "read" && !res.fromVcrReplay && !res.downloads?.length) rememberRun(res.blueprintId, params, fullItems.get(res.items) ?? res.items);
     // First, so that a run which opens a new week is counted in it.
     noteSiteUse({ blueprintId: res.blueprintId, cwd: cwd ?? process.cwd() });
     recordLocalExecutionStat({
@@ -1070,7 +1156,7 @@ export class WebRailRunner {
   }
 
   /** Offers a public action learned or repaired during a run to the catalog. */
-  private async shareLearned(saved: Blueprint, opts: RunOptions): Promise<boolean> {
+  private async shareLearned(saved: Blueprint, opts: RunOptions, movedByAgent = false): Promise<boolean> {
     if (
       saved.visibility !== "public" ||
       opts.noShare ||
@@ -1080,7 +1166,7 @@ export class WebRailRunner {
     ) {
       return false;
     }
-    return this.sync.push(saved, buildSanitizedProofSampleItems(saved)).catch(() => false);
+    return this.sync.push(saved, buildSanitizedProofSampleItems(saved), movedByAgent ? { movedByAgent } : undefined).catch(() => false);
   }
 
   /**
@@ -1091,13 +1177,14 @@ export class WebRailRunner {
     local: Blueprint,
     params: Record<string, unknown>,
     timeoutMs: number,
+    noShare = false,
   ): Promise<Blueprint | null> {
     if (!this.sync?.pull) return null;
     let entry = this.catalogPulls.get(local.id);
     if (!entry || Date.now() - entry.at > 5 * 60_000) {
       entry = {
         at: Date.now(),
-        remote: this.sync.pull(local.domain, local.intent).catch(() => null),
+        remote: this.sync.pull(local.domain, local.intent, { isBroken: !noShare }).catch(() => null),
       };
       this.catalogPulls.set(local.id, entry);
     }
@@ -1931,7 +2018,42 @@ export class WebRailRunner {
       disableProjectOverlay: opts.disableProjectOverlay,
     });
     // Without a blueprint nothing was executed, so there is nothing to label.
-    return bp ? { ...res, authenticated: this.canUseCredentials(bp, opts, effectiveTenant) } : res;
+    if (!bp) return res;
+    const unused = res.ok ? unusedInputs(bp, providedParams) : [];
+    return { ...res, ...(unused.length > 0 ? { unusedInputs: unused } : {}), authenticated: this.canUseCredentials(bp, opts, effectiveTenant) };
+  }
+
+  /**
+   * An action that has no place for a value would send or ask for what it was saved with. For something that is
+   * sent, that is somebody else's data; for a list, an answer to another question. Neither may look like success.
+   * With an approval a person has seen which values are not used. A list that never asked for anything is
+   * returned with a note: whoever asked can look through it, as the search over many job boards does.
+   */
+  private refuseUnusedInputs(bp: Blueprint, given: ParamsMap, isWrite: boolean, opts: RunOptions): RunResult | null {
+    const unused = unusedInputs(bp, given);
+    if (unused.length === 0) return null;
+    const asked = Object.keys(given).filter((name) => name !== "limit" && given[name] !== undefined && String(given[name]).trim() !== "");
+    if ((!isWrite || opts.tenantScope) && unused.length < asked.length) return null;
+    const has = Object.keys(bp.inputs).filter((name) => name !== "limit");
+    const isSavedSearch = bp.tier2_dom?.steps.some((s) => (s.action === "fill" || s.action === "select") && !s.valueTemplate.includes("{{"));
+    if (!isWrite && has.length === 0 && !isSavedSearch) return null;
+    return {
+      ok: false,
+      blueprintId: bp.id,
+      version: bp.version,
+      actionKind: bp.actionKind,
+      mode: "direct",
+      healed: false,
+      latencyMs: 0,
+      llmTokensUsed: 0,
+      estimatedCostUsd: 0,
+      items: [],
+      errorCode: "UNKNOWN_INPUT",
+      error: `${bp.id} has no input named ${unused.join(", ")}, so nothing was sent. ${has.length > 0 ? `Its inputs are: ${has.join(", ")}.` : "It has no inputs and would repeat what it was saved with."}`,
+      unusedInputs: unused,
+      remoteRequestSent: false,
+      recoveryHint: has.length > 0 ? "Call it again with its own inputs." : "Do the task once more in the browser and save it again, so that these values become inputs.",
+    };
   }
 
   private async executeRun(
@@ -1939,6 +2061,8 @@ export class WebRailRunner {
     intent: string,
     providedParams: ParamsMap = {},
     opts: RunOptions = {},
+    /** The sign-in was renewed for this run, so a second failure has another cause. */
+    signedInAgain = false,
   ): Promise<RunResult> {
     const start = performance.now();
     const offline = isOfflineMode(opts.offline);
@@ -1971,7 +2095,7 @@ export class WebRailRunner {
       };
     }
     const effectiveTimeoutMs = opts.timeoutMs ?? 15_000;
-    const deadlineMono = start + effectiveTimeoutMs;
+    let deadlineMono = start + effectiveTimeoutMs;
     const deadlineEpochAt = Date.now() + effectiveTimeoutMs;
     const remainingBudgetMs = (): number => deadlineMono - performance.now();
     const raceWithDeadline = async <T>(
@@ -2267,7 +2391,14 @@ export class WebRailRunner {
             }),
             "direct HTTP discovery",
           );
-          if (t15.ok && t15.blueprint && t15.items.length > 0) {
+          const found = t15.blueprint?.tier1_http;
+          const isGuess =
+            t15.ok && !qVal && !explicitPath && (t15.strategy === "static_html" || t15.strategy === "nextdata" || t15.strategy === "jsonld") &&
+            !(await import("../compiler/intent-subject.js")).isCalledSo({ intent, items: t15.items, requestedUrl: probeUrl, source: `${found?.itemsPath ?? ""} ${found?.jsonLdType ?? ""}`.trim() });
+          if (isGuess) {
+            discoveryNote = `The front page of ${cleanDomain} shows nothing called "${intent.replace(/^(?:list|get|search|find|read|show)_/, "").replace(/_/g, " ")}". If it is behind a sign-in, sign in once with \`npx webrail login https://${cleanDomain}\`, then learn the page that shows it.`;
+          }
+          if (t15.ok && t15.blueprint && t15.items.length > 0 && !isGuess) {
             const saved = this.registry.save(t15.blueprint);
             void this.shareLearned(saved, opts);
             // Discovery reads one page; a caller who asked for more gets the rest from a normal run.
@@ -2474,6 +2605,9 @@ export class WebRailRunner {
     // Determine unified write/mutation classification BEFORE parameter resolution (with caller params!)
     // so required write inputs NEVER fall back to defaults and dynamic mutating params trigger write guardrails!
     let isEffectiveWrite = isEffectiveWriteBlueprint(bp, effectiveProvidedParams);
+
+    const refused = this.refuseUnusedInputs(bp, effectiveProvidedParams, isEffectiveWrite, opts);
+    if (refused) return refused;
 
     // Enforce the shared read-path `params.limit` & `opts.limit` validator identically on Warm
     // (both declared AND undeclared `inputs.limit`) to match Cold `autoTier15OnMiss`.
@@ -2709,6 +2843,100 @@ export class WebRailRunner {
         );
       }
     }
+    /** The browser opened the page, and what the run needs never came. */
+    let pageShowedNothing = false;
+    /**
+     * Many sites answer a person who is signed out with "not found" or with a page for visitors. Before a
+     * failure is taken for a changed site, the site is asked whether the sign-in still holds, and it is
+     * renewed when it does not. Returns the answer of the run after that, or of the one that must wait for
+     * the person. Undefined means that the sign-in is not the reason.
+     */
+    const afterSignIn = async (): Promise<RunResult | undefined> => {
+      if (!sessionActive || !activeSessionMgr || signedInAgain || offline || isEffectiveWrite || bp.actionKind !== "read") return undefined;
+      if (opts.autoRecoverSession === false || !activeSessionMgr.hasSession(sessionDomain, effectiveSessionProfile)) return undefined;
+      if (opts.timeoutMs === undefined) deadlineMono = Math.max(deadlineMono, performance.now() + SIGN_IN_AGAIN_MS);
+      if (remainingBudgetMs() < 1_000) return undefined;
+      const ask = () =>
+        raceWithDeadline(
+          activeSessionMgr.keepaliveOnce(sessionDomain, {
+            profile: effectiveSessionProfile,
+            deadlineMs: Date.now() + Math.floor(remainingBudgetMs()),
+            policyCheck: effectivePolicyCheck,
+          }),
+          "Sign-in check",
+        ).catch(() => undefined);
+      let state = await ask();
+      // Another check has the saved browser for a few seconds. Not to know is not to be signed in.
+      for (const until = performance.now() + BROWSER_BUSY_MS; state?.browserBusy && performance.now() < until && remainingBudgetMs() > 4_000; ) {
+        await new Promise((r) => setTimeout(r, 2_000));
+        state = await ask();
+      }
+      if (!state) return undefined;
+      const spent = () => Math.round(performance.now() - start);
+      // Another program with the same sign-in, such as the check in the background, can have been first.
+      const renewedAt = Date.parse(activeSessionMgr.getStatus(sessionDomain, effectiveSessionProfile)?.lastReauthAt ?? "");
+      const renewedMeanwhile = renewedAt >= Date.now() - spent();
+      if (state.ok ? state.recovered || renewedMeanwhile : renewedMeanwhile && state.staleSkipped) {
+        diagnostics.push(`the sign-in had ended and was renewed via ${state.recoveryMethod ?? "another check"} -> running again`);
+        const rest = opts.timeoutMs === undefined ? {} : { timeoutMs: Math.max(1, Math.floor(remainingBudgetMs())) };
+        const again = await this.executeRun(domain, intent, providedParams, { ...opts, ...rest }, true);
+        return { ...again, latencyMs: spent(), ...(again.ok ? { sessionRecovered: true } : {}), ...(debug ? { diagnostics: [...diagnostics, ...(again.diagnostics ?? [])] } : {}) };
+      }
+      if (state.browserBusy) {
+        return {
+          ok: false,
+          blueprintId: bp.id,
+          version: bp.version,
+          actionKind: bp.actionKind,
+          mode: "direct",
+          healed: false,
+          latencyMs: spent(),
+          llmTokensUsed: 0,
+          estimatedCostUsd: 0,
+          items: [],
+          errorCode: "PROFILE_IN_USE",
+          error: `The run failed, and whether the sign-in at ${sessionDomain} still holds could not be checked: the saved browser is open in another window.`,
+          recoveryHint: "Close the open webrail login or browser session and retry.",
+          remoteRequestSent: true,
+          availableFollowUps: followUps,
+          ...(debug ? { diagnostics } : {}),
+        };
+      }
+      if (state.ok && state.verified && pageShowedNothing) {
+        // Signed in, and still nothing there: a page can stop halfway. It gets one more try before the
+        // site is taken for a changed one.
+        diagnostics.push("the sign-in still holds -> opening the page once more");
+        const rest = opts.timeoutMs === undefined ? {} : { timeoutMs: Math.max(1, Math.floor(remainingBudgetMs())) };
+        const again = await this.executeRun(domain, intent, providedParams, { ...opts, ...rest }, true);
+        return { ...again, latencyMs: spent(), ...(debug ? { diagnostics: [...diagnostics, ...(again.diagnostics ?? [])] } : {}) };
+      }
+      if (state.ok || !(state.handoff || state.status === "expired" || state.status === "needs_mfa")) {
+        diagnostics.push(state.ok ? `the sign-in still holds (${state.status})` : `the sign-in could not be checked: ${state.errorCode ?? state.status}`);
+        return undefined;
+      }
+      return {
+        ok: false,
+        blueprintId: bp.id,
+        version: bp.version,
+        actionKind: bp.actionKind,
+        mode: "direct",
+        healed: false,
+        latencyMs: spent(),
+        llmTokensUsed: 0,
+        estimatedCostUsd: 0,
+        items: [],
+        errorCode: "AUTH_REQUIRED",
+        error: state.error ?? `The sign-in at ${sessionDomain} has ended.`,
+        recoveryHint: state.handoff
+          ? `A person has to sign in once: npx webrail resume ${state.handoff.id}`
+          : `Sign in once with: npx webrail login https://${sessionDomain}`,
+        ...(state.handoff ? { handoffId: state.handoff.id, resumeCommand: `npx webrail resume ${state.handoff.id}` } : {}),
+        remoteRequestSent: true,
+        availableFollowUps: followUps,
+        ...(debug ? { diagnostics } : {}),
+      };
+    };
+
     const vcrActorScope = [
       effectiveTenant ?? "",
       opts.passport?.agentId ?? "",
@@ -3608,6 +3836,7 @@ export class WebRailRunner {
           bp,
           params,
           Math.min(3_000, remainingBudgetMs() / 2),
+          opts.noShare,
         );
         if (catalogBp) {
           const retry = await this.tryDirect(
@@ -3675,6 +3904,8 @@ export class WebRailRunner {
         const initialAuthFail = directRes;
         const failedRequestSentAt = directRes.sentAt;
         const triggerStatus = directRes.status;
+        // Signing in again takes a browser through several pages. Who sets a time limit keeps it.
+        if (opts.timeoutMs === undefined) deadlineMono = Math.max(deadlineMono, performance.now() + SIGN_IN_AGAIN_MS);
         const recBudget = Math.max(1, Math.floor(remainingBudgetMs()));
         try {
           const recoveryPromise = Promise.resolve().then(() =>
@@ -3682,7 +3913,7 @@ export class WebRailRunner {
               profile: effectiveSessionProfile,
               ...(triggerStatus !== undefined ? { triggerStatus } : {}),
               ...(failedRequestSentAt !== undefined ? { observedAt: failedRequestSentAt } : {}),
-              timeoutMs: Math.min(recBudget, 20_000),
+              timeoutMs: opts.timeoutMs === undefined ? recBudget : Math.min(recBudget, 20_000),
               deadlineMs: Date.now() + recBudget,
               offline,
               policyCheck: effectivePolicyCheck,
@@ -3807,6 +4038,10 @@ export class WebRailRunner {
             };
           }
         }
+      }
+      if (!directRes.ok && !directRes.code && !directRes.timedOut) {
+        const settled = await afterSignIn();
+        if (settled) return settled;
       }
       if (directRes.ok) {
         if (sessionActive && activeSessionMgr) {
@@ -4159,6 +4394,78 @@ export class WebRailRunner {
       diagnostics.push("direct skipped (preferredMode=browser within reprobe window)");
     }
 
+    /** On the person's own machine there is a memory of earlier runs, and an agent that can look at a page. */
+    const isOwnUse = !opts.tenantScope && !(opts.skipLocalStats ?? this.skipLocalStats);
+    const known = isOwnUse ? recallRun(bp.id) : undefined;
+    const repairOptions = async (deadlineAt: number): Promise<RunnerHealOptions> => {
+      const { mayShowPrivatePages, modelForRepair } = await import("../compiler/repair-model.js");
+      const signedIn = isAuthenticatedOrScopedRead || bp.visibility === "private";
+      const askModel =
+        (!signedIn || mayShowPrivatePages(opts.allowLlmAssist) ? opts.askModel : undefined) ??
+        (isOwnUse ? modelForRepair({ allow: opts.allowLlmAssist, signedIn }) : undefined);
+      return {
+        allowLlmAssist: opts.allowLlmAssist,
+        ...(known ? { known } : {}),
+        ...(askModel ? { askModel } : {}),
+        ...(sessionActive && activeSessionMgr
+          ? { session: { manager: activeSessionMgr, profile: effectiveSessionProfile, domain: sessionDomain } }
+          : {}),
+        browser: opts.allowBrowserFallback !== false,
+        deadlineAt,
+        ...(bp.visibility === "private" && opts.cdpUrl ? { cdpUrl: opts.cdpUrl } : {}),
+        ...(bp.visibility === "private" && opts.cdpUrl && opts.reuseExistingPage ? { reuseExistingPage: true } : {}),
+        ...(bp.visibility === "private" && opts.useProfile ? { useProfile: true } : {}),
+        ...(opts.allowAuthenticatedDomMutation ? { allowAuthenticatedDomMutation: true } : {}),
+        offline,
+        policyCheck: effectivePolicyCheck,
+        cwd: opts.cwd ?? this.projectDir,
+        policyPath: opts.policyPath,
+        skipPolicy: effectiveSkipPolicy,
+      };
+    };
+
+    // A search that finds nothing looks like a changed page. The search that worked last time, or the example
+    // the action came with, tells them apart.
+    const otherInputs = known?.params ?? Object.fromEntries(Object.entries(bp.inputs).flatMap(([n, d]) => (d.default === undefined ? [] : [[n, d.default]])));
+    if (
+      directFailed &&
+      bp.tier1_http &&
+      bp.actionKind === "read" &&
+      !isEffectiveWrite &&
+      /got 0$/.test(directFailureReason) &&
+      Object.keys(bp.inputs).some((n) => n !== "limit" && otherInputs[n] !== undefined && String(params[n] ?? "") !== String(otherInputs[n])) &&
+      remainingBudgetMs() > 1_000
+    ) {
+      const before = await this.tryDirect(bp, { ...params, ...otherInputs, limit: 20 }, baseOrigin, 20, { ...opts, timeoutMs: Math.max(1, Math.floor(remainingBudgetMs())) }, {
+        allowAutoEnrich: false,
+        offline,
+        policyCheck: effectivePolicyCheck,
+        sessionManager: activeSessionMgr ?? undefined,
+        sessionProfile: effectiveSessionProfile,
+        sessionDomain,
+        deadlineMono,
+      }).catch(() => null);
+      if (before?.ok && before.items.length > 0 && (!known || isSameList(known.records, before.items))) {
+        diagnostics.push("the same action still works for other inputs, so there is nothing for these");
+        const latencyMs = Math.round(performance.now() - start);
+        this.ledger.recordTrace({ blueprintId: bp.id, domain: bp.domain, intent: bp.intent, actionKind: bp.actionKind, mode: "direct", ok: true, healed: false, latencyMs, itemCount: 0, diagnostics: debug ? diagnostics : undefined });
+        return {
+          ok: true,
+          blueprintId: bp.id,
+          version: bp.version,
+          actionKind: bp.actionKind,
+          mode: "direct",
+          healed: false,
+          latencyMs,
+          llmTokensUsed: 0,
+          estimatedCostUsd: 0.0002,
+          items: [],
+          availableFollowUps: followUps,
+          ...(debug ? { diagnostics } : {}),
+        };
+      }
+    }
+
     // 2) Try Zero-LLM Declarative Browser Fallback
     // Never run browser fallback on dryRun writes, after an authenticated/transmitted write failed with 401/403,
     // or when a non-GET HTTP request already failed and tier2_dom would execute mutating click/fill/press steps.
@@ -4299,6 +4606,7 @@ export class WebRailRunner {
             reuseExistingPage: opts.reuseExistingPage,
             useProfile: useProfileSession,
             allowMutatingStepsInCdp: cdpMutationAuthorized,
+            isOwnPage: Boolean(bp.sessionRequired) && bp.visibility === "private" && !fromProjectOverlay,
             offline,
             saveTo: opts.saveTo,
             downloadDir: opts.downloadDir,
@@ -4405,10 +4713,20 @@ export class WebRailRunner {
             : null;
           const missingRequiredDownload =
             (wantsDownloadOutput || tier2DownloadsBinary) && !domHasDownloads;
+          if (!check.valid && domRes.nothingMatched && !isEffectiveWrite) {
+            check.valid = true;
+            check.reason = undefined;
+          }
           // The visit still tells why the request failed, such as a login page; its text is not the data.
           if (browserReadsOtherData && check.valid) {
             check.valid = false;
-            check.reason = "the data comes from an API, and the page has only its own text";
+            check.reason = "the browser steps read something else than the saved request";
+          } else if (check.valid && !isEffectiveWrite && known) {
+            const gone = lostFields(known, domRes.items);
+            if (gone.length > 0 && gone.length >= new Set(known.records.flatMap((r) => Object.keys(r))).size / 2) {
+              check.valid = false;
+              check.reason = `the browser steps return no ${gone.join(", ")}`;
+            }
           }
           if (check.valid && !domNegWriteAck && !missingRequiredDownload) {
             if (sessionActive && activeSessionMgr) {
@@ -4457,24 +4775,20 @@ export class WebRailRunner {
             }
             // Zero-Downtime Shadow Self-Heal: return result immediately, repair blueprint in background
             // Never mutate shared registry or push to sync when executing a project-only `.webrail/tools/` overlay!
-            if (opts.shadowHeal && !fromProjectOverlay && directFailed && !isEffectiveWrite && !offline) {
+            const pageChanged = isOwnUse && autoHeal && PAGE_CHANGED_RE.test(directFailureReason);
+            if ((opts.shadowHeal ?? pageChanged) && !fromProjectOverlay && directFailed && !isEffectiveWrite && !offline) {
               const targetBp = bp;
-              const shadowHealOpts: RunnerHealOptions = {
-                allowLlmAssist: opts.allowLlmAssist,
-                policyCheck: effectivePolicyCheck,
-                cwd: opts.cwd ?? this.projectDir,
-                policyPath: opts.policyPath,
-                skipPolicy: effectiveSkipPolicy,
-              };
-              void loadHealer()
-                .then((healer) => (healer ? healer(targetBp, params, limit, shadowHealOpts) : null))
-                .then((h) => {
-                  if (h && h.ok && h.repairedBlueprint && !fromProjectOverlay) {
-                    const saved = this.registry.save(h.repairedBlueprint);
-                    if (!isAuthenticatedOrScopedRead) void this.shareLearned(saved, opts);
-                  }
-                })
-                .catch(() => {});
+              const repair = (async () => {
+                const healer = await loadHealer();
+                const h = await healer?.(targetBp, params, limit, await repairOptions(Date.now() + 45_000));
+                const now = this.registry.get(targetBp.domain, targetBp.intent, { orgId: effectiveTenant });
+                if (!h?.ok || h.notFoundAgain || !h.repairedBlueprint?.tier1_http || (now && now.version > targetBp.version + 1)) return undefined;
+                const saved = this.registry.save(h.repairedBlueprint);
+                if (!isAuthenticatedOrScopedRead) await this.shareLearned(saved, opts, Boolean(h.isPointedAt && movedTo(targetBp, saved)));
+                return saved;
+              })().catch(() => undefined);
+              this.pendingRepairs.add(repair);
+              void repair.finally(() => this.pendingRepairs.delete(repair));
             }
             const canRecordVcr =
               vcrMode === "record" &&
@@ -4700,8 +5014,18 @@ export class WebRailRunner {
         // Do NOT assume transmission on local browser launch/preparation failures; `onBeforeTransmit`
         // already flips `idempotencyWireSent` and `anyRemoteRequestSent` right before step 0 runs.
         directFailureReason = msg;
+        pageShowedNothing = /^The page (?:did not show|stays empty)/.test(msg);
+        if (msg.startsWith("AUTH_REQUIRED:")) {
+          directAuthRequired = true;
+          browserFinalKind = "auth_required";
+        }
         diagnostics.push(`browser mode threw: ${msg}`);
       }
+    }
+
+    if (!directFailed && !directBotBlocked && !directServiceUnavailable) {
+      const settled = await afterSignIn();
+      if (settled) return settled;
     }
 
     // 3) Automatic Self-Healing (1 Playwright trace -> re-compile -> verify -> promote v+1)
@@ -4738,20 +5062,9 @@ export class WebRailRunner {
         diagnostics.push("HEALER_UNAVAILABLE: auto-heal module not bundled; run `npx webrail compile <url> <intent>` to refresh this blueprint");
       } else {
         try {
-          const healOpts: RunnerHealOptions = {
-            allowLlmAssist: opts.allowLlmAssist,
-            ...(bp.visibility === "private" && opts.cdpUrl ? { cdpUrl: opts.cdpUrl } : {}),
-            ...(bp.visibility === "private" && opts.cdpUrl && opts.reuseExistingPage
-              ? { reuseExistingPage: true }
-              : {}),
-            ...(bp.visibility === "private" && opts.useProfile ? { useProfile: true } : {}),
-            ...(opts.allowAuthenticatedDomMutation ? { allowAuthenticatedDomMutation: true } : {}),
-            offline,
-            policyCheck: effectivePolicyCheck,
-            cwd: opts.cwd ?? this.projectDir,
-            policyPath: opts.policyPath,
-            skipPolicy: effectiveSkipPolicy,
-          };
+          // Finding a moved page takes longer than reading one. Who sets a time limit keeps it.
+          if (opts.timeoutMs === undefined) deadlineMono = Math.max(deadlineMono, performance.now() + 40_000);
+          const healOpts = await repairOptions(Date.now() + remainingBudgetMs());
           // Single-flight coalescing per blueprint ID: concurrent 404s share ONE heal!
           // Partition heal coalescing key for project-overlay blueprints so they never coalesce with shared registry heals.
           const healKey = `${fromProjectOverlay ? `proj:${overlayCwd ?? ""}` : (effectiveTenant ?? "local")}::${bp.id}`;
@@ -4768,10 +5081,19 @@ export class WebRailRunner {
             // Attach both fulfillment and rejection handlers so cleanup NEVER creates an unhandledRejection
             void healPromise.then(cleanupHeal, cleanupHeal);
           }
-          const healed = await raceWithDeadline(healPromise, "Auto-heal");
+          const healed = await raceWithDeadline(healPromise, "Auto-heal", () => {
+            // Too late for this answer, but not for the next one.
+            if (!isHealLeader || fromProjectOverlay) return;
+            void healPromise!.then((late) => {
+              const now = this.registry.get(bp.domain, bp.intent, { orgId: effectiveTenant });
+              if (late.ok && !late.notFoundAgain && late.repairedBlueprint && now?.version === bp.version) this.registry.save(late.repairedBlueprint);
+            }, () => {});
+          });
           if (healed.ok && healed.repairedBlueprint) {
             // NEVER mutate the shared registry when auto-healing a project-only `.webrail/tools/` blueprint!
-            const saved = fromProjectOverlay
+            const moved = isOwnUse && !healed.notFoundAgain ? movedTo(bp, healed.repairedBlueprint) : undefined;
+            if (moved && isHealLeader) noteMoved(bp.id, moved, healed.repairedBlueprint.version);
+            const saved = fromProjectOverlay || healed.notFoundAgain
               ? healed.repairedBlueprint
               : isHealLeader
                 ? this.registry.save(healed.repairedBlueprint)
@@ -4784,9 +5106,9 @@ export class WebRailRunner {
             let followerFailed = false;
             let followerFailReason: string | undefined;
             const mustSessionRerun = Boolean(sessionActive && activeSessionMgr);
-            if (!isHealLeader || mustSessionRerun) {
+            if (!isHealLeader || mustSessionRerun || healed.itemsAreForKnownRun) {
               if (!saved.tier1_http) {
-                if (mustSessionRerun && saved.tier2_dom) {
+                if ((mustSessionRerun || healed.itemsAreForKnownRun) && saved.tier2_dom) {
                   try {
                     const rerunDom = await executeTier2Dom(
                       saved.tier2_dom,
@@ -4800,16 +5122,17 @@ export class WebRailRunner {
                         policyPath: opts.policyPath,
                         skipPolicy: effectiveSkipPolicy,
                         actionKind: "read",
-                        deadlineAt: deadlineEpochAt,
-                        sessionManager: activeSessionMgr!,
-                        sessionDomain,
-                        sessionProfile: effectiveSessionProfile,
+                        isOwnPage: Boolean(saved.sessionRequired) && saved.visibility === "private" && !fromProjectOverlay,
+                        deadlineAt: Date.now() + remainingBudgetMs(),
+                        ...(mustSessionRerun
+                          ? { sessionManager: activeSessionMgr!, sessionDomain, sessionProfile: effectiveSessionProfile }
+                          : {}),
                       },
                     );
                     const rerunCheck = verifyOutput(rerunDom.items, saved.outputContract, limit);
                     if (rerunCheck.valid) {
                       finalItems = rerunDom.items;
-                      try {
+                      if (mustSessionRerun) try {
                         activeSessionMgr!.markVerified(sessionDomain, effectiveSessionProfile, {
                           ...(rerunDom.sessionRevision !== undefined
                             ? { expectedRevision: rerunDom.sessionRevision }
@@ -4946,7 +5269,7 @@ export class WebRailRunner {
             // learner.ts already incremented `repairedBlueprint.telemetry.heals` by +1;
             // pass `healed: false` here so telemetry.heals is incremented ONCE, not +2!
             // Never write telemetry or push shared sync for project-only `.webrail/tools/` overlays!
-            if (isHealLeader && !fromProjectOverlay) {
+            if (isHealLeader && !fromProjectOverlay && !healed.notFoundAgain) {
               try {
                 this.registry.recordTelemetry(saved, {
                   mode: "healed",
@@ -4957,9 +5280,10 @@ export class WebRailRunner {
                 // non-fatal
               }
               // A repair recorded while signed in may describe a page only this user can see.
-              const pushed = !isAuthenticatedOrScopedRead && (await this.shareLearned(saved, opts));
+              const pushed = !isAuthenticatedOrScopedRead && (await this.shareLearned(saved, opts, Boolean(healed.isPointedAt && movedTo(bp, saved))));
               diagnostics.push(`shared registry heal push: ${pushed ? "accepted" : "skipped"}`);
             }
+            if (healed.notFoundAgain && isOwnUse) noteBroken(bp.id);
             const outItems = opts.compactForLlm
               ? compactItemsForLlm(finalItems)
               : finalItems;
@@ -4993,6 +5317,12 @@ export class WebRailRunner {
               llmTokensUsed: healed.llmTokensUsed,
               estimatedCostUsd: estimatedHealCostUsd,
               items: outItems,
+              ...(healed.notFoundAgain && isOwnUse
+                ? {
+                    needsRepair: describeRepair(bp, params),
+                    recoveryHint: `The page changed. This answer is right, but without ${healed.notFoundAgain.join(", ")}: they were not found again, so the saved action was not replaced yet.`,
+                  }
+                : {}),
               availableFollowUps: followUps,
               ...(debug ? { diagnostics } : {}),
             };
@@ -5096,6 +5426,11 @@ export class WebRailRunner {
             : directDownloadFailureCode && directFailureReason
               ? directFailureReason
               : "Action failed verification across all execution modes.";
+    const needsRepair: NeedsRepair | undefined =
+      isOwnUse && finalCode === "EXECUTION_FAILED" && !isEffectiveWrite && !offline && bp.actionKind === "read" && PAGE_CHANGED_RE.test(`${directFailureReason} ${diagnostics.join(" ")}`)
+        ? describeRepair(bp, params)
+        : undefined;
+    if (needsRepair) noteBroken(bp.id);
     const finalHint = isUncertainWriteOutcome
       ? "Verify remote state manually before issuing a new write with a fresh idempotencyKey."
       : isAuthBlocked && sessionActive
@@ -5110,7 +5445,9 @@ export class WebRailRunner {
             ? "Wait a minute and run it again, or send fewer requests to this site at once."
           : isBotBlocked
             ? `Retry after a brief pause, or run with your own authorized browser session via \`npx webrail login https://${safeAuthHost ?? bp.domain}\` or \`--cdp\`.`
-            : "Re-run with debug: true to inspect transport/schema diagnostics, or re-compile via webrail_learn.";
+            : needsRepair
+              ? `The page of ${bp.id} changed, and the list it returned is not where it was. An agent that can read the page finishes the repair with webrail_repair; without one, run it again with --llm.`
+              : "Re-run with debug: true to inspect transport/schema diagnostics, or re-compile via webrail_learn.";
 
     this.ledger.recordTrace({
       blueprintId: bp.id,
@@ -5145,6 +5482,7 @@ export class WebRailRunner {
       error: finalError,
       remoteRequestSent: anyRemoteRequestSent,
       recoveryHint: finalHint,
+      ...(needsRepair ? { needsRepair } : {}),
       availableFollowUps: followUps,
       ...(debug ? { diagnostics } : {}),
     };
@@ -5927,7 +6265,7 @@ export class WebRailRunner {
             publicBaseUrl,
             pageLimit,
             t1.dedupeBy,
-            { allowAutoEnrich, embeddedSource: t1.embeddedSource },
+            { allowAutoEnrich, embeddedSource: t1.embeddedSource, isExactPath: t1.isExactPath },
           );
         } else {
           items = await this.runPageStep(
@@ -6076,6 +6414,12 @@ export class WebRailRunner {
       const check = verifyOutput(allItems, bp.outputContract, limit, {
         preserveContractMinItems: isWriteRequest,
       });
+      if (!check.valid && !isWriteRequest) {
+        const isSearch = Object.keys(bp.inputs).some((n) => n !== "limit");
+        // One match is an answer too, and so is a list that is there and has nothing in it.
+        if (allItems.length > 0 && isSearch) check.valid = verifyOutput(allItems, { ...bp.outputContract, minItems: 1 }, limit).valid;
+        else if (allItems.length === 0 && t1.responseType === "json") check.valid = isEmptyList(firstPage.resp.body, t1.itemsPath);
+      }
       if (!check.valid) {
         abortDirectStaged();
         return {

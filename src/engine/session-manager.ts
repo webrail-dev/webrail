@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { loadPage } from "./bounded-dom.js";
+import { carriedInAddress, carriedInHeaders, carries, isFieldInAddress, standsInPath, unreadableValues } from "./secret-in-flight.js";
 import type { Browser, BrowserContext, Frame, Page } from "playwright";
 import { normalizeDomain } from "../registry/store.js";
 import { isPidAliveForLock, withExclusiveFileLock } from "../config/user-config.js";
@@ -51,6 +52,7 @@ import {
   tickStaySignedIn,
   waitForLoginField,
   type LoginFieldKind,
+  wantsOnlyCode,
 } from "./login-form.js";
 import {
   authHeadersForUrl,
@@ -67,6 +69,7 @@ import {
   detectSignedOutJson,
   isHtmlResponse,
   isNonAuthCookieName,
+  saysWrongPassword,
   visibleTextHash,
 } from "./session-evidence.js";
 import {
@@ -317,6 +320,8 @@ export interface KeepaliveResult {
   staleSkipped?: boolean;
   /** False when the request succeeded but the URL cannot prove that the session is still signed in. */
   verified?: boolean;
+  /** The saved browser is open in another window, so the check that only it can make was not made. */
+  browserBusy?: boolean;
   warning?: string;
   latencyMs: number;
   errorCode?: string;
@@ -374,6 +379,8 @@ export interface SessionNetworkOptions {
   sessionBorn?: string;
   /** No one is waiting, so a request to sign in stays valid for a day and is sent only once. */
   background?: boolean;
+  /** Told when the saved browser was needed and is open in another window. */
+  onBrowserBusy?: () => void;
 }
 
 export interface StartKeepaliveOptions extends SessionNetworkOptions {
@@ -477,6 +484,8 @@ const namesUser = (name: string) => /(?:^|[_.-])(?:users?|uid|member|account)(?:
 const FORBIDDEN_AFTER_REAUTH_MS = 10 * 60 * 1000;
 const RECOVERY_LEASE_STALE_MS = 3 * 60 * 1000;
 const MAX_COOKIE_TOMBSTONES = 100;
+/** What is learned about the way somebody signs in. */
+const SIGN_IN_WAY = ["ssoParentDomain", "ssoRefreshUrl", "ssoButton", "ssoPress", "ssoSteps", "ssoHosts", "ssoAccounts"] as const;
 /** Failures no retry can fix: alert on the first one instead of waiting for a second. */
 const NON_RETRYABLE_REAUTH_CODES = new Set([
   "VAULT_SECRET_MISSING",
@@ -2734,7 +2743,13 @@ export class SessionManager {
    */
   async keepaliveOnce(domain: string, opts: SessionNetworkOptions = {}): Promise<KeepaliveResult> {
     const expiryBefore = opts.autoRecover === false ? undefined : this.signInCookieExpiry(domain, opts.profile);
-    const res = await this.checkKeepalive(domain, opts);
+    let isBusy = false;
+    const onBrowserBusy = () => {
+      isBusy = true;
+      opts.onBrowserBusy?.();
+    };
+    const res = await this.checkKeepalive(domain, { ...opts, onBrowserBusy });
+    if (isBusy && !res.recovered && !res.verified) return { ...res, browserBusy: true };
     if (!res.ok || res.recovered || opts.autoRecover === false) return res;
     // An expiry that has just moved forward is extended by every visit, so it is not an end to plan for.
     const expiry = this.signInCookieExpiry(res.domain, res.profile);
@@ -4965,7 +4980,7 @@ export class SessionManager {
         });
       }
       if (stuckAt && !first.needsMfa) {
-        first.error = `The sign-in at ${stuckAt} waits for you: for a password, a code, your agreement, or a page webrail has not seen yet. Sign in once; which buttons you press there is remembered for the next time.`;
+        first.error = `The sign-in at ${stuckAt} waits for you: for a password, a code, your agreement, or a page webrail has not seen yet. Sign in once; which buttons you press there is remembered for the next time. Some providers ask at every sign-in. Another way to sign in, such as Google or a password that webrail may keep, avoids that.`;
       }
       // The provider ended its own sign-in too. This site's saved credentials or a person can renew
       // both at once; a sign-in at the provider alone would not bring this site back.
@@ -5599,10 +5614,29 @@ export class SessionManager {
     const learned = new Set(before.config.learned ?? []);
     const patch: PortalSessionConfig = {};
     const learn = <K extends keyof PortalSessionConfig>(key: K, value: PortalSessionConfig[K] | undefined) => {
-      if (value === undefined || (before.config[key] !== undefined && !learned.has(key))) return;
+      if (value === undefined || (before.config[key] !== undefined && !(before.config.learned ?? []).includes(key))) return;
       patch[key] = value;
       learned.add(key);
     };
+    // Somebody who signs in another way than before can use another account there. What is known about the
+    // old way would lead back to the old one, so it stays only when this sign-in went the same way.
+    const provider = seen.identity && !isSameSite(seen.identity.host, cleanDomain) ? seen.identity.host : undefined;
+    const passed = provider ? [provider] : (seen.passedProvider ?? []);
+    const sameProvider = passed.some((host) => normalizePortalDomain(host) === before.config.ssoParentDomain);
+    // Whoever only typed the code that webrail had to ask for finished the sign-in webrail had started.
+    if ((provider || (seen.signedInAnew && !seen.continued)) && !sameProvider) {
+      if (provider || before.config.ssoParentDomain !== undefined) {
+        this.forgetSignIn(cleanDomain, cleanProfile);
+        for (const key of SIGN_IN_WAY) learned.delete(key);
+      }
+      if (provider || !seen.passwordTyped || seen.otherName) this.stopUsingSignInSecrets(cleanDomain, cleanProfile);
+    } else if (sameProvider && seen.signedInAnew && !seen.identity?.accounts && learned.delete("ssoAccounts")) {
+      // The same provider can hold several accounts, and nothing showed which one it was this time.
+      this.patchMetadata(cleanDomain, cleanProfile, (m) => {
+        const { ssoAccounts: _accounts, ...config } = m.config;
+        return { ...m, config: { ...config, learned: config.learned?.filter((k) => k !== "ssoAccounts") } };
+      });
+    }
     // This page is opened again in the background, so an address that does something is not kept.
     const reopen = seen.landingUrl ? reusableUrl(seen.landingUrl) : null;
     const landing = reopen && !isStateChangingGetUrl(reopen) && !startsSignIn(reopen) ? reopen : null;
@@ -5749,7 +5783,9 @@ export class SessionManager {
   /** Passkeys already saved for this site, so that a new one is added and not swapped in. */
   loadSignInPasskeys(domain: string, profile = "default"): StoredPasskey[] {
     const ref = signInSecretRefs(normalizePortalDomain(domain), sanitizeProfileName(profile)).passkeyRef;
-    const raw = this.vault.get(ref);
+    const meta = this.getStatus(domain, profile);
+    // One of an account that is no longer used here is not mixed with a new one.
+    const raw = meta && meta.config.vaultRefs?.passkeyRef !== ref ? undefined : this.vault.get(ref);
     return raw ? parsePasskeys(raw) : [];
   }
 
@@ -5814,7 +5850,7 @@ export class SessionManager {
   forgetSignIn(domain: string, profile = "default"): boolean {
     const cleanDomain = normalizePortalDomain(domain);
     const cleanProfile = sanitizeProfileName(profile);
-    const keys = ["ssoParentDomain", "ssoRefreshUrl", "ssoButton", "ssoPress", "ssoSteps", "ssoHosts", "ssoAccounts"] as const;
+    const keys = SIGN_IN_WAY;
     const config = this.getStatus(cleanDomain, cleanProfile)?.config;
     if (!config || !keys.some((k) => config.learned?.includes(k))) return false;
     const mine = keys.filter((k) => config.learned?.includes(k));
@@ -5824,6 +5860,49 @@ export class SessionManager {
       return { ...m, config: next };
     });
     return true;
+  }
+
+  /** What `webrail login` saved for this site and still uses. Undefined when nothing is saved. */
+  savedSignIn(domain: string, profile = "default"): { names: string[]; password?: string } | undefined {
+    const cleanDomain = normalizePortalDomain(domain);
+    const cleanProfile = sanitizeProfileName(profile);
+    const refs = signInSecretRefs(cleanDomain, cleanProfile);
+    const used = this.getStatus(cleanDomain, cleanProfile)?.config.vaultRefs;
+    if (used?.passwordRef !== refs.passwordRef && used?.passkeyRef !== refs.passkeyRef) return undefined;
+    const names = [
+      used.usernameRef === refs.usernameRef ? this.vault.get(refs.usernameRef) : undefined,
+      ...this.loadSignInPasskeys(cleanDomain, cleanProfile).map((key) => key.userName),
+    ];
+    const password = used.passwordRef === refs.passwordRef ? this.vault.get(refs.passwordRef) : undefined;
+    return { names: names.filter((name): name is string => Boolean(name)), ...(password ? { password } : {}) };
+  }
+
+  /**
+   * The password and passkey that `webrail login` saved stay in the vault, and this session does not use
+   * them any more. Returns false when it used none.
+   */
+  stopUsingSignInSecrets(domain: string, profile = "default"): boolean {
+    const cleanDomain = normalizePortalDomain(domain);
+    const cleanProfile = sanitizeProfileName(profile);
+    const own = new Set<string>(Object.values(signInSecretRefs(cleanDomain, cleanProfile)));
+    const used = Object.entries(this.getStatus(cleanDomain, cleanProfile)?.config.vaultRefs ?? {});
+    if (!used.some(([, ref]) => own.has(ref))) return false;
+    const rest = Object.fromEntries(used.filter(([, ref]) => !own.has(ref)));
+    this.patchMetadata(cleanDomain, cleanProfile, (m) => {
+      const { vaultRefs: _refs, ...config } = m.config;
+      return { ...m, config: Object.keys(rest).length > 0 ? { ...config, vaultRefs: rest } : config };
+    });
+    return true;
+  }
+
+  /** What a browser holds of the sign-in at a site, to notice when the site gives a new one. */
+  async signInCookiesIn(context: BrowserContext, domain: string): Promise<Set<string>> {
+    const cookies = await context.cookies().catch(() => []);
+    return new Set(
+      cookies
+        .filter((c) => isSessionCookie(c.name) && isSameSite(c.domain.replace(/^\./, ""), normalizePortalDomain(domain)))
+        .map((c) => `${c.domain}\0${c.path}\0${c.name}\0${c.value}`),
+    );
   }
 
   /** Deletes the passwords and passkeys that `webrail login` saved. Returns how many were removed. */
@@ -5957,6 +6036,7 @@ export class SessionManager {
       deadlineMs: opts.deadlineMs,
       allowLocalhost: allowLocal,
       policyCheck: opts.policyCheck,
+      onBusy: opts.onBrowserBusy,
       // A sign-in at the provider starts as a signed-out person. What tells the site that it knows this
       // device stays, or it asks for a code.
       ...(opts.proactive || signInPages.length > 0
@@ -6117,7 +6197,7 @@ export class SessionManager {
     const own =
       hasSavedBrowserFor(cleanDomain, cleanProfile) && (!opts.proactive || opts.ownBrowser)
         ? await saved
-            .launchPersistentProfilePage({ headless: true, requireExisting: true, profileDir: saved.chromeProfileDirFor(cleanProfile) })
+            .launchPersistentProfilePage({ headless: true, requireExisting: true, brief: true, profileDir: saved.chromeProfileDirFor(cleanProfile) })
             .catch(() => null)
         : null;
     const { launchChromiumWithFallback } = await import("./dom-runner.js");
@@ -6212,6 +6292,69 @@ export class SessionManager {
 
       const gotoBudget = Math.min(assertWithinDeadline(opts.deadlineMs, "browser_form goto"), 30_000);
       const passkeys = creds.passkeys?.length ? await attachPasskeys(page, creds.passkeys) : null;
+      const ownFields = Boolean(fields.usernameSelector || fields.passwordSelector);
+      /** From the first moment the page has the password. It can send it before any button is pressed. */
+      let given = false;
+      /** The password left the page. It is not filled in a second time then, and not sent by a press. */
+      let carried = false;
+      /** Something left the page that can have been the sign-in. It is not tried again then. */
+      let sent = false;
+      /**
+       * A page that does not listen yet lets the browser send the form its own way, with the password in the
+       * address, where it would stand in the logs of the site. That is stopped before it leaves.
+       */
+      let stoppedPlain = false;
+      const stops = (address: string) => given && !ownFields && isFieldInAddress(creds.password, address);
+      /** Some sites say in a small window that the password is wrong, and nowhere on the page. */
+      let refusal = false;
+      page.on("dialog", (d) => {
+        // A page can ask whether to leave it while its form is full. The sign-in leads away from it.
+        if (d.type() === "beforeunload") return void d.accept().catch(() => {});
+        refusal ||= given && saysWrongPassword(d.message());
+        void d.dismiss().catch(() => {});
+      });
+      /**
+       * Some pages tell their server every letter that is typed, and sign in only at the button. Such a page
+       * has sent the name before, to the same place, without the password. There the button is still pressed once.
+       */
+      const toldName = new Set<unknown>();
+      let onlyTold = false;
+      const noteCarried = (place: unknown) => {
+        onlyTold = (carried ? onlyTold : true) && toldName.has(place);
+        carried = sent = true;
+      };
+      const valuesBefore = new Set<string>();
+      page.on("request", (req) => {
+        const address = req.url();
+        const place = `${req.method()} ${address.split(/[?#]/)[0]}`;
+        const strange = /^(?:fetch|xhr|script)$/.test(req.resourceType()) ? unreadableValues(creds.password, address).filter((value) => !valuesBefore.has(value)) : [];
+        for (const value of strange) valuesBefore.add(value);
+        if (given && req.isNavigationRequest() && stops(address)) return;
+        const holds = (secret: string | undefined) => carriedInAddress(secret, address) || carries(secret, req.postData()) || carriedInHeaders(secret, req.headers());
+        if (given && holds(creds.password)) return noteCarried(place);
+        if (holds(creds.username)) toldName.add(place);
+        if (!given) return;
+        sent ||= !/^(?:GET|HEAD|OPTIONS)$/.test(req.method()) || carriedInAddress(creds.username, address) || standsInPath(creds.password, address) || strange.length > 0;
+      });
+      page.on("websocket", (ws) =>
+        ws.on("framesent", ({ payload }) => {
+          const text = payload.toString();
+          if (given && carries(creds.password, text)) return noteCarried(ws);
+          if (carries(creds.username, text)) toldName.add(ws);
+          sent ||= given;
+        }),
+      );
+      if (creds.password && !ownFields) {
+        await page.route(
+          (url) => stops(url.href),
+          (route) => {
+            if (!route.request().isNavigationRequest()) return route.fallback();
+            stoppedPlain = true;
+            // The page stays as it is. Any other reason would put an error page in its place.
+            return route.abort("aborted");
+          },
+        );
+      }
       // Earlier versions could learn an address that signs out.
       await page.goto(isStateChangingGetUrl(reauthUrl) && config.learned?.includes("reauthUrl") ? new URL(reauthUrl).origin : reauthUrl, {
         waitUntil: "domcontentloaded",
@@ -6245,9 +6388,39 @@ export class SessionManager {
         // Any step before this one can have led to the page where a new account is made.
         if (!ownFields && kind !== "totp" && (await isSignUpForm(page, frame))) return null;
         this.assertCredentialDestination(refFor(kind), frameDocumentUrl(frame), reauthUrl);
+        if (kind === "password") {
+          // Whatever happens on the page, there is an end to it.
+          if (sent || timesFilled >= 3) return null;
+          timesFilled++;
+          given = trackingSubmitStatus = true;
+        }
         // Filling through the element, not the selector, fails if the page has moved on since the check.
         await field.fill(text, { timeout: budget });
+        if (!ownFields && kind !== "totp") filled.set(kind, text);
         return frame;
+      };
+      const filled = new Map<LoginFieldKind, string>();
+      let timesFilled = 0;
+      /**
+       * Many pages are drawn first and listen a moment later. What was filled in before that is gone then,
+       * so it is looked at twice before the form is sent, and filled in again when it is not there.
+       */
+      const keepFilled = async () => {
+        const until = Date.now() + stepBudget("filled fields", 6000);
+        for (let steady = 0; steady < 2 && Date.now() < until; ) {
+          await page.waitForTimeout(250);
+          steady++;
+          for (const [kind, text] of [...filled]) {
+            const frame = await findField(kind);
+            if (!frame) continue;
+            const now = await frame.inputValue(loginFieldSelector(kind), { timeout: 1000 }).catch(() => "");
+            if (now !== "") continue;
+            // A page that sent the password by itself, and was turned down, empties the field as well.
+            if (kind === "password" && sent) return;
+            steady = 0;
+            if (!(await fillField(kind, text))) return;
+          }
+        }
       };
       const fillTotp = async () => {
         const secret = creds.totpSecret;
@@ -6269,7 +6442,26 @@ export class SessionManager {
         error: `Could not find the ${kind} field on ${redactUrlForLog(page.url() || reauthUrl)}. Set it with --${kind}-selector.`,
       });
 
-      const ownFields = Boolean(fields.usernameSelector || fields.passwordSelector);
+      /** A site can remember that only the code is missing, and shows nothing else then. That takes the person. */
+      const noNameAsked = async (): Promise<SessionRecoveryResult> => {
+        const at = creds.totpSecret || ownFields ? null : await findField("totp");
+        const onlyCode = at && !(await findField("username")) && !(await findField("password")) && (await wantsOnlyCode(at));
+        if (!onlyCode) return missingField("username");
+        return await this.triggerMfaHandoff(cleanDomain, {
+          proactive: opts.proactive,
+          profile: cleanProfile,
+          url: reauthUrl,
+          reason: `${cleanDomain} asks for a one-time code to finish the sign-in.`,
+          webhookUrl: opts.webhookUrl ?? config.webhookUrl,
+          webhookFormat: config.webhookFormat,
+          allowLocalhost: allowLocal,
+          offline: isOfflineMode(opts.offline),
+          policyCheck: opts.policyCheck,
+          deadlineMs: opts.deadlineMs,
+          reuseExisting: true,
+        });
+      };
+
       const either = (ms: number) => waitForLoginField(page, ["username", "password"], stepBudget("login form", ms), accepts("username"));
       /** Where the sign-in could be started, when that was not at the known address. */
       let foundAt: string | null = null;
@@ -6324,9 +6516,9 @@ export class SessionManager {
             error: `${cleanDomain} did not let the background browser in, so the saved sign-in could not be used.`,
           };
         }
-        if (!foundAt && !chosen && !passkeys) return missingField("username");
+        if (!foundAt && !chosen && !passkeys) return await noNameAsked();
       }
-      if (!ownFields && (await isSignUpForm(page))) return missingField("username");
+      if (!ownFields && (await isSignUpForm(page))) return await noNameAsked();
 
       // The site may show a login form of its own next to the button for the company sign-in.
       if (config.ssoButton && ((await showsLoginForm(page)) || (await offersSignIn(page)))) {
@@ -6365,7 +6557,7 @@ export class SessionManager {
       let lastField: { kind: LoginFieldKind; frame: Frame } | null = null;
       if (creds.username && !passkeyUsed) {
         const frame = await fillField("username", creds.username, fields.usernameSelector);
-        if (!frame) return missingField("username");
+        if (!frame) return await noNameAsked();
         lastField = { kind: "username", frame };
       }
       if (creds.password && !passkeyUsed) {
@@ -6375,7 +6567,9 @@ export class SessionManager {
         if (!passwordVisible && lastField) {
           // Identifier-first login: the password is asked for only after the first step.
           if (!fields.usernameSelector || (await findField("username"))) {
-            await submitLoginStep(lastField.frame, "username", stepBudget("identifier step"));
+            await keepFilled();
+            if (await isSignUpForm(page, (await findField("username")) ?? lastField.frame)) return missingField("password");
+            await submitLoginStep((await findField("username")) ?? lastField.frame, "username", stepBudget("identifier step"));
           }
           // After the name a site can offer to send a code, with the password as another way.
           const asked = await waitForLoginField(page, ["password"], stepBudget("password step", 3500), accepts("password"));
@@ -6396,6 +6590,11 @@ export class SessionManager {
               };
             }
           }
+        }
+        // The name shows whether the page listens by now, so that the password is filled in only once.
+        if (!ownFields && filled.size > 0) {
+          await page.waitForLoadState("networkidle", { timeout: stepBudget("login page", 1500) }).catch(() => {});
+          await keepFilled();
         }
         const frame = await fillField("password", creds.password, fields.passwordSelector);
         if (!frame) return missingField("password");
@@ -6420,13 +6619,22 @@ export class SessionManager {
       /** The site had not answered yet when the time was up. That is no refusal. */
       let stillWorking = false;
       let puzzle = false;
+      let newAccount = false;
       const settle = async (frame: Frame | null, kind: LoginFieldKind | null) => {
         const navP = page
           .waitForNavigation({ waitUntil: "domcontentloaded", timeout: stepBudget("navigation", 4000) })
           .catch(() => null);
         await tickStaySignedIn(page, accepts("password"));
-        if (frame && kind) await submitLoginStep(frame, kind, stepBudget("submit"));
-        else await page.click(fields.submitSelector!, { timeout: stepBudget("submit") });
+        // The page can have changed since it was filled in. A password is never sent to make a new account.
+        if (frame && kind && kind !== "totp" && !ownFields && (await isSignUpForm(page, frame))) {
+          newAccount = true;
+          return;
+        }
+        const alreadySent = async () =>
+          kind === "password" && !ownFields && ((carried && !onlyTold) || (sent && (await frame!.inputValue(loginFieldSelector("password"), { timeout: 1000 }).catch(() => "-")) === ""));
+        if (frame && kind) {
+          if (!(await alreadySent())) await submitLoginStep(frame, kind, stepBudget("submit"));
+        } else await page.click(fields.submitSelector!, { timeout: stepBudget("submit") });
         await navP;
         if (frame && kind === "password") {
           // Some sites check the browser for several seconds first, and the page waits as a person would.
@@ -6464,8 +6672,17 @@ export class SessionManager {
 
       if (!fields.submitSelector && lastField) {
         // Mark the field again: a filled page may have re-rendered it.
-        await findField(lastField.kind);
-        await settle(lastField.frame, lastField.kind);
+        await keepFilled();
+        await settle((await findField(lastField.kind)) ?? lastField.frame, lastField.kind);
+        // Nothing left the page, so the site has not turned anything down: the button did nothing yet.
+        for (let again = 0; again < 2 && lastField.kind === "password" && !ownFields && !sent && !newAccount && !puzzle && !stillWorking && (await findField("password")); again++) {
+          await page.waitForTimeout(800);
+          if (creds.username && (await findField("username")) && !(await fillField("username", creds.username))) break;
+          const frame = await fillField("password", creds.password!);
+          if (!frame) break;
+          await keepFilled();
+          await settle(frame, "password");
+        }
         await completeTotpStep();
         if (fields.postLoginSelector) {
           postLoginMatched = await page
@@ -6517,6 +6734,7 @@ export class SessionManager {
         }
       }
 
+      if (newAccount) return missingField("password");
       if (puzzle) {
         return await this.triggerMfaHandoff(cleanDomain, {
           proactive: opts.proactive,
@@ -6541,6 +6759,35 @@ export class SessionManager {
           latencyMs: 0,
           errorCode: "REAUTH_NO_ANSWER",
           error: `${cleanDomain} was still checking the sign-in when the time was up, so it is not known whether it accepts it.`,
+        };
+      }
+      // Such a window can also tell somebody who is in now about earlier mistakes. It is a refusal only while
+      // the page still asks for the password and the site has given no new sign-in.
+      const refused = async () => {
+        if (!(await findField("password"))) return false;
+        const live = await context!.cookies().catch(() => []);
+        return !live.some((c) => isSessionCookie(c.name) && isSameSite(c.domain.replace(/^\./, ""), cleanDomain) && preSnapshot.get(cookieKey({ name: c.name, domain: c.domain, path: c.path || "/" })) !== `${c.value}\0${c.expires}`);
+      };
+      if (stoppedPlain && !sent && (await findField("password"))) {
+        return {
+          ok: false,
+          domain: cleanDomain,
+          profile: cleanProfile,
+          rotatedCookies: 0,
+          latencyMs: 0,
+          errorCode: "REAUTH_FAILED",
+          error: `${cleanDomain} would put the password into the address of a page, so webrail did not send it. Sign in yourself with: npx webrail login ${redactUrlForLog(reauthUrl)}`,
+        };
+      }
+      if (refusal && (await refused())) {
+        return {
+          ok: false,
+          domain: cleanDomain,
+          profile: cleanProfile,
+          rotatedCookies: 0,
+          latencyMs: 0,
+          errorCode: "REAUTH_REJECTED",
+          error: `${cleanDomain} says that the saved name or password is wrong. Sign in once more to save the right one: npx webrail login ${redactUrlForLog(reauthUrl)} --save-password`,
         };
       }
       if (await acceptStaySignedIn(page)) {
@@ -6572,7 +6819,11 @@ export class SessionManager {
           proactive: opts.proactive,
           profile: cleanProfile,
           url: landedUrl || reauthUrl,
-          reason: `Browser auto-reauth for ${cleanDomain} hit MFA/human verification (${mfa.reason}).`,
+          reason:
+            `Browser auto-reauth for ${cleanDomain} hit MFA/human verification (${mfa.reason}).` +
+            (creds.passkeys?.length || creds.totpSecret
+              ? ""
+              : ` If the site has passkeys, \`npx webrail login ${redactUrlForLog(reauthUrl)} --add-passkey\` once lets webrail in without a code.`),
           webhookUrl: opts.webhookUrl ?? config.webhookUrl,
           webhookFormat: config.webhookFormat,
           allowLocalhost: allowLocal,

@@ -1,6 +1,7 @@
 import type { Blueprint } from "../schema/blueprint.js";
 import type { ExtractedItem } from "../engine/extractor.js";
 import type { LlmTransportFn } from "./llm-synthesizer.js";
+import type { KnownRun, RepairOptions, RepairSession } from "./repair.js";
 
 /**
  * Lightweight role/href cue captured alongside visible rendered DOM text during Run 1
@@ -58,6 +59,15 @@ export interface HealOptions {
   useProfile?: boolean;
   allowAuthenticatedDomMutation?: boolean;
   offline?: boolean;
+  /** What the action returned when it last worked. With it the same list is found again, or nothing is changed. */
+  known?: KnownRun;
+  /** The saved sign-in the action runs with, so that its pages are read as the person sees them. */
+  session?: RepairSession;
+  /** Finishes a repair that is not possible without a model. */
+  askModel?: RepairOptions["askModel"];
+  /** Whether pages may be opened in a browser (default true). */
+  browser?: boolean;
+  deadlineAt?: number;
 }
 
 export interface HealResult {
@@ -66,4 +76,13 @@ export interface HealResult {
   items: ExtractedItem[];
   summary: string;
   llmTokensUsed: number;
+  /** `items` belong to the remembered inputs, not to the ones of this run. */
+  itemsAreForKnownRun?: boolean;
+  signedOut?: boolean;
+  /** An agent or a model named the page the new version reads. */
+  isPointedAt?: boolean;
+  /** Good for this answer, but these fields were not found again, so it does not replace the saved action. */
+  notFoundAgain?: string[];
+  /** The site is busy or refuses; the action itself may be fine. */
+  noAnswer?: boolean;
 }

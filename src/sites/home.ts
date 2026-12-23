@@ -84,11 +84,9 @@ export function buildHome(
       command: `npx webrail login https://${s.domain}`,
     });
   }
-  for (const { id, domain, intent, record } of sites) {
+  for (const { id, domain, record } of sites) {
     if (record?.state === "sign_in" && !signedOut.has(domain)) {
       needsYou.push({ what: id, why: "signed out", command: `npx webrail login https://${domain}` });
-    } else if (record?.state === "changed") {
-      needsYou.push({ what: id, why: "page changed, look at the result", command: `npx webrail run ${domain} ${intent}` });
     }
   }
   if (sites.length > 0 && agents.length === 0) {

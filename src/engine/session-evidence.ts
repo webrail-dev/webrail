@@ -34,6 +34,11 @@ const REJECTED_STATUS_VALUE_RE =
 const LOGIN_ERROR_TEXT_RE =
   /\b(?:(?:invalid|incorrect|wrong|unknown|unrecognized)\s+(?:user\s*name|username|user|e-?mail|password|login|credentials?|account|pin|passcode)|(?:user\s*name|username|e-?mail|password|credentials?)(?:\s+(?:or|and|\/)\s+\w+)?\s+(?:is|are|was|were|you\s+entered\s+(?:is|was))\s+(?:invalid|incorrect|wrong|not\s+(?:recognized|valid|correct))|(?:login|sign[- ]?in|authentication)\s+(?:has\s+)?failed|account\s+(?:is\s+|has\s+been\s+)?(?:locked|disabled|suspended)|too\s+many\s+(?:failed\s+)?(?:login\s+|sign[- ]?in\s+)?attempts)\b/i;
 
+/** True when a site says that the name or the password is wrong. */
+export function saysWrongPassword(text: string): boolean {
+  return LOGIN_ERROR_TEXT_RE.test(text) || /(?:비밀번호|아이디|이메일|계정)[^.\n]{0,40}(?:일치하지|올바르지|잘못|틀)|(?:パスワード|メールアドレス|ログイン)[^。\n]{0,40}(?:正しくありません|違います|一致しません|間違)|(?:密码|密碼|用户名|帳號|账号)[^。\n]{0,20}(?:错误|錯誤|不正确|不正確)/.test(text);
+}
+
 function parseJsonObject(body: string, contentType?: string): Record<string, unknown> | null {
   const trimmed = body.trim();
   if (!/json/i.test(contentType ?? "") && !trimmed.startsWith("{")) return null;

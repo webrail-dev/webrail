@@ -66,6 +66,7 @@ function extractItems(t1: Request, page: PageResponse): ExtractedItem[] {
     case "nextdata":
       return extractFromNextData(page.body, itemsPath, fields, page.url, MAX_EXTRACTION_LIMIT, dedupeBy, {
         embeddedSource: t1.embeddedSource,
+        isExactPath: t1.isExactPath,
       });
     case "html":
       return extractFromHtml(page.body, t1.itemSelector ?? "", t1.fallbackItemSelectors, fields, page.url, MAX_EXTRACTION_LIMIT, dedupeBy, {

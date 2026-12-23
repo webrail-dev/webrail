@@ -51,6 +51,7 @@ export const DISABLED_FEATURES = [
   "LensOverlay",
   "MediaRouter",
   "PaintHolding",
+  "SuppressFullscreenFromUnfocusedView",
   "ThirdPartyStoragePartitioning",
   "AvoidCorsURLLoaderRestartOnRedirect",
   "TcpPortRandomizationWin",

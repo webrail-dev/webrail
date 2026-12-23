@@ -37,6 +37,7 @@ import { assertSafePublicUrl, isLocalhostAllowedByEnv } from "../engine/net-guar
 import {
   extractPageState,
   fetchPageState,
+  watchPublicPages,
   type FetchPageStateOptions,
   type PageState,
   type PageStateFetchResult,
@@ -80,6 +81,7 @@ import {
 } from "../policy/policy-engine.js";
 import { BlueprintRegistry, normalizeDomain } from "../registry/store.js";
 import { addSitesPrompt, buildHome, sitesForAgent, sitesForTool } from "../sites/home.js";
+import { addRepairTool, modelOfAgent, repairFromVisits, repairJobs, repairStep, type AgentRepairDeps } from "../sites/agent-repair.js";
 import { startSiteChecks, withSiteNotices } from "../sites/my-sites.js";
 import { isSafeCssSelector, sanitizeBlueprint, type Blueprint } from "../schema/blueprint.js";
 import { isLikelyPaymentCard } from "../vault/local-vault.js";
@@ -1498,10 +1500,20 @@ export function createPlaywrightDropInMcpServer(
     },
   );
 
+  let stopWatching: (() => void) | undefined;
   if (opts.siteChecks) {
-    withSiteNotices(server);
+    const repairs: AgentRepairDeps = {
+      registry: getRegistry,
+      sessionManager: opts.sessionManager ?? new SessionManager(),
+      policyCheck: () => buildDropInPolicyChecker(),
+      offline: () => offline,
+    };
+    withSiteNotices(server, repairJobs(repairs.registry));
+    stopWatching = watchPublicPages(repairFromVisits(repairs));
     addSitesPrompt(server, homeOf);
+    addRepairTool(server, repairs);
     startSiteChecks({
+      askModel: () => modelOfAgent(server.server),
       get registry() {
         return getRegistry();
       },
@@ -3337,6 +3349,7 @@ export function createPlaywrightDropInMcpServer(
           {
             type: "text",
             text: JSON.stringify({
+              ...(opts.siteChecks && res.needsRepair ? { nextStep: repairStep(res.needsRepair) } : {}),
               ...res,
               ...buildDropInWebRailEnvelope(runHook),
             }),
@@ -3794,6 +3807,7 @@ export function createPlaywrightDropInMcpServer(
 
   const prevOnClose = server.server.onclose;
   server.server.onclose = () => {
+    stopWatching?.();
     void closeSession().catch(() => {});
     prevOnClose?.();
   };

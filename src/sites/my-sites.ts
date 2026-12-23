@@ -1,9 +1,11 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { withoutVisit } from "../compiler/find-records.js";
 import { isDeepStrictEqual } from "node:util";
 import {
   buildRepairedBlueprint,
+  movedTo,
   PAGE_CHANGED_RE,
   repairUrls,
   returnsSameList,
@@ -13,6 +15,8 @@ import {
   isShareDisabledEnv,
   STARTER_BLUEPRINTS_DIR,
 } from "../config/user-config.js";
+import { mayShowPrivatePages, modelForRepair } from "../compiler/repair-model.js";
+import type { KnownRun, RepairOptions } from "../compiler/repair.js";
 import type { ExtractedItem } from "../engine/extractor.js";
 import { canReplaceRequest, losesPages } from "../engine/request-shape.js";
 import { WebRailRunner, type RemoteSyncHooks, type RunResult } from "../engine/runner.js";
@@ -22,8 +26,11 @@ import { ExecutionLedger } from "../engine/write-guard.js";
 import { createPolicyUrlChecker, loadActivePolicy } from "../policy/policy-engine.js";
 import type { BlueprintRegistry } from "../registry/store.js";
 import { buildSanitizedProofSampleItems, type Blueprint } from "../schema/blueprint.js";
+import { forgetAllBut, lostFields, recallRun, rememberRun } from "./site-memory.js";
 import {
   noteRepair,
+  PAGE_CHANGED_NOTE,
+  repairNote,
   readSiteLog,
   takeSiteNotices,
   updateSiteLog,
@@ -38,8 +45,9 @@ export type { SiteRecord, SiteState } from "./site-log.js";
  * Keeps the sites a person uses working: once a day each recently used read action is run on this machine,
  * and one whose page changed is repaired before it is needed again.
  *
- * It never runs a write, never signs in by itself, never calls a model, and never replaces an action with
- * something that returns a different list.
+ * It never runs a write, never signs in by itself, and never replaces an action with something that returns
+ * a different list. A repair is first tried without a model. What is left after that goes to the model the
+ * person allowed, or to the agent they work with: nobody has to repair an action by hand.
  */
 export interface SiteRow {
   id: string;
@@ -61,6 +69,8 @@ export interface SiteCheckDeps {
   run?: (bp: Blueprint) => Promise<RunResult>;
   rediscover?: (url: string, bp: Blueprint) => Promise<Blueprint | undefined>;
   browserRepair?: (bp: Blueprint) => Promise<Blueprint | undefined>;
+  /** A model that can be asked right now, such as the one of the connected agent. */
+  askModel?: () => RepairOptions["askModel"];
 }
 
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -115,7 +125,7 @@ export const STATE_LABEL: Record<SiteState, string> = {
   ok: "works",
   fixed: "repaired",
   sign_in: "sign in",
-  changed: "changed",
+  changed: "repair due",
   unreachable: "no answer",
   not_checked: "not checked",
 };
@@ -152,17 +162,19 @@ export function formatSites(rows: SiteRow[]): string {
 
 function hashed(items: ExtractedItem[]): string[] {
   return items.flatMap((item) => {
-    const key = typeof item.url === "string" && item.url ? item.url.split("#")[0] : item.title;
+    const key = typeof item.url === "string" && item.url ? withoutVisit(item.url).split("#")[0] : item.title;
     if (typeof key !== "string" || !key.trim()) return [];
     return [crypto.createHash("sha256").update(key.trim().toLowerCase()).digest("hex").slice(0, 16)];
   });
 }
 
-/** The values an action was saved with. Without one for a required input there is nothing to run. */
+/** The values the person used last, else the ones it was saved with. Without one for a required input there is nothing to run. */
 function savedParams(bp: Blueprint): Record<string, string | number | boolean> | null {
   const params: Record<string, string | number | boolean> = {};
+  const last = recallRun(bp.id)?.params ?? {};
   for (const [name, def] of Object.entries(bp.inputs)) {
     if (name === "limit") params.limit = Math.max(RECORDS_REMEMBERED, Number(def.default) || 0);
+    else if (last[name] !== undefined) params[name] = last[name];
     else if (def.default !== undefined) params[name] = def.default;
     else if (def.required) return null;
   }
@@ -217,6 +229,23 @@ async function repairInBrowser(bp: Blueprint): Promise<Blueprint | undefined> {
   return healed.ok ? healed.repairedBlueprint : undefined;
 }
 
+/** Looks for the records of the last run, on the page and on the rest of the site, signed in if the action is. */
+async function repairFromMemory(bp: Blueprint, known: KnownRun, deps: SiteCheckDeps, allowBrowser: boolean) {
+  const { repairAction } = await import("../compiler/repair.js");
+  const profile = "default";
+  const signedInAs = bp.sessionRequired ? deps.sessionManager?.resolveSessionDomain(bp.domain, profile) : undefined;
+  if (bp.sessionRequired && !signedInAs) return null;
+  const isPrivate = Boolean(signedInAs) || bp.visibility === "private";
+  const askModel = (!isPrivate || mayShowPrivatePages() ? deps.askModel?.() : undefined) ?? modelForRepair({ signedIn: isPrivate });
+  return repairAction(bp, known.params, {
+    known,
+    policyCheck: policyCheck(),
+    browser: allowBrowser,
+    ...(signedInAs ? { session: { manager: deps.sessionManager!, profile, domain: signedInAs } } : {}),
+    ...(askModel ? { askModel } : {}),
+  });
+}
+
 function pageChanged(res: RunResult): boolean {
   if (res.errorCode && res.errorCode !== "EXECUTION_FAILED") return false;
   return PAGE_CHANGED_RE.test(`${(res.diagnostics ?? []).join(" ")} ${res.error ?? ""}`);
@@ -243,7 +272,7 @@ async function findRepair(
   before: SiteRecord | undefined,
   deps: SiteCheckDeps,
   allowBrowser: boolean,
-): Promise<{ next?: Blueprint; pulled?: boolean; sawAnotherList: boolean }> {
+): Promise<{ next?: Blueprint; pulled?: boolean; sawAnotherList: boolean; later?: "sign_in" | "unreachable"; isPointedAt?: boolean }> {
   const run = deps.run ?? ((bp: Blueprint) => runQuietly(bp, deps));
   let sawAnotherList = false;
   const accept = async (candidate: Blueprint | undefined): Promise<Blueprint | undefined> => {
@@ -258,7 +287,7 @@ async function findRepair(
   };
 
   // Someone on the team, or the shared catalog, may have fixed it already.
-  const theirs = await deps.sync?.pull?.(broken.domain, broken.intent).catch(() => null);
+  const theirs = await deps.sync?.pull?.(broken.domain, broken.intent, { isBroken: true }).catch(() => null);
   if (
     theirs?.tier1_http &&
     theirs.id === broken.id &&
@@ -277,6 +306,12 @@ async function findRepair(
       version: Math.max(theirs.version, broken.version + 1),
     });
     if (next) return { next, pulled: true, sawAnotherList };
+  }
+  const known = recallRun(broken.id);
+  if (known) {
+    const done = await repairFromMemory(broken, known, deps, allowBrowser).catch(() => null);
+    if (done?.ok && !done.isPartial) return { next: { ...done.blueprint, version: broken.version + 1 }, sawAnotherList, isPointedAt: done.way === "model" };
+    if (done && !done.ok && (done.signedOut || done.noAnswer)) return { sawAnotherList, later: done.signedOut ? "sign_in" : "unreachable" };
   }
   if (!broken.sessionRequired) {
     const rediscover = deps.rediscover ?? rediscoverOverHttp;
@@ -329,13 +364,29 @@ async function checkSite(
     // Tell a person once per change of state, not every day.
     unread: before?.unread || (before?.state !== state && state !== "unreachable" && state !== "not_checked"),
   });
+  const keep = async (next: Blueprint, pulled: boolean, isPointedAt = false, why = "The page changed"): Promise<SiteRecord> => {
+    const saved = await saveRepair(next, deps, { pulled, movedByAgent: isPointedAt && movedTo(bp, next) !== undefined });
+    return {
+      ...say("fixed", repairNote(saved.version, movedTo(bp, saved), why)),
+      unread: true,
+      fixedAt: now,
+      repairs: (before?.repairs ?? 0) + 1,
+    };
+  };
   if (!bp.tier1_http) return say("not_checked", "Runs in a browser, so it is only checked when you use it.");
   if (!savedParams(bp)) return say("not_checked", "Needs a value to run with, so it is only checked when you use it.");
 
   const run = deps.run ?? ((b: Blueprint) => runQuietly(b, deps));
   let res = await run(bp);
   if (!res.ok && pageChanged(res)) res = await run(bp); // one odd answer is not a changed page
+  // One field that went empty everywhere is a change of the page too, though the list still comes.
+  const lost = res.ok ? lostFields(recallRun(bp.id), res.items) : [];
+  if (res.ok && lost.length > 0) {
+    const { next, isPointedAt } = await findRepair(bp, before, deps, allowBrowser);
+    if (next?.tier1_http && isStillCurrent(bp, deps)) return keep(next, false, isPointedAt, `${lost.join(", ")} moved on the page`);
+  }
   if (res.ok) {
+    if (lost.length === 0) rememberRun(bp.id, savedParams(bp) ?? {}, res.items);
     const keys = hashed(res.items);
     return {
       ...base,
@@ -346,39 +397,47 @@ async function checkSite(
       ...(before?.unread && before.fixedAt && before.state !== "sign_in" ? { unread: true, note: before.note } : {}),
     };
   }
-  if (res.errorCode === "AUTH_REQUIRED") {
-    return say("sign_in", `Signed out. Run \`webrail login https://${bp.domain}\`.`);
+  const signedOut = () => say("sign_in", `Signed out. Run \`webrail login https://${bp.domain}\`.`);
+  const noAnswer = () => say("unreachable", "The site did not answer normally. It will be tried again.");
+  if (res.errorCode === "AUTH_REQUIRED") return signedOut();
+  if (!pageChanged(res)) return noAnswer();
+  if (!recallRun(bp.id) && !before?.known?.length && /got 0\b/.test(`${(res.diagnostics ?? []).join(" ")} ${res.error ?? ""}`) && Object.keys(bp.inputs).some((n) => n !== "limit")) {
+    // A shop for bottles has no shirts: the example it came with says nothing about the page.
+    return say("not_checked", "Its example finds nothing here, so it is checked once you have used it.");
   }
-  if (!pageChanged(res)) return say("unreachable", "The site did not answer normally. It will be tried again.");
 
-  const { next, pulled, sawAnotherList } = await findRepair(bp, before, deps, allowBrowser);
-  const current = deps.registry.get(bp.domain, bp.intent, bp.orgId ? { orgId: bp.orgId } : undefined);
-  if (!next || !current || current.version !== bp.version) {
-    return say(
-      "changed",
-      sawAnotherList
-        ? `The page changed. A list was found, but not clearly the same one. Run \`webrail run ${bp.domain} ${bp.intent}\` and look at the result.`
-        : `The page changed and could not be repaired. Run \`webrail compile <url> ${bp.intent}\` on the new page.`,
-    );
+  const { next, pulled, later, isPointedAt } = await findRepair(bp, before, deps, allowBrowser);
+  if (later) return later === "sign_in" ? signedOut() : noAnswer();
+  if (!next || !isStillCurrent(bp, deps)) {
+    return say("changed", PAGE_CHANGED_NOTE);
   }
+  return keep(next, Boolean(pulled), isPointedAt);
+}
+
+function isStillCurrent(bp: Blueprint, deps: SiteCheckDeps): boolean {
+  return deps.registry.get(bp.domain, bp.intent, bp.orgId ? { orgId: bp.orgId } : undefined)?.version === bp.version;
+}
+
+/** Saves a repaired version and gives it to whoever shares the action. */
+export async function saveRepair(
+  next: Blueprint,
+  deps: Pick<SiteCheckDeps, "registry" | "sync">,
+  about: { pulled?: boolean; movedByAgent?: boolean } = {},
+): Promise<Blueprint> {
+  const usedAt = deps.registry.get(next.domain, next.intent)?.updatedAt ?? next.updatedAt;
   updateSiteLog((log) => {
     // Our own save must not look like the person used it.
-    log.used[bp.id] ??= { runs: 0, firstAt: bp.updatedAt, lastAt: bp.updatedAt };
+    log.used[next.id] ??= { runs: 0, firstAt: usedAt, lastAt: usedAt };
     noteRepair(log);
   });
   const saved = deps.registry.save(next);
-  if (!pulled) {
+  if (!about.pulled) {
     if (saved.visibility === "private") await deps.sync?.pushPrivate?.(saved).catch(() => false);
     else if (!saved.sessionRequired && !isShareDisabledEnv()) {
-      await deps.sync?.push?.(saved, buildSanitizedProofSampleItems(saved)).catch(() => false);
+      await deps.sync?.push?.(saved, buildSanitizedProofSampleItems(saved), about.movedByAgent ? { movedByAgent: true } : undefined).catch(() => false);
     }
   }
-  return {
-    ...say("fixed", `The page changed; repaired to version ${saved.version}.`),
-    unread: true,
-    fixedAt: now,
-    repairs: (before?.repairs ?? 0) + 1,
-  };
+  return saved;
 }
 
 export interface CheckOptions {
@@ -443,6 +502,7 @@ export async function checkMySites(deps: SiteCheckDeps, opts: CheckOptions = {})
     updateSiteLog((file) => {
       delete file.busyUntil;
       const ids = new Set(deps.registry.list().map((bp) => bp.id));
+      forgetAllBut(ids);
       for (const map of [file.sites, file.used]) {
         for (const id of Object.keys(map)) if (!ids.has(id)) delete map[id];
       }
@@ -474,8 +534,11 @@ interface ToolServer {
   tool: (...args: never[]) => unknown;
 }
 
-/** Adds what the person has not heard yet to the next answer their agent gets. */
-export function withSiteNotices<T extends ToolServer>(server: T): T {
+/** Adds what the person has not heard yet to the next answer their agent gets, and the repairs it can finish. */
+export function withSiteNotices<T extends ToolServer>(
+  server: T,
+  repairs?: () => string | undefined,
+): T {
   const register = (server.tool as (...args: unknown[]) => unknown).bind(server);
   server.tool = ((...args: unknown[]) => {
     const handler = args.pop() as (...a: unknown[]) => Promise<{ content?: Array<{ type: string; text?: string }> }>;
@@ -483,13 +546,15 @@ export function withSiteNotices<T extends ToolServer>(server: T): T {
       const answer = await handler(...callArgs);
       let notices: string[] = [];
       try {
-        notices = takeSiteNotices();
+        notices = takeSiteNotices({ agentRepairs: repairs !== undefined });
       } catch {
         // A note about another site must never cost the person this answer.
       }
       if (notices.length > 0 && Array.isArray(answer?.content)) {
         answer.content.push({ type: "text", text: `Tell the user about their saved sites:\n- ${notices.join("\n- ")}` });
       }
+      const job = Array.isArray(answer?.content) ? repairs?.() : undefined;
+      if (job) answer.content!.push({ type: "text", text: job });
       return answer;
     });
   }) as T["tool"];

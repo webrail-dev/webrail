@@ -1,7 +1,9 @@
 import { assessDiscoveryQuality, describeLowQuality } from "./discovery-quality.js";
+import { isDeepStrictEqual } from "node:util";
 import { loadPage } from "../engine/bounded-dom.js";
 import { getSharedBrowser } from "../engine/dom-runner.js";
 import { executeHttp } from "../engine/http-client.js";
+import { drawnHtml } from "../engine/page-settle.js";
 import { assertSafePublicUrl, isLocalhostAllowedByEnv } from "../engine/net-guard.js";
 import {
   connectToLocalCdp,
@@ -54,6 +56,7 @@ import {
   type LlmTransportFn,
 } from "./llm-synthesizer.js";
 import { createSessionRecorder } from "./recorder.js";
+import { asksForList, isOnScreen, readScreenLists, type ScreenList } from "./screen-list.js";
 import { inferHtmlBlueprintFromPages } from "./html-infer.js";
 import type {
   HealOptions as BaseHealOptions,
@@ -527,6 +530,7 @@ async function learnFromUrlUnchecked(opts: LearnOptions): Promise<LearnResult> {
   let finalUrl = opts.url;
   let effectiveVisibleTextSamples: string[] = sanitizeVisibleTextSamples(opts.visibleTextSamples);
   let effectiveVisibleDomCues: DomTextCue[] = [];
+  let seen: ScreenList | undefined;
   let ssrfGuard: { dispose: () => void } | null = null;
   try {
     const page = await context.newPage();
@@ -575,7 +579,7 @@ async function learnFromUrlUnchecked(opts: LearnOptions): Promise<LearnResult> {
       throw blockedNavigation ? new Error(blockedNavigation) : err;
     }
     await page.waitForTimeout(1800);
-    renderedHtml = await page.content();
+    renderedHtml = await drawnHtml(page);
     finalUrl = page.url();
     // Checked after reading, so a navigation in between cannot slip past. A blocked navigation
     // leaves the browser's own error page behind, whose URL is not http(s).
@@ -583,6 +587,7 @@ async function learnFromUrlUnchecked(opts: LearnOptions): Promise<LearnResult> {
       throw new Error(blockedNavigation ?? `Could not load ${opts.url}.`);
     }
     await assertSafePublicUrl(finalUrl, { allowLocalhost: allowLocal });
+    if (asksForList(opts.intent)) seen = (await readScreenLists(page, opts.intent))?.[0];
     if (effectiveVisibleTextSamples.length === 0 && !page.isClosed()) {
       const capturedDom = await captureVisibleDomTextSamples(page, { timeoutMs: 1_500 }).catch(
         () => ({ visibleTextSamples: [] as string[], visibleDomCues: [] as DomTextCue[] }),
@@ -595,6 +600,8 @@ async function learnFromUrlUnchecked(opts: LearnOptions): Promise<LearnResult> {
     await context.close().catch(() => {});
   }
 
+  /** Data that does not hold the list on the page is another list, however good it looks. */
+  const isSeen = (items: ExtractedItem[]) => !seen || isOnScreen(items, seen);
   const queryParamName =
     opts.queryParamName ?? (opts.querySampleValue ? "query" : undefined);
   const inputs: Blueprint["inputs"] = queryParamName
@@ -659,6 +666,7 @@ async function learnFromUrlUnchecked(opts: LearnOptions): Promise<LearnResult> {
       fields = inferJsonFields(items, origin);
     }
     if (!fields.title) continue;
+    if (!isSeen(extractFromJson(ep.body, itemsPath, fields, origin, 20))) continue;
     const domBonus =
       domArr && (domArr.domMatchCount ?? 0) > 0
         ? Math.min((domArr.domMatchCount ?? 0) * 15, 90) + Math.round((domArr.domMatchRatio ?? 0) * 40)
@@ -731,7 +739,7 @@ async function learnFromUrlUnchecked(opts: LearnOptions): Promise<LearnResult> {
           minFieldCoverage: 0.6,
         };
         const check = verifyOutput(items, contract);
-        if (check.valid) {
+        if (check.valid && isSeen(items)) {
           const bp = sanitizeBlueprint({
             id: `${domain}/${opts.intent}`,
             domain,
@@ -827,7 +835,7 @@ async function learnFromUrlUnchecked(opts: LearnOptions): Promise<LearnResult> {
               requiredFields: requiredFields.length > 0 ? requiredFields : ["title"],
               minFieldCoverage: 0.6,
             };
-            if (verifyOutput(items, contract).valid) {
+            if (verifyOutput(items, contract).valid && isSeen(items)) {
               const bp = sanitizeBlueprint({
                 id: `${domain}/${opts.intent}`,
                 domain,
@@ -917,7 +925,7 @@ async function learnFromUrlUnchecked(opts: LearnOptions): Promise<LearnResult> {
         });
         if (!detectBlock(resp.status, resp.body, ["Access Denied", "Robot Check"])) {
           const items = extractFromJsonLd(resp.body, ldType, undefined, ldFields, origin, limit);
-          if (verifyOutput(items, ldContract).valid) {
+          if (verifyOutput(items, ldContract).valid && isSeen(items)) {
             const bp = sanitizeBlueprint({
               id: `${domain}/${opts.intent}`,
               domain,
@@ -969,12 +977,13 @@ async function learnFromUrlUnchecked(opts: LearnOptions): Promise<LearnResult> {
   }
 
   // Signal 4: Structural HTML/DOM auto-discovery (legacy card selectors + generic html-infer engine)
-  const domDisc = discoverDomBlueprintFromHtml(
+  const drawn = discoverDomBlueprintFromHtml(
     renderedHtml,
     origin,
     requiredFields,
     limit,
   );
+  const domDisc = drawn && isSeen(drawn.items) ? drawn : null;
   if (!domDisc) {
     // Signal 4B: Try generic structural HTML/KV/JSON-LD/NextData inference (0 LLM tokens)
     try {
@@ -1029,7 +1038,7 @@ async function learnFromUrlUnchecked(opts: LearnOptions): Promise<LearnResult> {
             requiredFields: requiredFields.length > 0 ? requiredFields : ["title"],
             minFieldCoverage: 0.6,
           };
-          if (verifyOutput(items, contract, limit).valid && items.length >= 1) {
+          if (verifyOutput(items, contract, limit).valid && items.length >= 1 && isSeen(items)) {
             const finalized = sanitizeBlueprint({
               ...gBp,
               visibility: resolveMonotonicVisibility(learnVisibility, gBp.visibility),
@@ -1250,11 +1259,60 @@ async function learnFromUrlUnchecked(opts: LearnOptions): Promise<LearnResult> {
   };
 }
 
+function withoutLimit(params: Record<string, unknown>): Record<string, string> {
+  return Object.fromEntries(Object.entries(params).filter(([k]) => k !== "limit").map(([k, v]) => [k, String(v)]));
+}
+
 export async function healBlueprint(
   ...args: Parameters<typeof healBlueprintUnchecked>
 ): Promise<HealResult> {
+  const [broken, params, limit = 10, opts = {}] = args;
+  if (broken.actionKind !== "write" && !isOfflineMode(opts.offline) && (opts.known || opts.askModel)) {
+    const { repairAction } = await import("./repair.js");
+    const done = await repairAction(broken, params, {
+      known: opts.known,
+      session: opts.session,
+      askModel: opts.askModel,
+      policyCheck: opts.policyCheck,
+      allowLocalhost: opts.allowLocalhost,
+      offline: opts.offline,
+      browser: opts.browser,
+      deadlineAt: opts.deadlineAt,
+    });
+    if (done.ok) {
+      return {
+        ok: true,
+        repairedBlueprint: done.blueprint,
+        items: done.items.slice(0, limit),
+        itemsAreForKnownRun: opts.known !== undefined && !isDeepStrictEqual(withoutLimit(opts.known.params), withoutLimit(params)),
+        ...(done.isPartial ? { notFoundAgain: done.missing } : {}),
+        ...(done.way === "model" || done.way === "examples" ? { isPointedAt: true } : {}),
+        summary: `Found the same list again (${done.way.replace("_", " ")})${done.missing.length ? `, without ${done.missing.join(", ")}` : ""}`,
+        llmTokensUsed: done.tokensUsed,
+      };
+    }
+    const stop = done.signedOut || done.noAnswer;
+    // Browser steps that were recorded can lead to the list even when its records are new.
+    const hasSteps = broken.tier2_dom?.steps.some((s) => /^(?:fill|click|select|press)$/.test(s.action)) ?? false;
+    if (stop || opts.session || opts.browser === false || (opts.known && !hasSteps)) {
+      return { ok: false, items: [], summary: done.reason, llmTokensUsed: done.tokensUsed, signedOut: done.signedOut, noAnswer: done.noAnswer };
+    }
+  }
+  if (opts.session || broken.sessionRequired) {
+    // A visitor sees another page than the person who is signed in, so nothing there can stand in for it.
+    return { ok: false, items: [], summary: "What this action returned is not known yet, so another list cannot take its place.", llmTokensUsed: 0 };
+  }
   const healed = await healBlueprintUnchecked(...args);
-  const [broken] = args;
+  if (healed.ok && healed.repairedBlueprint) {
+    // Another list of the page may look just as good. The old one had these fields, so this one has them too.
+    const old = Object.keys(broken.tier1_http?.fields ?? broken.tier2_dom?.fields ?? {});
+    const empty = old.filter((f) => !healed.items.some((i) => i[f] !== null && i[f] !== undefined && i[f] !== ""));
+    // Recorded steps lead to the same place again. Without them, records that lost their links are others.
+    const wasLed = broken.tier2_dom?.steps.some((s) => /^(?:fill|click|select|press)$/.test(s.action)) ?? false;
+    if (old.length > 0 && (empty.length > old.length / 2 || (!wasLed && empty.includes("url")))) {
+      return { ok: false, items: [], summary: `Another list was found, without ${empty.join(", ")}.`, llmTokensUsed: healed.llmTokensUsed };
+    }
+  }
   // Only plain lists: a search result is already checked against its query.
   if (!healed.ok || Object.keys(broken.inputs).some((k) => k !== "limit")) return healed;
   const goto = broken.tier2_dom?.steps.find((s) => s.action === "goto");
@@ -1304,7 +1362,8 @@ async function healBlueprintUnchecked(
       ? healOpts.allowLlmAssist
       : process.env.WEBRAIL_ALLOW_LLM_SYNTHESIS === "true";
 
-  const queryKey = Object.keys(broken.inputs).find((k) => k !== "limit");
+  // What was searched for, also when something else was chosen before it.
+  const queryKey = ["query", "q", "search", "keyword"].find((k) => k in broken.inputs) ?? Object.keys(broken.inputs).find((k) => k !== "limit");
   const queryVal = queryKey ? String(params[queryKey] ?? "") : undefined;
 
   // Replay saved parameterized browser action recipe (`tier2_dom.steps`) when present!

@@ -1839,6 +1839,13 @@ export function hasModelKey(): boolean {
   return resolveConfiguredProvider() !== null;
 }
 
+/** One question to the configured model. Callers check first that the person allowed it. */
+export async function askConfiguredModel(input: LlmCallInput): Promise<LlmCallOutput> {
+  const provider = resolveConfiguredProvider();
+  if (!provider) throw new Error("No model key is set on this machine.");
+  return callProviderLlm(provider, input);
+}
+
 async function callProviderLlm(
   cfg: { provider: LlmProvider; apiKey: string; model: string },
   input: LlmCallInput,

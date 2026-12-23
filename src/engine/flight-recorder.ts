@@ -1324,6 +1324,27 @@ function keepTracesOutOfGit(dir: string): void {
   }
 }
 
+/** Traces that versions before 1.4.4 wrote can hold a password in the saved action. Each folder is cleaned once. */
+function takeOutOldPasswords(dir: string, rootDir?: string): void {
+  const done = path.join(dir, ".cleaned");
+  if (fs.existsSync(done)) return;
+  for (const file of fs.readdirSync(dir)) {
+    const id = file.slice(0, -5);
+    if (!file.endsWith(".json") || !SAFE_TRACE_ID_RE.test(id)) continue;
+    try {
+      const old = readTraceFileSafe(dir, id, rootDir);
+      // One that was changed by hand must not get a valid hash here.
+      if (!old || !verifyFlightTraceIntegrity(old)) continue;
+      const clean = rescrubFlightTraceRecord(old);
+      const parts = (trace: FlightTraceRecord) => JSON.stringify([trace.request.url, trace.request.params, trace.promote?.blueprint]);
+      if (parts(clean) !== parts(old)) writeAtomicPrivateJson(path.join(dir, file), boundAndHashTrace(clean), rootDir);
+    } catch {
+      // the other traces are still cleaned
+    }
+  }
+  fs.writeFileSync(done, "", { encoding: "utf-8", mode: 0o600 });
+}
+
 /**
  * Persists an already-built `FlightTraceRecord` (always unconditionally re-scrubbing
  * and bounding to <= 32 KB serialized pretty-printed bytes to guarantee safety).
@@ -1347,6 +1368,7 @@ export function saveFlightTrace(
   const fp = path.join(dir, `${bounded.traceId}.json`);
   const indexPath = path.join(dir, "index.json");
   withExclusiveFileLock(indexPath, () => {
+    takeOutOldPasswords(dir, rootDir);
     writeAtomicPrivateJson(fp, bounded, rootDir);
     const existing = loadOrRebuildDiskIndex(dir, false, rootDir, true).filter(
       (item) => item.traceId !== bounded.traceId,

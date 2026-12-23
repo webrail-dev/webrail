@@ -1,4 +1,5 @@
 import crypto from "node:crypto";
+import { drawnHtml, trackPageActivity, type PageActivity } from "./page-settle.js";
 import fs from "node:fs";
 import net from "node:net";
 import path from "node:path";
@@ -43,6 +44,8 @@ import {
   assertZeroPciRenderedRequest,
   isEffectiveWriteBlueprint,
   isOfflineMode,
+  carriesWords,
+  mayPressAChange,
   MAX_EXTRACTION_LIMIT,
   normalizeBlueprintProvidedParams,
   parseStrictReadLimitParam,
@@ -211,6 +214,8 @@ export interface DomRunResult {
   stagedDownloads?: StagedBinaryDownload[];
   html: string;
   finalUrl: string;
+  /** The list was on the page before the search and is empty after it. */
+  nothingMatched?: boolean;
   httpStatus?: number;
   latencyMs: number;
   browserMode: "playwright" | "cdp" | "profile";
@@ -231,6 +236,8 @@ export interface ExecuteTier2DomOptions {
    * (`click`, `fill`, `press`) inside a logged-in `--cdp` Chrome or `--profile` session.
    */
   allowMutatingStepsInCdp?: boolean;
+  /** The action was saved from the person's own signed-in browser. See `ownVisit` of the page guard. */
+  isOwnPage?: boolean;
   /** Explicit offline flag (defaults to WEBRAIL_OFFLINE env). Blocks all browser egress when true. */
   offline?: boolean;
   /** Explicit output file path or directory for Tier-2 download steps. */
@@ -1009,6 +1016,92 @@ export async function downloadFromPlaywrightPage(
   return staged.commit();
 }
 
+/** How long a page may go on after a sign that nobody is signed in, before the site is asked about it. */
+const SIGNED_OUT_PATIENCE_MS = 4_000;
+
+/**
+ * An app can send somebody who is signed out to its login page and back within a moment, and then show
+ * nothing at all. Tells since when the page has given such a sign: it passed a login address, or its own
+ * site refused a request for want of a sign-in.
+ */
+async function watchForSignOut(page: Page, host: string): Promise<() => number | undefined> {
+  if (typeof page.on !== "function") return () => undefined;
+  const { isLoginAddress } = await import("./live-login-capture.js");
+  const { isSameSiteHost } = await import("./public-suffix.js");
+  let since: number | undefined;
+  page.on("framenavigated", (frame) => {
+    if (frame === page.mainFrame() && isLoginAddress(frame.url())) since = Date.now();
+  });
+  page.on("response", (res) => {
+    if (res.status() === 401 && URL.canParse(res.url()) && isSameSiteHost(new URL(res.url()).hostname, host)) since ??= Date.now();
+  });
+  return () => since;
+}
+
+/**
+ * Waits for an element of the person's own page. A login form in its place ends the wait at once, and a
+ * page that has given a sign of a sign-out ends it early. Returns whether the element is there.
+ */
+async function appearsUnlessSignedOut(page: Page, selector: string, timeoutMs: number, signedOutSince: () => number | undefined): Promise<boolean> {
+  const { showsLoginForm } = await import("./live-login-capture.js");
+  const until = Date.now() + timeoutMs;
+  while (Date.now() < until) {
+    if (await page.waitForSelector(selector, { timeout: Math.min(600, Math.max(1, until - Date.now())) }).then(() => true, () => false)) return true;
+    if (await showsLoginForm(page).catch(() => false)) throw new Error("AUTH_REQUIRED: The page asks to sign in.");
+    // Only a sign: an app can renew its sign-in the same way. So the site is asked, and the person is not.
+    if (Date.now() - (signedOutSince() ?? Infinity) > SIGNED_OUT_PATIENCE_MS) throw new Error("The page stays empty, as it does for somebody who is signed out.");
+  }
+  return false;
+}
+
+async function countRows(page: Page, selector: string): Promise<number> {
+  if (typeof page.evaluate !== "function") return 0;
+  return page.evaluate((s: string) => document.querySelectorAll(s).length, selector).then((n) => Number(n) || 0, () => 0);
+}
+
+const readRows = (page: Page, selector: string): Promise<string[] | null> =>
+  typeof page.evaluate !== "function"
+    ? Promise.resolve(null)
+    : page
+        .evaluate((s: string) => Array.from(document.querySelectorAll(s)).slice(0, 30).map((e) => (e as HTMLElement).innerText ?? ""), selector)
+        .then((rows) => (Array.isArray(rows) ? rows : null), () => null);
+
+/** What the list looked like before the last step, and what was typed in that step. */
+interface BeforeStep {
+  rows: string[] | null;
+  typed?: string;
+}
+
+/** All waits of a run for its rows together. A list that never stands still is read as it is then. */
+const ROWS_SETTLE_MS = 8_000;
+
+/**
+ * Waits after a step until the page shows its result. A search box often waits a moment itself, and until
+ * then the old rows stand there as if they were the answer. They count as the answer only when each of them
+ * has the word that was typed, when the page asks for nothing more, or when nothing has changed for long.
+ * Prices and timers in the rows go on changing, so numbers alone are no change.
+ */
+async function rowsHaveSettled(page: Page, selector: string, until: number, activity: PageActivity | null, before?: BeforeStep): Promise<void> {
+  if (typeof page.waitForTimeout !== "function") return;
+  const same = (a: string[] | null, b: string[] | null) => JSON.stringify(a) === JSON.stringify(b);
+  const words = (rows: string[] | null) => rows?.map((r) => r.replace(/\p{N}+/gu, "#")) ?? null;
+  const typed = before?.typed?.trim().toLowerCase();
+  const start = Date.now();
+  let changedAt = start;
+  let last = await readRows(page, selector);
+  while (Date.now() < until) {
+    await page.waitForTimeout(120);
+    const now = await readRows(page, selector);
+    if (!same(words(now), words(last))) changedAt = Date.now();
+    last = now;
+    const isAnswer = Boolean(typed && now?.every((r) => r.toLowerCase().includes(typed)));
+    const isOld = before?.rows != null && !isAnswer && (same(now, before.rows) || Boolean(typed && same(words(now), words(before.rows))));
+    const spent = Date.now() - start;
+    const patience = !isOld ? 700 : (activity?.quietFor() ?? 0) >= 1_500 ? 2_000 : 5_000;
+    if (Date.now() - changedAt >= 600 && spent >= patience) return;
+  }
+}
+
 export async function executeTier2Dom(
   tier2: Tier2Dom,
   params: Record<string, string | number | boolean>,
@@ -1045,6 +1138,17 @@ export async function executeTier2Dom(
   const isReadOnlyRun =
     opts.actionKind !== "write" &&
     !(opts.actionKind === undefined && opts.allowMutatingStepsInCdp === true);
+  /** Until the first step that presses or types something. */
+  let isOnlyOpened = true;
+  /** Since a step that pressed something other than a search. */
+  let hasPressed = false;
+  let rowsBeforePress: string[] | null = null;
+  let held: string | undefined;
+  /** What was typed last, and what the list was before that. */
+  let search: { text: string; rows: string[] | null; held?: string } | undefined;
+  let rowsAtFirst = 0;
+  let beforeStep: BeforeStep | undefined;
+  let rowsUntil: number | undefined;
   let pageBlockReason: string | null = null;
   const throwIfPageBlocked = () => {
     if (pageBlockReason) throw new Error(pageBlockReason);
@@ -1116,6 +1220,8 @@ export async function executeTier2Dom(
       page = await isolatedContext.newPage();
     }
 
+    // Nothing of the person is in this browser, so the page opens as it does for anybody.
+    const isVisitor = isolatedContext !== null && observedSessionRevision === undefined && !injectedSessionCookieKeys?.length;
     // Install unified page/context SSRF & popup guards on ALL DOM execution paths
     ssrfGuard = await installPageSsrfGuards(page, {
       isolatedContext: browserMode !== "cdp",
@@ -1128,6 +1234,13 @@ export async function executeTier2Dom(
       skipPolicy: opts.skipPolicy,
       actionKind: opts.actionKind,
       blockStateChanges: isReadOnlyRun,
+      ...(opts.isOwnPage || isVisitor ? { ownVisit: () => (isOnlyOpened ? new URL(baseOrigin).hostname : undefined) } : {}),
+      hasPressed: () => hasPressed,
+      onHeld: (reason, isNamed, body) => {
+        if (isNamed) held ??= reason;
+        // A counter beside the search is held back as well, and says nothing about it.
+        if (search && carriesWords(body, search.text)) search.held ??= reason;
+      },
       onNavigationBlock: (reason) => {
         if (isFatalPageBlock(reason)) pageBlockReason ??= reason;
       },
@@ -1268,9 +1381,36 @@ export async function executeTier2Dom(
       signal: opts.signal,
     };
 
-    for (const step of tier2.steps) {
+    const activity = (opts.isOwnPage || hasMutatingStep) && typeof page.on === "function" ? trackPageActivity(page) : null;
+    const settleRows = (selector: string) => rowsHaveSettled(activePage, selector, (rowsUntil ??= Date.now() + ROWS_SETTLE_MS), activity, beforeStep);
+    const signedOutSince = opts.isOwnPage ? await watchForSignOut(page, new URL(baseOrigin).hostname) : () => undefined;
+    for (const [index, step] of tier2.steps.entries()) {
       throwIfAborted(opts.signal);
       throwIfPageBlocked();
+      if (isOnlyOpened && isMutatingDomStep(step)) {
+        // What an app is still loading would be stopped halfway, so it may finish first.
+        if (opts.isOwnPage && activity && "selector" in step && step.selector) {
+          const patience = opts.deadlineAt === undefined ? 8_000 : Math.max(8_000, (opts.deadlineAt - Date.now()) / 2);
+          // Without the element the step would only wait for it once more.
+          if (!(await appearsUnlessSignedOut(activePage, step.selector, patience, signedOutSince))) throw new Error(`The page did not show ${step.selector}.`);
+          await activity.settle({ minMs: 200, maxMs: 5_000 });
+        }
+        isOnlyOpened = false;
+        rowsAtFirst = tier2.itemSelector ? await countRows(activePage, tier2.itemSelector) : 0;
+      }
+      if (tier2.itemSelector && isMutatingDomStep(step)) {
+        beforeStep = {
+          rows: await readRows(activePage, tier2.itemSelector),
+          ...(step.action === "fill" ? { typed: interpolateTemplate(step.valueTemplate, params, false) } : beforeStep?.typed ? { typed: beforeStep.typed } : {}),
+        };
+      }
+      if (step.action === "fill") {
+        search = { text: interpolateTemplate(step.valueTemplate, params, false), rows: tier2.itemSelector ? await readRows(activePage, tier2.itemSelector) : null };
+      }
+      if (!hasPressed && mayPressAChange(tier2.steps, index)) {
+        rowsBeforePress = tier2.itemSelector ? await readRows(activePage, tier2.itemSelector) : null;
+        hasPressed = true;
+      }
       switch (step.action) {
         case "goto": {
           const url = interpolateTemplate(step.urlTemplate, params, true);
@@ -1300,6 +1440,16 @@ export async function executeTier2Dom(
           break;
         }
         case "waitForSelector": {
+          // The list was there before the search. When its rows are gone, nothing matched, and none will come.
+          if (rowsAtFirst > 0 && step.selector === tier2.itemSelector) {
+            await settleRows(step.selector);
+            beforeStep = undefined;
+            break;
+          }
+          if (opts.isOwnPage) {
+            await appearsUnlessSignedOut(activePage, step.selector, step.timeoutMs, signedOutSince);
+            break;
+          }
           // Passive selector wait does NOT dispatch network or browser mutations
           await activePage
             .waitForSelector(step.selector, { timeout: step.timeoutMs })
@@ -1371,6 +1521,18 @@ export async function executeTier2Dom(
       }
     }
 
+    // The rows from before the last step still stand there for a moment. Read too early, they would be
+    // returned as the answer to a search that they do not belong to.
+    if (!isOnlyOpened && tier2.itemSelector) await settleRows(tier2.itemSelector);
+    // What the button asked for was held back, and the page shows what it showed before. That is no answer.
+    if (tier2.itemSelector && (held || search?.held)) {
+      const now = await readRows(activePage, tier2.itemSelector);
+      const isAsBefore = (rows: string[] | null) => JSON.stringify(now) === JSON.stringify(rows);
+      if (held && hasPressed && isAsBefore(rowsBeforePress)) throw new Error(held);
+      const text = search?.text.trim().toLowerCase();
+      if (search?.held && text && isAsBefore(search.rows) && !now?.every((row) => row.toLowerCase().includes(text))) throw new Error(search.held);
+    }
+
     // Re-snapshot content + url + status if a new main-frame navigation response OR document
     // commitment (`framenavigated` / URL change) arrives mid-read, OR while an uncommitted
     // main-frame navigation response (`pendingNav`) has not yet committed to the frame.
@@ -1401,7 +1563,7 @@ export async function executeTier2Dom(
       const statusBefore = navState.committedStatus;
       const urlBefore = activePage.url();
       try {
-        html = await activePage.content();
+        html = await drawnHtml(activePage);
         finalUrl = activePage.url();
       } catch (err) {
         if (snapAttempt < 3) {
@@ -1504,6 +1666,7 @@ export async function executeTier2Dom(
       httpStatus: snapshotStatus,
       latencyMs: Math.round(performance.now() - start),
       browserMode,
+      ...(rowsAtFirst > 0 && items.length === 0 ? { nothingMatched: true } : {}),
       ...(axSnapshot ? { axSnapshot } : {}),
       ...(effectiveSessionRevision !== undefined
         ? { sessionRevision: effectiveSessionRevision }

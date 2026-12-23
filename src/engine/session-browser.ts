@@ -6,7 +6,7 @@ import {
   installPageSsrfGuards,
   launchPersistentProfilePage,
 } from "./cdp-fallback.js";
-import { asksToSignIn, isAtProvider, isHeldBack, isSecondStep, offersSignIn, pressSignInOffer, showsLoginForm } from "./live-login-capture.js";
+import { asksToSignIn, isAtProvider, isHeldBack, isLoginAddress, isSecondStep, offersSignIn, pressSignInOffer, showsLoginForm } from "./live-login-capture.js";
 import { observeLogin, readFingerprint, startsSignIn, type LoginObservation } from "./login-observer.js";
 import { isProfileDomain } from "./profile-domains.js";
 import { asksPerson, flowOfArrival, pressProviderButton, providerNames, repeatStep, takeProviderStep, type WayIn } from "./provider-steps.js";
@@ -197,6 +197,8 @@ export async function visitSignedIn(
     deadlineMs: number;
     allowLocalhost: boolean;
     policyCheck?: (url: string, actionKind: "read" | "write") => void;
+    /** Told when the saved browser is open in another window. */
+    onBusy?: () => void;
     /** Identity provider whose saved sign-in continues this one. */
     parent?: { domain: string; profile: string };
     /**
@@ -235,6 +237,7 @@ export async function visitSignedIn(
       const conn = await launchPersistentProfilePage({
         headless: true,
         requireExisting: true,
+        brief: true,
         profileDir: chromeProfileDirFor(opts.profile),
       });
       ({ context, page } = conn);
@@ -261,8 +264,9 @@ export async function visitSignedIn(
         throw err;
       }
     }
-  } catch {
+  } catch (err) {
     // The profile is open in another window, or no browser is installed.
+    if (/PROFILE_IN_USE/.test(String(err))) opts.onBusy?.();
     return null;
   }
 
@@ -311,7 +315,11 @@ export async function visitSignedIn(
       ? observeLogin(context, { targetHost: () => opts.domain, startUrl: opts.url, tickStaySignedIn: false })
       : null;
     let viaProvider = false;
+    /** An app sent the visit to its login page by itself. It can come back from there and then show nothing. */
+    let passedLogin = false;
+    let asked = opts.url;
     page.on("framenavigated", (frame) => {
+      if (frame === page.mainFrame() && !isLoginAddress(asked) && isLoginAddress(frame.url()) && isSameSiteHost(new URL(frame.url()).hostname, opts.domain)) passedLogin = true;
       if (frame !== page.mainFrame() || !opts.parent || !URL.canParse(frame.url())) return;
       if (isSameSiteHost(new URL(frame.url()).hostname, opts.parent.domain)) viaProvider = true;
     });
@@ -339,9 +347,12 @@ export async function visitSignedIn(
       if (!opts.parent || !req.isNavigationRequest() || !URL.canParse(req.url())) return;
       if (isSameSiteHost(new URL(req.url()).hostname, opts.parent.domain)) viaProvider = true;
     });
-    // Some apps open from a copy in the browser and look as usual after the session ended. Their own
-    // requests tell: a signed-out person gets 401 again and again.
-    let openedFromCopy = false;
+    // An app with a service worker is made to open without its site, and looks as usual after the session
+    // ended. Its own requests tell: a signed-out person gets 401 again and again.
+    const opensWithoutSite = () =>
+      page
+        .evaluate(async () => Boolean((await navigator.serviceWorker?.getRegistration())?.active) && (await caches.keys()).length > 0)
+        .catch(() => false);
     /** The site does not even take the cookies: a session it cannot read. */
     let rejected = false;
     /** What the site answered to the last page. */
@@ -354,21 +365,22 @@ export async function visitSignedIn(
         if (type === "document" && res.frame() === page.mainFrame()) {
           lastStatus = res.status();
           rejected = isSameSiteHost(hostname, opts.domain) && res.status() === 400;
-          openedFromCopy = res.fromServiceWorker();
           answers.clear();
         } else if (/^(?:xhr|fetch)$/.test(type) && isSameSiteHost(hostname, opts.domain)) answers.set(pathname, res.status());
       } catch {
         // a frame that is already gone
       }
     });
-    /** The copy opened, but the site answers its requests with errors, so it says nothing. */
+    /** The app opened, but the site answers its requests with errors, so it says nothing. */
     let copyUnclear = false;
     const onlyACopy = async () => {
-      if (!openedFromCopy) return false;
+      if (!passedLogin && !(await opensWithoutSite())) return false;
       await pause(2000);
       const all = [...answers.values()];
       const refused = all.filter((status) => status === 401).length;
       if (refused >= 2 && refused > all.length * 0.15) return true;
+      // An app can also pass there to renew its sign-in. It asks again then, and is refused nothing.
+      if (passedLogin && refused >= 2) return true;
       const failed = all.filter((status) => status >= 400).length;
       copyUnclear = failed >= 5 && failed > all.length * 0.6;
       return false;
@@ -443,6 +455,8 @@ export async function visitSignedIn(
         if (++stops >= 2) break;
         for (const p of context.pages()) if (p !== page) await p.close().catch(() => {});
       }
+      passedLogin = false;
+      asked = url;
       const answer = await page.goto(url, { waitUntil: "domcontentloaded", timeout: Math.min(budget(), 15_000) }).catch((err: unknown) => {
         // An answer without a page, such as an empty 400, is an answer too.
         if (!/ERR_HTTP_RESPONSE_CODE_FAILURE|ERR_ABORTED/.test(String(err))) throw err;
@@ -470,6 +484,7 @@ export async function visitSignedIn(
         signedInAgain = true;
         await page.waitForLoadState("networkidle", { timeout: Math.max(1, Math.min(budget(), 3000)) }).catch(() => {});
         // The requests the app made while it was signing in were refused. The check below starts anew.
+        passedLogin = false;
         back = (await wait(20_000, url, 7000)) && (Boolean(appUrl) || !(await onlyACopy()));
         if (back || accountUnknown) break;
       }
@@ -483,6 +498,8 @@ export async function visitSignedIn(
       await page.waitForLoadState("networkidle", { timeout: Math.max(1, Math.min(budget(), 5000)) }).catch(() => {});
       await pause(500);
       // The person's own page has the last word on whether this worked.
+      passedLogin = false;
+      asked = appUrl;
       await page.goto(appUrl, { waitUntil: "domcontentloaded", timeout: Math.min(budget(), 15_000) }).catch(() => {});
       back = (await wait(10_000, appUrl)) && !(await onlyACopy());
     }

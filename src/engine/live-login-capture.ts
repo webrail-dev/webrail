@@ -15,7 +15,7 @@ const PROVIDER_HOST_RE =
 const LOGIN_HOST_RE = /^(?:login|signin|sso|auth|accounts?|idp|id|identity)\d*\./i;
 
 /** Login pages are named by their path (`/login`) or by their host (`login.example.com`). */
-function isLoginAddress(raw: string): boolean {
+export function isLoginAddress(raw: string): boolean {
   if (!URL.canParse(raw)) return false;
   const url = new URL(raw);
   return LOGIN_URL_RE.test(url.pathname) || LOGIN_HOST_RE.test(url.hostname);
@@ -254,6 +254,13 @@ function oneTimeCodeAsked(deepAll: DeepAll): boolean {
   return deepAll('input[autocomplete="one-time-code"]').some((field) => field.offsetWidth > 4);
 }
 
+/** True for the second step of a sign-in: a code is asked for, and neither a name nor a password. */
+async function asksOnlyForCode(page: Page): Promise<boolean> {
+  if (page.isClosed() || !(await runInPage(page, oneTimeCodeAsked).catch(() => false))) return false;
+  const anywhere = () => true;
+  return !(await findLoginField(page, "password", anywhere)) && !(await findLoginField(page, "username", anywhere));
+}
+
 /**
  * After a sign-in, a lone password field on another page is a setting or a check. A form that also
  * asks for the name, or that sits on a login address, means the sign-in did not work after all.
@@ -301,6 +308,8 @@ export function createLiveBrowserSessionCapture(opts: {
   let humanCheck = false;
   /** Where the sign-in was still going on, when it was: at a provider, or at a step after the password. */
   let unfinishedAt: string | undefined;
+  /** What the browser held while the site last asked to sign in. */
+  let asVisitor: Set<string> | undefined;
   /** Sites in the order the window showed them. A provider sits between two visits to the same site. */
   const trail: string[] = [];
   const isStopover = (host: string) =>
@@ -318,7 +327,9 @@ export function createLiveBrowserSessionCapture(opts: {
     const targetDomain = opts.getTargetDomain().trim();
     if (!targetDomain || targetDomain === "(unknown host)") return;
     if (!existedBefore.has(targetDomain)) {
-      existedBefore.set(targetDomain, opts.sessionManager.getStatus(targetDomain, opts.profile) !== null);
+      const before = opts.sessionManager.getStatus(targetDomain, opts.profile);
+      existedBefore.set(targetDomain, before !== null);
+      if (before?.pendingHandoffId) opts.observer?.noteWaitedFor();
     }
     const task = (async () => {
       try {
@@ -351,6 +362,10 @@ export function createLiveBrowserSessionCapture(opts: {
           offeredAgain = 0;
           onlyVisiting = false;
         }
+        const asks = Boolean(loginFormOpen || onlyVisiting);
+        const onlyCode = asks && !onlyVisiting && ((await askEach(open, asksOnlyForCode))?.some(Boolean) ?? false);
+        opts.observer?.noteVisitor(asks, onlyCode);
+        if (asks) asVisitor = await opts.sessionManager.signInCookiesIn(opts.context, targetDomain);
         if (open.length > 0) humanCheck = (await askEach(open, isHeldBack))?.some(Boolean) ?? humanCheck;
         // Leaving the login form is not enough: the next page can be Google asking for a passkey, or the
         // site waiting for a tap on the phone. Neither has a field, and the site still knows no one.
@@ -387,6 +402,10 @@ export function createLiveBrowserSessionCapture(opts: {
           liveSnapshotCompleted = true;
           if (cap.signedIn) {
             if (formSeen) signedInHere = true;
+            const visitor = asVisitor;
+            if (visitor && [...(await opts.sessionManager.signInCookiesIn(opts.context, targetDomain))].some((c) => !visitor.has(c))) {
+              opts.observer?.noteSignedIn();
+            }
             const identity = opts.observer?.observation().identity;
             if (identity && !isSameSiteHost(identity.host, targetDomain)) {
               await opts.sessionManager.captureIdentitySession(opts.context, identity.host, {

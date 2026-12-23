@@ -332,7 +332,19 @@ npx -y webrail sites check    # run each one now and repair the ones whose page 
 npx -y webrail promote <domain>/<intent>   # save one in the repository, so everyone who pulls it has it
 ```
 
-While `webrail mcp` or `webrail playwright-mcp` is open, sites are checked by themselves: once a day, or every 4 hours for lists that change completely within a day. A repair is kept only if it still returns the same list; otherwise the old version stays and you are told. Checks run on your machine with your own sign-ins, use no AI, and never run an action that changes data. Set `WEBRAIL_SITE_CHECKS=off` to turn them off.
+While `webrail mcp` or `webrail playwright-mcp` is open, sites are checked by themselves: once a day, or every 4 hours for lists that change completely within a day. Checks run on your machine with your own sign-ins and never run an action that changes data. Set `WEBRAIL_SITE_CHECKS=off` to turn them off.
+
+### How a site is repaired
+
+A page that changes is repaired by itself, during a check or right when you use it:
+
+1. **Without AI.** webrail remembers fingerprints of the last records an action returned and looks for those records on the changed page, then on the rest of the site, then in what the site loads in a browser. A repair is kept only if it returns the same list with the same fields.
+2. **With the agent you already use.** If the old records are nowhere to be found, your agent opens the page and shows webrail where the list is now (`webrail_repair`). It does this by itself the next time it uses webrail. You do not have to do anything.
+3. **Without an agent**, on a server for example, give webrail a model key: set `WEBRAIL_LLM_API_KEY` and `WEBRAIL_LLM_PROVIDER` (`anthropic`, `openai` or `gemini`). For pages behind a sign-in also set `WEBRAIL_ALLOW_LLM_SYNTHESIS=true`, because their text is then sent to that model.
+
+webrail stops and asks you only when you have to sign in again. When an action reads from another address than before, you are told which one.
+
+While it repairs, webrail opens only addresses of the same site. With your sign-in it opens nothing but the action's own page, the home page and plain lists, and it saves no address that needs a token or a personal number. The fingerprints stay on your machine, sealed with a key of that machine, and the records themselves are not stored.
 
 ## Sign in once and stay signed in
 

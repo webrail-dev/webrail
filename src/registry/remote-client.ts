@@ -276,6 +276,7 @@ export function createRemoteSyncHooks(
   const share = async (
     bp: Blueprint,
     sampleItems: ExtractedItem[],
+    about: { movedByAgent?: boolean } = {},
   ): Promise<ContributionReceipt> => {
     const prepared = prepareShare(bp);
     if (!prepared.ok) return { status: "not_shared", reason: prepared.reason };
@@ -293,6 +294,7 @@ export function createRemoteSyncHooks(
         blueprint: prepared.blueprint,
         sampleItems: safeSamples,
         requestIntact: true,
+        ...(about.movedByAgent ? { movedByAgent: true } : {}),
       }),
       signal: AbortSignal.timeout(8000),
     });
@@ -318,13 +320,18 @@ export function createRemoteSyncHooks(
     action.visibility === "private" && apiKey && !orgId ? { ...action, orgId: undefined } : action;
 
   return guardSyncHooks({
-    async pull(domain: string, intent: string): Promise<Blueprint | null> {
+    async pull(domain: string, intent: string, about?: { isBroken?: boolean }): Promise<Blueprint | null> {
       const url = `${base}/v1/actions/${encodeURIComponent(normalizeDomain(domain))}/${encodeURIComponent(intent)}`;
       let lastErr: unknown;
       for (let attempt = 0; attempt < 2; attempt++) {
         try {
           const res = await fetch(url, {
-            headers: { accept: "application/json", ...authHeaders },
+            headers: {
+              accept: "application/json",
+              ...authHeaders,
+              // Nothing about the run is sent, only that this action needs a look. Off where sharing is off.
+              ...(about?.isBroken && !readOnly && !isShareDisabledEnv() ? { "x-webrail-broken": "1" } : {}),
+            },
             redirect: "manual",
             signal: AbortSignal.timeout(12_000),
           });
@@ -405,8 +412,8 @@ export function createRemoteSyncHooks(
       ? {}
       : {
           share,
-          async push(bp: Blueprint, sampleItems: ExtractedItem[]): Promise<boolean> {
-            const receipt = await share(bp, sampleItems);
+          async push(bp: Blueprint, sampleItems: ExtractedItem[], about?: { movedByAgent?: boolean }): Promise<boolean> {
+            const receipt = await share(bp, sampleItems, about);
             return receipt.status === "published" || receipt.status === "repaired";
           },
 

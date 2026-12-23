@@ -13,6 +13,7 @@ import {
   sanitizeBlueprint,
   type Blueprint,
   type FieldExtractRule,
+  type SecretParts,
 } from "../schema/blueprint.js";
 import { normalizeDomain } from "../registry/store.js";
 import {
@@ -38,6 +39,7 @@ import {
   isSafeRecordedDefaultValue,
   resolveSafeRecordedDefault,
 } from "./diff-infer.js";
+import type { ScreenRules } from "./screen-list.js";
 
 export interface RecordedHtmlPage {
   timestamp: number;
@@ -1997,6 +1999,11 @@ export function inferHtmlBlueprintFromPages(
     allowPageOverview?: boolean;
     /** Skip Tiers A-E and directly compile Tier F truthful page-overview (used when rendered DOM selectors fail live HTTP verification). */
     onlyPageOverview?: boolean;
+    /** Rules for the list the person sees, when this page holds it. Nothing else is taken from the page then. */
+    onScreen?: (page: RecordedHtmlPage) => ScreenRules | null;
+    /** What a person typed or chose. It becomes an input whatever its field is called. */
+    enteredValues?: ReadonlySet<string>;
+    secrets?: SecretParts;
   },
 ): HtmlInferenceResult | null {
   if (pages.length === 0) return null;
@@ -2236,6 +2243,8 @@ export function inferHtmlBlueprintFromPages(
         sharedSearchValToParam: htmlSearchValToParam,
         typedSearchValues: typedCandidates,
         runtimeVerifyParams,
+        ...(opts.enteredValues ? { enteredValues: opts.enteredValues } : {}),
+        secrets: opts.secrets,
       });
       if (genHtmlPost.writeFailed) {
         // Fail closed when HTML-response write body cannot be safely generalized (never retain literal content)
@@ -2283,6 +2292,45 @@ export function inferHtmlBlueprintFromPages(
     }
     const verifyParamPayload =
       Object.keys(runtimeVerifyParams).length > 0 ? runtimeVerifyParams : undefined;
+
+    if (opts.onScreen) {
+      const seen = effectiveActionKind === "write" ? null : opts.onScreen(primary);
+      if (!seen || seen.responseType === "json") continue;
+      return {
+        blueprint: sanitizeBlueprint({
+          id: `${domain}/${opts.intent}`,
+          domain,
+          intent: opts.intent,
+          actionKind: effectiveActionKind,
+          visibility: opts.visibility ?? "public",
+          orgId: opts.orgId,
+          description: `Compiled from the list on the page (${primaryMethod} ${urlObj.pathname})`,
+          version: 1,
+          updatedAt: new Date().toISOString(),
+          source: "learned",
+          inputs,
+          tier1_http: {
+            method: primaryMethod,
+            urlTemplate,
+            queryParams: Object.keys(queryParams).length > 0 ? queryParams : undefined,
+            headers: requestHeaders,
+            ...(bodyTemplate !== undefined ? { bodyTemplate } : {}),
+            impersonate: baseImpersonate,
+            responseType: seen.responseType,
+            ...(seen.embeddedSource ? { embeddedSource: seen.embeddedSource, isExactPath: true } : {}),
+            ...(seen.itemsPath ? { itemsPath: seen.itemsPath } : {}),
+            ...(seen.itemSelector ? { itemSelector: seen.itemSelector } : {}),
+            fields: seen.fields,
+          },
+          outputContract: { minItems: 1, requiredFields: [seen.fields.title ? "title" : Object.keys(seen.fields)[0]!], minFieldCoverage: 0.7 },
+        }),
+        responseType: seen.responseType,
+        twoUrlDiffUsed,
+        selectorSummary: `the list on the page (${seen.itemSelector ?? seen.itemsPath})`,
+        selectedPage: primary,
+        ...(verifyParamPayload ? { runtimeVerifyParams: verifyParamPayload } : {}),
+      };
+    }
 
     if (opts.onlyPageOverview) {
       if (primaryMethod === "GET" && effectiveActionKind !== "write") {

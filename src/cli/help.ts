@@ -745,7 +745,8 @@ const SESSION_FORGET_HELP = help({
   usage: ["webrail session forget <domain> [options]"],
   about: [
     "Forget how you signed in to a site: the button, the company sign-in, which account you use there, and the",
-    "buttons you pressed on the way. You stay signed in. When the site ends the session, you are asked.",
+    "buttons you pressed on the way. A password or passkey you saved for it is not used any more. You stay",
+    "signed in. When the site ends the session, you are asked.",
   ],
   options: [PROFILE, ...JSON_OPTIONS],
   examples: ["webrail session forget app.example.com"],

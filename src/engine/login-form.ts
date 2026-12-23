@@ -187,6 +187,17 @@ export async function findLoginField(
   return null;
 }
 
+/** True when a page wants nothing but a one-time code. A shop has fields for other codes, next to more fields. */
+export async function wantsOnlyCode(frame: Frame): Promise<boolean> {
+  return runInPage(frame, (deepAll) => {
+    const fields = (deepAll('input:not([type]), input[type="text"], input[type="tel"], input[type="number"], input[type="email"], input[type="password"], input[type="search"], textarea, select') as HTMLInputElement[]).filter(
+      (el) => el.offsetWidth > 4 && el.offsetHeight > 4,
+    );
+    // Some pages have a box for each digit.
+    return fields.length === 1 || fields.some((el) => el.autocomplete === "one-time-code") || (fields.length > 1 && fields.every((el) => el.maxLength === 1));
+  }).catch(() => false);
+}
+
 /** True when a field says itself that it is for the name of an account. */
 export async function asksForName(page: Page): Promise<boolean> {
   return runInPage(page, (deepAll) =>

@@ -1,6 +1,7 @@
 import type { BrowserContext, CDPSession, Frame, Page, Request, Response } from "playwright";
 import { findLoginField, isNoSignInStart, isSignUpForm, tickStaySignedIn } from "./login-form.js";
 import { PERMISSION_PLACE, accountShownOn, flowOfArrival, isRepeatable, readQuestion, type SeenStep, type WayIn } from "./provider-steps.js";
+import { carriedInAddress, carriedInHeaders, carries } from "./secret-in-flight.js";
 import { isSameSiteHost } from "./public-suffix.js";
 import { isStateChangingGetUrl } from "./safety-policy.js";
 import type { PinnedDeviceFingerprint } from "./session-manager.js";
@@ -26,6 +27,16 @@ export interface LoginObservation {
   deviceBound: boolean;
   /** The site asked for a one-time code. */
   askedForCode: boolean;
+  /** The site did not know the person when the window opened, and does now. */
+  signedInAnew?: boolean;
+  /** The window began at a page that asks only for a code: a sign-in that had been started before. */
+  continued?: boolean;
+  /** The person came in with a password typed at the site itself. Never what it was. */
+  passwordTyped?: boolean;
+  /** The name with it was another one than the saved one. */
+  otherName?: boolean;
+  /** A provider's window let the person in without asking anything. Not enough to learn it, only to keep it. */
+  passedProvider?: string[];
   fingerprint?: PinnedDeviceFingerprint;
 }
 
@@ -130,7 +141,7 @@ function inSubframe(req: Request): boolean {
 }
 
 /** Runs in an isolated world: the page cannot see or call it. */
-function watchTyping(collectTyped: boolean, read: () => string | null, permissionPlace: string): void {
+function watchTyping(collectTyped: boolean, read: () => string | null, permissionPlace: string, savedNames: string[] | null): void {
   const report = (m: Record<string, string>) => {
     const send = (globalThis as unknown as { __wrLoginEvent?: (s: string) => void }).__wrLoginEvent;
     send?.(JSON.stringify({ ...m, host: location.hostname }));
@@ -155,12 +166,82 @@ function watchTyping(collectTyped: boolean, read: () => string | null, permissio
     const now = shownField('input:not([type]), input[type="text"], input[type="email"], input[type="tel"], input[type="number"], input[type="password"]');
     if (now !== waits) report({ t: "waits", value: now ? "1" : "" });
     waits = now;
+    // Two of them, or one for a new password, are there to change it: the person is in then.
+    const secrets = everywhere('input[type="password"]').filter((i) => i.offsetWidth > 4);
+    const asksPassword = secrets.length === 1 && secrets[0]!.autocomplete !== "new-password";
+    if (asksPassword && !formShown) report({ t: "form", value: "" });
+    formShown = asksPassword;
   }, 200);
   /** That the person pressed or typed something here, and whether the page still asks to sign in. Never what it was. */
   const acted = (pressed = false) =>
-    report({ t: "acted", value: "", page: location.href, ...(pressed ? { pressed: "1" } : {}), ...(shownField('input[type="password"], input[type="email"], input[autocomplete~="username"], input[autocomplete="one-time-code"], input[name*="mail" i], input[name*="user" i], input[name*="code" i]') ? { asks: "1" } : {}) });
+    report({ t: "acted", value: "", page: location.href, ...(pressed ? { pressed: "1" } : {}), ...(shownField('input[type="password"], input[type="email"], input[autocomplete~="username"]') ? { start: "1" } : {}), ...(shownField('input[type="password"], input[type="email"], input[autocomplete~="username"], input[autocomplete="one-time-code"], input[name*="mail" i], input[name*="user" i], input[name*="code" i]') ? { asks: "1" } : {}) });
+  // The saved name is compared here, so that what is typed stays on the page.
+  const shownIn = (scope: ParentNode) => Array.from(scope.querySelectorAll("input")).filter((i) => i.offsetWidth > 4 && !/^(?:checkbox|radio|button|submit|image)$/.test(i.type));
+  /** How surely a field is for the name of the account. Below zero it is for something else. */
+  const nameRank = (i: HTMLInputElement): number => {
+    if (!/^(?:text|email|tel|)$/.test(i.type) || i.autocomplete === "one-time-code") return -1;
+    if (/\busername\b/.test(i.autocomplete)) return 4;
+    const called = `${i.name} ${i.id}`;
+    if (!/search|query|code|otp|captcha|token|verif/i.test(called)) return i.type === "email" ? 3 : /user|mail|login/i.test(called) ? 2 : 1;
+    // Some sites call the name of an account a code. It stands right before the password then.
+    const fields = shownIn(i.form ?? document);
+    return fields[fields.indexOf(i) + 1]?.type === "password" ? 0 : -1;
+  };
+  const isName = (i: HTMLInputElement) => nameRank(i) >= 0;
+  /** The name that goes with a password. The letters of a picture can stand between the two, and an empty newsletter field below. */
+  const nameIn = (scope: ParentNode) => {
+    const fields = shownIn(scope).filter((i) => i.value && isName(i));
+    const best = Math.max(...fields.map(nameRank));
+    return fields.filter((i) => nameRank(i) === best).pop();
+  };
+  const isSaved = (i: HTMLInputElement) => !savedNames || savedNames.includes(i.value.trim().toLowerCase());
+  /** A page that asks for the password again did not take the one from before. */
+  let formShown = false;
+  const typedSecret = () => {
+    if (!formShown) report({ t: "form", value: "" });
+    formShown = true;
+    report({ t: "secret", value: "" });
+  };
+  /** The name that goes with the password in this form, whoever filled it in. */
+  const compareName = (scope: ParentNode) => {
+    const name = nameIn(scope);
+    if (name) report({ t: "name", value: isSaved(name) ? "saved" : "other", near: "1" });
+  };
+  const sentForm = (form: HTMLFormElement) => {
+    compareName(form);
+    typedSecret();
+  };
+  /** Whether a press sends the password that stands in a form, or is for something else. */
+  const pressedAt = (el: HTMLElement) => {
+    const form = everywhere('input[type="password"]').find((i) => i.value && i.offsetWidth > 4)?.form;
+    if (!form) return;
+    const sends = (b: Element) => (b as HTMLElement).offsetWidth > 4 && b.matches('button:not([type]), button[type="submit"], input[type="submit"], input[type="image"]');
+    const own = Array.from(form.elements);
+    if (form.contains(el) || own.includes(el)) {
+      if (sends(el) || el instanceof HTMLInputElement || !own.some(sends)) return sentForm(form);
+    }
+    report({ t: "elsewhere", value: "" });
+  };
+  // A button outside a form can send it all the same.
+  addEventListener(
+    "submit",
+    (e) => {
+      const form = e.composedPath()[0];
+      if (form instanceof HTMLFormElement && shownIn(form).some((i) => i.type === "password" && i.value)) sentForm(form);
+    },
+    true,
+  );
   // Some forms are sent by a script and not by a click.
-  addEventListener("keydown", (e) => e.isTrusted && e.key === "Enter" && e.composedPath()[0] instanceof HTMLInputElement && acted(true), true);
+  addEventListener(
+    "keydown",
+    (e) => {
+      const el = e.composedPath()[0];
+      if (!e.isTrusted || e.key !== "Enter" || !(el instanceof HTMLInputElement)) return;
+      pressedAt(el);
+      acted(true);
+    },
+    true,
+  );
   addEventListener(
     "input",
     (e) => {
@@ -171,6 +252,12 @@ function watchTyping(collectTyped: boolean, read: () => string | null, permissio
         return;
       }
       typedHere = true;
+      if (el instanceof HTMLInputElement && (isName(el) || el.type === "password")) {
+        const scope: ParentNode = el.form ?? document;
+        if (shownIn(scope).some((i) => i.type === "password")) compareName(scope);
+        else if (el.value) report({ t: "name", value: isSaved(el) ? "saved" : "other" });
+        if (el.type === "password") typedSecret();
+      }
       acted(true);
     },
     true,
@@ -182,11 +269,7 @@ function watchTyping(collectTyped: boolean, read: () => string | null, permissio
       const el = e.composedPath()[0];
       if (!(el instanceof HTMLInputElement)) return;
       if (el.type === "password") {
-        const scope: ParentNode = el.form ?? document;
-        const before = Array.from(scope.querySelectorAll("input")).filter(
-          (i) => /^(?:text|email|tel|)$/.test(i.type) && i.value && i.offsetWidth > 4,
-        );
-        report({ t: "password", value: el.value, near: before[before.length - 1]?.value ?? "" });
+        report({ t: "password", value: el.value, near: nameIn(el.form ?? document)?.value ?? "" });
       } else if (/^(?:text|email|tel|)$/.test(el.type) && !/search|query/i.test(`${el.name} ${el.id}`)) {
         report({ t: "text", value: el.value });
       }
@@ -203,6 +286,7 @@ function watchTyping(collectTyped: boolean, read: () => string | null, permissio
         .find((n): n is HTMLElement => n instanceof HTMLElement && n.matches("button, a, [role=button], [role=link], [tabindex='0'], input[type=submit], input[type=button]")) ??
         // Some buttons are boxes that only look like one.
         e.composedPath().filter((n): n is HTMLElement => n instanceof HTMLElement && n.childElementCount < 6 && getComputedStyle(n).cursor === "pointer" && n.innerText.trim() !== "").pop();
+      if (el) pressedAt(el);
       acted(el !== undefined);
       const tidy = (s: string) => s.replace(/\s+/g, " ").trim();
       // Which account the person picks at a provider that offers several. Some hide a part of the
@@ -278,6 +362,12 @@ export interface LoginObserver {
   noteLoginForm(page: Page): Promise<void>;
   /** Same for any other page of the window, for someone who was already signed in. */
   noteOpenPage(page: Page): Promise<void>;
+  /** Whether the site asks to sign in right now. What the person does there then is a sign-in. */
+  noteVisitor(asks: boolean, onlyCode: boolean): void;
+  /** webrail could not finish a sign-in at this site by itself, and asked for the person. */
+  noteWaitedFor(): void;
+  /** The site gave a new sign-in after it had asked for one. */
+  noteSignedIn(): void;
   /** Called while a provider's page is open, to learn which account the person signs in with there. */
   noteProviderPage(page: Page): Promise<void>;
   observation(): LoginObservation;
@@ -298,6 +388,11 @@ export function observeLogin(
     startUrl?: string;
     collectCredentials?: boolean;
     tickStaySignedIn?: boolean;
+    /**
+     * What is saved for this site, to notice when somebody uses something else. The names are empty when
+     * they are not known. The password never goes to a page: it is looked for in what the pages send.
+     */
+    saved?: { names: string[]; password?: string };
   },
 ): LoginObserver {
   const candidates = new Map<string, KeepaliveCandidate>();
@@ -311,6 +406,16 @@ export function observeLogin(
   let lastClick: { press: WayIn; at: number } | undefined;
   let leaving: { hosts: string[]; entryUrl: string; button?: string; press?: WayIn; steps: Array<SeenStep & { at: number }>; didAt?: number; arrivedAt?: number; closedAt?: number; waits?: boolean; movedAt?: number } | undefined;
   let typedName: string | undefined;
+  /** Whether the site asks to sign in right now. */
+  let isVisitor = false;
+  /** The site gave its sign-in, and has not asked for one since. */
+  let cameIn = false;
+  /** The saved password has left the page, and the site has not shown its form anew since. */
+  let carriedSaved = false;
+  /** webrail had asked for a person at this site before the window opened. */
+  let waitedFor = false;
+  /** The site asked for a name or a password, or offered to sign in, and not only for a code. */
+  let startSeen = false;
   /**
    * The account the person used, by the exact host that showed it. A site can send the window through a
    * page of its own that names any account, and what such a page says must not count for the provider.
@@ -372,14 +477,25 @@ export function observeLogin(
     if (way.closedAt === undefined) return Date.now() - way.arrivedAt < 2000;
     return way.closedAt - way.arrivedAt < 1000 && Date.now() - way.closedAt < 10_000;
   };
+  /**
+   * A provider that knows the person can let them in without a question, and its window closes by itself.
+   * Somebody can also have closed it, so it counts only when nobody has that much time, and is not learned.
+   */
+  const passedBy = (way: NonNullable<typeof leaving>): boolean =>
+    way.didAt === undefined && way.arrivedAt !== undefined && way.closedAt !== undefined && !way.waits && way.closedAt - way.arrivedAt < 1000 && Date.now() - way.closedAt < 3000;
+  /** The way back can be faster than what the page at the provider reports. */
+  let gone: { way: NonNullable<typeof leaving>; at: number } | undefined;
   const onWindowClosed = (p: Page) => {
     const host = URL.canParse(p.url()) ? new URL(p.url()).hostname : "";
     if (leaving && leaving.hosts.includes(host) && context.pages().some((other) => other !== p && !other.isClosed())) leaving.closedAt = Date.now();
+    // The site can be quicker than the window, and go on while that is still closing.
+    const { way, at } = gone ?? { at: 0 };
+    if (!leaving && way?.hosts.includes(host) && way.arrivedAt !== undefined && at - way.arrivedAt < 1000 && passedBy({ ...way, closedAt: Date.now() })) {
+      observation.passedProvider = way.hosts;
+    }
     flows.delete(p);
   };
 
-  /** The way back can be faster than what the page at the provider reports. */
-  let gone: { way: NonNullable<typeof leaving>; at: number } | undefined;
   /** Which app each window at a provider belongs to. */
   const flows = new Map<Page, string>();
   /**
@@ -395,6 +511,15 @@ export function observeLogin(
   const noteArrival = (address: string) => {
     if (leaving && URL.canParse(address) && leaving.hosts.includes(new URL(address).hostname)) leaving.arrivedAt = Date.now();
   };
+
+  /** A button anywhere on the page can send the password. If it is the saved one, this was the same way in. */
+  const noteSent = (holds: (password: string) => boolean) => {
+    if (!opts.saved?.password || cameIn || leaving || !holds(opts.saved.password)) return;
+    carriedSaved = true;
+    observation.passwordTyped = true;
+  };
+  const onAnyRequest = (req: Request) =>
+    noteSent((password) => carriedInAddress(password, req.url()) || carries(password, req.postData()) || carriedInHeaders(password, req.headers()));
 
   const onRequest = (req: Request) => {
     try {
@@ -412,6 +537,7 @@ export function observeLogin(
           noteMove();
           if (returnsFrom(req, leaving.hosts)) noteIdentity(leaving, true);
           else if (cameThrough(leaving) && (leaving.closedAt !== undefined || leaving.hosts.some((h) => accounts[h] !== undefined))) noteIdentity(leaving, false);
+          else if (passedBy(leaving)) observation.passedProvider = leaving.hosts;
         }
         if (leaving) gone = { way: leaving, at: Date.now() };
         leaving = undefined;
@@ -454,11 +580,13 @@ export function observeLogin(
       const host = new URL(res.url()).hostname;
       if (!onTarget(host)) return;
       // A page can take the answer of the provider without going anywhere. Then it is the site's new sign-in that tells.
-      if (leaving?.closedAt !== undefined && !observation.identity && cameThrough(leaving)) {
+      if (leaving?.closedAt !== undefined && !observation.identity && (cameThrough(leaving) || passedBy(leaving))) {
         const way = leaving;
         void res.allHeaders().then((all) => {
           const signsIn = (all["set-cookie"] ?? "").split("\n").some((c) => /^[^=;]*(?:sess|auth|token|sid|jwt|login)[^=;]*=[^;]{8,}/i.test(c));
-          if (signsIn && leaving === way && !observation.identity && cameThrough(way)) noteIdentity(way, false);
+          if (!signsIn || leaving !== way || observation.identity) return;
+          if (cameThrough(way)) noteIdentity(way, false);
+          else if (passedBy(way)) observation.passedProvider = way.hosts;
         }, () => {});
       }
       if (headers["secure-session-registration"] || headers["sec-session-registration"]) {
@@ -489,6 +617,7 @@ export function observeLogin(
 
   const watchPage = async (page: Page) => {
     page.on("domcontentloaded", () => noteArrival(page.url()));
+    page.on("websocket", (ws) => ws.on("framesent", ({ payload }) => noteSent((password) => carries(password, payload.toString()))));
     page.on("framenavigated", (frame: Frame) => {
       if (frame !== page.mainFrame()) return;
       try {
@@ -513,6 +642,7 @@ export function observeLogin(
           account?: string;
           text?: string;
           asks?: string;
+          start?: string;
           pressed?: string;
         };
         // What names the account in full is not replaced by something that hides a part.
@@ -526,6 +656,20 @@ export function observeLogin(
           }
         }
         const late = !leaving && gone && Date.now() - gone.at < 3000 && !onTarget(m.host) && gone.way.hosts.includes(m.host) ? gone.way : undefined;
+        // What is typed after the sign-in, as on a settings page, is something else.
+        if (onTarget(m.host) && !cameIn) {
+          // Once the saved password has left, a press beside the form can be for a box above it, such as one
+          // for a code. Only a form that is shown anew says that the password was not taken.
+          if (m.t === "form" || (m.t === "elsewhere" && !carriedSaved)) observation.passwordTyped = false;
+          if (m.t === "form") carriedSaved = false;
+          // After the password only the form it stands in can still change the name.
+          if (m.t === "name" && (m.near || !observation.passwordTyped)) observation.otherName = m.value === "other";
+          if (m.t === "secret") observation.passwordTyped = true;
+          if (m.t === "acted" && isVisitor) {
+            observation.signedInAnew = true;
+            if (m.start) startSeen = true;
+          }
+        }
         if (m.t === "waits" && leaving?.hosts.includes(m.host) && !onTarget(m.host)) leaving.waits = m.value !== "";
         if (m.t === "acted") {
           if (leaving && !onTarget(m.host) && leaving.hosts.includes(m.host)) {
@@ -536,7 +680,10 @@ export function observeLogin(
             // After the provider's window the site goes on by itself. Whoever has to press or type
             // something there signs in another way.
             if (leaving?.closedAt !== undefined) leaving = undefined;
-            if ((m.asks || startsSignIn(m.page ?? "")) && observation.identity && !identitySure) delete observation.identity;
+            if (m.asks || startsSignIn(m.page ?? "")) {
+              if (observation.identity && !identitySure) delete observation.identity;
+              delete observation.passedProvider;
+            }
           }
         }
         // Which buttons led through the provider's pages, for the app that asked, and never one that agrees.
@@ -574,7 +721,7 @@ export function observeLogin(
       await cdp.send("Runtime.addBinding", { name: "__wrLoginEvent", executionContextName: "webrail" });
       await cdp.send("Page.enable");
       await cdp.send("Page.addScriptToEvaluateOnNewDocument", {
-        source: `(${watchTyping.toString()})(${opts.collectCredentials === true}, ${readQuestion.toString()}, ${JSON.stringify(PERMISSION_PLACE)})`,
+        source: `(${watchTyping.toString()})(${opts.collectCredentials === true}, ${readQuestion.toString()}, ${JSON.stringify(PERMISSION_PLACE)}, ${JSON.stringify(opts.saved?.names.map((name) => name.trim().toLowerCase()) ?? null)})`,
         worldName: "webrail",
         runImmediately: true,
       });
@@ -584,6 +731,7 @@ export function observeLogin(
   };
 
   context.on("request", onRequest);
+  context.on("request", onAnyRequest);
   context.on("response", onResponse);
   const onPage = (p: Page) => {
     p.once("close", onWindowClosed);
@@ -641,6 +789,18 @@ export function observeLogin(
       // The page can have moved on while it was read.
       if (shown && URL.canParse(page.url()) && new URL(page.url()).hostname === hostname) accounts[hostname] = shown;
     },
+    noteVisitor(asks, onlyCode) {
+      isVisitor = asks;
+      if (asks) cameIn = false;
+      if (asks && !onlyCode) startSeen = true;
+    },
+    noteWaitedFor() {
+      waitedFor = true;
+    },
+    noteSignedIn() {
+      observation.signedInAnew = true;
+      cameIn = true;
+    },
     async noteOpenPage(page) {
       if (/^https?:/.test(page.url())) await rememberBrowser(page);
     },
@@ -648,6 +808,7 @@ export function observeLogin(
       if (leaving?.closedAt !== undefined && cameThrough(leaving) && !observation.identity) noteIdentity(leaving, false);
       return {
       ...observation,
+      ...(observation.signedInAnew && waitedFor && !startSeen ? { continued: true } : {}),
       // A form on another site opens through this site's own entry address.
       ...(observation.loginUrl ? {} : observation.identity ? { loginUrl: observation.identity.entryUrl } : givenLogin()),
       candidates: [...candidates.values()].sort((a, b) => b.score - a.score),
@@ -662,6 +823,7 @@ export function observeLogin(
     },
     dispose() {
       context.off("request", onRequest);
+      context.off("request", onAnyRequest);
       context.off("response", onResponse);
       context.off("page", onPage);
       for (const s of sessions) void s.detach().catch(() => {});

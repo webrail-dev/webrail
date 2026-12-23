@@ -2923,7 +2923,7 @@ export function extractFromNextData(
   baseOrigin?: string,
   limit?: number,
   dedupeBy?: string,
-  extractOpts?: { allowAutoEnrich?: boolean; embeddedSource?: string },
+  extractOpts?: { allowAutoEnrich?: boolean; embeddedSource?: string; isExactPath?: boolean },
 ): ExtractedItem[] {
   const isXmlDoc = /^<(?:rss|feed|\?xml)\b/i.test(html.trimStart());
   const $ = loadPage(html, { xml: isXmlDoc });
@@ -3026,7 +3026,7 @@ export function extractFromNextData(
 
     // 2) Rotating-index candidates within this SAME root (only when exact path was NOT a valid single detail object,
     // so an exact detail blueprint never loses to an unrelated rotating sibling array!)
-    if (itemsPath && !lockedExactDetailObject) {
+    if (itemsPath && !lockedExactDetailObject && !extractOpts?.isExactPath) {
       const parts = splitEscapedPath(itemsPath);
       if (parts.some((p) => /^\d+$/.test(p))) {
         const candidateArrays = findArraysByRotatingIndexPath(root, parts);

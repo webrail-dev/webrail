@@ -64,8 +64,6 @@ interface Task {
   /** True once the agent used the page, not only opened it. */
   acted: boolean;
   typed: string[];
-  /** The part of `typed` that went into password fields. */
-  secrets: string[];
   /** Requests that changed something and were caused by an action of the agent. */
   writes: string[];
 }
@@ -94,7 +92,7 @@ function isWriteRequest(req: Request, task: Task): boolean {
   const { pathname } = new URL(url);
   const body = req.postData() ?? "";
   // Signing in is how a task starts, not what it is for.
-  const isSignIn = NEVER_LEARN_PATH_RE.test(pathname) || task.secrets.some((s) => body.toLowerCase().includes(s));
+  const isSignIn = NEVER_LEARN_PATH_RE.test(pathname) || task.recorder.holdsSecret(body, true);
   return (
     !isSignIn && !NOISE_PATH_REGEX.test(pathname) && !isStrictReadOnlyLookupPost({ method, url, bodyTemplate: body })
   );
@@ -125,7 +123,11 @@ function keepsTypedText(bp: Blueprint, typed: string[]): boolean {
     ...Object.values(t1.queryParams ?? {}),
   ].map((v) => v.trim().toLowerCase());
   const body = (t1.bodyTemplate ?? "").toLowerCase();
-  return typed.some((text) => values.includes(text) || body.includes(text));
+  const form = new URLSearchParams(body).toString();
+  return typed.some((text) => {
+    const inForm = new URLSearchParams([["", text]]).toString().slice(1);
+    return values.includes(text) || body.includes(text) || form.includes(inForm);
+  });
 }
 
 /**
@@ -182,7 +184,6 @@ export class DropInLearner {
         signedIn: isSignedIn(),
         acted: false,
         typed: [],
-        secrets: [],
         writes: [],
       };
     };
@@ -241,16 +242,18 @@ export class DropInLearner {
       during: async (target, steps, run) => {
         const at = target
           ? await extractStableElementSelector(target)
-          : { selector: await focusedElementSelector(page), label: undefined, isSensitive: false };
+          : { selector: await focusedElementSelector(page), label: undefined, isSensitive: false, names: [] };
         // After a pause the last task has ended, and this action starts a new one.
         if (!task) await look();
         const current = task as Task | null;
+        await current?.recorder.notePasswordFields();
+        at.isSensitive ||= current?.recorder.isPasswordField(at.names) ?? false;
         for (const step of steps) {
           if (step.action !== "fill") continue;
           const text = step.value.trim().toLowerCase();
           current?.typed.push(text);
           if (!at.isSensitive) current?.recorder.noteTypedInput(step.value);
-          else if (text) current?.secrets.push(text);
+          else current?.recorder.noteSecret(step.value);
         }
         acting = true;
         try {

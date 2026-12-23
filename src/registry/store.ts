@@ -5,6 +5,7 @@ import {
   BlueprintSchema,
   sanitizeBlueprint,
   scrubBlueprintPaymentPci,
+  withoutPlainPassword,
   type Blueprint,
 } from "../schema/blueprint.js";
 import {
@@ -75,8 +76,9 @@ export class BlueprintRegistry {
         if (!entry.endsWith(".json")) continue;
         const full = path.join(dirPath, entry);
         try {
-          const raw = JSON.parse(fs.readFileSync(full, "utf-8"));
-          const bp = sanitizeBlueprint(BlueprintSchema.parse(raw));
+          const saved = this.read(full);
+          const bp = withoutPlainPassword(saved);
+          if (bp !== saved) this.rewriteWithoutPassword(full);
           this.cache.set(this.cacheKeyFor(bp), bp);
         } catch {
           // Skip malformed file rather than crashing registry boot
@@ -96,6 +98,27 @@ export class BlueprintRegistry {
           // ignore
         }
       }
+    }
+  }
+
+  private read(fp: string): Blueprint {
+    return sanitizeBlueprint(BlueprintSchema.parse(JSON.parse(fs.readFileSync(fp, "utf-8"))));
+  }
+
+  private write(fp: string, bp: Blueprint): void {
+    const tmp = `${fp}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(bp, null, 2) + "\n", {
+      encoding: "utf-8",
+      mode: bp.visibility === "private" ? 0o600 : 0o644,
+    });
+    fs.renameSync(tmp, fp);
+  }
+
+  private rewriteWithoutPassword(fp: string): void {
+    try {
+      this.withFileLock(fp, () => this.write(fp, withoutPlainPassword(this.read(fp))));
+    } catch {
+      // A folder that cannot be written keeps the file. What is run from it asks for the password anyway.
     }
   }
 
@@ -187,7 +210,7 @@ export class BlueprintRegistry {
         : undefined;
     const clean = sanitizeBlueprint(
       scrubBlueprintPaymentPci({
-        ...bp,
+        ...withoutPlainPassword(bp),
         domain: normalizedDomain,
         id: `${normalizedDomain}/${bp.intent}`,
         orgId,
@@ -197,12 +220,7 @@ export class BlueprintRegistry {
     const fp = this.filePathFor(clean.id, clean);
     return this.withFileLock(fp, () => {
       this.cache.set(this.cacheKeyFor(clean), clean);
-      const tmp = `${fp}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
-      fs.writeFileSync(tmp, JSON.stringify(clean, null, 2) + "\n", {
-        encoding: "utf-8",
-        mode: clean.visibility === "private" ? 0o600 : 0o644,
-      });
-      fs.renameSync(tmp, fp);
+      this.write(fp, clean);
       return clean;
     });
   }
@@ -221,7 +239,7 @@ export class BlueprintRegistry {
         : undefined;
     const clean = sanitizeBlueprint(
       scrubBlueprintPaymentPci({
-        ...bp,
+        ...withoutPlainPassword(bp),
         domain: normalizedDomain,
         id: `${normalizedDomain}/${bp.intent}`,
         orgId,
@@ -239,12 +257,7 @@ export class BlueprintRegistry {
         return null;
       }
       this.cache.set(cacheKey, clean);
-      const tmp = `${fp}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
-      fs.writeFileSync(tmp, JSON.stringify(clean, null, 2) + "\n", {
-        encoding: "utf-8",
-        mode: clean.visibility === "private" ? 0o600 : 0o644,
-      });
-      fs.renameSync(tmp, fp);
+      this.write(fp, clean);
       return clean;
     });
   }
@@ -308,9 +321,7 @@ export class BlueprintRegistry {
       try {
         const fp = this.filePathFor(latest.id, latest);
         if (fs.existsSync(fp)) {
-          const disk = sanitizeBlueprint(
-            BlueprintSchema.parse(JSON.parse(fs.readFileSync(fp, "utf-8"))),
-          );
+          const disk = withoutPlainPassword(this.read(fp));
           if (
             disk.version > latest.version ||
             (disk.version === latest.version &&
@@ -394,12 +405,7 @@ export class BlueprintRegistry {
       });
       this.cache.set(this.cacheKeyFor(clean), clean);
       const fp = this.filePathFor(clean.id, clean);
-      const tmp = `${fp}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
-      fs.writeFileSync(tmp, JSON.stringify(clean, null, 2) + "\n", {
-        encoding: "utf-8",
-        mode: clean.visibility === "private" ? 0o600 : 0o644,
-      });
-      fs.renameSync(tmp, fp);
+      this.write(fp, clean);
       return clean;
     });
   }

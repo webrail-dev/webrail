@@ -3,6 +3,7 @@ import { encodeJsonKeySegment } from "../engine/extractor.js";
 import { isStrictReadOnlyLookupPost } from "../engine/safety-policy.js";
 import {
   inferDynamicParameters,
+  enteredIn,
   isSafeRecordedDefaultValue,
   resolveSafeRecordedDefault,
 } from "./diff-infer.js";
@@ -269,6 +270,8 @@ export function compileMultiStepChain(
     headers: Record<string, string>;
   },
   maxUpstreamHops = 4,
+  /** What was typed or chosen on the page: it is asked for again on the next run, in whatever request it stands. */
+  enteredValues: ReadonlySet<string> = new Set(),
 ): MultiStepChainResult {
   // Build chronological scalar producer map ONLY from read-only / replay-safe upstream exchanges
   // (NEVER emit an earlier mutating POST/PUT/PATCH/DELETE as an automatic preflight step!).
@@ -516,6 +519,10 @@ export function compileMultiStepChain(
             required: true,
             default: isSafeRecordedDefaultValue(v) ? v : "sample",
           };
+        } else if (enteredIn(enteredValues, ex.url)(v)) {
+          const name = sanitizeParamName(k);
+          stepQueryParams[k] = `{{${name}}}`;
+          extraInputs[name] = { type: "string", required: true, ...(isSafeRecordedDefaultValue(v) ? { default: v } : {}) };
         } else {
           stepQueryParams[k] = v;
         }

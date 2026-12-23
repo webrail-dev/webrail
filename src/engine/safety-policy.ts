@@ -526,6 +526,184 @@ const STATE_CHANGING_GET_SEGMENT_RE =
 /** Cheap first look: without one of these words (or an escape that could hide one) nothing matches. */
 const STATE_CHANGING_HINT_RE =
   /%|del|remove|destroy|purge|unsub|revoke|deactiv|cancel|approve|reject|transfer|withdraw|purchase|buy|refund|donate|log-?_?out|sign-?_?out/i;
+/** What an operation does when its name begins like this: `deleteTask`, `tasks.archiveOld`, `set_email`. */
+const CHANGE_FIRST_WORD_RE =
+  /^(?:accept|activate|add|approve|archive|assign|ban|buy|cancel|charge|claim|clear|commit|confirm|create|deactivate|decline|del|delete|deposit|destroy|disable|dismiss|donate|drop|edit|empty|enable|finish|grant|insert|invite|kill|logout|mark|merge|modify|move|mutate|mute|pause|purge|put|patch|pay|publish|purchase|redeem|refund|register|reject|remove|rename|reset|restart|restore|resume|revoke|rotate|save|schedule|send|set|signout|submit|subscribe|terminate|transfer|trash|unarchive|unassign|unblock|unfollow|unlock|unmute|unpublish|unsubscribe|update|upload|upsert|void|wipe|withdraw|write)$/i;
+/** These are things as well (`postList`, `bookDetails`), so only the bare word says that something is done. */
+const CHANGE_WHOLE_NAME_RE = /^(?:block|book|checkout|comment|copy|follow|join|leave|like|lock|order|pin|post|reply|reserve|share|star|start|stop|vote)$/i;
+
+/** `task-delete`, `items/bulk_remove`: said at the end as well. */
+const CHANGE_LAST_WORD_RE = /^(?:archive|cancel|del|delete|destroy|remove|revoke|unsubscribe)$/i;
+
+/** True for the name of an operation that changes something. One address can hold several, with commas between. */
+export function namesChange(raw: string): boolean {
+  let name = raw.trim();
+  try {
+    name = decodeURIComponent(name);
+  } catch {
+    return true;
+  }
+  return name.split(",").some((one) => {
+    const last = one.split(/[./:#\\]/).filter(Boolean).pop() ?? "";
+    const all = last.replace(/([a-z0-9])([A-Z])/g, "$1 $2").split(/[^\p{L}\p{N}]+/u).filter(Boolean);
+    const words = /^(?:batch|bulk|mass|multi|use)$/i.test(all[0] ?? "") && all.length > 1 ? all.slice(1) : all;
+    if (words.length === 0) return false;
+    if (CHANGE_FIRST_WORD_RE.test(words[0]!) || (words.length <= 3 && CHANGE_LAST_WORD_RE.test(words[words.length - 1]!))) return true;
+    return words.length === 1 && CHANGE_WHOLE_NAME_RE.test(words[0]!);
+  });
+}
+
+const OPERATION_KEY_RE = /^(?:action|op|operation|operation_?name|cmd|command|_?method|procedure|rpc|mutation|fn|func|function|fb_api_req_friendly_name)$/i;
+/** Written like this, a type or an id is the name of an operation: `DELETE_TASK`, `DeleteTaskMutation`. */
+const OPERATION_VALUE_RE = /^(?:[A-Z]+(?:_[A-Z]+)+|[A-Z][A-Za-z0-9]*Mutation)$/;
+const CODE_NAME_RE = /^[a-z]+(?:[A-Z][a-z0-9]*)+$/;
+const REMOVAL_KEY_RE = /^(?:delete|deleted|remove|removed|destroy|mutation|mutations)$/i;
+const DOCUMENT_KEY_RE = /^(?:query|graphql|document|gql)$/i;
+const isMutationDocument = (text: string) => /(?:^|[}\s])mutation\b\s*(?:\w+\s*)?[({@]/.test(text);
+
+/**
+ * True when the body of a request says that it changes something: a GraphQL mutation, an operation with
+ * such a name, or a list of things to delete. A body too large to be looked through counts as one.
+ */
+export function bodyNamesChange(body: string): boolean {
+  let left = 5_000;
+  const says = (value: unknown, depth: number): boolean => {
+    if (--left < 0 || depth > 24) return true;
+    if (typeof value === "string") {
+      const text = value.trim();
+      if (!/^[[{]/.test(text) || text.length < 3) return false;
+      try {
+        return says(JSON.parse(text), depth + 1);
+      } catch {
+        return isMutationDocument(text);
+      }
+    }
+    if (Array.isArray(value)) {
+      // A call written as a list: its name, then what it is called with.
+      const [name, given] = value as unknown[];
+      if (typeof name === "string" && typeof given === "object" && given !== null && namesChange(name)) return true;
+      return value.some((v) => says(v, depth + 1));
+    }
+    if (!value || typeof value !== "object") return false;
+    const entries = Object.entries(value);
+    // The text of a query says what it does. Its name alone is asked only when the text is not there.
+    const document = entries.find(([k, v]) => DOCUMENT_KEY_RE.test(k) && typeof v === "string" && v.includes("{"))?.[1] as string | undefined;
+    if (document !== undefined && isMutationDocument(document)) return true;
+    return entries.some(([key, v]) => {
+      const k = key.trim();
+      if (typeof v === "string" && document === undefined && (OPERATION_KEY_RE.test(k) || OPERATION_VALUE_RE.test(v) || (k === "name" && CODE_NAME_RE.test(v))) && namesChange(v)) return true;
+      if (REMOVAL_KEY_RE.test(k) && !(v === false || v === null || v === 0 || /^(?:|0|false|no|null)$/i.test(String(v)))) return true;
+      return says(v, depth + 1);
+    });
+  };
+  const text = body.trim();
+  if (!text) return false;
+  if (/^[[{]/.test(text)) {
+    try {
+      return says(JSON.parse(text), 0);
+    } catch {
+      // Several answers of JSON below each other, or none at all.
+      return isMutationDocument(text) || text.split("\n").filter((l) => l.trim()).some((line) => {
+        try {
+          return says(JSON.parse(line), 0);
+        } catch {
+          return true;
+        }
+      });
+    }
+  }
+  if (isMutationDocument(text)) return true;
+  if (!/^[^=&\s]{1,200}=/.test(text)) return false;
+  return says(Object.fromEntries([...new URLSearchParams(text)].map(([k, v]) => [k, v])), 0);
+}
+
+/** Whether the body of a request holds these words, each as it was typed. */
+export function carriesWords(body: string, words: string): boolean {
+  const text = words.trim();
+  if (!text) return false;
+  let plain = body;
+  try {
+    plain = decodeURIComponent(body.replace(/\+/g, " "));
+  } catch {
+    // It is not written that way.
+  }
+  const exact = (t: string) => new RegExp(`(?<![\\p{L}\\p{N}])${t.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![\\p{L}\\p{N}])`, "iu");
+  return [text, JSON.stringify(text).slice(1, -1)].some((t) => exact(t).test(body) || exact(t).test(plain));
+}
+
+/** What a page shows. `updateList` and `setPage` fetch it anew. */
+const SHOWN_WORD_RE = /^(?:content|count|data|entries|feed|filters?|fragment|grid|html|items|lists?|more|next|pages?|partial|preview|query|queries|results?|search|sort|table|tabs?|view)$/i;
+/** Only these are said of what a page shows. `saveContent` and `resetData` change more than the view. */
+const RENEWS_VIEW_RE = /^(?:post|set|start|submit|update)$/i;
+const SEARCH_SEGMENT_RE = /^(?:search|query|queries|filters?|results)$/i;
+/** By a plain request these are things to look at: `GET /api/order?page=2`. */
+const THING_RE = /^(?:book|comment|copy|order|post|reply|share)$/i;
+
+/** True when the address of a request names a change: `/tasks/7/delete`, `/api/setEmail`. */
+export function addressNamesChange(rawUrl: string, method = "POST"): boolean {
+  if (!URL.canParse(rawUrl) || isStateChangingGetUrl(rawUrl)) return true;
+  const url = new URL(rawUrl);
+  if ([...url.searchParams].some(([k, v]) => OPERATION_KEY_RE.test(k) && namesChange(v))) return true;
+  const segments = url.pathname.split("/").filter((s) => s && !ID_OR_VERSION_SEGMENT_RE.test(s));
+  const last = segments[segments.length - 1];
+  if (last === undefined || !namesChange(last)) return false;
+  // `/search/submit` sends off a search.
+  if (/^submit$/i.test(last) && SEARCH_SEGMENT_RE.test(segments[segments.length - 2] ?? "")) return false;
+  if (!/^(?:GET|HEAD)$/i.test(method)) return true;
+  const words = last.replace(/([a-z0-9])([A-Z])/g, "$1 $2").split(/[^\p{L}\p{N}]+/u).filter(Boolean);
+  const isShown = words.length > 1 && SHOWN_WORD_RE.test(words[words.length - 1]!) && RENEWS_VIEW_RE.test(words[0]!);
+  return !isShown && !(words.length === 1 && THING_RE.test(words[0]!));
+}
+
+const SEARCH_CONTROL_RE =
+  /search|find|filter|lookup|magnif|\bsort|name=["']?q\b|검색|찾기|検索|搜索|搜尋|查找|suche|recherche|busca|pesquis|cerca|zoek|szukaj|поиск|найти/i;
+const CHANGE_CONTROL_RE = /save|delete|remove|clear|\badd|create|\bnew\b|edit|archive|send|submit-(?!search)|저장|삭제|추가|보내기/i;
+/** Keys that only move around. */
+const HARMLESS_KEY_RE = /^(?:Tab|Escape|Arrow(?:Up|Down|Left|Right)|Page(?:Up|Down)|Home|End)$/;
+
+/** What a selector leaves out, and what else it would take, says nothing about the element it is meant for. */
+const isSearchControl = (selector: string) => {
+  const own = selector.replace(/:not\((?:[^()]|\([^()]*\))*\)/g, "");
+  return !/,|:not\(|:has\(/.test(own) && SEARCH_CONTROL_RE.test(own) && !CHANGE_CONTROL_RE.test(own);
+};
+const doesSomething = (s: DomStep) => s.action !== "waitForSelector" && s.action !== "waitMs";
+
+/**
+ * Whether a step of a recorded recipe presses something that may do more than show a list. Opening a
+ * search box and sending off a typed search do not. A button says only by its name what it does, so
+ * every other one counts, and so does Enter in a field that is not called a search.
+ */
+export function mayPressAChange(steps: readonly DomStep[], index: number): boolean {
+  const step = steps[index]!;
+  if (step.action !== "click" && step.action !== "press" && step.action !== "select") return false;
+  if (step.action === "press" && HARMLESS_KEY_RE.test(step.key)) return false;
+  if (step.action === "select") return !isSearchControl(step.selector);
+  const before = steps.slice(0, index).filter(doesSomething).pop();
+  const after = steps.slice(index + 1).find(doesSomething);
+  if (step.action === "press") return !(step.key === "Enter" && before?.action === "fill" && (isSearchControl(before.selector) || isSearchControl(step.selector)));
+  return !(isSearchControl(step.selector) && (before?.action === "fill" || after?.action === "fill"));
+}
+
+/** Whether a step types into a search: a field with such a name, or one that a search button has opened. */
+function typesASearch(steps: readonly DomStep[], index: number): boolean {
+  const step = steps[index]!;
+  if (step.action !== "fill") return false;
+  if (isSearchControl(step.selector)) return true;
+  const before = steps.slice(0, index).filter(doesSomething).pop();
+  return before?.action === "click" && isSearchControl(before.selector);
+}
+
+/**
+ * Whether steps can be taken once more without being asked for: they open pages and search. A field that
+ * is no search can save by itself what is typed into it. One that a search button has opened is a search.
+ */
+export function onlyLooks(steps: readonly DomStep[]): boolean {
+  return steps.every((step, index) => {
+    if (step.action === "download" || mayPressAChange(steps, index)) return false;
+    return step.action !== "fill" || typesASearch(steps, index);
+  });
+}
+
 /** Sections that explain an action (`/help/delete-account`) instead of performing it. */
 const DOCUMENTATION_SEGMENT_RE =
   /^(?:articles?|blog|docs?|documentation|faqs?|guides?|help|hc|how-to|kb|knowledge-?base|learn|legal|news|policies|tutorials?|wiki)$/i;

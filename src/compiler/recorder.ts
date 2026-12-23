@@ -38,6 +38,7 @@ import {
 } from "../schema/blueprint.js";
 export { scrubBlueprintForPublicShare };
 import { isLikelyPaymentCard, LocalBlindVault } from "../vault/local-vault.js";
+import { drawnHtml } from "../engine/page-settle.js";
 import { ExecutionLedger } from "../engine/write-guard.js";
 import {
   assertZeroPciRenderedRequest,
@@ -66,7 +67,9 @@ import {
   sanitizeVisibleTextSamples,
   STRICT_NON_CONTENT_JSON_KEYS_RE,
   synthesizePreFlightCsrfStep,
+  enteredIn,
 } from "./diff-infer.js";
+import { TypedSecrets } from "./typed-secrets.js";
 export { findBestArrayOrObject, sanitizeVisibleTextSamples };
 import type { DomTextCue } from "./learn-types.js";
 import {
@@ -74,6 +77,8 @@ import {
   type RecordedHtmlPage,
 } from "./html-infer.js";
 import { compileMultiStepChain } from "./chain-compiler.js";
+import { isSameList, printRecords } from "./find-records.js";
+import { areNamedIn, asksForList, findOnScreen, isOnScreen, isSameAsScreen, readPageWords, readScreenLists, type ScreenList } from "./screen-list.js";
 import {
   assertSafePublicUrl,
   isLocalhostAllowedByEnv,
@@ -221,6 +226,8 @@ export interface CompiledRecordingResult {
   /** Safe local CLI command to bind credentials in the local encrypted vault for 0-browser direct replay. */
   vaultSetupHint?: string;
   tierUsed?: "tier1.5_http_discovery" | "tier2_cdp" | "tier2_profile" | "tier2_playwright";
+  /** Inputs the recorded page had. Only for a first run right after saving; never stored with the action. */
+  sampleParams?: Record<string, string>;
   failureKind?: PageFailureKind;
   axSnapshot?: CompactAxSnapshot;
   sampleItems: ExtractedItem[];
@@ -701,7 +708,8 @@ function extractFirstCsrfTokenValue(html: string): string | null {
  * while the user clicks/searches/submits once, strips forbidden headers, and compiles a verified
  * zero-eval declarative Blueprint JSON (no video recording, 0 bytes of media).
  */
-const MAX_RECORDED_EXCHANGES = 80;
+/** A signed-in app can ask a hundred small things before it shows its list. The size is limited below. */
+const MAX_RECORDED_EXCHANGES = 160;
 const MAX_TOTAL_EXCHANGE_BYTES = 4 * 1024 * 1024;
 const MAX_TOTAL_HTML_BYTES = 8 * 1024 * 1024;
 const MAX_CONCURRENT_RESPONSE_READS = 24;
@@ -803,6 +811,9 @@ export function createSessionRecorder(
   const htmlPageByteSizes: number[] = [];
   let totalHtmlBytes = 0;
   const typedInputs: string[] = [];
+  /** Typed or chosen, also what is no search word. */
+  const enteredValues = new Set<string>();
+  const secrets = new TypedSecrets();
   const recordedSteps: RecordedActionStep[] = [];
   let visibleTextSamples: string[] = sanitizeVisibleTextSamples(opts.visibleTextSamples);
   let visibleDomCues: DomTextCue[] = sanitizeVisibleDomCues(opts.visibleDomCues);
@@ -1556,9 +1567,51 @@ export function createSessionRecorder(
       }
     },
 
+    /**
+     * Remembers what goes into a password field, or into another field that is not recorded, so that it is taken
+     * out of what is saved. `shownBefore` is the source of the page before it was typed.
+     */
+    noteSecret(value: string, shownBefore = ""): void {
+      const word = value.trim();
+      secrets.add(word, [shownBefore, ...htmlPages.map((p) => p.html), ...exchanges.map((ex) => ex.url)].join("\n"));
+      for (const entered of [...enteredValues]) if (entered.trim() === word) enteredValues.delete(entered);
+      const at = typedInputs.indexOf(word);
+      if (at >= 0) typedInputs.splice(at, 1);
+    },
+
+    /** The same for what a person types in the window, where nobody else learns of it. */
+    async notePasswordFields(): Promise<void> {
+      const found = await Promise.all(
+        page.frames().map((frame) =>
+          frame
+            // One that shows its text now was a password field before.
+            .evaluate((known) =>
+              [...document.querySelectorAll("input")]
+                .filter((el) => el.type === "password" || /password|one-time-code/.test(el.autocomplete) || known.includes(el.name || el.id))
+                .slice(0, 20)
+                .map((el) => ({ names: [el.name, el.id], value: el.value })),
+              secrets.fieldNames(),
+            )
+            .catch(() => []),
+        ),
+      ).catch(() => []);
+      for (const field of found.flat()) {
+        secrets.addField(...field.names);
+        if (field.value.trim() && !secrets.has(field.value)) this.noteSecret(field.value, await page.content().catch(() => ""));
+      }
+    },
+
+    isPasswordField: (names: string[]): boolean => names.some((name) => secrets.fieldNames().includes(name)),
+
+    /** Whether something that was typed into a password field stands in `node`, also encoded. */
+    holdsSecret: (node: unknown, alsoOwnWords = false): boolean => secrets.isIn(node, alsoOwnWords),
+    withoutSecrets: (address: string): string => secrets.withoutSecrets(address),
+
     noteTypedInput(rawText: string): void {
       const trimmed = rawText.trim();
-      if (!trimmed || trimmed.length > 120) return;
+      if (!trimmed || secrets.has(trimmed)) return;
+      if (enteredValues.size < 60) enteredValues.add(rawText);
+      if (trimmed.length > 120) return;
       if (isSensitiveSecretValue(trimmed) || isLikelyPaymentCard(trimmed)) return;
       try {
         assertZeroPciRenderedRequest(`https://typed.invalid/?v=${encodeURIComponent(trimmed)}`);
@@ -1588,7 +1641,8 @@ export function createSessionRecorder(
       }
       if (!isSafeCssSelector(step.selector)) return;
       if (step.action === "fill" || step.action === "select") {
-        // Never record password, payment, or sensitive credential fields in replay recipes
+        // Never record password, payment, or sensitive credential fields in replay recipes. What was typed there
+        // is remembered as a secret: a value that nobody remembers would stay in the request as it is.
         if (
           isPaymentPciParamKey(step.selector) ||
           (step.label && isPaymentPciParamKey(step.label)) ||
@@ -1596,9 +1650,11 @@ export function createSessionRecorder(
             `${step.selector} ${step.label ?? ""}`,
           )
         ) {
+          this.noteSecret(step.value);
           return;
         }
         if (isSensitiveSecretValue(step.value) || isLikelyPaymentCard(step.value)) {
+          this.noteSecret(step.value);
           return;
         }
         try {
@@ -1607,11 +1663,14 @@ export function createSessionRecorder(
             step.value,
           );
         } catch {
+          this.noteSecret(step.value);
           return;
         }
         if (step.action === "fill") {
           this.noteTypedInput(step.value);
         }
+        if (enteredValues.size < 60 && step.value.trim() && !secrets.has(step.value)) enteredValues.add(step.value);
+        if (enteredValues.size < 60 && step.label?.trim() && step.action === "select") enteredValues.add(step.label);
         recordedSteps.push({
           ...step,
           value: step.value.slice(0, 200),
@@ -1656,7 +1715,20 @@ export function createSessionRecorder(
     },
 
     async compileAndVerify(verifyOpts?: CompileOptions): Promise<CompiledRecordingResult> {
-      const result = await this.compileFirstPage(verifyOpts);
+      const compiled = await this.compileFirstPage(verifyOpts);
+      const result = { ...compiled, sampleItems: compiled.sampleItems.filter((item) => !secrets.isIn(item)) };
+      if (secrets.isIn(result.blueprint)) {
+        return {
+          ...result,
+          ok: false,
+          blueprint: undefined,
+          sampleParams: undefined,
+          verifiedDirect: false,
+          sampleItems: [],
+          summary:
+            "What was typed into a password field is part of the request in a form that cannot be taken out, so nothing was saved.",
+        };
+      }
       if (!result.ok || !result.verifiedDirect || !result.blueprint) return result;
       // The recording holds one page. Whether the list goes on is asked from the site, not guessed.
       return { ...result, blueprint: await addPaging(result.blueprint) };
@@ -1664,6 +1736,7 @@ export function createSessionRecorder(
 
     async compileFirstPage(verifyOpts?: CompileOptions): Promise<CompiledRecordingResult> {
       await this.flush();
+      for (const { html } of htmlPages) secrets.addFieldsOf(html);
       if (
         verifyOpts?.visibleTextSamples === undefined &&
         verifyOpts?.visibleDomCues === undefined &&
@@ -2086,7 +2159,8 @@ export function createSessionRecorder(
           verifyOpts?.allowLlmAssist !== undefined
             ? verifyOpts.allowLlmAssist
             : process.env.WEBRAIL_ALLOW_LLM_SYNTHESIS === "true";
-        if (!allowLlm) return null;
+        // A recording with a password in it stays on this computer.
+        if (!allowLlm || secrets.size > 0) return null;
         const resolvedDomain = normalizeDomain(
           activeOpts.domain ??
             (visitedPageHost && visitedPageHost !== "blank"
@@ -2155,7 +2229,7 @@ export function createSessionRecorder(
               ? { query: typedInputs[0] }
               : undefined,
         );
-        const withRecipeScrubbed = scrubBlueprintCredentials(withRecipeRaw);
+        const withRecipeScrubbed = scrubBlueprintCredentials(withRecipeRaw, secrets);
         const withRecipe = sanitizeBlueprint({
           ...withRecipeScrubbed.blueprint,
           visibility: withRecipeScrubbed.scrubbedCount > 0 ? "private" : withRecipeRaw.visibility,
@@ -2230,6 +2304,7 @@ export function createSessionRecorder(
         allowPageOverview?: boolean;
         onlyPageOverview?: boolean;
         filterGroupKey?: string;
+        onScreen?: ScreenList;
       }): Promise<CompiledRecordingResult | null> => {
         const candidateHtmlPages = htmlCompileOpts?.filterGroupKey
           ? htmlPages.filter((p) => {
@@ -2274,8 +2349,13 @@ export function createSessionRecorder(
             actionKind: desiredKind,
             sampleQuery: activeOpts.sampleQuery,
             typedInputs,
+            enteredValues,
+            secrets,
             allowPageOverview: htmlCompileOpts?.allowPageOverview,
             onlyPageOverview: htmlCompileOpts?.onlyPageOverview,
+            ...(htmlCompileOpts?.onScreen
+              ? { onScreen: (p) => findOnScreen({ body: p.html, json: false }, htmlCompileOpts.onScreen!, p.url) }
+              : {}),
           });
         } catch (err) {
           return {
@@ -2298,7 +2378,7 @@ export function createSessionRecorder(
           inferred.blueprint,
           inferred.runtimeVerifyParams,
         );
-        const scrubbedHtml = scrubBlueprintCredentials(htmlWithRecipe);
+        const scrubbedHtml = scrubBlueprintCredentials(htmlWithRecipe, secrets);
         const requestedHtmlReq = (verifyOpts?.requiredFields ?? []).filter(Boolean);
         if (
           requestedHtmlReq.length > 0 &&
@@ -2392,7 +2472,7 @@ export function createSessionRecorder(
                 latestPage.url,
                 10,
                 t1.dedupeBy,
-                { embeddedSource: t1.embeddedSource },
+                { embeddedSource: t1.embeddedSource, isExactPath: t1.isExactPath },
               )
             : t1.responseType === "jsonld"
               ? extractFromJsonLd(
@@ -2437,6 +2517,7 @@ export function createSessionRecorder(
             verifiedDirect: false,
             llmTokensUsed: 0,
             sampleItems: capturedItems,
+            ...(inferred.runtimeVerifyParams ? { sampleParams: inferred.runtimeVerifyParams } : {}),
             summary: `Compiled ${cleanHtmlBp.actionKind} HTML schema ${cleanHtmlBp.id} via ${inferred.selectorSummary} (verified from live session without duplicate replay, visibility=${cleanHtmlBp.visibility ?? vis}).`,
           };
         }
@@ -2635,14 +2716,178 @@ export function createSessionRecorder(
         }
       }
 
+      // What the person sees decides which list this is. Only a page that is still open can be asked.
+      const wantsList = desiredKind === "write" || restrictedWriteGroupKey ? false : asksForList(activeOpts.intent);
+      const lists =
+        wantsList === false || (verifyOpts?.requiredFields ?? []).length > 0 ? null : await readScreenLists(page, activeOpts.intent);
+      const seen: ScreenList | undefined = lists?.[0];
+      // A page that asks whether a person is there has links at its foot, and nothing of the site.
+      if (lists && (await (await import("../engine/live-login-capture.js")).isHeldBack(page))) {
+        return {
+          ok: false,
+          capturedExchanges: exchanges.length,
+          capturedHtmlPages: htmlPages.length,
+          chainStepCount: 0,
+          responseTypeUsed: "none",
+          autoClassifiedVisibility: activeOpts.visibility ?? "public",
+          preFlightDetected: Boolean(detectedCsrfStep),
+          twoQueryDiffUsed: false,
+          verifiedDirect: false,
+          llmTokensUsed: 0,
+          failureKind: "bot_blocked",
+          sampleItems: [],
+          summary: "The site asks whether a person is there and shows none of its content, so nothing was saved.",
+        };
+      }
+      const pageWords = wantsList && lists && !seen ? await readPageWords(page) : null;
+      /** An answer that does not hold the list on the screen is something else, however good it looks. */
+      const isSeen = (result: CompiledRecordingResult | null): boolean =>
+        !wantsList ||
+        !result?.ok ||
+        (seen ? isOnScreen(result.sampleItems, seen) : !(lists && isOutline(result)) && (pageWords === null || areNamedIn(pageWords, result.sampleItems)));
+      /**
+       * A number that the page got for this one visit is no input: nobody can give it on the next run. The
+       * same data then has to come from another answer, or from the page.
+       */
+      const canBeAskedAgain = ({ ok, blueprint: bp, sampleParams }: CompiledRecordingResult): boolean =>
+        ok &&
+        Object.entries(bp?.inputs ?? {}).every(
+          ([name, input]) => !input.required || sampleParams?.[name] !== undefined || (input.default !== undefined && input.default !== "sample"),
+        );
+      /** Headings and sections of a page, which are no list when a list was asked for. */
+      const isOutline = ({ blueprint: bp }: CompiledRecordingResult): boolean =>
+        bp?.tier1_http?.responseType === "html" && (bp.tier1_http.editorialFilter === true || bp.tier1_http.itemSelector === "html");
+      const notSeen = (): CompiledRecordingResult => ({
+        ok: false,
+        capturedExchanges: exchanges.length,
+        capturedHtmlPages: htmlPages.length,
+        chainStepCount: 0,
+        responseTypeUsed: "none",
+        autoClassifiedVisibility: activeOpts.visibility ?? "public",
+        preFlightDetected: Boolean(detectedCsrfStep),
+        twoQueryDiffUsed: false,
+        verifiedDirect: false,
+        llmTokensUsed: 0,
+        sampleItems: [],
+        summary: seen
+          ? "The list on the page was not found in any answer of the site, so nothing was saved."
+          : "The page shows no list now, so nothing was saved. Open the page where the list has entries and finish there.",
+      });
+
+      let drawn: ReturnType<typeof findOnScreen> | undefined;
+      const readDrawn = async () => {
+        if (drawn === undefined && seen) {
+          const html = await drawnHtml(page).catch(() => "");
+          drawn = html ? findOnScreen({ body: html, json: false }, seen, page.url()) : null;
+        }
+        return drawn?.responseType === "html" ? drawn : null;
+      };
+      /** When the direct way fails one day, the browser has to read the same list, not the headings of the page. */
+      const withDrawnList = async (result: CompiledRecordingResult): Promise<CompiledRecordingResult> => {
+        const bp = result.blueprint;
+        if (!seen || !bp?.tier2_dom || !bp.tier1_http) return result;
+        const found = await readDrawn();
+        // "Invoice 4 - $120" is no other way to read "Invoice 4".
+        const rules = found && isSameList(printRecords(result.sampleItems), found.items) ? found : null;
+        const { tier2_dom: tier2, ...rest } = bp;
+        if (!rules) return tier2.itemSelector === "body" ? { ...result, blueprint: sanitizeBlueprint(rest) } : result;
+        const fields = Object.fromEntries(Object.entries(rules.fields).filter(([name]) => name !== "text" || bp.tier1_http!.fields.text));
+        return {
+          ...result,
+          blueprint: sanitizeBlueprint({
+            ...rest,
+            tier2_dom: {
+              steps: [...tier2.steps, { action: "waitForSelector", selector: rules.itemSelector!, timeoutMs: 8_000 }],
+              itemSelector: rules.itemSelector!,
+              fields,
+            },
+          }),
+        };
+      };
+      /** The list is drawn by the page's own scripts from data that cannot be asked for again: open the page. */
+      const compileRendered = async (): Promise<CompiledRecordingResult | null> => {
+        // Nothing else speaks for this list, so it has to look like one or be called what was asked for.
+        if (!seen || !(seen.isNamed || (seen.rows.length >= 3 && seen.rows.some((r) => r.url)))) return null;
+        const rules = await readDrawn();
+        if (!rules) return null;
+        const asked = typedInputs[0] ?? activeOpts.sampleQuery ?? askedInAddress(page.url());
+        const base = sanitizeBlueprint({
+          id: `${normalizeDomain(activeOpts.domain ?? new URL(page.url()).hostname)}/${activeOpts.intent}`,
+          domain: normalizeDomain(activeOpts.domain ?? new URL(page.url()).hostname),
+          intent: activeOpts.intent,
+          actionKind: "read",
+          visibility: classifyRecordedVisibility({
+            explicitVisibility: activeOpts.visibility,
+            hostname: new URL(page.url()).hostname,
+            hadAuthHeader: observedAuthOnHtml || exchanges.some((e) => Boolean(e.hadAuthHeader)),
+          }),
+          orgId: activeOpts.orgId,
+          description: "Compiled from the list on the page, which needs a browser to be drawn",
+          version: 1,
+          updatedAt: new Date().toISOString(),
+          source: "learned",
+          inputs: asked ? { query: { type: "string", required: true, ...(isSafeRecordedDefaultValue(asked) ? { default: asked } : {}) } } : {},
+          tier2_dom: {
+            steps: [{ action: "goto", urlTemplate: page.url(), waitUntil: "domcontentloaded" }],
+            itemSelector: rules.itemSelector!,
+            fields: rules.fields,
+          },
+          outputContract: { minItems: 1, requiredFields: [rules.fields.title ? "title" : "url"], minFieldCoverage: 0.7 },
+          telemetry: { runs: 0, tier1Hits: 0, tier2Fallbacks: 0, heals: 0, avgTier1Ms: 0, preferredMode: "browser", directFailStreak: 0 },
+        });
+        const withSteps = attachParameterizedTier2Recipe(base, asked ? { query: asked } : undefined);
+        const steps = withSteps.tier2_dom!.steps;
+        const scrubbed = scrubBlueprintCredentials(
+          sanitizeBlueprint({
+            ...withSteps,
+            tier2_dom: { ...withSteps.tier2_dom!, steps: [...steps, { action: "waitForSelector", selector: rules.itemSelector!, timeoutMs: 8_000 }] },
+          }),
+          secrets,
+        );
+        return {
+          ok: true,
+          blueprint: scrubbed.scrubbedCount > 0 ? sanitizeBlueprint({ ...scrubbed.blueprint, visibility: "private" }) : scrubbed.blueprint,
+          capturedExchanges: exchanges.length,
+          capturedHtmlPages: htmlPages.length,
+          chainStepCount: 1,
+          responseTypeUsed: "html",
+          autoClassifiedVisibility: scrubbed.blueprint.visibility ?? "private",
+          preFlightDetected: false,
+          twoQueryDiffUsed: false,
+          verifiedDirect: false,
+          llmTokensUsed: 0,
+          sampleItems: rules.items.slice(0, 10),
+          ...(asked ? { sampleParams: { query: asked } } : {}),
+          summary: `Compiled ${scrubbed.blueprint.id} from the list on the page. Its data cannot be asked for directly, so each run opens the page without a window.`,
+        };
+      };
+      /** The page's own markup. The usual rules know more fields, so they come first when they read the same list. */
+      const fromHtml = async (list: ScreenList): Promise<CompiledRecordingResult | null> => {
+        const usual = await tryHtmlAutoCompile({ allowPageOverview: false });
+        if (usual && canBeAskedAgain(usual) && isSameAsScreen(usual.sampleItems, list)) return withDrawnList(usual);
+        const onScreen = await tryHtmlAutoCompile({ onScreen: list });
+        return onScreen && canBeAskedAgain(onScreen) ? withDrawnList(onScreen) : null;
+      };
+      /** After every direct way: a model when allowed, then the page itself. */
+      const withoutDirectWay = async (failed: CompiledRecordingResult | null): Promise<CompiledRecordingResult> => {
+        const llm = await tryLlmSynthesizerFallback(failed?.autoClassifiedVisibility ?? activeOpts.visibility ?? "public");
+        if (llm?.ok && isSeen(llm)) return llm;
+        const rendered = await compileRendered().catch(() => null);
+        if (rendered) return rendered;
+        return llm && !llm.ok ? llm : failed && !failed.ok ? failed : notSeen();
+      };
+
       if (exchanges.length === 0) {
         if (restrictedWriteGroupKey) {
           return failWriteCompilation(
             `Primary write operation (${selectedWriteGroupLabel ?? restrictedWriteGroupKey}) was not retained in JSON exchanges; refused unrestricted fallback.`,
           );
         }
+        const fromPage = seen ? await fromHtml(seen) : null;
+        if (fromPage) return fromPage;
         const htmlResult = await tryHtmlWithOverviewFallback();
-        if (htmlResult && htmlResult.ok) return htmlResult;
+        if (htmlResult?.ok && isSeen(htmlResult) && (!seen || canBeAskedAgain(htmlResult))) return htmlResult;
+        if (lists && wantsList) return withoutDirectWay(htmlResult);
         const llmFallback = await tryLlmSynthesizerFallback(activeOpts.visibility ?? "public");
         if (llmFallback) return llmFallback;
         if (htmlResult) return htmlResult;
@@ -2901,7 +3146,28 @@ export function createSessionRecorder(
         }
       }
 
-      if (scored.length === 0) {
+      const listsOnScreen = seen
+        ? chainExchanges
+            .map((ex, idx) => ({ ex, idx }))
+            .filter(({ ex }) => !isMutatingExchange(ex))
+            .reverse()
+            .flatMap(({ ex, idx }): typeof scored => {
+              const rules = findOnScreen({ body: JSON.stringify(ex.responseJson), json: true }, seen, page.url());
+              const rows = rules && getByPath(ex.responseJson, rules.itemsPath!);
+              if (!rules || !Array.isArray(rows)) return [];
+              const records = rows.filter((r): r is Record<string, unknown> => Boolean(r) && typeof r === "object");
+              const u = new URL(ex.url);
+              const { groupKey } = makeOperationGroupKey(u.origin.toLowerCase(), ex.method, ex.pathname, ex.postData, false);
+              const others = alignSemanticFields(records[0]!, undefined, {
+                visibleTextSamples: effectiveVisibleTextSamples,
+                visibleDomCues: effectiveVisibleDomCues,
+                sampleItems: records.slice(0, 12),
+              });
+              return [{ ex, idx, found: { path: rules.itemsPath!, items: records }, fields: { ...others, ...rules.fields }, score: 1_000, chainHops: 0, isWrite: false, groupKey }];
+            })
+        : [];
+
+      if (scored.length === 0 && listsOnScreen.length === 0) {
         // When a primary write operation was already selected, NEVER fall back to unrestricted HTML or LLM
         // (which could restore an unrelated earlier draft confirmation).
         if (restrictedWriteGroupKey) {
@@ -2909,8 +3175,11 @@ export function createSessionRecorder(
             `Primary write operation (${selectedWriteGroupLabel ?? restrictedWriteGroupKey}) returned no extractable JSON schema; refused to substitute another endpoint.`,
           );
         }
+        const fromPage = seen ? await fromHtml(seen) : null;
+        if (fromPage) return fromPage;
         const htmlResult = await tryHtmlWithOverviewFallback();
-        if (htmlResult && htmlResult.ok) return htmlResult;
+        if (htmlResult?.ok && isSeen(htmlResult) && (!seen || canBeAskedAgain(htmlResult))) return htmlResult;
+        if (lists && wantsList) return withoutDirectWay(htmlResult);
         const llmFallback = await tryLlmSynthesizerFallback(activeOpts.visibility ?? "public");
         if (llmFallback) return llmFallback;
         if (htmlResult) return htmlResult;
@@ -3139,6 +3408,12 @@ export function createSessionRecorder(
                 default: isSafeRecordedDefaultValue(v) ? v : "sample",
               };
             }
+          } else if (enteredIn(enteredValues, primary.url)(v)) {
+            const base = k.replace(/[^a-zA-Z0-9_]+/g, "_").replace(/^_+|(?<!_)_+$/g, "") || "value";
+            let name = base;
+            for (let n = 2; inputs[name]; n++) name = `${base}_${n}`;
+            queryParams[k] = `{{${name}}}`;
+            inputs[name] = { type: "string", required: true, ...(!isWriteCandidate && isSafeRecordedDefaultValue(v) ? { default: v } : {}) };
           } else {
             queryParams[k] = v;
           }
@@ -3151,7 +3426,7 @@ export function createSessionRecorder(
         queryParams,
         bodyTemplate,
         headers: requestHeaders,
-      });
+      }, undefined, enteredValues);
       const preFlightSteps: PreFlightStep[] = [...chain.preFlight];
       if (chain.chainStepCount > 1) {
         urlTemplate = chain.rewrittenUrlTemplate;
@@ -3197,6 +3472,8 @@ export function createSessionRecorder(
           compilerTemplatedFormKeys,
           sharedSearchValToParam: singleSampleSearchValToParam,
           allowWriteIdParams: !twoQueryDiffUsed,
+          enteredValues,
+          secrets,
         });
         inlineScrubbedCount += gen.inlineScrubbedCount;
         if (gen.writeFailed) {
@@ -3351,7 +3628,7 @@ export function createSessionRecorder(
         };
       }
       const rawWithRecipe = attachParameterizedTier2Recipe(rawCandidate);
-      const scrubbedResult = scrubBlueprintCredentials(rawWithRecipe);
+      const scrubbedResult = scrubBlueprintCredentials(rawWithRecipe, secrets);
       const scrubbedTokenCount = inlineScrubbedCount + scrubbedResult.scrubbedCount;
       const effectiveVisibility: "public" | "private" =
         scrubbedTokenCount > 0 ? "private" : visibility;
@@ -3511,7 +3788,7 @@ export function createSessionRecorder(
                     queryParams: Object.keys(directCleanQp).length > 0 ? directCleanQp : undefined,
                   },
                 });
-                const remainingScrub = scrubBlueprintCredentials(candidateTrimmedRaw);
+                const remainingScrub = scrubBlueprintCredentials(candidateTrimmedRaw, secrets);
                 const hostVis = classifyRecordedVisibility({
                   explicitVisibility: activeOpts.visibility,
                   hostname: domain,
@@ -3751,6 +4028,7 @@ export function createSessionRecorder(
             verifiedDirect: false,
             llmTokensUsed: 0,
             ...(needsVaultBinding ? { authRequiredForDirect: true, vaultSetupHint } : {}),
+            ...(singleSampleSearchValToParam.size > 0 ? { sampleParams: Object.fromEntries([...singleSampleSearchValToParam].map(([v, p]) => [p, v])) } : {}),
             sampleItems: capturedItems,
             summary: needsVaultBinding
               ? `Compiled private ${actionKind} schema ${finalBp.id} (${chainStepCount} step(s), verified from live session without duplicate replay, zero cookies stored). For 0-browser direct replay, bind credentials locally via: ${vaultSetupHint}`
@@ -3887,6 +4165,19 @@ export function createSessionRecorder(
       // Try up to the top 5 scored JSON candidates before falling back to HTML / Overview / LLM.
       // When the primary candidate is a write operation, NEVER substitute a different write endpoint
       // or fall through to HTML/Overview/LLM on failure.
+      if (seen) {
+        // A plain request is asked again most surely, the page itself next, a request with a body last.
+        for (const cand of listsOnScreen.filter((c) => c.ex.method === "GET")) {
+          const attempt = await compileJsonCandidate(cand);
+          if (canBeAskedAgain(attempt.result)) return withDrawnList(attempt.result);
+        }
+        const fromPage = await fromHtml(seen);
+        if (fromPage) return fromPage;
+        for (const cand of listsOnScreen.filter((c) => c.ex.method !== "GET")) {
+          const attempt = await compileJsonCandidate(cand);
+          if (canBeAskedAgain(attempt.result)) return withDrawnList(attempt.result);
+        }
+      }
       let firstFailedJson: CompiledRecordingResult | null = null;
       const primaryWriteGroupKey = scored[0]?.isWrite ? scored[0].groupKey : null;
       for (const cand of scored.slice(0, 5)) {
@@ -3895,7 +4186,8 @@ export function createSessionRecorder(
         }
         const attempt = await compileJsonCandidate(cand);
         if (attempt.result.ok) {
-          return attempt.result;
+          if (cand.isWrite || (isSeen(attempt.result) && (!seen || canBeAskedAgain(attempt.result)))) return attempt.result;
+          continue;
         }
         if (attempt.terminalFailure) {
           return attempt.result;
@@ -3914,9 +4206,10 @@ export function createSessionRecorder(
 
       // If all JSON candidates failed or required unavailable tokens, try pure-HTML SSR (and Page-Overview) fallback!
       const htmlFallback = await tryHtmlWithOverviewFallback();
-      if (htmlFallback && htmlFallback.ok) {
+      if (htmlFallback?.ok && isSeen(htmlFallback) && (!seen || canBeAskedAgain(htmlFallback))) {
         return htmlFallback;
       }
+      if (lists && wantsList) return withoutDirectWay(firstFailedJson);
 
       // Verified LLM Blueprint Synthesizer fallback (opt-in only, 0 tokens on Fast Path)
       const llmFallback = await tryLlmSynthesizerFallback(
@@ -3926,9 +4219,29 @@ export function createSessionRecorder(
         return llmFallback;
       }
 
-      return firstFailedJson!;
+      return firstFailedJson ?? notSeen();
     },
   };
+}
+
+/** An action from a signed-in browser runs with that sign-in, so it needs no secret of its own. */
+export function withSignIn(result: CompiledRecordingResult): CompiledRecordingResult {
+  if (!result.ok || !result.blueprint) return result;
+  const { vaultSetupHint: _hint, authRequiredForDirect: _auth, ...rest } = result;
+  const { tier1_http: t1, ...bp } = result.blueprint;
+  return {
+    ...rest,
+    blueprint: sanitizeBlueprint({ ...bp, visibility: "private", sessionRequired: true, ...(t1 ? { tier1_http: { ...t1, vaultBindings: undefined } } : {}) }),
+    summary: result.summary.replace(/ For 0-browser direct replay, bind credentials[\s\S]*$/, " It runs with the saved sign-in."),
+  };
+}
+
+/** The word that was searched for, when it stands in the address of the page. */
+function askedInAddress(address: string): string | undefined {
+  for (const [name, value] of new URL(address).searchParams) {
+    if (/^(?:q|query|search|search_?query|search_?term|search_?text|keywords?|terms?|s|k|kw)$/i.test(name) && value.trim()) return value.trim();
+  }
+  return undefined;
 }
 
 /**
@@ -4163,6 +4476,7 @@ export async function recordInteractiveSession(opts: {
       const sampleLiveDom = () => {
         if (stopped || domSnapshotInFlight || page.isClosed()) return;
         domSnapshotInFlight = true;
+        void recorder?.notePasswordFields();
         void captureVisibleDomTextSamples(page, { timeoutMs: 1_200 })
           .then((snap) => {
             if (recorder && (snap.visibleTextSamples.length > 0 || snap.visibleDomCues.length > 0)) {
@@ -4245,7 +4559,7 @@ export async function recordInteractiveSession(opts: {
       for (let attempt = 0; attempt < 2 && !page.isClosed(); attempt++) {
         snapshotGen = recorder.getMainDocGeneration();
         renderedUrl = page.url();
-        renderedHtml = await page.content().catch(() => "");
+        renderedHtml = await drawnHtml(page).catch(() => "");
         await recorder.flush();
         if (recorder.getMainDocGeneration() === snapshotGen) {
           snapshotStillCurrent = Boolean(renderedHtml);

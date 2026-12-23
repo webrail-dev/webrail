@@ -356,6 +356,21 @@ export interface FetchPageStateOptions {
   maxDownloadBytes?: number;
 }
 
+/** A page that was read for somebody without a sign-in, as the site sent it. */
+export interface PublicPage {
+  url: string;
+  body: string;
+  contentType: string;
+}
+
+const pageWatchers = new Set<(page: PublicPage) => void>();
+
+/** Hands every public page that is read here to `watch` as well. Returns how to stop it. */
+export function watchPublicPages(watch: (page: PublicPage) => void): () => void {
+  pageWatchers.add(watch);
+  return () => void pageWatchers.delete(watch);
+}
+
 export interface PageStateFetchResult {
   httpLatencyMs: number;
   coalesced: boolean;
@@ -4013,6 +4028,10 @@ export async function fetchPageState(
     throw err;
   }
 
+  if (pageWatchers.size > 0 && res.status === 200 && !res.isBinary && !opts.cookieJar) {
+    const page = { url: res.finalUrl || url, body: res.body, contentType: String(res.headers["content-type"] ?? "") };
+    for (const watch of pageWatchers) watch(page);
+  }
   const rawContentTypeHeader = res.headers["content-type"];
   const rawContentDisp = res.headers["content-disposition"];
   const binDet = detectBinaryContent(rawContentTypeHeader, rawContentDisp, res.rawBody);

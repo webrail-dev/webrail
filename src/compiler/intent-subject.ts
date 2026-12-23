@@ -51,6 +51,18 @@ const KINDS: Record<RecordKind, KindRule> = {
   message: { plural: "messages", words: ["message", "inbox"], path: /^(?:messages?|inbox)$/ },
 };
 
+const MORE_RECORDS = new Set(
+  ("item deal offer discount topic thread category collection brand release update incident outage status version package library model tool app plugin theme template " +
+    "study trial filing report document guide tutorial docs photo image album song track playlist show channel city country place restaurant hotel flight trip store location " +
+    "price rate stock coin market score match team player standing league author agency grant award member feature change changelog").split(" "),
+);
+
+/** True when the last word of an action's name is what sites everywhere call their records, and no name of its own. */
+export function isRecordName(intent: string): boolean {
+  const last = wordsOf(intent).at(-1) ?? "";
+  return MORE_RECORDS.has(last) || (Object.keys(KINDS) as RecordKind[]).some((k) => !PERSONAL.has(k) && KINDS[k].words.includes(last));
+}
+
 /** Records that belong to one person or company. A site's public front page never lists them. */
 const PERSONAL = new Set<RecordKind>(["invoice", "order", "payment", "shipment", "account", "customer", "message"]);
 
@@ -141,6 +153,20 @@ function kindFromLinks(items: ExtractedItem[], base: string): RecordKind | undef
   }
   const [best] = [...counts].sort((a, b) => b[1] - a[1]);
   return best && best[1] / items.length >= 0.6 ? best[0] : undefined;
+}
+
+/**
+ * For a page that nobody named: only the site and the name of an action are known, and its front page was read.
+ * "list_issues" is then answered only by something that is called issues. The front page of a service behind a
+ * sign-in is an advertisement, and its sentences are no issues.
+ */
+export function isCalledSo(input: SubjectInput): boolean {
+  const subjects = wordsOf(input.intent).filter((w) => w.length >= 3 && !ACTION_WORDS.has(w));
+  if (subjects.length === 0) return true;
+  const { verdict } = judgeSubject(input);
+  if (verdict !== "unknown") return verdict === "match";
+  // What sites everywhere call products, jobs or articles was looked at above, by links and markup.
+  return (Object.keys(KINDS) as RecordKind[]).some((k) => KINDS[k].words.some((w) => subjects.includes(w)));
 }
 
 export function judgeSubject(input: SubjectInput): SubjectVerdict {

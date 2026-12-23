@@ -219,17 +219,49 @@ export function noteSiteUse(run: SiteRun): void {
   }
 }
 
+/** A run found the page changed and could not repair it. An agent is asked to, now or in a later session. */
+export function noteBroken(id: string): void {
+  if (/^(?:1|true)$/.test(process.env.WEBRAIL_DISABLE_STATS ?? "")) return;
+  try {
+    updateSiteLog((log) => {
+      log.sites[id] = { ...(log.sites[id] ?? {}), state: "changed", checkedAt: new Date().toISOString(), note: PAGE_CHANGED_NOTE };
+    });
+  } catch {
+    // The answer of the run says the same.
+  }
+}
+
+/** An action that reads another address than before: the person hears where it reads now. */
+export function noteMoved(id: string, to: string, version: number): void {
+  if (/^(?:1|true)$/.test(process.env.WEBRAIL_DISABLE_STATS ?? "")) return;
+  try {
+    updateSiteLog((log) => {
+      const now = new Date().toISOString();
+      log.sites[id] = { ...(log.sites[id] ?? {}), state: "fixed", checkedAt: now, fixedAt: now, note: repairNote(version, to), unread: true };
+    });
+  } catch {
+    // The repair itself is saved.
+  }
+}
+
+export function repairNote(version: number, movedTo?: string, why = "The page changed"): string {
+  return `${movedTo ? `The page moved to ${movedTo}` : why}; repaired to version ${version}.`;
+}
+
+export const PAGE_CHANGED_NOTE = "The page changed too much to be repaired without looking at it. Your agent repairs it the next time it uses webrail.";
+
 export function noteRepair(log: SiteLog): void {
   turnWeek(log, new Date()).repairs += 1;
 }
 
-/** What a person has not been told yet. Told once. */
-export function takeSiteNotices(): string[] {
+/** What a person has not been told yet. Told once. With an agent at hand, a page that only needs a repair is its job. */
+export function takeSiteNotices(opts: { agentRepairs?: boolean } = {}): string[] {
   const { sites, news } = readSiteLog();
-  if (!news?.length && !Object.values(sites).some((r) => r.unread && r.note)) return [];
+  const isNews = (r: SiteRecord) => Boolean(r.unread) && !(opts.agentRepairs && r.state === "changed");
+  if (!news?.length && !Object.values(sites).some((r) => isNews(r) && r.note)) return [];
   return updateSiteLog((log) => {
     const lines = Object.entries(log.sites).flatMap(([id, record]) => {
-      if (!record.unread) return [];
+      if (!isNews(record)) return [];
       delete record.unread;
       return record.note ? [`${id}: ${record.note}`] : [];
     });
