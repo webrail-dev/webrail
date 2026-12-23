@@ -485,6 +485,111 @@ const READ_SAFE_ENDPOINT_RE =
 const GRAPHQL_MUTATION_RE = /\bmutation\b/i;
 const GRAPHQL_QUERY_RE = /\bquery\b/i;
 
+/** Path verbs that change state but are not covered by `MUTATING_ENDPOINT_RE`. */
+const TRANSACTION_PATH_RE =
+  /(?:^|[/._-])(?:accept|activate|assign|ban|bid|block|buy|claim|close|confirm|deactivate|decline|disable|donate|enable|grant|kill|lock|mark|merge|mute|pause|place|purge|reboot|redeem|restart|restore|resume|rotate|share|start|stop|terminate|tip|trash|unassign|unblock|unlock|void|wipe)(?:$|[/._-])/i;
+
+/** Collection names under which a bare POST conventionally creates a resource. */
+const CREATABLE_COLLECTION_RE = /^(?:products|jobs|items|records|catalog|list)$/i;
+
+/** Path segments that identify a resource or API version rather than an operation. */
+const ID_OR_VERSION_SEGMENT_RE =
+  /^(?:v\d+(?:\.\d+)*|\d+|[0-9a-f]{8}-[0-9a-f-]{27}|[0-9a-f]{16,}|x)$/i;
+
+/**
+ * True when a read-labelled POST targets a lookup endpoint. The operation is taken from the last
+ * meaningful path segment, so a read-looking parent (`/products/1/buy`) never vouches for the
+ * action underneath it. A bare collection POST (`/api/items`) needs search-shaped input as well.
+ */
+function isReadOperationPath(
+  pathname: string,
+  opts: { bodyTemplate?: string; queryParams?: Record<string, string> },
+): boolean {
+  const split = pathname.replace(/([a-z0-9])([A-Z])/g, "$1_$2");
+  if (TRANSACTION_PATH_RE.test(split)) return false;
+  if (STRICT_LOOKUP_PATH_TOKEN_RE.test(split)) return true;
+  const segments = split.split("/").filter((s) => s && !ID_OR_VERSION_SEGMENT_RE.test(s));
+  const last = segments[segments.length - 1];
+  if (!last || !READ_SAFE_ENDPOINT_RE.test(last)) return false;
+  if (CREATABLE_COLLECTION_RE.test(last)) {
+    return isLikelyReadOnlySearchPost({
+      url: "",
+      bodyTemplate: opts.bodyTemplate,
+      queryParams: opts.queryParams,
+    });
+  }
+  return true;
+}
+
+const STATE_CHANGING_GET_SEGMENT_RE =
+  /^(?:del|delete|remove|destroy|purge|unsubscribe|revoke|deactivate|cancel|approve|reject|transfer|withdraw|purchase|buy|refund|donate|logout|log_?out|signout|sign_?out)(?:_[a-z0-9_]+)?$/i;
+/** Cheap first look: without one of these words (or an escape that could hide one) nothing matches. */
+const STATE_CHANGING_HINT_RE =
+  /%|del|remove|destroy|purge|unsub|revoke|deactiv|cancel|approve|reject|transfer|withdraw|purchase|buy|refund|donate|log-?_?out|sign-?_?out/i;
+/** Sections that explain an action (`/help/delete-account`) instead of performing it. */
+const DOCUMENTATION_SEGMENT_RE =
+  /^(?:articles?|blog|docs?|documentation|faqs?|guides?|help|hc|how-to|kb|knowledge-?base|learn|legal|news|policies|tutorials?|wiki)$/i;
+const STATE_CHANGING_OP_KEY_RE = /^(?:action|op|operation|do|cmd|command|task|method)$/i;
+
+/**
+ * True for GET/HEAD URLs whose path or operation parameter names a state change
+ * (`/account/delete?confirm=1`, `/cart?action=remove`). Search terms and article slugs are ignored:
+ * only whole path segments and explicit operation parameters count.
+ */
+export function isStateChangingGetUrl(
+  rawUrl: string,
+  queryParams?: Record<string, string>,
+): boolean {
+  if (
+    !STATE_CHANGING_HINT_RE.test(rawUrl) &&
+    !Object.values(queryParams ?? {}).some((v) => STATE_CHANGING_HINT_RE.test(String(v ?? "")))
+  ) {
+    return !URL.canParse(rawUrl.replace(/\{\{[^}]*\}\}/g, "x"), "https://rel.invalid");
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl.replace(/\{\{[^}]*\}\}/g, "x"), "https://rel.invalid");
+  } catch {
+    return true;
+  }
+  const names = (raw: string): boolean => {
+    let value = raw;
+    try {
+      value = decodeURIComponent(raw);
+    } catch {
+      return true;
+    }
+    const base = value
+      .replace(/([a-z0-9])([A-Z])/g, "$1_$2")
+      .replace(/[-.]/g, "_")
+      .replace(/_(?:php|aspx?|do|json|html?)$/i, "");
+    return STATE_CHANGING_GET_SEGMENT_RE.test(base) && base.split("_").length <= 3;
+  };
+  // The operation is the last segment that is not an identifier: `/orders/7/cancel`, `/delete/42`.
+  const segments = parsed.pathname.split("/").filter((s) => s && !ID_OR_VERSION_SEGMENT_RE.test(s));
+  const last = segments[segments.length - 1];
+  // A slug of several words below a documentation section is a title; a bare verb is still a verb.
+  const isTitle =
+    /[-_]/.test(last ?? "") && segments.slice(0, -1).some((s) => DOCUMENTATION_SEGMENT_RE.test(s));
+  if (last && !isTitle && names(last)) return true;
+  const pairs: Array<[string, string]> = [...parsed.searchParams.entries()];
+  for (const [k, v] of Object.entries(queryParams ?? {})) pairs.push([k, String(v ?? "")]);
+  return pairs.some(([k, v]) => STATE_CHANGING_OP_KEY_RE.test(k.trim()) && names(v.trim()));
+}
+
+const SIDE_EFFECT_WORDS =
+  "delete|del|remove|destroy|logout|signout|cancel|checkout|purchase|pay|refund|transfer|withdraw|deposit|subscribe|unsubscribe|approve|reject|revoke|reset|password|activate|deactivate|enable|disable|confirm|cart|basket|add|insert|update|edit|modify|submit|send|upload|vote|upvote|downvote|follow|unfollow|like|unlike|invite|join|leave|oauth|authorize|login|signin|signup|register|optout|close|webhook|trigger|execute|create|save|buy|reserve|publish|archive|trash|restore|rename|clone|duplicate|grant|ban|generate|sync";
+const SIDE_EFFECT_RE = new RegExp(
+  `(?:^|[^a-z0-9])(?:${SIDE_EFFECT_WORDS})(?:$|[^a-z0-9])`,
+  "i",
+);
+
+/** True when a text, such as an address, has a word that may name an operation. Much broader than the check above. */
+export function namesSideEffect(text: string): boolean {
+  // camelCase verbs ("addToCart") are split so they are matched as words.
+  return SIDE_EFFECT_RE.test(text.replace(/([a-z0-9])([A-Z])/g, "$1 $2"));
+}
+
 /**
  * Conservative replay safety check for automated execution, compiler live verification,
  * LLM synthesis retries, and canary drift sweeps.
@@ -767,7 +872,14 @@ export function isReplaySafeHttpRequest(opts: {
 
   // Only allow POST auto-replay when explicitly declared read AND URL pathname looks like a read/query/search endpoint
   const readCheckPath = parsedUrlObj ? (parsedUrlObj as URL).pathname : urlPart.split("?")[0];
-  if (opts.actionKind === "read" && readCheckPath && READ_SAFE_ENDPOINT_RE.test(readCheckPath)) {
+  if (
+    opts.actionKind === "read" &&
+    readCheckPath &&
+    isReadOperationPath(readCheckPath, {
+      bodyTemplate: opts.bodyTemplate,
+      queryParams: opts.queryParams,
+    })
+  ) {
     return true;
   }
 
@@ -831,10 +943,17 @@ export function isEffectiveWriteBlueprint(
   if (t1) {
     const m = (t1.method ?? "GET").toUpperCase();
     if (m === "PUT" || m === "PATCH" || m === "DELETE") return true;
+    if (m === "GET" && t1.urlTemplate) {
+      const getUrl = substituteParamsForSafetyCheck(t1.urlTemplate, effectiveForSub, "url");
+      if (getUrl && isStateChangingGetUrl(getUrl, renderQueryMap(t1.queryParams))) return true;
+    }
     if (
       t1.preFlight?.some((pf) => {
         const pm = (pf.method ?? "GET").toUpperCase();
-        if (pm === "GET") return false;
+        if (pm === "GET") {
+          const pfGetUrl = substituteParamsForSafetyCheck(pf.urlTemplate, effectiveForSub, "url");
+          return Boolean(pfGetUrl && isStateChangingGetUrl(pfGetUrl, renderQueryMap(pf.queryParams)));
+        }
         const pfCt = (pf.headers?.["content-type"] ?? pf.headers?.["Content-Type"] ?? "").toLowerCase();
         const pfBodyMode = pfCt.includes("form-urlencoded")
           ? "form"
@@ -878,7 +997,16 @@ export function isEffectiveWriteBlueprint(
       }
     }
   }
-  return false;
+  // A recipe that navigates straight to a state-changing URL is a write whatever its label says.
+  // Click/fill recipes labelled "read" are held to that label at the network layer instead: the
+  // browser runner aborts any state-changing request they trigger.
+  return Boolean(
+    bp.tier2_dom?.steps?.some((step) => {
+      if (step.action !== "goto") return false;
+      const stepUrl = substituteParamsForSafetyCheck(step.urlTemplate, effectiveForSub, "url");
+      return Boolean(stepUrl && isStateChangingGetUrl(stepUrl));
+    }),
+  );
 }
 
 /**
@@ -924,7 +1052,7 @@ export function isZeroPciFieldKey(rawKey: string): boolean {
     .trim()
     .replace(/([a-z0-9])([A-Z])/g, "$1_$2")
     .replace(/[^a-zA-Z0-9]+/g, "_")
-    .replace(/^_+|_+$/g, "")
+    .replace(/^_+|(?<!_)_+$/g, "")
     .toLowerCase();
   if (!normalized) return false;
   return PAYMENT_FIELD_KEY_RE.test(normalized);

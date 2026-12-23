@@ -1,0 +1,525 @@
+import type { BrowserContext, Frame, Page } from "playwright";
+import { runInPage, type DeepAll } from "./deep-dom.js";
+import { SECOND_STEP_RE, SIGN_UP_RE, findLoginField, isSignUpAddress } from "./login-form.js";
+import type { LoginObserver } from "./login-observer.js";
+import type { SessionManager } from "./session-manager.js";
+import { isSameSiteHost } from "./public-suffix.js";
+import { observeAuthHeaders } from "./session-storage.js";
+
+const LOGIN_URL_RE = /(?:^|[/._-])(?:log-?in|sign-?in|signon|sso|auth(?:enticate|orize)?)(?:[/?#._-]|$)/i;
+const LOGIN_PAGE_RE = /(?:^|\/)(?:log-?in|sign-?in|signon|sign_in|log_in)(?:\.[a-z]+)?\/?$/i;
+
+const PROVIDER_HOST_RE =
+  /^(?:login|signin|sso|auth|accounts?|idp|id|identity|adfs|saml|oauth)\d*\.|(?:^|\.)(?:okta(?:preview|-emea)?|onelogin|auth0|duosecurity|pingone|pingidentity|jumpcloud|microsoftonline|cyberark|rippling)\.[a-z.]+$/i;
+
+const LOGIN_HOST_RE = /^(?:login|signin|sso|auth|accounts?|idp|id|identity)\d*\./i;
+
+/** Login pages are named by their path (`/login`) or by their host (`login.example.com`). */
+function isLoginAddress(raw: string): boolean {
+  if (!URL.canParse(raw)) return false;
+  const url = new URL(raw);
+  return LOGIN_URL_RE.test(url.pathname) || LOGIN_HOST_RE.test(url.hostname);
+}
+
+/**
+ * True on the site's own page for a step before the sign-in is done, also when it holds no field to
+ * fill in. Apps use such words for their own pages too (`/w/acme/verification`). Those come with
+ * menus and content, and these steps say little and often stand alone.
+ */
+export async function isSecondStep(page: Page): Promise<boolean> {
+  if (page.isClosed() || !URL.canParse(page.url())) return false;
+  const { pathname } = new URL(page.url());
+  if (!SECOND_STEP_RE.test(pathname) && !SIGN_UP_RE.test(pathname)) return false;
+  return runInPage(page, (deepAll) => {
+    const text = (document.body?.innerText ?? "").replace(/\s+/g, " ").trim();
+    const shown = (el: HTMLElement) => el.offsetWidth > 4 && el.offsetHeight > 4;
+    return text.length < 1200 && !deepAll("nav, [role=navigation], aside, [role=menubar], [role=grid], table").some(shown);
+  }).catch(() => false);
+}
+
+/** True for the address of a page where a new account is made. */
+
+/** True while the window is at another site to sign in, for example at Google waiting for a passkey. */
+export function isAtProvider(raw: string, target: string): boolean {
+  if (!URL.canParse(raw) || !/^https?:/.test(raw)) return false;
+  const { hostname } = new URL(raw);
+  return !isSameSiteHost(hostname, target) && (isLoginAddress(raw) || PROVIDER_HOST_RE.test(hostname));
+}
+
+/** A form that asks for the name first can already hold its password field, hidden until the next step. */
+function asksForNameFirst(deepAll: DeepAll): boolean {
+  const shown = (el: HTMLElement) => el.offsetWidth > 4 && el.offsetHeight > 4;
+  return (
+    deepAll('input[autocomplete~="username"]').some(shown) &&
+    deepAll('input[type="password"], input[autocomplete="current-password"]').length > 0
+  );
+}
+
+/** A sign-in page can hold no field at all, only buttons such as "Continue with Google". */
+function hasSignInButton(deepAll: DeepAll): boolean {
+  const re = /(?:continue|sign ?in|log ?in) (?:with|using)|로 (?:계속|로그인)|로그인/i;
+  // A provider can draw its button itself, in a frame of its own.
+  if (deepAll("iframe").some((f) => f.offsetWidth > 100 && f.offsetHeight > 25 && f.offsetHeight < 80 && /^https:\/\/(?:accounts?|login|auth|id|sso)\.[^/]+\/[^?]*button/i.test((f as HTMLIFrameElement).src))) return true;
+  return deepAll("button, a, [role=button], input[type=submit]").some(
+    (el) => el.offsetWidth > 4 && re.test((el as HTMLInputElement).value || el.innerText || ""),
+  );
+}
+
+/** True while a page still asks the person to sign in: a password, a code, or a name on a login URL. */
+export async function showsLoginForm(page: Page): Promise<boolean> {
+  if (page.isClosed()) return false;
+  const inPage = () => false;
+  if (await findLoginField(page, "password", inPage)) return true;
+  if (!URL.canParse(page.url())) return false;
+  if (await runInPage(page, oneTimeCodeAsked).catch(() => false)) return true;
+  if (isLoginAddress(page.url()) && (await findLoginField(page, "username", inPage)) !== null) return true;
+  if (await runInPage(page, asksForNameFirst).catch(() => false)) return true;
+  return LOGIN_PAGE_RE.test(new URL(page.url()).pathname) && (await runInPage(page, hasSignInButton).catch(() => false));
+}
+
+/** True while a page without a login form still offers a visitor to sign in, like most home pages. */
+export const offersSignIn = (page: Page): Promise<boolean> => findSignInOffer(page, false);
+
+/**
+ * Presses the site's own "Log in", to open its sign-in page or window. A button of a provider is left
+ * alone: which one is the right one is known to `pressProviderButton` only.
+ */
+export const pressSignInOffer = (page: Page): Promise<boolean> => findSignInOffer(page, true);
+
+/**
+ * True where a visitor is asked to sign in. Pages for somebody who is signed in can look alike: a
+ * security page has a password field, and next to it the buttons that take a way to sign in away.
+ */
+export async function asksToSignIn(page: Page): Promise<boolean> {
+  if (page.isClosed() || !URL.canParse(page.url())) return false;
+  const { pathname } = new URL(page.url());
+  if (/(?:^|\/)(?:settings?|preferences|security|profile|connections|integrations|connected[-_]?(?:apps|accounts))(?:[/.]|$)/i.test(pathname) && !LOGIN_URL_RE.test(pathname)) return false;
+  // Somebody who is signed in changes and saves things here. A sign-in form is never "saved".
+  const edits = await runInPage(page, (deepAll) => {
+    const shown = (el: HTMLElement) => el.offsetWidth > 4 && el.offsetHeight > 4;
+    const text = (el: HTMLElement) => ((el as HTMLInputElement).value || el.innerText || el.getAttribute("aria-label") || "").trim();
+    const buttons = deepAll("button, input[type=submit], input[type=button], [role=button]").filter(
+      (el) => shown(el) && !el.closest('[id*="cookie" i], [class*="cookie" i], [id*="consent" i], [class*="consent" i], [id*="onetrust" i], [class*="ketch" i]'),
+    );
+    if (buttons.some((el) => /^(?:save|update|change|edit|apply)(?: (?:changes?|password|e-?mail|profile|account|settings|details|my \w+))?$|^(?:저장|변경|수정|적용|비밀번호 ?변경)(?:하기)?$|^(?:保存|変更|更新|変更を保存|修改|更改)(?:する)?$|^(?:speichern|ändern|aktualisieren|enregistrer|modifier|guardar|cambiar|actualizar|salvar|alterar|salva|modifica|opslaan|wijzigen|spara|zapisz|сохранить|изменить|kaydet|lưu)(?: .{0,20})?$/i.test(text(el)))) return true;
+    // A sign-in page can remember the name, but then it says "Log in" as well.
+    const filled = (deepAll("input") as HTMLInputElement[]).some((el) => shown(el) && /^(?:text|email|)$/.test(el.type) && /user|mail|login|account/i.test(`${el.name} ${el.id} ${el.autocomplete}`) && el.value.trim() !== "");
+    return filled && !deepAll("button, a, input[type=submit], [role=button]").some((el) => shown(el) && /^(?:log ?in|sign ?in|log ?on|continue|next|로그인|계속|다음|ログイン|次へ|登录|登入|anmelden|einloggen|weiter|se connecter|suivant|iniciar sesión|entrar|accedi|inloggen|logga in|войти)(?:하기)?$/i.test(text(el)));
+  }).catch(() => true);
+  if (edits) return false;
+  if (await offersSignIn(page)) return true;
+  const inside = await runInPage(page, (deepAll) =>
+    deepAll("a, button, [role=button], [role=menuitem]").some((el) => /^(?:log|sign) ?(?:out|off)$|^로그아웃$|^ログアウト$|^退出(?:登录)?$|^登出$|^abmelden$|^(?:se )?déconne(?:xion|cter)$|^cerrar sesión$|^sair$|^esci$|^uitloggen$|^logga ut$|^выйти$/i.test((el.innerText || el.getAttribute("aria-label") || "").trim())),
+  ).catch(() => true);
+  if (inside || !(await showsLoginForm(page))) return false;
+  const inPage = () => false;
+  return !(await findLoginField(page, "password", inPage)) || (await findLoginField(page, "username", inPage)) !== null;
+}
+
+/**
+ * True where the site offers its own sign-in to a visitor: a plain "Log in" at the top or in the menu. A
+ * page for somebody who is signed in can have a "Partner login" at its foot.
+ */
+export const offersMainSignIn = (page: Page): Promise<boolean> => findSignInOffer(page, "main");
+
+async function findSignInOffer(page: Page, press: boolean | "main"): Promise<boolean> {
+  if (page.isClosed()) return false;
+  return runInPage(page, (deepAll, pressIt) => {
+      const visible = (el: HTMLElement) => el.offsetWidth > 4 && el.offsetHeight > 4;
+      const elements = deepAll("a, button, [role=button], input[type=submit]").filter(visible);
+      // Pages can be about signing in: a design library has a category "Login", a forum a topic. An
+      // offer leads to a sign-in address, stands at the top, or is most of what the page has to say.
+      const short = (document.body?.innerText ?? "").length < 1500;
+      const isOffer = (el: HTMLElement) => {
+        const href = el.closest("a")?.getAttribute("href") ?? "";
+        // A button leads nowhere by itself, so it is what it says.
+        if (!href || /^(?:#|javascript:)/i.test(href)) return true;
+        const inPlace =
+          short || el.closest("header, nav, form, dialog, [role=banner], [role=navigation], [role=dialog]") !== null;
+        if (!URL.canParse(href, location.href)) return inPlace;
+        const { hostname, pathname, searchParams } = new URL(href, location.href);
+        const signIn = /(?:log|sign)[-_ ]?(?:in|on)(?![a-z])|connexion|anmeld|inlogg|einlogg|iniciar[-_]?sesion|accedi/i;
+        if (/^(?:log-?ins?|sign-?in|sso|auth|accounts?|id|nid)\d*\./i.test(hostname)) return true;
+        if (/^\/(?:[\w.-]+\/)?(?:[\w-]*log[-_]?in|sign[-_]?in|logon|sign[-_]?on|auth|sso)(?:[/.-]|$)/i.test(pathname)) return true;
+        if (/(?:^|\/)[\w-]*(?:connexion|se-connecter|anmeld(?:en|ung)|inloggen|einloggen|iniciar[-_]?sesion|acceso|accedi|logowanie)[\w-]*(?:[/.]|$)/i.test(pathname)) return true;
+        // The page itself can be named in a parameter: `index.php?title=Special:UserLogin`, `ucp.php?mode=login`.
+        const parameters = [...searchParams];
+        if (parameters.some(([k, v]) => /^(?:title|act|action|mode|mod|do|page|view|route|op|cmd|module)$/i.test(k) && signIn.test(v))) return true;
+        // A list about signing in, such as the screens called "Login" in a library of designs.
+        if (parameters.some(([k, v]) => /^(?:q|query|s|search|keyword|filter|filters|category|tag|tags|topic|label)$/i.test(k) && signIn.test(v))) return false;
+        if (inPlace) return true;
+        // Elsewhere a link that leads deeper into this site is a topic or a category.
+        const deeper = hostname === location.hostname && pathname.split("/").filter(Boolean).length > 1;
+        return el.getBoundingClientRect().top + scrollY < 160 && (!deeper || /account|session|member|auth|identity/i.test(pathname));
+      };
+      const linesOf = (el: HTMLElement) => [((el as HTMLInputElement).value || el.innerText || el.getAttribute("aria-label") || "").trim()]
+        // A sign-in link can have a second line: "Hello, sign in" above "Account & Lists". Rows of a
+        // mailbox or a task list are links of several lines too, with titles such as "New sign in".
+        .flatMap((text) => {
+          const lines = text.split("\n").map((line) => line.trim()).filter(Boolean);
+          if (lines.length !== 2 || text.length > 40) return [text];
+          return /^(?:(?:(?:my |your )?account|hello|hi|welcome)\b|내 ?정보|마이 ?페이지)/i.test(lines[0]!) ? [text, ...lines] : [text, lines[0]!];
+        })
+        .filter((text) => text.length > 0 && text.length <= 32);
+      const everything = elements.map((el) => (el.innerText || el.getAttribute("aria-label") || "").trim());
+      if (everything.some((t) => t.length <= 32 && /(?:log|sign) ?(?:out|off)$|로그아웃|ログアウト|退出|abmelden|déconnexion|cerrar sesión/i.test(t))) return false;
+      const by =
+        /^(?:(?:continue|start) (?:with|using) (?:google|github|gitlab|bitbucket|apple|microsoft|facebook|slack|linkedin|discord|okta|sso|saml|e-?mail|a? ?passkey)|(?:log|sign) ?in (?:with|using|via) .+|(?:google|구글|github|apple|애플|카카오|네이버|이메일|휴대폰)(?:톡|계정|아이디| 계정| 아이디)?(?:으로|로) ?(?:계속|시작|로그인)(?:하기)?|(?!.*(?:デバイス|端末|场所|设备)).{2,20}(?:で|を使用して|を使って)(?:ログイン|サインイン)(?:する)?|(?:使用|通过|透過|用|以) ?(?!.*设备).{2,20}(?:登录|登入|登錄)|mit .{2,24} (?:anmelden|einloggen)|(?:anmelden|einloggen) (?:mit|über) .{2,24}|(?:se connecter|s['’]identifier) (?:avec|via) .{2,24}|(?:iniciar sesión|iniciar sessão|fazer login) (?:con|com|usando) .{2,24}|accedi (?:con|tramite) .{2,24}|(?:inloggen|aanmelden) (?:met|via) .{2,24}|logga in med .{2,24}|zaloguj(?: się)? (?:przez|z|za pomocą) .{2,24}|войти (?:через|с помощью|с) .{2,24}|.{2,20} ile (?:giriş yap|oturum aç)|đăng nhập (?:bằng|với) .{2,24})$/i;
+      // "Continue with" is said of lessons and orders as well, so the rest has to be a way to sign in.
+      const way = "(?:google|github|gitlab|bitbucket|apple|microsoft|facebook|slack|linkedin|discord|okta|twitter|x|kakao|naver|line|yahoo|sso|saml|passkey|e-?mail|mail|correo|courriel|メール(?:アドレス)?|電話番号|邮箱|郵箱|手机|手機|微信|支付宝)(?:[ -]?(?:konto|account|アカウント|账号|帳號))?";
+      const goesOn = new RegExp(
+        `^(?:${way} ?(?:で|を使用して|を使って)(?:続ける|続行|登録|始める|はじめる)(?:する)?|(?:使用|通过|透過|用|以) ?${way} ?(?:继续|繼續)|(?:weiter|fortfahren) (?:mit|über) ${way}|mit ${way} (?:fortfahren|weiter)|continuer (?:avec|via) ${way}|(?:continuar|entrar|acceder|ingresar) (?:con|com|usando) (?:el |tu |su |o )?${way}|continua (?:con|tramite) ${way}|doorgaan (?:met|via) ${way}|fortsätt med ${way}|kontynuuj (?:przez|z|za pomocą) ${way}|продолжить (?:через|с помощью|с) ${way}|${way} ile devam et|tiếp tục (?:bằng|với) ${way})$`,
+        "i",
+      );
+      // One label for both: "Sign in or create account".
+      const both =
+        /^(?:log ?in|sign ?in|로그인)\s*(?:\/|\||·|&|or|and|또는)\s*(?:sign ?up|register|join|create (?:an )?account|(?:회원)? ?가입)$|^(?:sign ?up|register|join|(?:회원)? ?가입)\s*(?:\/|\||·|&|or|and|또는)\s*(?:log ?in|sign ?in|로그인)$/i;
+      // Titles of mails and tasks end in the same words.
+      const title =
+        /(?:can(?:'|’)?t|cannot|unable to|new|recent|last|failed|slow|fix|broken) (?:log|sign) ?(?:in|on)$|(?:새|새로운|최근|마지막|에서) ?로그인$/i;
+      // A few sites say "Enter". That is a sign-in only when the address says so as well.
+      const enters = (el: HTMLElement) => /^\/enter(?:[/?]|$)/i.test(el.closest("a")?.getAttribute("href") ?? "") && linesOf(el).some((t) => /^enter$/i.test(t));
+      const isLabel = (t: string) =>
+        by.test(t) || goesOn.test(t) || both.test(t) || /already have an account/i.test(t) || (t.length <= 24 && !title.test(t) && /(?:^|\s)(?:log ?in|sign ?in|log ?on|로그인(?:하기)?|ログイン|登录|登入|anmelden|einloggen|se connecter|connexion|iniciar sesión|entrar|ingresar?|acceder|accedi|inloggen|zaloguj(?: się)?|logga in|войти|giriş yap|đăng nhập)$/i.test(t));
+      const offers = elements.filter((el) => isOffer(el) && (linesOf(el).some(isLabel) || enters(el)));
+      if (!pressIt) return offers.length > 0;
+      const plain =
+        /^(?:log ?in|sign ?in|log ?on|로그인(?:하기)?|ログイン|登录|登入|anmelden|einloggen|se connecter|connexion|iniciar sesión|entrar|ingresar?|acceder|accedi|inloggen|zaloguj(?: się)?|logga in|войти|giriş yap|đăng nhập)$/i;
+      const provider = /google|구글|github|gitlab|bitbucket|apple|애플|microsoft|마이크로소프트|facebook|페이스북|slack|linkedin|discord|okta|twitter|kakao|카카오|naver|네이버|\bline\b|라인|\bsso\b|passkey|패스키/i;
+      if (pressIt === "main") {
+        const small = (document.body?.innerText ?? "").length < 1500;
+        return offers.some(
+          (el) =>
+            (linesOf(el).some((t) => plain.test(t) || both.test(t)) || enters(el)) &&
+            !el.closest("footer, [role=contentinfo]") &&
+            (small || el.closest("header, nav, [role=banner], [role=navigation]") !== null || el.getBoundingClientRect().top + scrollY < 200),
+        );
+      }
+      const own = offers.filter((el) => !linesOf(el).some((t) => by.test(t) || goesOn.test(t) || provider.test(t)));
+      const offer = own.find((el) => linesOf(el).some((t) => plain.test(t))) ?? own[0];
+      offer?.click();
+      return offer !== undefined;
+    }, press).catch(() => false);
+}
+
+/** True while a puzzle for people lies on the page. Only a person can go on from there. */
+export async function showsPuzzle(page: Page): Promise<boolean> {
+  if (page.isClosed()) return false;
+  return runInPage(page, (deepAll) =>
+    deepAll("iframe").some((el) => {
+      const src = (el as HTMLIFrameElement).src;
+      if (!/arkoselabs|funcaptcha|captcha|challenges\.cloudflare\.com|geetest/i.test(src) || /size=invisible|\/anchor\?/i.test(src)) return false;
+      const r = el.getBoundingClientRect();
+      return r.width > 240 && r.height > 240 && r.bottom > 0 && r.right > 0 && r.top < innerHeight && r.left < innerWidth && getComputedStyle(el).visibility !== "hidden" && Number(getComputedStyle(el).opacity) > 0.1;
+    }),
+  ).catch(() => false);
+}
+
+/**
+ * True while the site shows a check for robots, a refusal or an error instead of its pages. That says
+ * nothing about a sign-in. Pages of the site itself can hold such a check too, so the page must have
+ * little else on it.
+ */
+export async function isHeldBack(page: Page): Promise<boolean> {
+  if (page.isClosed()) return false;
+  return runInPage(page, (deepAll) => {
+      const [entry] = performance.getEntriesByType("navigation") as Array<PerformanceNavigationTiming & { responseStatus?: number }>;
+      const status = entry?.responseStatus ?? 0;
+      if (location.protocol === "chrome-error:" || status === 403 || status === 429 || status >= 500) return true;
+      const text = (document.body?.innerText ?? "").replace(/\s+/g, " ").trim();
+      if (text.length > 700) return false;
+      if (/(?:^|\/)[\w-]*captcha[\w-]*(?:[/.]|$)/i.test(location.pathname)) return true;
+      const re =
+        /prove your humanity|(?:verify|confirm|make sure|checking) (?:that |if )?you(?:'|’)?(?: a)?re (?:a )?(?:human|not a (?:ro)?bot)|are you a (?:ro)?bot|checking your browser|^just a moment|press (?:&|and) hold|complete the (?:security check|challenge|captcha)|사람인지 확인|로봇이 아님|자동 ?입력 ?방지/i;
+      if (re.test(document.title) || re.test(text)) return true;
+      // The badge of an invisible check is on ordinary pages and asks nothing.
+      return deepAll(
+        'iframe[src*="recaptcha/api2/anchor"]:not([src*="size=invisible"]), iframe[src*="recaptcha/enterprise/anchor"]:not([src*="size=invisible"]), iframe[src*="hcaptcha.com"], iframe[src*="challenges.cloudflare.com"], iframe[src*="captcha-delivery.com"]',
+      ).some((el) => el.offsetWidth > 100 && el.offsetHeight > 50 && getComputedStyle(el).visibility !== "hidden");
+    }).catch(() => false);
+}
+
+/** Asks every page. A page that is closing answers "no" to anything, so then there is no answer. */
+async function askEach(pages: Page[], ask: (page: Page) => Promise<boolean>): Promise<boolean[] | undefined> {
+  const answers = await Promise.all(
+    pages.map(async (page) => {
+      const answer = await ask(page).catch(() => undefined);
+      return (await page.evaluate(() => true).catch(() => false)) ? answer : undefined;
+    }),
+  );
+  return answers.includes(undefined) ? undefined : (answers as boolean[]);
+}
+
+function oneTimeCodeAsked(deepAll: DeepAll): boolean {
+  return deepAll('input[autocomplete="one-time-code"]').some((field) => field.offsetWidth > 4);
+}
+
+/**
+ * After a sign-in, a lone password field on another page is a setting or a check. A form that also
+ * asks for the name, or that sits on a login address, means the sign-in did not work after all.
+ */
+async function askedToLogInAgain(page: Page): Promise<boolean> {
+  if (!(await showsLoginForm(page))) return false;
+  const { pathname } = new URL(page.url());
+  if (LOGIN_PAGE_RE.test(pathname)) return true;
+  if (/settings|security|account|profile|password|preferences/i.test(pathname)) return false;
+  return isLoginAddress(page.url()) || (await findLoginField(page, "username", () => false)) !== null;
+}
+
+/**
+ * Saves the session while a person signs in, because nothing can be read once the window is closed.
+ */
+export function createLiveBrowserSessionCapture(opts: {
+  context: BrowserContext;
+  initialPage: Page;
+  getTargetDomain: () => string;
+  onMainFrameNavigate?: (url: string) => void;
+  profile: string;
+  sessionManager: SessionManager;
+  intervalMs?: number;
+  /** Learns from the sign-in what the session needs later. */
+  observer?: LoginObserver;
+}) {
+  let disposed = false;
+  let inFlight: Promise<void> | null = null;
+  let liveSnapshotCompleted = false;
+  let lastCaptured:
+    | { domain: string; profile: string; capturedCount: number; liveCookieCount: number }
+    | undefined;
+  /** Last answer of `showsLoginForm`; undefined right after a page change, until it is asked again. */
+  let loginFormOpen: boolean | undefined;
+  /** Whether each site had a saved session when this window first showed it. */
+  const existedBefore = new Map<string, boolean>();
+  /** A login form was there and then gave way to the site. */
+  let signedInHere = false;
+  let formSeen = false;
+  /** No login form appeared yet, and the page still offers to sign in: this is a visitor. */
+  let onlyVisiting = false;
+  /** How often in a row the page offered to sign in although a login form had been there before. */
+  let offeredAgain = 0;
+  /** The site shows a check for robots and has not said yet who is visiting. */
+  let humanCheck = false;
+  /** Where the sign-in was still going on, when it was: at a provider, or at a step after the password. */
+  let unfinishedAt: string | undefined;
+  /** Sites in the order the window showed them. A provider sits between two visits to the same site. */
+  const trail: string[] = [];
+  const isStopover = (host: string) =>
+    trail.some((h, i) => h === host && i > 0 && trail[i + 1] !== undefined && isSameSiteHost(trail[i - 1]!, trail[i + 1]!));
+  const trackedPages = new Set<Page>();
+  const pageCleanups: Array<() => void> = [];
+  observeAuthHeaders(opts.context);
+
+  const captureSnapshotOnce = async (): Promise<void> => {
+    if (disposed) return;
+    if (inFlight) {
+      await inFlight.catch(() => {});
+      return;
+    }
+    const targetDomain = opts.getTargetDomain().trim();
+    if (!targetDomain || targetDomain === "(unknown host)") return;
+    if (!existedBefore.has(targetDomain)) {
+      existedBefore.set(targetDomain, opts.sessionManager.getStatus(targetDomain, opts.profile) !== null);
+    }
+    const task = (async () => {
+      try {
+        const open = [...trackedPages].filter((p) => !p.isClosed());
+        if (open.length > 0) {
+          const asks = signedInHere ? askedToLogInAgain : showsLoginForm;
+          const asking = await Promise.race([
+            askEach(open, asks),
+            new Promise<undefined>((r) => setTimeout(() => r(undefined), 1500).unref()),
+          ]);
+          if (asking !== undefined) {
+            loginFormOpen = asking.some(Boolean);
+            if (loginFormOpen) formSeen = true;
+            const page = open[asking.indexOf(true)];
+            if (page) await opts.observer?.noteLoginForm(page);
+            else if (open[0]) await opts.observer?.noteOpenPage(open[0]);
+            for (const p of open) if (isAtProvider(p.url(), targetDomain)) await opts.observer?.noteProviderPage(p);
+          }
+        }
+        if (!loginFormOpen && !formSeen && open.length > 0) {
+          onlyVisiting = (await askEach(open, offersSignIn))?.some(Boolean) ?? onlyVisiting;
+        } else if (formSeen && !loginFormOpen && open.length > 0) {
+          // Whoever gave up at the form, or was sent back from a provider, is a visitor again. A page can
+          // show its offer for a moment before it knows the person, so once is not enough.
+          const offers = (await askEach(open, offersMainSignIn))?.some(Boolean);
+          if (offers !== undefined) offeredAgain = offers ? offeredAgain + 1 : 0;
+          onlyVisiting = offeredAgain >= 2;
+          if (onlyVisiting) signedInHere = false;
+        } else if (formSeen) {
+          offeredAgain = 0;
+          onlyVisiting = false;
+        }
+        if (open.length > 0) humanCheck = (await askEach(open, isHeldBack))?.some(Boolean) ?? humanCheck;
+        // Leaving the login form is not enough: the next page can be Google asking for a passkey, or the
+        // site waiting for a tap on the phone. Neither has a field, and the site still knows no one.
+        if (open.length > 0) {
+          const steps = await Promise.all(open.map(async (p) => formSeen && (await isSecondStep(p))));
+          // A page to make an account comes after the provider has sent somebody back whom the site does
+          // not know, however much the page in between looked like the site itself.
+          const unfinished = open.find((p, i) =>
+            signedInHere ? steps[i] && isSignUpAddress(p.url()) : (!lastCaptured && isAtProvider(p.url(), targetDomain)) || steps[i],
+          );
+          unfinishedAt = unfinished ? new URL(unfinished.url()).hostname : undefined;
+        }
+        if (loginFormOpen || onlyVisiting || unfinishedAt || (humanCheck && !signedInHere)) {
+          // Visitor cookies are not a session. Nothing is saved while the site asks to log in, and
+          // what was saved before the form appeared goes too, in case the window is killed now.
+          if (existedBefore.get(targetDomain) === false && opts.sessionManager.getStatus(targetDomain, opts.profile)) {
+            opts.sessionManager.delete(targetDomain, opts.profile);
+            if (lastCaptured && isSameSiteHost(lastCaptured.domain, targetDomain)) lastCaptured = undefined;
+          }
+          return;
+        }
+        const cap = await Promise.race([
+          opts.sessionManager.captureFromPlaywrightContext(opts.context, targetDomain, {
+            profile: opts.profile,
+            verify: false,
+            reconcileDeletions: true,
+          }),
+          new Promise<null>((r) => {
+            const t = setTimeout(() => r(null), 1500);
+            if (typeof t.unref === "function") t.unref();
+          }),
+        ]);
+        if (cap) {
+          liveSnapshotCompleted = true;
+          if (cap.signedIn) {
+            if (formSeen) signedInHere = true;
+            const identity = opts.observer?.observation().identity;
+            if (identity && !isSameSiteHost(identity.host, targetDomain)) {
+              await opts.sessionManager.captureIdentitySession(opts.context, identity.host, {
+                profile: opts.profile,
+                otherHosts: identity.otherHosts,
+                onlyForSso: existedBefore.get(identity.host) === false,
+              });
+            }
+            lastCaptured = {
+              domain: cap.metadata.domain,
+              profile: cap.metadata.profile,
+              capturedCount: cap.capturedCount,
+              liveCookieCount: cap.liveCookieCount,
+            };
+          } else if (existedBefore.get(targetDomain) === false) {
+            opts.sessionManager.delete(targetDomain, opts.profile);
+          }
+        }
+      } catch {
+        // context may already be closing or closed; preserve previous live snapshot
+      }
+    })();
+    const current = task.finally(() => {
+      if (inFlight === current) inFlight = null;
+    });
+    inFlight = current;
+    await current;
+  };
+
+  const attachPage = (p: Page) => {
+    if (disposed || trackedPages.has(p)) return;
+    trackedPages.add(p);
+    const onNav = (frame: Frame) => {
+      try {
+        if (frame === p.mainFrame()) {
+          loginFormOpen = undefined;
+          const host = URL.canParse(frame.url()) ? new URL(frame.url()).hostname : "";
+          if (host && !(trail.length > 0 && isSameSiteHost(trail.at(-1)!, host))) trail.push(host);
+          opts.onMainFrameNavigate?.(frame.url());
+          void captureSnapshotOnce();
+        }
+      } catch {
+        // ignore detached frame
+      }
+    };
+    const onLoad = () => {
+      void captureSnapshotOnce();
+    };
+    p.on("framenavigated", onNav);
+    p.on("load", onLoad);
+    pageCleanups.push(() => {
+      try {
+        p.off("framenavigated", onNav);
+        p.off("load", onLoad);
+      } catch {
+        // ignore closed page cleanup
+      }
+    });
+  };
+
+  attachPage(opts.initialPage);
+  const onNewPage = (p: Page) => attachPage(p);
+  opts.context.on("page", onNewPage);
+
+  const timer = setInterval(() => {
+    void captureSnapshotOnce();
+  }, opts.intervalMs ?? 1500);
+  if (typeof timer.unref === "function") timer.unref();
+
+  return {
+    captureNow: captureSnapshotOnce,
+    async finalize(optsFinalize: { markVerified?: boolean } = {}): Promise<{
+      captured?: { domain: string; profile: string; capturedCount: number };
+      /** Set when the window was closed while the site still showed its login form. */
+      notSignedIn?: { domain: string; reason: string };
+      liveSnapshotCompleted: boolean;
+    }> {
+      clearInterval(timer);
+      try {
+        opts.context.off("page", onNewPage);
+      } catch {
+        // ignore
+      }
+      for (const fn of pageCleanups) fn();
+      pageCleanups.length = 0;
+
+      if (inFlight) {
+        await Promise.race([
+          inFlight.catch(() => {}),
+          new Promise<void>((r) => {
+            const t = setTimeout(r, 1500);
+            if (typeof t.unref === "function") t.unref();
+          }),
+        ]);
+      }
+      await captureSnapshotOnce();
+      disposed = true;
+
+      if (loginFormOpen || onlyVisiting || unfinishedAt || (humanCheck && !signedInHere)) {
+        const reason = loginFormOpen
+          ? "was still showing its login form"
+          : onlyVisiting
+            ? "was still offering to sign in"
+            : unfinishedAt
+              ? `was still waiting for the sign-in to finish at ${unfinishedAt}`
+              : "was still asking for a human check, or refused this browser,";
+        return { notSignedIn: { domain: opts.getTargetDomain().trim(), reason }, liveSnapshotCompleted };
+      }
+
+      // Without a start address the window can save the identity provider as a site of its own on the way.
+      for (const [domain, before] of existedBefore) {
+        if (!before && domain !== lastCaptured?.domain && (isStopover(domain) || PROVIDER_HOST_RE.test(domain))) {
+          opts.sessionManager.keepOnlyForSso(domain, opts.profile);
+        }
+      }
+
+      if (optsFinalize.markVerified !== false && lastCaptured && lastCaptured.capturedCount > 0) {
+        try {
+          opts.sessionManager.markVerified(lastCaptured.domain, lastCaptured.profile, { signedIn: true });
+        } catch {
+          // non-fatal
+        }
+      }
+      return {
+        captured: lastCaptured
+          ? {
+              domain: lastCaptured.domain,
+              profile: lastCaptured.profile,
+              capturedCount: lastCaptured.capturedCount,
+            }
+          : undefined,
+        liveSnapshotCompleted,
+      };
+    },
+  };
+}

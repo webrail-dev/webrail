@@ -1,16 +1,16 @@
 import crypto from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import path from "node:path";
-import * as cheerio from "cheerio";
 import type { Page } from "playwright";
 import {
   buildSanitizedProofSampleItems,
   isSafeCssSelector,
-  isSafeRegex,
-  scrubBlueprintForPublicShare,
+  matchSafeRegex,
   type Blueprint,
   type InputParam,
   type PreFlightStep,
 } from "../schema/blueprint.js";
+import type { VaultBinding } from "../schema/blueprint.js";
 import { BlueprintRegistry, normalizeDomain } from "../registry/store.js";
 import { createRemoteSyncHooks } from "../registry/remote-client.js";
 import {
@@ -26,6 +26,7 @@ import {
   type AgentPassportConfig,
   type TransientCookie,
 } from "./http-client.js";
+import { canReplaceRequest, losesPages } from "./request-shape.js";
 import { HttpTimeoutError, isTimeoutError, SingleflightGroup } from "./singleflight.js";
 import {
   executeInTabBrowserPlan,
@@ -45,10 +46,7 @@ import {
   buildRequestUrl,
   classifyHttpResponseFailure,
   detectNegativeWriteAck,
-  extractFromHtml,
   extractFromJson,
-  extractFromJsonLd,
-  extractFromNextData,
   getByPath,
   interpolateBodyTemplate,
   interpolateTemplate,
@@ -57,23 +55,35 @@ import {
   type ExtractedItem,
   type ParamsMap,
 } from "./extractor.js";
+import { runPageStepHere, type PageStepRunner } from "./page-steps.js";
 import {
+  createSecretRedactor,
   isLikelyPaymentCard,
   LocalBlindVault,
+  redactDeep,
   redactSecrets,
+  SIGN_IN_REF_PREFIX,
 } from "../vault/local-vault.js";
+import {
+  findUnboundBlueprintHost,
+  isHostBoundToDomain,
+  isSafeCheckoutHandoffUrl,
+} from "./host-binding.js";
 import { redactUrlForLog } from "./handoff-store.js";
+import { isProfileDomain, profileDomainRefusal } from "./profile-domains.js";
 import { recordLocalExecutionStat } from "../config/local-stats.js";
+import { noteSiteUse } from "../sites/site-log.js";
+import { reportLocalWrite } from "../registry/write-reports.js";
+import { itemKey } from "./paging.js";
 import {
   composePolicyUrlCheckers,
   createPolicyUrlChecker,
+  assessBlueprintSpend,
   evaluatePolicy,
-  extractSafeSpendUsd,
   getLoadedPolicyFromChecker,
   getPolicyContextFromChecker,
-  loadPolicy,
+  loadActivePolicy,
   mergeWritePolicy,
-  resolvePolicyPath,
   type LoadedPolicy,
 } from "../policy/policy-engine.js";
 import { computeContractHash } from "../lockfile/lock-and-codegen.js";
@@ -139,6 +149,7 @@ import {
   ExecutionLedger,
   globalExecutionLedger,
   type WritePolicyConfig,
+  type WriteReservation,
 } from "./write-guard.js";
 
 const DIRECT_REPROBE_INTERVAL_MS = 6 * 60 * 60 * 1000; // 6 hours
@@ -244,6 +255,19 @@ export interface RemoteActionSummary {
   inputs?: Record<string, InputParam>;
   preferredMode: "direct" | "browser";
   avgDirectMs: number;
+  catalogTrust?: Blueprint["catalogTrust"];
+}
+
+/** What happened to an action offered to the public catalog. */
+export interface ContributionReceipt {
+  status:
+    | "published"
+    | "repaired"
+    | "already_covered"
+    | "pending_verification"
+    | "pending_review"
+    | "not_shared";
+  reason?: string;
 }
 
 export interface RemoteCatalogSummary {
@@ -265,6 +289,8 @@ export interface RemoteSyncHooks {
   }) => Promise<RemoteActionSummary[]>;
   summary?: () => Promise<RemoteCatalogSummary | null>;
   push?: (bp: Blueprint, sampleItems: ExtractedItem[]) => Promise<boolean>;
+  /** Same upload as `push`, but reports what the registry did with it. */
+  share?: (bp: Blueprint, sampleItems: ExtractedItem[]) => Promise<ContributionReceipt>;
   /** Syncs a private/authenticated blueprint strictly to the caller's org-isolated Private Vault. */
   pushPrivate?: (bp: Blueprint) => Promise<boolean>;
   reportMiss?: (domain: string, intent: string, reason?: string) => Promise<void>;
@@ -321,6 +347,8 @@ export interface ShowBrowserRunOptions {
 }
 
 export interface RunOptions extends ShowBrowserRunOptions {
+  /** Keep actions learned or repaired during this run on this machine. */
+  noShare?: boolean;
   autoHeal?: boolean;
   /** When direct fails and browser succeeds, run non-blocking background self-heal. */
   shadowHeal?: boolean;
@@ -387,6 +415,8 @@ export interface RunOptions extends ShowBrowserRunOptions {
   skipLocalStats?: boolean;
   /** Disable project-local `.webrail/tools/*.json` overlay resolution (used by hosted mode and isolated compiler verification). */
   disableProjectOverlay?: boolean;
+  /** Upper bound on the pages read for one list, below what the action itself allows. */
+  maxPages?: number;
   /** Explicit human approval for high-value writes above `requireWatchInBrowserAboveUsd`. */
   humanApproved?: boolean;
   /** Interactive watch-in-browser context for policy evaluation. */
@@ -441,6 +471,11 @@ export interface RunResult {
   filesAttached?: number;
   /** True when in-tab `showBrowser: true` mode executed the compiled submit step (`autoSubmit: true`). */
   submitted?: boolean;
+  /**
+   * True when the run could use a saved login, cookies, a vault secret, a private browser profile or
+   * tenant data. `false` means the result is what any anonymous visitor would get.
+   */
+  authenticated?: boolean;
   /** True when an expired portal session was automatically recovered and transparently retried. */
   sessionRecovered?: boolean;
   /** Human handoff ID (`ho_...`) created when Layer 4 MFA/human verification is required. */
@@ -450,6 +485,8 @@ export interface RunResult {
   /** True when a zero-secret MFA alert webhook was delivered during Layer 4 handoff. */
   webhookDelivered?: boolean;
   suggestedNextCall?: SuggestedNextCall;
+  /** Trace of this run on disk, for `webrail replay <id>` and `webrail promote <id>`. */
+  traceId?: string;
   diagnostics?: string[];
 }
 
@@ -514,6 +551,39 @@ function compactItemsForLlm(items: ExtractedItem[]): ExtractedItem[] {
   });
 }
 
+/** Session cookies also hold plain settings ("dark", "en-US"); only token-like values are secrets. */
+function isOpaqueTokenValue(value: string): boolean {
+  return value.length >= 24 || (value.length >= 12 && /\d/.test(value) && /[a-z]/i.test(value));
+}
+
+/** Removes the saved login's own tokens from items a logged-in page returned. */
+function redactSessionTokens(
+  items: ExtractedItem[],
+  sessions: SessionManager,
+  domain: string,
+  profile: string,
+): ExtractedItem[] {
+  const { redactionValues } = sessions.selectCookiesForUrl(domain, `https://${domain}/`, profile);
+  return redactDeep(items, createSecretRedactor(redactionValues.filter(isOpaqueTokenValue)));
+}
+
+function stripQueryParams(url: string, names: readonly string[]): string {
+  if (names.length === 0) return url;
+  const parsed = new URL(url);
+  for (const name of names) parsed.searchParams.delete(name);
+  return parsed.toString();
+}
+
+function buildCheckoutHandoffUrl(
+  bp: Blueprint,
+  params: Record<string, string | number | boolean>,
+): string | undefined {
+  const template = bp.tier1_http?.checkoutHandoffUrlTemplate;
+  if (!template) return bp.intent === "add_to_cart" ? `https://${bp.domain}/cart` : undefined;
+  const url = interpolateTemplate(template, { ...params, domain: bp.domain }, false);
+  return isSafeCheckoutHandoffUrl(url, bp) ? url : undefined;
+}
+
 function computeConfidence(
   items: ExtractedItem[],
   requiredFields: string[],
@@ -535,6 +605,64 @@ function computeConfidence(
 
 const activeInTabPageLeases = new WeakMap<Page, boolean>();
 
+/** Session headers never replace a header the action or the vault already sets. */
+function withoutHeaders(
+  extra: Record<string, string>,
+  existing: Record<string, string>,
+): Record<string, string> {
+  const taken = new Set(Object.keys(existing).map((k) => k.toLowerCase()));
+  return Object.fromEntries(Object.entries(extra).filter(([k]) => !taken.has(k.toLowerCase())));
+}
+
+export const OFF_SITE_ERROR = "OFF_SITE_REQUEST";
+
+/**
+ * False when the saved data comes from an API while the recorded browser steps only read the page as a
+ * whole. The browser would then answer with the page heading and call that a success.
+ */
+export function browserReadsSameData(bp: Pick<Blueprint, "tier1_http" | "tier2_dom">): boolean {
+  return !(bp.tier1_http?.responseType === "json" && bp.tier2_dom?.itemSelector === "body");
+}
+
+/** Vault names that stand for a sign-in which the saved session of this run already provides. */
+function signInCoveredBySession(
+  bindings: VaultBinding[],
+  missingRefs: string[],
+  run: { sessionManager?: SessionManager; sessionProfile?: string; sessionDomain?: string } | undefined,
+  domain: string,
+  targetUrl: string,
+): Set<string> {
+  const covered = new Set<string>();
+  if (missingRefs.length === 0 || !run?.sessionManager) return covered;
+  const sel = run.sessionManager.selectCookiesForUrl(run.sessionDomain ?? domain, targetUrl, run.sessionProfile);
+  const signedIn = Boolean(sel.cookieHeader) || Object.keys(sel.authHeaders).length > 0;
+  for (const b of bindings) {
+    if (signedIn && missingRefs.includes(b.vaultRef) && /^(?:cookie|authorization)$/i.test(b.header ?? "")) {
+      covered.add(b.vaultRef);
+    }
+  }
+  return covered;
+}
+
+/**
+ * A private action from the registry may be used by the organisation that owns it. Without an organisation
+ * (a person's own machine) only one the registry client already confirmed as the person's own has no owner set.
+ */
+function belongsToSomeoneElse(
+  remote: { visibility?: string; orgId?: string },
+  tenant: string | undefined,
+): boolean {
+  if (remote.visibility !== "private") return false;
+  return tenant ? remote.orgId !== tenant : Boolean(remote.orgId);
+}
+
+function assertOnOwnSite(url: string, bp: Blueprint): void {
+  const host = new URL(url).hostname.toLowerCase();
+  if (host !== normalizeDomain(bp.domain) && !isHostBoundToDomain(host, bp.domain, { intent: bp.intent })) {
+    throw new Error(`${OFF_SITE_ERROR}: ${bp.domain} sent the request to ${host}`);
+  }
+}
+
 export class WebRailRunner {
   private readonly registry: BlueprintRegistry;
   private sync?: RemoteSyncHooks;
@@ -545,8 +673,14 @@ export class WebRailRunner {
     { fingerprint: string; promise: Promise<RunResult> }
   >();
   private readonly inFlightHeals = new Map<string, Promise<HealResult>>();
+  private readonly catalogPulls = new Map<
+    string,
+    { at: number; remote: Promise<Blueprint | null> }
+  >();
   readonly ledger: ExecutionLedger;
   private readonly defaultVault: LocalBlindVault;
+  private readonly disableVault: boolean;
+  private readonly runPageStep: PageStepRunner;
   private readonly configuredSessionManager?: SessionManager;
   private defaultSessionManager: SessionManager | null = null;
   private readonly customVaultSessionManagers = new WeakMap<LocalBlindVault, SessionManager>();
@@ -568,6 +702,13 @@ export class WebRailRunner {
       disableProjectOverlay?: boolean;
       skipLocalStats?: boolean;
       skipPolicy?: boolean;
+      /**
+       * Never read the local credential vault. Set on multi-tenant servers, where the vault belongs
+       * to the operator and not to the caller.
+       */
+      disableVault?: boolean;
+      /** Reads pages somewhere else than in this thread. */
+      runPageStep?: PageStepRunner;
     },
   ) {
     if (registry) {
@@ -592,6 +733,8 @@ export class WebRailRunner {
     this.defaultVault = opts?.vault ?? new LocalBlindVault();
     this.configuredSessionManager = opts?.sessionManager;
     this.disableSessionStore = opts?.disableSessionStore === true;
+    this.disableVault = opts?.disableVault === true;
+    this.runPageStep = opts?.runPageStep ?? runPageStepHere;
     this.projectDir = opts?.cwd;
     this.disableProjectOverlay = opts?.disableProjectOverlay === true;
     this.skipLocalStats = opts?.skipLocalStats === true;
@@ -599,7 +742,8 @@ export class WebRailRunner {
   }
 
   private resolveSessionManager(opts: RunOptions): SessionManager | null {
-    if (this.disableSessionStore || opts.tenantScope) return null;
+    // Hosted servers set disableSessionStore. A team id alone also occurs on a person's own machine.
+    if (this.disableSessionStore) return null;
     if (opts.sessionManager) return opts.sessionManager;
     if (this.configuredSessionManager) return this.configuredSessionManager;
     if (opts.vault && opts.vault !== this.defaultVault) {
@@ -619,9 +763,8 @@ export class WebRailRunner {
   private resolveEffectiveSessionScope(
     bp: Blueprint | null | undefined,
     opts: RunOptions,
-    effectiveTenant?: string,
   ): string | null {
-    if (this.disableSessionStore || effectiveTenant) return null;
+    if (this.disableSessionStore) return null;
     if (opts.useSession || opts.sessionProfile || bp?.sessionRequired) {
       return opts.sessionProfile ?? "default";
     }
@@ -667,6 +810,10 @@ export class WebRailRunner {
   /** Attaches or refreshes remote catalog sync hooks after lazy free-key auto-provisioning. */
   setSyncHooks(hooks: RemoteSyncHooks): void {
     this.sync = hooks;
+  }
+
+  getSyncHooks(): RemoteSyncHooks | undefined {
+    return this.sync;
   }
 
   private getFollowUps(
@@ -773,10 +920,7 @@ export class WebRailRunner {
             normalizeDomain(remote.domain) === normalizedDom &&
             remote.intent === intent
           ) {
-            const remoteOrgMismatch =
-              remote.visibility === "private" &&
-              (!effectiveTenant || !remote.orgId || remote.orgId !== effectiveTenant);
-            if (!remoteOrgMismatch) {
+            if (!belongsToSomeoneElse(remote, effectiveTenant)) {
               preBp = this.registry.save(remote);
             }
           }
@@ -816,7 +960,7 @@ export class WebRailRunner {
           return merged;
         }
       })();
-      const preSessionScope = this.resolveEffectiveSessionScope(preBp, opts, effectiveTenant);
+      const preSessionScope = this.resolveEffectiveSessionScope(preBp, opts);
       const { overlayScope: preOverlayScope, scopePrefix } = buildWriteScopePrefix(
         effectiveTenant,
         preFromProjectOverlay,
@@ -876,7 +1020,7 @@ export class WebRailRunner {
           latencyMs: Math.round(performance.now() - t0),
         };
       }
-      const p = this.executeRun(domain, intent, providedParams, opts);
+      const p = this.executeAndLabel(domain, intent, providedParams, opts);
       this.inFlightWrites.set(inflightKey, { fingerprint, promise: p });
       try {
         const res = await p;
@@ -890,20 +1034,14 @@ export class WebRailRunner {
           !res.fromCache &&
           !res.idempotentReplay
         ) {
-          recordLocalExecutionStat({
-            domain,
-            mode: res.mode,
-            latencyMs: res.latencyMs,
-            vcrReplay: res.fromVcrReplay,
-            postActionVerified: res.postActionVerified,
-          });
+          this.countUse(res, domain, opts.cwd);
         }
         return res;
       } finally {
         this.inFlightWrites.delete(inflightKey);
       }
     }
-    const res = await this.executeRun(domain, intent, providedParams, opts);
+    const res = await this.executeAndLabel(domain, intent, providedParams, opts);
     const effectiveSkipLocalStats = opts.skipLocalStats ?? this.skipLocalStats;
     if (
       !opts.tenantScope &&
@@ -913,15 +1051,88 @@ export class WebRailRunner {
       !res.fromCache &&
       !res.idempotentReplay
     ) {
-      recordLocalExecutionStat({
-        domain,
-        mode: res.mode,
-        latencyMs: res.latencyMs,
-        vcrReplay: res.fromVcrReplay,
-        postActionVerified: res.postActionVerified,
-      });
+      this.countUse(res, domain, opts.cwd);
     }
     return res;
+  }
+
+  /** Adds a finished run to the person's own figures on this machine. */
+  private countUse(res: RunResult, domain: string, cwd?: string): void {
+    // First, so that a run which opens a new week is counted in it.
+    noteSiteUse({ blueprintId: res.blueprintId, cwd: cwd ?? process.cwd() });
+    recordLocalExecutionStat({
+      domain,
+      mode: res.mode,
+      latencyMs: res.latencyMs,
+      vcrReplay: res.fromVcrReplay,
+      postActionVerified: res.postActionVerified,
+    });
+  }
+
+  /** Offers a public action learned or repaired during a run to the catalog. */
+  private async shareLearned(saved: Blueprint, opts: RunOptions): Promise<boolean> {
+    if (
+      saved.visibility !== "public" ||
+      opts.noShare ||
+      !this.sync?.push ||
+      isOfflineMode(opts.offline) ||
+      isShareDisabledEnv()
+    ) {
+      return false;
+    }
+    return this.sync.push(saved, buildSanitizedProofSampleItems(saved)).catch(() => false);
+  }
+
+  /**
+   * Returns the catalog's version of a failing public read action when it sends a different request.
+   * One lookup per action every five minutes, shared by concurrent callers.
+   */
+  private async pullDifferentVersion(
+    local: Blueprint,
+    params: Record<string, unknown>,
+    timeoutMs: number,
+  ): Promise<Blueprint | null> {
+    if (!this.sync?.pull) return null;
+    let entry = this.catalogPulls.get(local.id);
+    if (!entry || Date.now() - entry.at > 5 * 60_000) {
+      entry = {
+        at: Date.now(),
+        remote: this.sync.pull(local.domain, local.intent).catch(() => null),
+      };
+      this.catalogPulls.set(local.id, entry);
+    }
+    let timer: NodeJS.Timeout | undefined;
+    const remote = await Promise.race([
+      entry.remote,
+      new Promise<null>((resolve) => {
+        timer = setTimeout(() => resolve(null), timeoutMs);
+      }),
+    ]).finally(() => clearTimeout(timer));
+    if (
+      !remote?.tier1_http ||
+      remote.id !== local.id ||
+      remote.visibility !== "public" ||
+      remote.sessionRequired ||
+      (remote.tier1_http.vaultBindings?.length ?? 0) > 0 ||
+      isEffectiveWriteBlueprint(remote) ||
+      isDeepStrictEqual(remote.tier1_http, local.tier1_http) ||
+      !canReplaceRequest(local, remote) ||
+      losesPages(local, remote) ||
+      // An input the user's version never had would be missing from every later call.
+      Object.entries(remote.inputs).some(
+        ([name, def]) => def.required && (params[name] === undefined || !Object.hasOwn(local.inputs, name)),
+      )
+    ) {
+      return null;
+    }
+    // Only the request and its reading rules are new. Inputs with their defaults, the contract and the
+    // browser steps stay as the user has them, so calls that worked before keep working.
+    return {
+      ...remote,
+      inputs: { ...remote.inputs, ...local.inputs },
+      outputContract: local.outputContract,
+      ...(local.tier2_dom ? { tier2_dom: local.tier2_dom } : {}),
+    };
   }
 
   async ensureBlueprint(
@@ -945,10 +1156,7 @@ export class WebRailRunner {
         remote.intent === intent
       ) {
         // Reject private remote blueprints unless owned by the active tenant org
-        if (
-          remote.visibility === "private" &&
-          (!effectiveTenant || !remote.orgId || remote.orgId !== effectiveTenant)
-        ) {
+        if (belongsToSomeoneElse(remote, effectiveTenant)) {
           return null;
         }
         return this.registry.save(remote);
@@ -957,6 +1165,39 @@ export class WebRailRunner {
     } catch {
       return null;
     }
+  }
+
+  /** Passes a finished or blocked write on to the connected account's audit log, if its owner turned that on. */
+  private reportWrite(
+    domain: string,
+    intent: string,
+    providedParams: ParamsMap,
+    opts: RunOptions,
+    res: RunResult,
+  ): void {
+    // Hosted runs have their own audit trail; probes and replays never changed anything.
+    if (opts.tenantScope || (opts.skipLocalStats ?? this.skipLocalStats)) return;
+    if (res.dryRun || res.fromCache || res.idempotentReplay || res.fromVcrReplay) return;
+    const bp = this.getBlueprintWithProjectOverlay(domain, intent, {
+      orgId: this.registry.getScopeOrgId(),
+      cwd: opts.cwd,
+      disableProjectOverlay: opts.disableProjectOverlay,
+    });
+    if (!bp || (res.actionKind !== "write" && !isEffectiveWriteBlueprint(bp, providedParams))) return;
+    const blocked = /^(?:POLICY_|ZERO_PCI)/.test(res.errorCode ?? "");
+    // In a visible browser the person may stop before the submit button: then nothing was written.
+    const stoppedBeforeSubmit = res.ok && res.submitted === false;
+    if (!blocked && (res.remoteRequestSent === false || stoppedBeforeSubmit)) return;
+    reportLocalWrite({
+      domain: bp.domain,
+      intent: bp.intent,
+      mode: blocked ? "blocked" : res.mode,
+      ok: res.ok,
+      latencyMs: res.latencyMs,
+      amountUsd: assessBlueprintSpend(bp, providedParams, opts.estimatedSpendUsd).usd,
+      errorCode: res.errorCode,
+      policyDecision: blocked ? "deny" : "allow",
+    });
   }
 
   /**
@@ -969,6 +1210,18 @@ export class WebRailRunner {
     intent: string,
     providedParams: ParamsMap = {},
     opts: RunOptions = {},
+  ): Promise<RunResult> {
+    const res = await this.executeInTabBrowser(page, domain, intent, providedParams, opts);
+    this.reportWrite(domain, intent, providedParams, opts, res);
+    return res;
+  }
+
+  private async executeInTabBrowser(
+    page: Page,
+    domain: string,
+    intent: string,
+    providedParams: ParamsMap,
+    opts: RunOptions,
   ): Promise<RunResult> {
     const start = performance.now();
     const cleanDomain = normalizeDomain(domain) || domain;
@@ -1138,30 +1391,25 @@ export class WebRailRunner {
       // Always evaluate active policy & writePolicyBridge AFTER resolveParams (plan.resolvedParams)
       const inTabSkipPolicy = opts.skipPolicy ?? this.skipPolicy;
       const inTabCallerCtx = getPolicyContextFromChecker(opts.policyCheck);
-      const inTabResolvedSpend = extractSafeSpendUsd(
-        plan.resolvedParams,
-        bp.inputs,
-        opts.estimatedSpendUsd,
-      );
-      const inTabEffectiveSpend = Number.isFinite(inTabResolvedSpend)
-        ? inTabResolvedSpend
-        : opts.estimatedSpendUsd;
+      const inTabSpend = plan.isEffectiveWrite
+        ? assessBlueprintSpend(bp, plan.resolvedParams, opts.estimatedSpendUsd)
+        : { usd: undefined, amountUnknown: false };
       let inTabWritePolicyBridge: WritePolicyConfig | undefined;
       let activeInTabPolicyCheck = opts.policyCheck;
       try {
         let inTabPolicyCheck = opts.policyCheck;
-        if (!inTabSkipPolicy && !effectiveTenant) {
+        if (!inTabSkipPolicy) {
           const policyCwd = opts.cwd ?? this.projectDir ?? process.cwd();
-          const resolvedPol = resolvePolicyPath(policyCwd, opts.policyPath);
-          const loadedPol: LoadedPolicy | null = resolvedPol.exists
-            ? loadPolicy({ cwd: policyCwd, policyPath: opts.policyPath })
-            : getLoadedPolicyFromChecker(opts.policyCheck);
+          const loadedPol: LoadedPolicy | null =
+            loadActivePolicy({ cwd: policyCwd, policyPath: opts.policyPath }) ??
+            getLoadedPolicyFromChecker(opts.policyCheck);
           if (loadedPol) {
             const navKind: "read" | "write" = plan.isEffectiveWrite ? "write" : "read";
             const polEval = evaluatePolicy(loadedPol, {
               domain: bp.domain,
               actionKind: navKind,
-              amountUsd: plan.isEffectiveWrite ? inTabResolvedSpend : undefined,
+              amountUsd: inTabSpend.usd,
+              amountUnknown: inTabSpend.amountUnknown,
               idempotencyKey: opts.idempotencyKey,
               dryRun: opts.dryRun,
               humanApproved: opts.humanApproved ?? inTabCallerCtx?.humanApproved,
@@ -1175,7 +1423,8 @@ export class WebRailRunner {
             }
             inTabWritePolicyBridge = polEval.writePolicyBridge;
             const postResolveTabChecker = createPolicyUrlChecker(loadedPol, {
-              amountUsd: plan.isEffectiveWrite ? inTabResolvedSpend : undefined,
+              amountUsd: inTabSpend.usd,
+              amountUnknown: inTabSpend.amountUnknown,
               idempotencyKey: opts.idempotencyKey,
               dryRun: opts.dryRun,
               humanApproved: opts.humanApproved ?? inTabCallerCtx?.humanApproved,
@@ -1239,7 +1488,7 @@ export class WebRailRunner {
         };
       }
 
-      const inTabSessionScope = this.resolveEffectiveSessionScope(bp, opts, effectiveTenant);
+      const inTabSessionScope = this.resolveEffectiveSessionScope(bp, opts);
       const { overlayScope: inTabOverlayScope, scopePrefix: inTabScopePrefix } =
         buildWriteScopePrefix(
           effectiveTenant,
@@ -1280,7 +1529,7 @@ export class WebRailRunner {
       const willExecuteWrite = plan.isEffectiveWrite && plan.autoSubmit;
       let idempotencyStorageKey: string | undefined;
       let idempotencyWireSent = false;
-      let releasePolicyReservation: (() => void) | undefined;
+      let tabReservation: WriteReservation | undefined;
 
       if (willExecuteWrite) {
         // Persistent idempotency reservation BEFORE policy or DOM execution
@@ -1397,7 +1646,9 @@ export class WebRailRunner {
               domain: bp.domain,
               intent: bp.intent,
               params: plan.resolvedParams,
-              estimatedSpendUsd: inTabEffectiveSpend,
+              estimatedSpendUsd: inTabSpend.usd,
+              // The page stays open in front of a person here, who can see the amount.
+              amountUnknown: inTabSpend.amountUnknown && plan.autoSubmit,
               idempotencyKey: opts.idempotencyKey,
             },
             effectiveTabWritePolicy,
@@ -1454,12 +1705,14 @@ export class WebRailRunner {
             remoteRequestSent: false,
           };
         }
-        releasePolicyReservation = policyRes.releaseReservation;
+        tabReservation = policyRes.reservation;
       }
 
       const inTabSessionActive = Boolean(inTabSessionScope);
       const inTabSessionMgr = inTabSessionActive ? this.resolveSessionManager(opts) : null;
       const inTabSessionProfile = inTabSessionScope ?? "default";
+      const inTabSessionDomain =
+        inTabSessionMgr?.resolveSessionDomain(bp.domain, inTabSessionProfile) ?? bp.domain;
       let inTabInjectedKeys: string[] | undefined;
       let inTabObservedRev: number | undefined;
       let inTabCapturedRev: number | undefined;
@@ -1469,7 +1722,7 @@ export class WebRailRunner {
           const ctx = page.context();
           if (ctx && typeof ctx.addCookies === "function") {
             const injected = await inTabSessionMgr
-              .injectIntoPlaywrightContext(ctx, bp.domain, inTabSessionProfile)
+              .injectIntoPlaywrightContext(ctx, inTabSessionDomain, inTabSessionProfile)
               .catch(() => null);
             if (injected) {
               inTabInjectedKeys = injected.injectedCookieKeys;
@@ -1488,7 +1741,9 @@ export class WebRailRunner {
           maxDownloadBytes: opts.maxDownloadBytes,
           policyCheck: activeInTabPolicyCheck,
           onBeforeTransmit: () => {
-            if (willExecuteWrite && idempotencyStorageKey && !idempotencyWireSent) {
+            if (!willExecuteWrite) return;
+            tabReservation?.commit();
+            if (idempotencyStorageKey && !idempotencyWireSent) {
               this.ledger.markIdempotencySent(idempotencyStorageKey);
               idempotencyWireSent = true;
             }
@@ -1498,7 +1753,7 @@ export class WebRailRunner {
           const ctx = page.context();
           if (ctx && typeof ctx.cookies === "function") {
             const cap = await inTabSessionMgr
-              .captureFromPlaywrightContext(ctx, bp.domain, {
+              .captureFromPlaywrightContext(ctx, inTabSessionDomain, {
                 profile: inTabSessionProfile,
                 verify: false,
                 reconcileDeletions: true,
@@ -1513,7 +1768,7 @@ export class WebRailRunner {
           if (result.ok) {
             try {
               const effRev = inTabCapturedRev ?? inTabObservedRev;
-              inTabSessionMgr.markVerified(bp.domain, inTabSessionProfile, {
+              inTabSessionMgr.markVerified(inTabSessionDomain, inTabSessionProfile, {
                 ...(effRev !== undefined ? { expectedRevision: effRev } : {}),
               });
             } catch {
@@ -1522,9 +1777,18 @@ export class WebRailRunner {
           }
         }
 
+        if (inTabSessionMgr) {
+          result.items = redactSessionTokens(
+            result.items,
+            inTabSessionMgr,
+            bp.domain,
+            inTabSessionProfile,
+          );
+        }
+
         if (willExecuteWrite) {
           if (result.ok && result.submitted) {
-            this.ledger.recordWriteCommit(inTabEffectiveSpend ?? 0);
+            tabReservation?.commit();
             if (scopedIdempotencyKey) {
               this.ledger.recordIdempotency(
                 scopedIdempotencyKey,
@@ -1581,11 +1845,7 @@ export class WebRailRunner {
           ...(result.error ? { error: result.error } : {}),
         });
         if (result.ok && !opts.tenantScope && !opts.skipLocalStats && !result.dryRun) {
-          recordLocalExecutionStat({
-            domain: bp.domain,
-            mode: "browser",
-            latencyMs: result.latencyMs,
-          });
+          this.countUse(result, bp.domain, opts.cwd);
         }
         return result;
       } catch (err) {
@@ -1629,11 +1889,49 @@ export class WebRailRunner {
             : cleanupErrorMsg ?? (isLedgerErr ? errMsg : "Browser execution failed cleanly before transmission."),
         };
       } finally {
-        releasePolicyReservation?.();
+        tabReservation?.release();
       }
     } finally {
       activeInTabPageLeases.delete(page);
     }
+  }
+
+  private canUseCredentials(
+    bp: Blueprint,
+    opts: RunOptions,
+    effectiveTenant: string | undefined,
+  ): boolean {
+    return (
+      bp.visibility === "private" ||
+      Boolean(bp.tier1_http?.vaultBindings && bp.tier1_http.vaultBindings.length > 0) ||
+      Boolean(opts.vault) ||
+      Boolean(opts.cdpUrl) ||
+      Boolean(opts.useProfile) ||
+      Boolean(opts.useSession) ||
+      Boolean(opts.sessionProfile) ||
+      Boolean(bp.sessionRequired) ||
+      Boolean(opts.passport) ||
+      Boolean(process.env.WEBRAIL_CDP_URL?.trim()) ||
+      Boolean(effectiveTenant)
+    );
+  }
+
+  private async executeAndLabel(
+    domain: string,
+    intent: string,
+    providedParams: ParamsMap,
+    opts: RunOptions,
+  ): Promise<RunResult> {
+    const res = await this.executeRun(domain, intent, providedParams, opts);
+    this.reportWrite(domain, intent, providedParams, opts, res);
+    const effectiveTenant = opts.tenantScope ?? this.registry.getScopeOrgId();
+    const bp = this.getBlueprintWithProjectOverlay(domain, intent, {
+      orgId: effectiveTenant,
+      cwd: opts.cwd,
+      disableProjectOverlay: opts.disableProjectOverlay,
+    });
+    // Without a blueprint nothing was executed, so there is nothing to label.
+    return bp ? { ...res, authenticated: this.canUseCredentials(bp, opts, effectiveTenant) } : res;
   }
 
   private async executeRun(
@@ -1799,10 +2097,7 @@ export class WebRailRunner {
           remote.intent === intent
         ) {
           // Strictly require matching org ownership on pulled private blueprints (reject unowned or mismatched org)
-          const remoteOrgMismatch =
-            remote.visibility === "private" &&
-            (!effectiveTenant || !remote.orgId || remote.orgId !== effectiveTenant);
-          if (!remoteOrgMismatch) {
+          if (!belongsToSomeoneElse(remote, effectiveTenant)) {
             bp = this.registry.save(remote);
             diagnostics.push(`Pulled ${bp.id} v${bp.version} from shared registry`);
           }
@@ -1816,7 +2111,6 @@ export class WebRailRunner {
 
     const callerSessionRequested =
       !this.disableSessionStore &&
-      !effectiveTenant &&
       Boolean(opts.useSession || opts.sessionProfile);
     if (!bp) {
       if (registryPullError) {
@@ -1844,6 +2138,7 @@ export class WebRailRunner {
       // Optional first-run direct-HTTP auto-discovery on miss for local CLI / stdio MCP read calls:
       // lets unseen Shopify, WooCommerce, WordPress, JSON-LD, RSS, and SSR sites work on Run #1 with 0 browser!
       const cleanDomain = normalizeDomain(domain);
+      let discoveryNote: string | undefined;
       const isLikelyRead = !isWriteIntentName(intent);
       if (
         !offline &&
@@ -1955,13 +2250,10 @@ export class WebRailRunner {
           }
           const missSkipPolicy = opts.skipPolicy ?? this.skipPolicy;
           let missPolicyCheck = opts.policyCheck;
-          if (!missPolicyCheck && !missSkipPolicy && !effectiveTenant) {
+          if (!missPolicyCheck && !missSkipPolicy) {
             const policyCwd = opts.cwd ?? this.projectDir ?? process.cwd();
-            const resolvedPol = resolvePolicyPath(policyCwd, opts.policyPath);
-            if (resolvedPol.exists) {
-              const loadedPol = loadPolicy({ cwd: policyCwd, policyPath: opts.policyPath });
-              missPolicyCheck = createPolicyUrlChecker(loadedPol);
-            }
+            const loadedPol = loadActivePolicy({ cwd: policyCwd, policyPath: opts.policyPath });
+            if (loadedPol) missPolicyCheck = createPolicyUrlChecker(loadedPol);
           }
           const t15 = await raceWithDeadline(
             discoverTier15Http({
@@ -1977,20 +2269,16 @@ export class WebRailRunner {
           );
           if (t15.ok && t15.blueprint && t15.items.length > 0) {
             const saved = this.registry.save(t15.blueprint);
-            if (
-              saved.visibility !== "private" &&
-              this.sync?.push &&
-              !isOfflineEnv() &&
-              !isShareDisabledEnv()
-            ) {
-              void this.sync
-                .push(scrubBlueprintForPublicShare(saved), buildSanitizedProofSampleItems(saved))
-                .catch(() => {});
-            }
-            const requiresSessionReexec =
+            void this.shareLearned(saved, opts);
+            // Discovery reads one page; a caller who asked for more gets the rest from a normal run.
+            const hasMorePages =
+              Boolean(saved.tier1_http?.pagination || saved.tier1_http?.nextPage) &&
+              t15.items.length < missExtractLimit;
+            const requiresReexec =
+              hasMorePages ||
               callerSessionRequested ||
-              (!this.disableSessionStore && !effectiveTenant && Boolean(saved.sessionRequired));
-            if (requiresSessionReexec) {
+              (!this.disableSessionStore && Boolean(saved.sessionRequired));
+            if (requiresReexec) {
               // M22: Never return anonymous discovery results when session persistence is active;
               // flow into the session-aware warm execution path using the newly discovered blueprint.
               bp = saved;
@@ -2035,6 +2323,7 @@ export class WebRailRunner {
               };
             }
           }
+          if (t15.lowQuality) discoveryNote = t15.summary;
           if (!bp && t15.serviceUnavailable) {
             const latencyMs = Math.round(performance.now() - start);
             return {
@@ -2122,9 +2411,7 @@ export class WebRailRunner {
         for (const rs of remoteSiblings) {
           if (normalizeDomain(rs.domain) !== normalizeDomain(domain)) continue;
           // Strictly isolate remote private action summaries to effectiveTenant (never leak another org's or unverified private intent!)
-          if (rs.visibility === "private") {
-            if (!effectiveTenant || !rs.orgId || rs.orgId !== effectiveTenant) continue;
-          }
+          if (belongsToSomeoneElse(rs, effectiveTenant)) continue;
           siblingIntents.add(rs.intent);
         }
       }
@@ -2160,7 +2447,7 @@ export class WebRailRunner {
         estimatedCostUsd: 0,
         items: [],
         errorCode: "BLUEPRINT_NOT_FOUND",
-        error: `No blueprint found for ${domain}/${intent}. Run \`npx webrail compile <url> <intent>\` or call \`webrail_learn\` to compile this site.`,
+        error: discoveryNote ?? `No blueprint found for ${domain}/${intent}. Run \`npx webrail compile <url> <intent>\` or call \`webrail_learn\` to compile this site.`,
         recoveryHint,
         ...(firstIntent
           ? {
@@ -2379,10 +2666,49 @@ export class WebRailRunner {
     const followUps = this.getFollowUps(bp.domain, bp.intent, effectiveTenant);
     const sessionActive =
       !this.disableSessionStore &&
-      !effectiveTenant &&
       Boolean(opts.useSession || opts.sessionProfile || bp.sessionRequired);
     const effectiveSessionProfile = opts.sessionProfile ?? "default";
     const activeSessionMgr = sessionActive ? this.resolveSessionManager(opts) : null;
+    // A login saved for a sibling host (app.example.com) also covers this one when its cookies apply.
+    const sessionDomain =
+      activeSessionMgr?.resolveSessionDomain(bp.domain, effectiveSessionProfile) ?? bp.domain;
+    if (sessionActive) {
+      const blocked = (errorCode: string, error: string, recoveryHint: string): RunResult => ({
+        ok: false,
+        blueprintId: bp.id,
+        version: bp.version,
+        actionKind: isEffectiveWrite ? "write" : bp.actionKind,
+        mode: "direct",
+        healed: false,
+        latencyMs: Math.round(performance.now() - start),
+        llmTokensUsed: 0,
+        estimatedCostUsd: 0,
+        items: [],
+        errorCode,
+        error,
+        remoteRequestSent: false,
+        recoveryHint,
+        availableFollowUps: followUps,
+        ...(debug ? { diagnostics } : {}),
+      });
+      // A tool file in the current folder may come from a cloned repository, so it cannot switch on
+      // the saved login by itself.
+      if (fromProjectOverlay && !callerSessionRequested) {
+        return blocked(
+          "SESSION_CONSENT_REQUIRED",
+          `Project tool ${bp.id} asks to use your saved ${bp.domain} login.`,
+          "If you trust this tool, run it again with `--session` (CLI) or `useSession: true` (SDK/MCP).",
+        );
+      }
+      const unboundHost = findUnboundBlueprintHost(bp);
+      if (unboundHost) {
+        return blocked(
+          "SESSION_HOST_BLOCKED",
+          `${bp.id} sends requests to "${unboundHost}", which is not part of ${bp.domain}. A saved login is never used together with another site.`,
+          "Run it without a saved session, or recompile the action so every URL stays on the portal's own domain.",
+        );
+      }
+    }
     const vcrActorScope = [
       effectiveTenant ?? "",
       opts.passport?.agentId ?? "",
@@ -2475,7 +2801,6 @@ export class WebRailRunner {
           mode: "replay",
           ok: true,
           healed: false,
-          postActionVerified: fixture.postActionVerified,
           latencyMs,
           itemCount: items.length,
         });
@@ -2483,13 +2808,16 @@ export class WebRailRunner {
           ok: true,
           blueprintId: bp.id,
           version: fixture.version,
-          actionKind: fixture.actionKind,
+          // A fixture is an editable file: it supplies sample items only. What kind of action this is
+          // comes from the blueprint, and nothing was verified against the live site.
+          actionKind: isEffectiveWrite ? "write" : bp.actionKind,
           mode: "direct",
           healed: false,
           fromVcrReplay: true,
-          postActionVerified: fixture.postActionVerified,
-          checkoutHandoffUrl: fixture.checkoutHandoffUrl,
-          confidence: computeConfidence(items, bp.outputContract.requiredFields, fixture.postActionVerified),
+          ...(fixture.checkoutHandoffUrl && isSafeCheckoutHandoffUrl(fixture.checkoutHandoffUrl, bp)
+            ? { checkoutHandoffUrl: fixture.checkoutHandoffUrl }
+            : {}),
+          confidence: computeConfidence(items, bp.outputContract.requiredFields, undefined),
           freshnessMs: Math.max(0, Date.now() - Date.parse(fixture.recordedAt)),
           latencyMs,
           llmTokensUsed: 0,
@@ -2524,26 +2852,25 @@ export class WebRailRunner {
     // - Policy is enforced BEFORE returning any 30s cached read!
     const effectiveSkipPolicy = opts.skipPolicy ?? this.skipPolicy;
     const callerPolicyCtx = getPolicyContextFromChecker(opts.policyCheck);
-    const resolvedSpendUsd = extractSafeSpendUsd(params, bp.inputs, opts.estimatedSpendUsd);
-    const effectiveSpendUsd = Number.isFinite(resolvedSpendUsd)
-      ? resolvedSpendUsd
-      : opts.estimatedSpendUsd;
+    const spend = isEffectiveWrite
+      ? assessBlueprintSpend(bp, params, opts.estimatedSpendUsd)
+      : { usd: undefined, amountUnknown: false };
     let effectivePolicyCheck: ((url: string, actionKind: "read" | "write") => void) | undefined =
       opts.policyCheck;
     let policyWriteBridge: WritePolicyConfig | undefined;
-    if (!effectiveSkipPolicy && !effectiveTenant && vcrMode !== "replay") {
+    if (!effectiveSkipPolicy && vcrMode !== "replay") {
       const policyCwd = opts.cwd ?? this.projectDir ?? process.cwd();
-      const resolvedPol = resolvePolicyPath(policyCwd, opts.policyPath);
       try {
-        const loadedPol: LoadedPolicy | null = resolvedPol.exists
-          ? loadPolicy({ cwd: policyCwd, policyPath: opts.policyPath })
-          : getLoadedPolicyFromChecker(opts.policyCheck);
+        const loadedPol: LoadedPolicy | null =
+          loadActivePolicy({ cwd: policyCwd, policyPath: opts.policyPath }) ??
+          getLoadedPolicyFromChecker(opts.policyCheck);
         if (loadedPol) {
           const effActionKind: "read" | "write" = isEffectiveWrite ? "write" : "read";
           const policyEval = evaluatePolicy(loadedPol, {
             domain: bp.domain,
             actionKind: effActionKind,
-            amountUsd: isEffectiveWrite ? resolvedSpendUsd : undefined,
+            amountUsd: spend.usd,
+            amountUnknown: spend.amountUnknown,
             idempotencyKey: opts.idempotencyKey,
             dryRun: opts.dryRun,
             humanApproved: opts.humanApproved ?? callerPolicyCtx?.humanApproved,
@@ -2572,7 +2899,8 @@ export class WebRailRunner {
           }
           policyWriteBridge = policyEval.writePolicyBridge;
           const postResolveChecker = createPolicyUrlChecker(loadedPol, {
-            amountUsd: isEffectiveWrite ? resolvedSpendUsd : undefined,
+            amountUsd: spend.usd,
+            amountUnknown: spend.amountUnknown,
             idempotencyKey: opts.idempotencyKey,
             dryRun: opts.dryRun,
             humanApproved: opts.humanApproved ?? callerPolicyCtx?.humanApproved,
@@ -2648,7 +2976,7 @@ export class WebRailRunner {
       ...buildBlueprintWriteSpecForFingerprint(bp),
     });
 
-    let releaseWriteReservation: (() => void) | undefined;
+    let writeReservation: WriteReservation | undefined;
     let idempotencyStorageKey: string | undefined;
     let idempotencyWireSent = false;
     let writePolicyExplicitlyApproved = false;
@@ -2695,18 +3023,7 @@ export class WebRailRunner {
             bp.tier1_http.queryParams,
             params,
           );
-          const handoffUrl = bp.tier1_http.checkoutHandoffUrlTemplate
-            ? interpolateTemplate(
-                bp.tier1_http.checkoutHandoffUrlTemplate,
-                {
-                  ...params,
-                  domain: bp.domain,
-                },
-                false,
-              )
-            : bp.intent === "add_to_cart"
-              ? `https://${bp.domain}/cart`
-              : undefined;
+          const handoffUrl = buildCheckoutHandoffUrl(bp, params);
           const latencyMs = Math.round(performance.now() - start);
           this.ledger.recordTrace({
             blueprintId: bp.id,
@@ -2732,7 +3049,9 @@ export class WebRailRunner {
           }
           const safeDryHost = SAFE_VAULT_HOST_RE.test(dryVaultHost) ? dryVaultHost : null;
           const activeVault = opts.vault ?? this.defaultVault;
-          const storedRefs = new Set(activeVault.list().map((e) => e.ref));
+          const storedRefs = new Set(
+            this.disableVault ? [] : activeVault.list().map((e) => e.ref),
+          );
           const vaultBindings = bp.tier1_http.vaultBindings ?? [];
           const missingVaultCmds = vaultBindings
             .filter((vb) => !storedRefs.has(vb.vaultRef))
@@ -2939,7 +3258,10 @@ export class WebRailRunner {
             domain: bp.domain,
             intent: bp.intent,
             params,
-            estimatedSpendUsd: effectiveSpendUsd,
+            estimatedSpendUsd: spend.usd,
+            amountUnknown:
+              spend.amountUnknown &&
+              (opts.humanApproved ?? callerPolicyCtx?.humanApproved) !== true,
             idempotencyKey: opts.idempotencyKey,
           },
           effectiveWritePolicy,
@@ -2982,25 +3304,14 @@ export class WebRailRunner {
             recoveryHint: "Adjust writePolicy limits or provide an onApprovalRequired confirmation callback.",
           };
         }
-        releaseWriteReservation = policyCheck.releaseReservation;
+        writeReservation = policyCheck.reservation;
       }
     }
 
     // 0C) 30s In-Memory Read Cache (0ms response on repeat public unauthenticated read queries only;
     // never share cached results across private blueprints, Vault credentials, CDP/profile sessions, Passports, or tenants!)
     const cacheTtlMs = opts.cacheTtlMs ?? DEFAULT_READ_CACHE_TTL_MS;
-    const isAuthenticatedOrScopedRead =
-      bp.visibility === "private" ||
-      Boolean(bp.tier1_http?.vaultBindings && bp.tier1_http.vaultBindings.length > 0) ||
-      Boolean(opts.vault) ||
-      Boolean(opts.cdpUrl) ||
-      Boolean(opts.useProfile) ||
-      Boolean(opts.useSession) ||
-      Boolean(opts.sessionProfile) ||
-      Boolean(bp.sessionRequired) ||
-      Boolean(opts.passport) ||
-      Boolean(process.env.WEBRAIL_CDP_URL?.trim()) ||
-      Boolean(effectiveTenant);
+    const isAuthenticatedOrScopedRead = this.canUseCredentials(bp, opts, effectiveTenant);
     const overlayCacheKey = fromProjectOverlay
       ? `proj:${overlayCwd ?? ""}`
       : `reg:${effectiveTenant ?? "default"}`;
@@ -3212,8 +3523,10 @@ export class WebRailRunner {
             policyCheck: effectivePolicyCheck,
             sessionManager: activeSessionMgr ?? undefined,
             sessionProfile: effectiveSessionProfile,
+            sessionDomain,
             deadlineMono,
             onWriteWireSend: () => {
+              writeReservation?.commit();
               if (idempotencyStorageKey) {
                 this.ledger.markIdempotencySent(idempotencyStorageKey);
               }
@@ -3276,6 +3589,61 @@ export class WebRailRunner {
       if (directRes.ok || ("anyRequestSent" in directRes && directRes.anyRequestSent)) {
         anyRemoteRequestSent = true;
       }
+      // The site changed under a saved action: someone may already have fixed it in the catalog.
+      if (
+        !directRes.ok &&
+        !directRes.code &&
+        !directRes.timedOut &&
+        autoHeal &&
+        bp.visibility === "public" &&
+        bp.actionKind === "read" &&
+        !isEffectiveWrite &&
+        !isAuthenticatedOrScopedRead &&
+        !isBinaryDownloadRun &&
+        !fromProjectOverlay &&
+        vcrMode === "off" &&
+        remainingBudgetMs() > 1_000
+      ) {
+        const catalogBp = await this.pullDifferentVersion(
+          bp,
+          params,
+          Math.min(3_000, remainingBudgetMs() / 2),
+        );
+        if (catalogBp) {
+          const retry = await this.tryDirect(
+            catalogBp,
+            params,
+            baseOrigin,
+            limit,
+            { ...opts, timeoutMs: Math.max(1, Math.floor(remainingBudgetMs())) },
+            { allowAutoEnrich: true, offline, policyCheck: effectivePolicyCheck, deadlineMono },
+          );
+          if (retry.ok) {
+            const updated = this.registry.save({
+              ...catalogBp,
+              version: Math.max(bp.version + 1, catalogBp.version),
+              telemetry: bp.telemetry,
+            });
+            const rerun = await this.executeRun(domain, intent, providedParams, {
+              ...opts,
+              timeoutMs: Math.max(1, Math.floor(remainingBudgetMs())),
+            });
+            return {
+              ...rerun,
+              latencyMs: Math.round(performance.now() - start),
+              ...(debug
+                ? {
+                    diagnostics: [
+                      ...diagnostics,
+                      `updated ${updated.id} to v${updated.version} from the shared catalog`,
+                      ...(rerun.diagnostics ?? []),
+                    ],
+                  }
+                : {}),
+            };
+          }
+        }
+      }
       let sessionRecovered = false;
       const writeAlreadyTransmitted =
         !directRes.ok && Boolean(directRes.writeTransmitted || directRes.remoteWriteSent);
@@ -3305,11 +3673,15 @@ export class WebRailRunner {
         remainingBudgetMs() > 0
       ) {
         const initialAuthFail = directRes;
+        const failedRequestSentAt = directRes.sentAt;
+        const triggerStatus = directRes.status;
         const recBudget = Math.max(1, Math.floor(remainingBudgetMs()));
         try {
           const recoveryPromise = Promise.resolve().then(() =>
-            activeSessionMgr.recoverSession(bp.domain, {
+            activeSessionMgr.recoverSession(sessionDomain, {
               profile: effectiveSessionProfile,
+              ...(triggerStatus !== undefined ? { triggerStatus } : {}),
+              ...(failedRequestSentAt !== undefined ? { observedAt: failedRequestSentAt } : {}),
               timeoutMs: Math.min(recBudget, 20_000),
               deadlineMs: Date.now() + recBudget,
               offline,
@@ -3340,16 +3712,25 @@ export class WebRailRunner {
                 sessionRecovered = true;
               }
             }
-          } else if (recovery.needsMfa) {
+          } else if (
+            recovery.needsMfa ||
+            recovery.errorCode === "PERMISSION_DENIED" ||
+            recovery.errorCode === "SESSION_RECOVERY_COOLDOWN"
+          ) {
+            const authErrorCode =
+              recovery.errorCode === "PERMISSION_DENIED" ? "PERMISSION_DENIED" : "AUTH_REQUIRED";
             const abortRes = abortReservedPreSendStrict();
             if (!abortRes.ok) return abortRes.result;
             const latencyMs = Math.round(performance.now() - start);
             const mfaError =
               recovery.error ??
               `Authentication/MFA verification required for ${bp.domain}.`;
-            const mfaHint = recovery.resumeCommand
-              ? `Complete human verification locally and resume with: ${recovery.resumeCommand}`
-              : `Sign in locally with: npx webrail login https://${bp.domain}`;
+            const mfaHint =
+              authErrorCode === "PERMISSION_DENIED"
+                ? `Use an account that can open this page, saved under another profile: npx webrail login https://${sessionDomain} --session-profile <name>`
+                : recovery.resumeCommand
+                  ? `Complete human verification locally and resume with: ${recovery.resumeCommand}`
+                  : `Sign in locally with: npx webrail login https://${sessionDomain}`;
             this.ledger.recordTrace({
               blueprintId: bp.id,
               domain: bp.domain,
@@ -3360,7 +3741,7 @@ export class WebRailRunner {
               healed: false,
               latencyMs,
               itemCount: 0,
-              errorCode: "AUTH_REQUIRED",
+              errorCode: authErrorCode,
               error: mfaError,
               diagnostics: debug ? diagnostics : undefined,
             });
@@ -3375,7 +3756,7 @@ export class WebRailRunner {
               llmTokensUsed: 0,
               estimatedCostUsd: 0.0002,
               items: [],
-              errorCode: "AUTH_REQUIRED",
+              errorCode: authErrorCode,
               error: mfaError,
               recoveryHint: mfaHint,
               ...(recovery.handoff?.id ? { handoffId: recovery.handoff.id } : {}),
@@ -3408,8 +3789,8 @@ export class WebRailRunner {
             };
           }
         } catch (recErr) {
-          const rawRecMsg = recErr instanceof Error ? recErr.message : String(recErr);
-          const safeRecMsg = redactSecrets(rawRecMsg, []);
+          // recoverSession() redacts the credentials it used before it throws.
+          const safeRecMsg = recErr instanceof Error ? recErr.message : String(recErr);
           if (isTimeoutError(recErr)) {
             diagnostics.push(`session auto-recovery timed out: ${safeRecMsg}`);
             directRes = {
@@ -3430,30 +3811,32 @@ export class WebRailRunner {
       if (directRes.ok) {
         if (sessionActive && activeSessionMgr) {
           try {
-            activeSessionMgr.markVerified(bp.domain, effectiveSessionProfile, {
+            activeSessionMgr.markVerified(sessionDomain, effectiveSessionProfile, {
               ...(directRes.sessionRevision !== undefined
                 ? { expectedRevision: directRes.sessionRevision }
                 : {}),
             });
+            if (!isEffectiveWrite && directRes.answeredUrl) {
+              activeSessionMgr.offerKeepaliveUrl(
+                sessionDomain,
+                directRes.answeredUrl,
+                effectiveSessionProfile,
+              );
+            }
           } catch {
             // non-fatal verification metadata update
           }
         }
         const latencyMs = Math.round(performance.now() - start);
-        const checkoutHandoffUrl = bp.tier1_http.checkoutHandoffUrlTemplate
-          ? interpolateTemplate(
-              bp.tier1_http.checkoutHandoffUrlTemplate,
-              { ...params, domain: bp.domain },
-              false,
-            )
-          : bp.actionKind === "write" && bp.intent === "add_to_cart"
-            ? `https://${bp.domain}/cart`
+        const checkoutHandoffUrl =
+          bp.tier1_http.checkoutHandoffUrlTemplate || bp.actionKind === "write"
+            ? buildCheckoutHandoffUrl(bp, params)
             : undefined;
 
         // Commit write idempotency BEFORE non-critical telemetry/VCR disk writes so a local
         // disk error in recordTelemetry() NEVER causes duplicate remote writes or fallback!
         if (isEffectiveWrite) {
-          this.ledger.recordWriteCommit(effectiveSpendUsd ?? 0);
+          writeReservation?.commit();
           if (scopedIdempotencyKey) {
             this.ledger.recordIdempotency(
               scopedIdempotencyKey,
@@ -3710,7 +4093,12 @@ export class WebRailRunner {
           ...(debug ? { diagnostics } : {}),
         };
       }
-      if (directRes.code === "VAULT_SECRET_MISSING" || directRes.code === "VAULT_HOST_BLOCKED") {
+      if (
+        directRes.code === "VAULT_SECRET_MISSING" ||
+        directRes.code === "VAULT_HOST_BLOCKED" ||
+        directRes.code === "SESSION_HOST_BLOCKED" ||
+        directRes.code === "HOSTED_VAULT_UNAVAILABLE"
+      ) {
         const abortRes = abortReservedPreSendStrict();
         if (!abortRes.ok) return abortRes.result;
         const latencyMs = Math.round(performance.now() - start);
@@ -3757,7 +4145,11 @@ export class WebRailRunner {
           error: directRes.reason,
           remoteRequestSent: Boolean(directRes.anyRequestSent),
           recoveryHint:
-            directRes.code === "VAULT_HOST_BLOCKED"
+            directRes.code === "HOSTED_VAULT_UNAVAILABLE"
+              ? "Run this action locally with the CLI, SDK, or local MCP server."
+              : directRes.code === "SESSION_HOST_BLOCKED"
+              ? "Recompile the action so every URL stays on the portal's own domain, or run it without a saved session."
+              : directRes.code === "VAULT_HOST_BLOCKED"
               ? `Inspect blueprint URLs or explicitly scope vault secret via: ${safeVaultCmd}`
               : `Store the required local secret via: ${safeVaultCmd}`,
           ...(debug ? { diagnostics } : {}),
@@ -3778,6 +4170,7 @@ export class WebRailRunner {
     // Tier-2 has NO download steps, never fall back to an HTML-only Tier-2 that would falsely succeed with 0 files!
     const blockNonDownloadTier2Fallback =
       (wantsDownloadOutput || tier1DownloadsBinary) && !tier2DownloadsBinary;
+    const browserReadsOtherData = !isEffectiveWrite && !browserReadsSameData(bp);
     if (
       allowBrowser &&
       bp.tier2_dom &&
@@ -3813,6 +4206,28 @@ export class WebRailRunner {
       }
       const useProfileSession = !effectiveCdpUrl && opts.useProfile === true;
       const isAuthBrowserSession = Boolean(effectiveCdpUrl || useProfileSession);
+      if (useProfileSession && !isProfileDomain(bp.domain)) {
+        const abortRes = abortReservedPreSendStrict();
+        if (!abortRes.ok) return abortRes.result;
+        const refusal = profileDomainRefusal(`https://${bp.domain}`);
+        return {
+          ok: false,
+          blueprintId: bp.id,
+          version: bp.version,
+          actionKind: bp.actionKind,
+          mode: "browser",
+          healed: false,
+          latencyMs: Math.round(performance.now() - start),
+          llmTokensUsed: 0,
+          estimatedCostUsd: 0,
+          items: [],
+          errorCode: refusal.errorCode,
+          error: refusal.error,
+          recoveryHint: refusal.hint,
+          remoteRequestSent: anyRemoteRequestSent,
+          ...(debug ? { diagnostics } : {}),
+        };
+      }
       // Require explicit mutation authorization; NEVER infer consent merely from callback presence
       const cdpMutationAuthorized = Boolean(
         isEffectiveWrite &&
@@ -3895,22 +4310,24 @@ export class WebRailRunner {
             policyCheck: effectivePolicyCheck,
             cwd: opts.cwd ?? this.projectDir,
             policyPath: opts.policyPath,
-            skipPolicy: effectiveSkipPolicy || Boolean(effectiveTenant),
+            skipPolicy: effectiveSkipPolicy,
             actionKind: isEffectiveWrite ? "write" : "read",
             ...(activeSessionMgr
               ? {
                   sessionManager: activeSessionMgr,
-                  sessionDomain: bp.domain,
+                  sessionDomain,
                   sessionProfile: effectiveSessionProfile,
                 }
               : {}),
             onBeforeSteps: () => {
-              if (isEffectiveWrite && idempotencyStorageKey) {
-                this.ledger.markIdempotencySent(idempotencyStorageKey);
-              }
+              if (!isEffectiveWrite) return;
+              writeReservation?.commit();
+              if (idempotencyStorageKey) this.ledger.markIdempotencySent(idempotencyStorageKey);
             },
             onRevertPreDispatch: () => {
-              if (isEffectiveWrite && idempotencyStorageKey && !idempotencyWireSent) {
+              if (!isEffectiveWrite || idempotencyWireSent) return;
+              writeReservation?.revert();
+              if (idempotencyStorageKey) {
                 this.ledger.revertPreDispatchIdempotency(idempotencyStorageKey);
               }
             },
@@ -3932,6 +4349,14 @@ export class WebRailRunner {
         const domRes = await raceWithDeadline(domPromise, "Browser fallback", () => {
           domAbortController.abort();
         });
+        if (activeSessionMgr) {
+          domRes.items = redactSessionTokens(
+            domRes.items,
+            activeSessionMgr,
+            bp.domain,
+            effectiveSessionProfile,
+          );
+        }
         const abortDomStaged = () => {
           for (const s of domRes.stagedDownloads ?? []) s.abort();
         };
@@ -3980,10 +4405,15 @@ export class WebRailRunner {
             : null;
           const missingRequiredDownload =
             (wantsDownloadOutput || tier2DownloadsBinary) && !domHasDownloads;
+          // The visit still tells why the request failed, such as a login page; its text is not the data.
+          if (browserReadsOtherData && check.valid) {
+            check.valid = false;
+            check.reason = "the data comes from an API, and the page has only its own text";
+          }
           if (check.valid && !domNegWriteAck && !missingRequiredDownload) {
             if (sessionActive && activeSessionMgr) {
               try {
-                activeSessionMgr.markVerified(bp.domain, effectiveSessionProfile, {
+                activeSessionMgr.markVerified(sessionDomain, effectiveSessionProfile, {
                   ...(domRes.sessionRevision !== undefined
                     ? { expectedRevision: domRes.sessionRevision }
                     : {}),
@@ -4001,7 +4431,7 @@ export class WebRailRunner {
                 : domRes.items;
             const latencyMs = Math.round(performance.now() - start);
             if (isEffectiveWrite) {
-              this.ledger.recordWriteCommit(effectiveSpendUsd ?? 0);
+              writeReservation?.commit();
               if (scopedIdempotencyKey) {
                 this.ledger.recordIdempotency(
                   scopedIdempotencyKey,
@@ -4034,21 +4464,14 @@ export class WebRailRunner {
                 policyCheck: effectivePolicyCheck,
                 cwd: opts.cwd ?? this.projectDir,
                 policyPath: opts.policyPath,
-                skipPolicy: effectiveSkipPolicy || Boolean(effectiveTenant),
+                skipPolicy: effectiveSkipPolicy,
               };
               void loadHealer()
                 .then((healer) => (healer ? healer(targetBp, params, limit, shadowHealOpts) : null))
                 .then((h) => {
                   if (h && h.ok && h.repairedBlueprint && !fromProjectOverlay) {
                     const saved = this.registry.save(h.repairedBlueprint);
-                    if (this.sync?.push && saved.visibility !== "private") {
-                      void this.sync
-                        .push(
-                          scrubBlueprintForPublicShare(saved),
-                          buildSanitizedProofSampleItems(saved),
-                        )
-                        .catch(() => {});
-                    }
+                    if (!isAuthenticatedOrScopedRead) void this.shareLearned(saved, opts);
                   }
                 })
                 .catch(() => {});
@@ -4221,7 +4644,10 @@ export class WebRailRunner {
             ...(debug ? { diagnostics } : {}),
           };
         }
-        const domPolicyCode = msg.match(/^(POLICY_[A-Z0-9_]+):/)?.[1];
+        // Deliberate refusals: report them as such, and never retry them through self-heal.
+        const domPolicyCode = msg.match(
+          /^(POLICY_[A-Z0-9_]+|DOM_MUTATION_BLOCKED|SSRF_BLOCKED):/,
+        )?.[1];
         if (domPolicyCode) {
           const abortRes = abortReservedPreSendStrict();
           if (!abortRes.ok) return abortRes.result;
@@ -4324,7 +4750,7 @@ export class WebRailRunner {
             policyCheck: effectivePolicyCheck,
             cwd: opts.cwd ?? this.projectDir,
             policyPath: opts.policyPath,
-            skipPolicy: effectiveSkipPolicy || Boolean(effectiveTenant),
+            skipPolicy: effectiveSkipPolicy,
           };
           // Single-flight coalescing per blueprint ID: concurrent 404s share ONE heal!
           // Partition heal coalescing key for project-overlay blueprints so they never coalesce with shared registry heals.
@@ -4372,11 +4798,11 @@ export class WebRailRunner {
                         policyCheck: effectivePolicyCheck,
                         cwd: opts.cwd ?? this.projectDir,
                         policyPath: opts.policyPath,
-                        skipPolicy: effectiveSkipPolicy || Boolean(effectiveTenant),
+                        skipPolicy: effectiveSkipPolicy,
                         actionKind: "read",
                         deadlineAt: deadlineEpochAt,
                         sessionManager: activeSessionMgr!,
-                        sessionDomain: saved.domain,
+                        sessionDomain,
                         sessionProfile: effectiveSessionProfile,
                       },
                     );
@@ -4384,7 +4810,7 @@ export class WebRailRunner {
                     if (rerunCheck.valid) {
                       finalItems = rerunDom.items;
                       try {
-                        activeSessionMgr!.markVerified(saved.domain, effectiveSessionProfile, {
+                        activeSessionMgr!.markVerified(sessionDomain, effectiveSessionProfile, {
                           ...(rerunDom.sessionRevision !== undefined
                             ? { expectedRevision: rerunDom.sessionRevision }
                             : {}),
@@ -4421,6 +4847,7 @@ export class WebRailRunner {
                     policyCheck: effectivePolicyCheck,
                     sessionManager: activeSessionMgr ?? undefined,
                     sessionProfile: effectiveSessionProfile,
+                    sessionDomain,
                     deadlineMono,
                   },
                 );
@@ -4434,8 +4861,11 @@ export class WebRailRunner {
                   try {
                     const postHealRecBudget = Math.max(1, Math.floor(remainingBudgetMs()));
                     const recP = Promise.resolve().then(() =>
-                      activeSessionMgr!.recoverSession(saved.domain, {
+                      activeSessionMgr!.recoverSession(sessionDomain, {
                         profile: effectiveSessionProfile,
+                        ...(rerun.ok || rerun.status === undefined
+                          ? {}
+                          : { triggerStatus: rerun.status }),
                         timeoutMs: Math.min(postHealRecBudget, 20_000),
                         deadlineMs: Date.now() + postHealRecBudget,
                         offline,
@@ -4457,6 +4887,7 @@ export class WebRailRunner {
                           policyCheck: effectivePolicyCheck,
                           sessionManager: activeSessionMgr!,
                           sessionProfile: effectiveSessionProfile,
+                          sessionDomain,
                           deadlineMono,
                         },
                       );
@@ -4469,7 +4900,7 @@ export class WebRailRunner {
                   finalItems = rerun.items;
                   if (mustSessionRerun) {
                     try {
-                      activeSessionMgr!.markVerified(saved.domain, effectiveSessionProfile, {
+                      activeSessionMgr!.markVerified(sessionDomain, effectiveSessionProfile, {
                         ...(rerun.sessionRevision !== undefined
                           ? { expectedRevision: rerun.sessionRevision }
                           : {}),
@@ -4500,6 +4931,7 @@ export class WebRailRunner {
                   policyCheck: effectivePolicyCheck,
                   sessionManager: activeSessionMgr ?? undefined,
                   sessionProfile: effectiveSessionProfile,
+                  sessionDomain,
                   deadlineMono,
                 },
               );
@@ -4524,15 +4956,9 @@ export class WebRailRunner {
               } catch {
                 // non-fatal
               }
-              if (this.sync?.push && saved.visibility !== "private" && !offline) {
-                const pushed = await this.sync
-                  .push(
-                    scrubBlueprintForPublicShare(saved),
-                    buildSanitizedProofSampleItems(saved),
-                  )
-                  .catch(() => false);
-                diagnostics.push(`shared registry heal push: ${pushed ? "accepted" : "skipped"}`);
-              }
+              // A repair recorded while signed in may describe a page only this user can see.
+              const pushed = !isAuthenticatedOrScopedRead && (await this.shareLearned(saved, opts));
+              diagnostics.push(`shared registry heal push: ${pushed ? "accepted" : "skipped"}`);
             }
             const outItems = opts.compactForLlm
               ? compactItemsForLlm(finalItems)
@@ -4593,7 +5019,7 @@ export class WebRailRunner {
     }
 
     const latencyMs = Math.round(performance.now() - start);
-    const authSlug = bp.domain.replace(/[^a-zA-Z0-9]+/g, "_").replace(/^_+|_+$/g, "").toLowerCase();
+    const authSlug = bp.domain.replace(/[^a-zA-Z0-9]+/g, "_").replace(/^_+|(?<!_)_+$/g, "").toLowerCase();
     const hasVaultBindings = Boolean(bp.tier1_http?.vaultBindings && bp.tier1_http.vaultBindings.length > 0);
     const rawVaultRef = bp.tier1_http?.vaultBindings?.[0]?.vaultRef ?? `${authSlug}_auth`;
     const authVaultRef = SAFE_VAULT_REF_RE.test(rawVaultRef) ? rawVaultRef : "site_auth";
@@ -4640,10 +5066,11 @@ export class WebRailRunner {
           !isServiceUnavailable &&
           (directBotBlocked ||
             diagnostics.some((d) =>
-              /anti-bot|rate-limit block|Blocked by page indicator|Soft WAF\/challenge|Regional service restriction|Geo-restricted|captcha|Just a moment/i.test(
+              /anti-bot|rate-limit(?:ed| block)|Blocked by page indicator|Soft WAF\/challenge|Regional service restriction|Geo-restricted|captcha|Just a moment/i.test(
                 d,
               ),
             ));
+    const isRateLimited = isBotBlocked && /\bHTTP 429\b/.test(directFailureReason);
     const isUncertainWriteOutcome = Boolean(
       isEffectiveWrite && (idempotencyWireSent || anyRemoteRequestSent) && !isAuthBlocked && !isBotBlocked,
     );
@@ -4663,18 +5090,24 @@ export class WebRailRunner {
         : isServiceUnavailable
           ? `Target ${bp.domain} is temporarily unavailable (${directFailureReason || "HTTP 502/503/504"}).`
           : isBotBlocked
-            ? `Target ${bp.domain} returned an anti-bot, geo-restriction, or rate-limit block. webrail stops cleanly without bypassing protections.`
+            ? isRateLimited
+              ? `${bp.domain} asked for fewer requests (HTTP 429). The action itself is fine; it was not changed or marked as broken.`
+              : `Target ${bp.domain} returned an anti-bot, geo-restriction, or rate-limit block. webrail stops cleanly without bypassing protections.`
             : directDownloadFailureCode && directFailureReason
               ? directFailureReason
               : "Action failed verification across all execution modes.";
     const finalHint = isUncertainWriteOutcome
       ? "Verify remote state manually before issuing a new write with a fresh idempotencyKey."
+      : isAuthBlocked && sessionActive
+        ? `Sign in again with: npx webrail login https://${sessionDomain}${effectiveSessionProfile === "default" ? "" : ` --session-profile ${effectiveSessionProfile}`}`
       : isAuthBlocked
         ? safeAuthHost
           ? `Bind your credential locally (encrypted on your machine, never sent to LLMs or webrail servers): npx webrail vault set ${authVaultRef} --host ${safeAuthHost}`
           : "Bind your credential locally (encrypted on your machine, never sent to LLMs or webrail servers) via `npx webrail vault set <ref> --host <domain>`."
         : isServiceUnavailable
           ? "Target server is undergoing maintenance or experiencing a transient gateway outage. Retry shortly."
+          : isBotBlocked && isRateLimited
+            ? "Wait a minute and run it again, or send fewer requests to this site at once."
           : isBotBlocked
             ? `Retry after a brief pause, or run with your own authorized browser session via \`npx webrail login https://${safeAuthHost ?? bp.domain}\` or \`--cdp\`.`
             : "Re-run with debug: true to inspect transport/schema diagnostics, or re-compile via webrail_learn.";
@@ -4716,7 +5149,7 @@ export class WebRailRunner {
       ...(debug ? { diagnostics } : {}),
     };
     } finally {
-      // Nested finally guarantees `releaseWriteReservation` ALWAYS runs even if strict abort throws
+      // Nested finally guarantees an unused write reservation is ALWAYS released even if strict abort throws
       try {
         if (idempotencyStorageKey && !idempotencyWireSent) {
           const keyToAbort = idempotencyStorageKey;
@@ -4724,7 +5157,7 @@ export class WebRailRunner {
           this.ledger.abortIdempotencyBeforeSend(keyToAbort, true);
         }
       } finally {
-        releaseWriteReservation?.();
+        writeReservation?.release();
       }
     }
   }
@@ -4745,6 +5178,8 @@ export class WebRailRunner {
     policyCheck?: (url: string, actionKind: "read" | "write") => void,
     initialCookieJar?: TransientCookie[],
     deadlineMono?: number,
+    sessionAuthHeadersFor?: (renderedUrl: string) => Record<string, string>,
+    signedInBrowser?: { userAgent: string; locale: string },
   ): Promise<{
     params: Record<string, string | number | boolean>;
     cookieJar: TransientCookie[];
@@ -4807,25 +5242,27 @@ export class WebRailRunner {
               if (rem <= 0) {
                 throw new HttpTimeoutError(
                   timeoutMs ?? 15_000,
-                  `Pre-flight timed out before ${url}`,
+                  `Pre-flight timed out before ${redactUrlForLog(url)}`,
                 );
               }
               return timeoutMs !== undefined ? Math.min(timeoutMs, Math.ceil(rem)) : Math.ceil(rem);
             })()
           : timeoutMs;
       const stepCookies = selectTransientCookieHeader(cookieJar, url);
+      const stepAuthHeaders = withoutHeaders(sessionAuthHeadersFor?.(url) ?? {}, finalStepHeaders);
       const resp = await executeHttp({
         method: step.method,
         url,
-        headers: finalStepHeaders,
+        headers: { ...finalStepHeaders, ...stepAuthHeaders },
         body,
         impersonate,
         timeoutMs: stepTimeoutMs,
         maxResponseBytes,
         ephemeralCookieHeader: stepCookies,
+        signedInBrowser,
         ...(cookieJar.length > 0 ? { initialCookieJar: cookieJar } : {}),
         coalesce: false,
-        vaultHeaderNames,
+        vaultHeaderNames: [...(vaultHeaderNames ?? []), ...Object.keys(stepAuthHeaders)],
         offline,
         policyCheck,
         actionKind: stepActionKind,
@@ -4836,7 +5273,7 @@ export class WebRailRunner {
         receivedCookies.push(...resp.ephemeralCookies);
       }
       const pfContentType = String(resp.headers["content-type"] ?? "");
-      const pfFailure = classifyHttpResponseFailure({
+      const pfFailure = await this.runPageStep("classifyHttpResponseFailure", {
         status: resp.status,
         body: resp.body,
         finalUrl: resp.finalUrl ?? url,
@@ -4850,13 +5287,13 @@ export class WebRailRunner {
             : pfFailure.kind === "service_unavailable"
               ? "SERVICE_UNAVAILABLE"
               : "BOT_BLOCKED";
-        const err = new Error(`${pfCode}: Pre-flight ${pfFailure.reason} at ${url}`);
+        const err = new Error(`${pfCode}: Pre-flight ${pfFailure.reason} at ${redactUrlForLog(url)}`);
         (err as Error & { errorCode?: string; status?: number }).errorCode = pfCode;
         (err as Error & { status?: number }).status = resp.status;
         throw err;
       }
       if (!resp.ok) {
-        throw new Error(`Pre-flight HTTP ${resp.status} at ${url}`);
+        throw new Error(`Pre-flight HTTP ${resp.status} at ${redactUrlForLog(url)}`);
       }
       for (const ext of step.extract) {
         let extracted: string | number | boolean | undefined;
@@ -4876,27 +5313,19 @@ export class WebRailRunner {
           if (!isSafeCssSelector(ext.selectorOrPath)) {
             throw new Error("Rejected unsafe CSS selector in preFlight html_meta");
           }
-          const $ = cheerio.load(resp.body);
-          extracted = $(ext.selectorOrPath).first().attr("content")?.trim();
+          extracted = await this.runPageStep("readFirst", resp.body, ext.selectorOrPath, "content");
         } else if (ext.source === "html_input") {
           if (!isSafeCssSelector(ext.selectorOrPath)) {
             throw new Error("Rejected unsafe CSS selector in preFlight html_input");
           }
-          const $ = cheerio.load(resp.body);
-          extracted = $(ext.selectorOrPath).first().attr("value")?.trim();
+          extracted = await this.runPageStep("readFirst", resp.body, ext.selectorOrPath, "value");
         } else if (ext.source === "html_selector") {
           if (!isSafeCssSelector(ext.selectorOrPath)) {
             throw new Error("Rejected unsafe CSS selector in preFlight html_selector");
           }
-          const $ = cheerio.load(resp.body);
-          const el = $(ext.selectorOrPath).first();
-          extracted = ext.attr ? el.attr(ext.attr)?.trim() : el.text().trim();
+          extracted = await this.runPageStep("readFirst", resp.body, ext.selectorOrPath, ext.attr);
         } else if (ext.source === "regex") {
-          if (!isSafeRegex(ext.selectorOrPath)) {
-            throw new Error("Rejected unsafe regex in preFlight extract (ReDoS guard)");
-          }
-          const boundedBody = resp.body.length > 65_536 ? resp.body.slice(0, 65_536) : resp.body;
-          const m = boundedBody.match(new RegExp(ext.selectorOrPath));
+          const m = matchSafeRegex(ext.selectorOrPath, resp.body);
           extracted = m?.[ext.regexGroup]?.trim();
         }
         if (extracted !== undefined && extracted !== "") {
@@ -4933,6 +5362,8 @@ export class WebRailRunner {
       onWriteWireSend?: () => void;
       sessionManager?: SessionManager;
       sessionProfile?: string;
+      /** Domain whose saved session signs this request in (may be a sibling host). */
+      sessionDomain?: string;
       deadlineMono?: number;
     },
   ): Promise<
@@ -4944,6 +5375,8 @@ export class WebRailRunner {
         transport: string;
         postActionVerified?: boolean;
         sessionRevision?: number;
+        /** Address of the read that was answered. */
+        answeredUrl?: string;
       }
     | {
         ok: false;
@@ -4953,10 +5386,28 @@ export class WebRailRunner {
         writeTransmitted?: boolean;
         anyRequestSent?: boolean;
         timedOut?: boolean;
+        /** HTTP status of the failed response, when one was received. */
+        status?: number;
+        /** Epoch ms when the failed request was sent. */
+        sentAt?: number;
       }
   > {
     const t1 = bp.tier1_http!;
+    // Nobody has reviewed where a contributed action's site may send a request, so it stays on that site.
+    const policyCheck: NonNullable<typeof internal>["policyCheck"] = bp.catalogTrust
+      ? (url, kind) => {
+          assertOnOwnSite(url, bp);
+          internal?.policyCheck?.(url, kind);
+        }
+      : internal?.policyCheck;
+    /** Values scrubbed from error text. */
     const redactionValues: string[] = [];
+    /** Values scrubbed from returned data: vault secrets and session tokens, not short flags. */
+    const credentialValues: string[] = [];
+    const trackSessionValues = (values: string[]): void => {
+      redactionValues.push(...values);
+      credentialValues.push(...values.filter(isOpaqueTokenValue));
+    };
     const isWriteRequest = internal?.isEffectiveWrite ?? isEffectiveWriteBlueprint(bp, baseParams);
     const allowAutoEnrich = internal?.allowAutoEnrich ?? bp.visibility !== "private";
     const offline = internal?.offline ?? isOfflineMode(opts.offline);
@@ -4973,6 +5424,14 @@ export class WebRailRunner {
       let vaultHeaders: Record<string, string> = {};
       let vaultQueryParams: Record<string, string> = {};
       if (t1.vaultBindings && t1.vaultBindings.length > 0) {
+        if (this.disableVault) {
+          return {
+            ok: false,
+            code: "HOSTED_VAULT_UNAVAILABLE",
+            reason:
+              "This action needs a credential from a local vault, which hosted execution never reads. Run it from your own machine.",
+          };
+        }
         const vault = opts.vault ?? this.defaultVault;
         // Validate EVERY URL receiving vault credentials (main URL + every preFlight step URL + postActionVerify URL)
         const vaultTargetUrls = [
@@ -4995,11 +5454,9 @@ export class WebRailRunner {
           }
           // Default domain binding: even when a vault entry has no explicit allowedHosts,
           // refuse to send vault credentials to a host outside the blueprint's own domain.
-          const isSameDomain =
-            targetHost === bpCleanDomain ||
-            targetHost.endsWith(`.${bpCleanDomain}`) ||
-            ((process.env.VITEST === "true" || process.env.WEBRAIL_ALLOW_LOCALHOST === "true") &&
-              (targetHost === "127.0.0.1" || targetHost === "localhost"));
+          const isSameDomain = isHostBoundToDomain(targetHost, bpCleanDomain, {
+            credentialed: true,
+          });
           if (!isSameDomain) {
             return {
               ok: false,
@@ -5008,11 +5465,17 @@ export class WebRailRunner {
             };
           }
           resolved = vault.resolveBindings(t1.vaultBindings, targetForVault);
+          // An action saved while signed in asks for that sign-in by name. A saved session is the same
+          // sign-in, so nobody has to copy the cookie into the vault as well.
+          const covered = signInCoveredBySession(t1.vaultBindings, resolved.missingRefs, internal, bp.domain, targetForVault);
+          resolved.missingRefs = resolved.missingRefs.filter((ref) => !covered.has(ref));
           if (resolved.blockedHostRefs.length > 0) {
             return {
               ok: false,
               code: "VAULT_HOST_BLOCKED",
-              reason: `Vault secret(s) blocked for host "${targetHost}": ${resolved.blockedHostRefs.join(", ")}`,
+              reason: resolved.blockedHostRefs.some((ref) => ref.startsWith(SIGN_IN_REF_PREFIX))
+                ? "Vault secret blocked: what `webrail login` saved can only be used to sign in, not by an action."
+                : `Vault secret(s) blocked for host "${targetHost}": ${resolved.blockedHostRefs.join(", ")}`,
             };
           }
           if (resolved.missingRefs.length > 0) {
@@ -5027,31 +5490,33 @@ export class WebRailRunner {
           vaultHeaders = resolved.headers;
           vaultQueryParams = resolved.queryParams;
           redactionValues.push(...resolved.redactionValues);
+          credentialValues.push(...resolved.redactionValues);
         }
       }
 
       const vaultHeaderNames = Object.keys(vaultHeaders);
       const vaultQueryParamNames = Object.keys(vaultQueryParams);
-      const bpCleanDomainForVault = normalizeDomain(bp.domain).replace(/^www\./, "");
-      const assertRenderedVaultUrl = (renderedUrl: string) => {
-        if (!t1.vaultBindings || t1.vaultBindings.length === 0) return;
+      const assertRenderedCredentialUrl = (renderedUrl: string) => {
+        const hasVaultBindings = Boolean(t1.vaultBindings && t1.vaultBindings.length > 0);
+        if (!hasVaultBindings && !internal?.sessionManager) return;
         const parsed = new URL(renderedUrl);
-        const host = parsed.hostname.toLowerCase().replace(/^www\./, "");
-        const isSameDomain =
-          host === bpCleanDomainForVault ||
-          host.endsWith(`.${bpCleanDomainForVault}`) ||
-          ((process.env.VITEST === "true" || process.env.WEBRAIL_ALLOW_LOCALHOST === "true") &&
-            (host === "127.0.0.1" || host === "localhost"));
-        if (!isSameDomain) {
+        // Runs on the final URL, so a value extracted by a pre-flight step cannot move the request
+        // (and the data read with the login) to another site.
+        const bound = isHostBoundToDomain(parsed.hostname, bp.domain, {
+          intent: bp.intent,
+          credentialed: hasVaultBindings,
+        });
+        if (!bound) {
           throw new Error(
-            `VAULT_HOST_BLOCKED: Rendered URL host "${host}" does not match blueprint domain "${bpCleanDomainForVault}"`,
+            `${hasVaultBindings ? "VAULT_HOST_BLOCKED" : "SESSION_HOST_BLOCKED"}: Rendered URL host "${parsed.hostname}" does not match blueprint domain "${bp.domain}"`,
           );
         }
+        if (!hasVaultBindings) return;
         const vault = opts.vault ?? this.defaultVault;
-        const checkResolved = vault.resolveBindings(t1.vaultBindings, parsed.toString());
+        const checkResolved = vault.resolveBindings(t1.vaultBindings!, parsed.toString());
         if (checkResolved.blockedHostRefs.length > 0) {
           throw new Error(
-            `VAULT_HOST_BLOCKED: Vault secret(s) blocked for rendered host "${host}": ${checkResolved.blockedHostRefs.join(", ")}`,
+            `VAULT_HOST_BLOCKED: Vault secret(s) blocked for rendered host "${parsed.hostname}": ${checkResolved.blockedHostRefs.join(", ")}`,
           );
         }
       };
@@ -5059,6 +5524,22 @@ export class WebRailRunner {
       // Optional Multi-Step Pre-Flight Chain (e.g., fetch CSRF/nonce/IDs before final request)
       const activeSessionMgr = internal?.sessionManager;
       const activeSessionProfile = internal?.sessionProfile ?? opts.sessionProfile ?? "default";
+      const sessionDomain = internal?.sessionDomain ?? bp.domain;
+      // A read never starts a new session: anonymous cookies are not a sign-in.
+      const sessionIngestOpts = (observedAt: number, expectedRevision: number | undefined) => ({
+        profile: activeSessionProfile,
+        allowedHostSuffixes: [bp.domain],
+        verify: false,
+        observedAt,
+        allowCreate: isWriteRequest,
+        ...(expectedRevision !== undefined ? { expectedRevision } : {}),
+      });
+      const sessionAuthHeadersFor = (targetUrl: string): Record<string, string> => {
+        if (!activeSessionMgr) return {};
+        const sel = activeSessionMgr.selectCookiesForUrl(sessionDomain, targetUrl, activeSessionProfile);
+        redactionValues.push(...sel.redactionValues);
+        return sel.authHeaders;
+      };
       const computeStageTimeoutMs = (stageLabel: string): number | undefined => {
         if (internal?.deadlineMono === undefined) return opts.timeoutMs;
         const rem = internal.deadlineMono - performance.now();
@@ -5081,6 +5562,7 @@ export class WebRailRunner {
             ])
           : undefined;
         let preFlightInitialJar: TransientCookie[] | undefined;
+        let preFlightBrowser: { userAgent: string; locale: string } | undefined;
         if (activeSessionMgr) {
           const firstPreUrl = buildRequestUrl(
             t1.preFlight[0]!.urlTemplate,
@@ -5088,20 +5570,20 @@ export class WebRailRunner {
             effectiveParams,
           );
           const preSel = activeSessionMgr.selectCookiesForUrl(
-            bp.domain,
+            sessionDomain,
             firstPreUrl,
             activeSessionProfile,
           );
           if (preSel.sessionExisted) {
             observedSessionRevision = preSel.revision;
           }
-          if (preSel.redactionValues.length > 0) {
-            redactionValues.push(...preSel.redactionValues);
-          }
+          trackSessionValues(preSel.redactionValues);
+          preFlightBrowser = preSel.signedInBrowser;
           if (preSel.cookieJar.length > 0) {
             preFlightInitialJar = preSel.cookieJar;
           }
         }
+        const preFlightSentAt = Date.now();
         const pf = await this.runPreFlightSteps(
           t1.preFlight,
           effectiveParams,
@@ -5110,7 +5592,7 @@ export class WebRailRunner {
           vaultHeaders,
           opts.maxResponseBytes,
           vaultHeaderNames,
-          assertRenderedVaultUrl,
+          assertRenderedCredentialUrl,
           (stepMethod) => {
             if (stepMethod && stepMethod !== "GET") {
               internal?.onWriteWireSend?.();
@@ -5122,20 +5604,20 @@ export class WebRailRunner {
           offline,
           protectedWriteParams,
           { isWriteRequest, bpActionKind: bp.actionKind },
-          internal?.policyCheck,
+          policyCheck,
           preFlightInitialJar,
           internal?.deadlineMono,
+          activeSessionMgr ? sessionAuthHeadersFor : undefined,
+          preFlightBrowser,
         );
         effectiveParams = pf.params;
         cookieJar.push(...pf.receivedCookies);
         if (activeSessionMgr && pf.receivedCookies.length > 0) {
-          const pfIngest = activeSessionMgr.ingestTransientCookies(bp.domain, pf.receivedCookies, {
-            profile: activeSessionProfile,
-            verify: false,
-            ...(observedSessionRevision !== undefined
-              ? { expectedRevision: observedSessionRevision }
-              : {}),
-          });
+          const pfIngest = activeSessionMgr.ingestTransientCookies(
+            sessionDomain,
+            pf.receivedCookies,
+            sessionIngestOpts(preFlightSentAt, observedSessionRevision),
+          );
           if (!pfIngest.staleSkipped && pfIngest.revision > 0) {
             observedSessionRevision = pfIngest.revision;
           }
@@ -5145,12 +5627,15 @@ export class WebRailRunner {
       const fetchPage = async (
         pageParams: Record<string, string | number | boolean>,
         pageLimit: number,
+        nextUrl?: string,
       ) => {
         const mergedQuery: Record<string, string> = {
           ...(t1.queryParams ?? {}),
           ...vaultQueryParams,
         };
-        let url = buildRequestUrl(t1.urlTemplate, mergedQuery, pageParams);
+        let url = nextUrl
+          ? buildRequestUrl(nextUrl, vaultQueryParams, {})
+          : buildRequestUrl(t1.urlTemplate, mergedQuery, pageParams);
         // Enforce Shopify Predictive Search API's documented 1..10 `resources[limit]` ceiling on the
         // rendered URL so BOTH `queryParams` AND `urlTemplate`-embedded `resources[limit]={{limit}}`
         // blueprints never hit HTTP 422 at `--limit > 10`.
@@ -5172,7 +5657,7 @@ export class WebRailRunner {
             // keep original url if unparseable
           }
         }
-        assertRenderedVaultUrl(url);
+        assertRenderedCredentialUrl(url);
         internal?.policyCheck?.(url, isWriteRequest ? "write" : "read");
         const primaryCt = t1.headers?.["content-type"] ?? t1.headers?.["Content-Type"];
         const body = t1.bodyTemplate
@@ -5206,9 +5691,11 @@ export class WebRailRunner {
           : opts.maxResponseBytes;
         let effectiveJar: TransientCookie[] = cookieJar;
         let hopObservedRevision = observedSessionRevision;
+        let sessionAuthHeaders: Record<string, string> = {};
+        let signedInBrowser: { userAgent: string; locale: string } | undefined;
         if (activeSessionMgr) {
           const sessSel = activeSessionMgr.selectCookiesForUrl(
-            bp.domain,
+            sessionDomain,
             url,
             activeSessionProfile,
           );
@@ -5218,31 +5705,33 @@ export class WebRailRunner {
               observedSessionRevision = sessSel.revision;
             }
           }
-          if (sessSel.redactionValues.length > 0) {
-            redactionValues.push(...sessSel.redactionValues);
-          }
+          trackSessionValues(sessSel.redactionValues);
           effectiveJar = [...sessSel.cookieJar, ...cookieJar];
+          sessionAuthHeaders = withoutHeaders(sessSel.authHeaders, finalPrimaryHeaders);
+          signedInBrowser = sessSel.signedInBrowser;
         }
+        const sentAt = Date.now();
         const scopedCookieHeader = selectTransientCookieHeader(effectiveJar, url);
         const resp = await executeHttp({
           method: t1.method,
           url,
-          headers: finalPrimaryHeaders,
+          headers: { ...finalPrimaryHeaders, ...sessionAuthHeaders },
           body,
           impersonate: t1.impersonate,
           timeoutMs: computeStageTimeoutMs("Direct HTTP"),
           maxResponseBytes: effectiveMaxBytes,
           returnRawBytes: isBinaryResponseType,
           ephemeralCookieHeader: scopedCookieHeader,
+          signedInBrowser,
           ...(effectiveJar.length > 0 ? { initialCookieJar: effectiveJar } : {}),
           ...(activeSessionMgr ? { coalesce: false } : {}),
           passport: opts.passport,
           retryOnThrottle: !isWriteRequest && t1.method === "GET",
-          vaultHeaderNames,
+          vaultHeaderNames: [...vaultHeaderNames, ...Object.keys(sessionAuthHeaders)],
           vaultQueryParamNames,
           offline,
           signal: internal?.signal,
-          policyCheck: internal?.policyCheck,
+          policyCheck,
           actionKind: isWriteRequest ? "write" : "read",
           onBeforeTransport: () => {
             if (isWriteRequest) {
@@ -5277,6 +5766,8 @@ export class WebRailRunner {
           }
           return baseOrigin;
         })();
+        // Items can carry the page URL (`@page_url`, resolved links), so drop injected credentials.
+        const publicBaseUrl = stripQueryParams(effectiveBaseUrl, vaultQueryParamNames);
 
         // Unified typed HTTP & HTML response failure classification (identical to discovery!).
         // Prevents Warm replay from accepting HTTP 200 soft-WAF/login interstitials as valid page overviews
@@ -5284,7 +5775,7 @@ export class WebRailRunner {
         const respContentType = String(resp.headers["content-type"] ?? "");
         // Always classify based on the ACTUAL response content type (including HTML login/WAF/geo walls
         // returned when a JSON endpoint redirected or gated the session); never skip login/geo on JSON blueprints.
-        const failure = classifyHttpResponseFailure({
+        const failure = await this.runPageStep("classifyHttpResponseFailure", {
           status: resp.status,
           body: resp.body,
           finalUrl: effectiveBaseUrl,
@@ -5294,15 +5785,9 @@ export class WebRailRunner {
         });
         if (activeSessionMgr && resp.ephemeralCookies && resp.ephemeralCookies.length > 0) {
           const hopIngest = activeSessionMgr.ingestTransientCookies(
-            bp.domain,
+            sessionDomain,
             resp.ephemeralCookies,
-            {
-              profile: activeSessionProfile,
-              verify: false,
-              ...(hopObservedRevision !== undefined
-                ? { expectedRevision: hopObservedRevision }
-                : {}),
-            },
+            sessionIngestOpts(sentAt, hopObservedRevision),
           );
           if (!hopIngest.staleSkipped && hopIngest.revision > 0) {
             observedSessionRevision = hopIngest.revision;
@@ -5319,6 +5804,7 @@ export class WebRailRunner {
             ok: false as const,
             code,
             status: resp.status,
+            sentAt,
             reason: `${failure.reason} (${resp.latencyMs}ms)`,
           };
         }
@@ -5378,7 +5864,7 @@ export class WebRailRunner {
           const staged = stageBinaryFileSafely(
             rawBuf,
             {
-              url: effectiveBaseUrl,
+              url: publicBaseUrl,
               contentType: effectiveContentType,
               contentDisposition: respDisp,
               source: "direct_http",
@@ -5410,50 +5896,54 @@ export class WebRailRunner {
         } else if (resp.status === 204 || (resp.ok && resp.body.trim().length === 0)) {
           items = [{ status: "ok", httpStatus: resp.status }];
         } else if (t1.responseType === "json") {
-          items = extractFromJson(
+          items = await this.runPageStep(
+            "extractFromJson",
             resp.body,
             t1.itemsPath,
             t1.fields,
-            effectiveBaseUrl,
+            publicBaseUrl,
             pageLimit,
             t1.dedupeBy,
             { allowAutoEnrich },
           );
         } else if (t1.responseType === "jsonld") {
-          items = extractFromJsonLd(
+          items = await this.runPageStep(
+            "extractFromJsonLd",
             resp.body,
             t1.jsonLdType,
             t1.itemsPath,
             t1.fields,
-            effectiveBaseUrl,
+            publicBaseUrl,
             pageLimit,
             t1.dedupeBy,
             { allowAutoEnrich },
           );
         } else if (t1.responseType === "nextdata") {
-          items = extractFromNextData(
+          items = await this.runPageStep(
+            "extractFromNextData",
             resp.body,
             t1.itemsPath,
             t1.fields,
-            effectiveBaseUrl,
+            publicBaseUrl,
             pageLimit,
             t1.dedupeBy,
             { allowAutoEnrich, embeddedSource: t1.embeddedSource },
           );
         } else {
-          items = extractFromHtml(
+          items = await this.runPageStep(
+            "extractFromHtml",
             resp.body,
             t1.itemSelector ?? "",
             t1.fallbackItemSelectors,
             t1.fields,
-            effectiveBaseUrl,
+            publicBaseUrl,
             pageLimit,
             t1.dedupeBy,
-            { editorialFilter: t1.editorialFilter, pageUrl: effectiveBaseUrl },
+            { editorialFilter: t1.editorialFilter, pageUrl: publicBaseUrl },
           );
         }
 
-        return { ok: true as const, items, resp };
+        return { ok: true as const, items, resp, url: publicBaseUrl };
       };
 
       // Separate write confirmation floor (`minItems`) from display `limit` so a display limit of 1
@@ -5461,7 +5951,12 @@ export class WebRailRunner {
       const directExtractLimit = isWriteRequest
         ? Math.max(limit, bp.outputContract.minItems)
         : limit;
-      const firstPage = await fetchPage(effectiveParams, directExtractLimit);
+      const position = t1.pagination?.explicitStart ? t1.pagination : undefined;
+      const firstParams =
+        position && (effectiveParams[position.paramName] ?? "") === ""
+          ? { ...effectiveParams, [position.paramName]: position.startValue }
+          : effectiveParams;
+      const firstPage = await fetchPage(firstParams, directExtractLimit);
       if (!firstPage.ok) {
         // H1: Preserve transmission state independently of AUTH_REQUIRED classification.
         // If a mutating preFlight transmitted, or a transmitted write completed with HTTP 2xx/3xx
@@ -5484,6 +5979,12 @@ export class WebRailRunner {
           ...(isUncertainWrite ? { remoteWriteSent: true } : {}),
           ...(anyWriteSent ? { writeTransmitted: true } : {}),
           anyRequestSent,
+          ...("status" in firstPage && firstPage.status !== undefined
+            ? { status: firstPage.status }
+            : {}),
+          ...("sentAt" in firstPage && firstPage.sentAt !== undefined
+            ? { sentAt: firstPage.sentAt }
+            : {}),
           reason: redactSecrets(firstPage.reason, redactionValues),
         };
       }
@@ -5493,32 +5994,47 @@ export class WebRailRunner {
 
       // Adaptive Multi-Page Pagination (never paginate write actions or binary downloads)
       if (
-        t1.pagination &&
+        (t1.pagination || t1.nextPage) &&
         !isWriteRequest &&
         t1.responseType !== "binary" &&
         allItems.length < limit &&
         firstPage.items.length > 0
       ) {
-        const pg = t1.pagination;
-        const seenKeys = new Set<string>(
-          allItems.map((it) =>
-            String(
-              (t1.dedupeBy ? it[t1.dedupeBy] : undefined) ??
-                it.url ??
-                it.title ??
-                JSON.stringify(it),
-            ),
-          ),
-        );
-        for (let pageIdx = 1; pageIdx < pg.maxPages && allItems.length < limit; pageIdx++) {
-          const nextCursor =
-            pg.type === "offset_param"
-              ? pg.startValue + pageIdx * pg.pageSize
-              : pg.startValue + pageIdx;
-          const nextRes = await fetchPage(
-            { ...effectiveParams, [pg.paramName]: nextCursor },
-            limit - allItems.length,
+        const seenKeys = new Set<string>(allItems.map((it) => itemKey(it, t1.dedupeBy)));
+        const seenUrls = new Set<string>();
+        const maxPages = Math.min((t1.pagination ?? t1.nextPage!).maxPages, opts.maxPages ?? Infinity);
+        // When the caller's limit sets the page size, the page that came back shows how far it reached.
+        const asksForLimit = JSON.stringify([t1.urlTemplate, t1.queryParams]).includes("{{limit}}");
+        const stride = asksForLimit ? firstPage.items.length : t1.pagination?.pageSize;
+        let page: { resp: typeof firstPage.resp } = firstPage;
+        for (let pageIdx = 1; pageIdx < maxPages && allItems.length < limit; pageIdx++) {
+          const next = await this.runPageStep(
+            "findNextRequest",
+            t1,
+            pageIdx,
+            {
+              body: page.resp.body,
+              headers: page.resp.headers,
+              url: page.resp.finalUrl ?? buildRequestUrl(t1.urlTemplate, t1.queryParams, effectiveParams),
+            },
+            {
+              firstValue: t1.pagination && effectiveParams[t1.pagination.paramName],
+              stride,
+              unreviewed: Boolean(bp.catalogTrust),
+            },
           );
+          if (!next || (next.url && seenUrls.has(next.url))) break;
+          if (next.url) seenUrls.add(next.url);
+          // Its records and the way on are read. The text would stay in memory while the next page is on its way.
+          page.resp.body = "";
+          let nextRes: Awaited<ReturnType<typeof fetchPage>>;
+          try {
+            nextRes = await fetchPage({ ...effectiveParams, ...next.params }, limit - allItems.length, next.url);
+          } catch (err) {
+            // Out of time: the pages that did arrive are still a correct answer.
+            if (err instanceof HttpTimeoutError) break;
+            throw err;
+          }
           if (!nextRes.ok) {
             // Propagate typed access/outage failures instead of silently returning truncated partial results
             if (
@@ -5530,6 +6046,8 @@ export class WebRailRunner {
                 ok: false,
                 code: nextRes.code,
                 anyRequestSent,
+                ...("status" in nextRes ? { status: nextRes.status } : {}),
+                ...("sentAt" in nextRes ? { sentAt: nextRes.sentAt } : {}),
                 reason: redactSecrets(
                   `Pagination page ${pageIdx + 1} failed: ${nextRes.reason}`,
                   redactionValues,
@@ -5539,15 +6057,11 @@ export class WebRailRunner {
             break;
           }
           if (nextRes.items.length === 0) break;
+          page = nextRes;
           totalHttpMs += nextRes.resp.latencyMs;
           let added = 0;
           for (const item of nextRes.items) {
-            const k = String(
-              (t1.dedupeBy ? item[t1.dedupeBy] : undefined) ??
-                item.url ??
-                item.title ??
-                JSON.stringify(item),
-            );
+            const k = itemKey(item, t1.dedupeBy);
             if (!seenKeys.has(k)) {
               seenKeys.add(k);
               allItems.push(item);
@@ -5570,11 +6084,11 @@ export class WebRailRunner {
             ? { code: "WRITE_OUTCOME_UNCERTAIN", remoteWriteSent: true }
             : {}),
           anyRequestSent,
-          reason: `Schema verification failed: ${check.reason}`,
+          reason: redactSecrets(`Schema verification failed: ${check.reason}`, redactionValues),
         };
       }
       if (isWriteRequest) {
-        const negWriteAck = detectNegativeWriteAck(allItems, firstPage.resp.body);
+        const negWriteAck = await this.runPageStep("detectNegativeWriteAck", allItems, firstPage.resp.body);
         if (negWriteAck) {
           abortDirectStaged();
           return {
@@ -5583,7 +6097,7 @@ export class WebRailRunner {
               ? { code: "WRITE_OUTCOME_UNCERTAIN", remoteWriteSent: true }
               : {}),
             anyRequestSent,
-            reason: `Write verification failed: ${negWriteAck}`,
+            reason: redactSecrets(`Write verification failed: ${negWriteAck}`, redactionValues),
           };
         }
         if (limit > 0 && allItems.length > limit) {
@@ -5600,15 +6114,17 @@ export class WebRailRunner {
           Object.keys(vaultQueryParams).length > 0 ? vaultQueryParams : undefined,
           effectiveParams,
         );
-        assertRenderedVaultUrl(verifyUrl);
+        assertRenderedCredentialUrl(verifyUrl);
         internal?.policyCheck?.(verifyUrl, "read");
         const finalVerifyHeaders = { ...(pv.headers ?? {}), ...vaultHeaders };
         assertZeroPciRenderedRequest(verifyUrl, undefined, finalVerifyHeaders);
         let verifyJar: TransientCookie[] = cookieJar;
         let pvObservedRevision = observedSessionRevision;
+        let verifyAuthHeaders: Record<string, string> = {};
+        let verifyBrowser: { userAgent: string; locale: string } | undefined;
         if (activeSessionMgr) {
           const pvSel = activeSessionMgr.selectCookiesForUrl(
-            bp.domain,
+            sessionDomain,
             verifyUrl,
             activeSessionProfile,
           );
@@ -5618,40 +6134,36 @@ export class WebRailRunner {
               observedSessionRevision = pvSel.revision;
             }
           }
-          if (pvSel.redactionValues.length > 0) {
-            redactionValues.push(...pvSel.redactionValues);
-          }
+          trackSessionValues(pvSel.redactionValues);
           verifyJar = [...pvSel.cookieJar, ...cookieJar];
+          verifyAuthHeaders = withoutHeaders(pvSel.authHeaders, finalVerifyHeaders);
+          verifyBrowser = pvSel.signedInBrowser;
         }
+        const verifySentAt = Date.now();
         const scopedVerifyCookie = selectTransientCookieHeader(verifyJar, verifyUrl);
         const pvResp = await executeHttp({
           method: "GET",
           url: verifyUrl,
-          headers: finalVerifyHeaders,
+          headers: { ...finalVerifyHeaders, ...verifyAuthHeaders },
           impersonate: t1.impersonate,
           timeoutMs: computeStageTimeoutMs("Post-action verify"),
           maxResponseBytes: opts.maxResponseBytes,
           ephemeralCookieHeader: scopedVerifyCookie,
+          signedInBrowser: verifyBrowser,
           ...(verifyJar.length > 0 ? { initialCookieJar: verifyJar } : {}),
           ...(activeSessionMgr ? { coalesce: false } : {}),
           passport: opts.passport,
-          vaultHeaderNames,
+          vaultHeaderNames: [...vaultHeaderNames, ...Object.keys(verifyAuthHeaders)],
           vaultQueryParamNames,
           offline,
-          policyCheck: internal?.policyCheck,
+          policyCheck,
           actionKind: "read",
         });
         if (activeSessionMgr && pvResp.ephemeralCookies && pvResp.ephemeralCookies.length > 0) {
           const pvIngest = activeSessionMgr.ingestTransientCookies(
-            bp.domain,
+            sessionDomain,
             pvResp.ephemeralCookies,
-            {
-              profile: activeSessionProfile,
-              verify: false,
-              ...(pvObservedRevision !== undefined
-                ? { expectedRevision: pvObservedRevision }
-                : {}),
-            },
+            sessionIngestOpts(verifySentAt, pvObservedRevision),
           );
           if (!pvIngest.staleSkipped && pvIngest.revision > 0) {
             observedSessionRevision = pvIngest.revision;
@@ -5677,9 +6189,7 @@ export class WebRailRunner {
               reason: `Post-action verify failed: unsafe HTML selector "${pv.assertPath}"`,
             };
           }
-          const $pv = cheerio.load(pvResp.body);
-          const el = $pv(pv.assertPath).first();
-          actual = el.length > 0 ? el.text().trim() : undefined;
+          actual = await this.runPageStep("readFirst", pvResp.body, pv.assertPath);
         } else {
           parsedPv = JSON.parse(pvResp.body) as unknown;
           actual = getByPath(parsedPv, pv.assertPath);
@@ -5857,15 +6367,37 @@ export class WebRailRunner {
           : undefined;
       directStagedDownloads.length = 0;
 
+      // A site can echo the credential it was sent. File paths and hashes of a download stay as they
+      // are; only its source URL can contain one.
+      const redact = createSecretRedactor(credentialValues);
+      const redactUrlField = <T extends { url?: unknown }>(entry: T): T =>
+        typeof entry.url === "string" ? { ...entry, url: redact(entry.url) } : entry;
+      const isBinary = t1.responseType === "binary";
+
       return {
         ok: true,
-        items: allItems,
-        ...(committedDirectDownloads?.length ? { downloads: committedDirectDownloads } : {}),
+        // The final file name is only known after the commit: another file may have taken it meanwhile.
+        items: isBinary
+          ? allItems.map((item, i) => {
+              const saved = committedDirectDownloads?.[i];
+              return redactUrlField(
+                saved
+                  ? { ...item, title: saved.filename, filename: saved.filename, savedPath: saved.savedPath }
+                  : item,
+              );
+            })
+          : redactDeep(allItems, redact),
+        ...(committedDirectDownloads?.length
+          ? { downloads: committedDirectDownloads.map(redactUrlField) }
+          : {}),
         httpMs: totalHttpMs,
         transport: firstPage.resp.transport,
         postActionVerified,
         ...(observedSessionRevision !== undefined
-          ? { sessionRevision: observedSessionRevision }
+          ? {
+              sessionRevision: observedSessionRevision,
+              ...(t1.method === "GET" && !isWriteRequest ? { answeredUrl: firstPage.url } : {}),
+            }
           : {}),
       };
     } catch (err) {
@@ -5886,6 +6418,9 @@ export class WebRailRunner {
                   redactSecrets(msg, redactionValues),
                 );
           if (timeoutErr && typeof timeoutErr === "object") {
+            if (timeoutErr instanceof Error) {
+              timeoutErr.message = redactSecrets(timeoutErr.message, redactionValues);
+            }
             Object.assign(timeoutErr as object, { anyRequestSent });
           }
           throw timeoutErr;
@@ -5899,7 +6434,7 @@ export class WebRailRunner {
         errCodeProp === "BOT_BLOCKED" || msg.startsWith("BOT_BLOCKED:");
       const isServiceUnavailable =
         errCodeProp === "SERVICE_UNAVAILABLE" || msg.startsWith("SERVICE_UNAVAILABLE:");
-      const isHostBlocked = msg.startsWith("VAULT_HOST_BLOCKED:");
+      const hostBlockedCode = msg.match(/^((?:VAULT|SESSION)_HOST_BLOCKED):/)?.[1];
       const isOfflineBlocked = msg.startsWith("OFFLINE_BLOCKED:");
       const isLedgerFailed = msg.startsWith("LEDGER_PERSIST_FAILED:");
       const isZeroPci = msg.startsWith("ZERO_PCI_BLOCKED:");
@@ -5936,8 +6471,8 @@ export class WebRailRunner {
                           ? { code: "LEDGER_PERSIST_FAILED" }
                           : isOfflineBlocked
                             ? { code: "OFFLINE_BLOCKED" }
-                            : isHostBlocked
-                              ? { code: "VAULT_HOST_BLOCKED" }
+                            : hostBlockedCode
+                              ? { code: hostBlockedCode }
                               : {}),
         anyRequestSent,
         ...(isTimeoutError(err) ? { timedOut: true } : {}),

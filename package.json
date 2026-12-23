@@ -1,7 +1,7 @@
 {
   "name": "webrail",
   "mcpName": "dev.webrail/webrail",
-  "version": "1.4.0",
+  "version": "1.4.2",
   "description": "Cut AI web agent costs by over 90%. Run pages, forms, and site actions over direct HTTPS with automatic local browser fallback.",
   "license": "MIT",
   "homepage": "https://webrail.dev",
@@ -27,8 +27,10 @@
   "type": "module",
   "files": [
     "dist",
+    "examples",
     "starter-blueprints",
     "docs/MCP_SETUP.md",
+    "docs/SITE_OWNERS.md",
     "README.md",
     "LICENSE"
   ],
@@ -45,7 +47,8 @@
   "scripts": {
     "build": "tsc",
     "prepack": "npm run build",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "prepublishOnly": "node -e \"console.error('Publish the .tgz made by the release script, not this folder.');process.exit(1)\""
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.27.1",
@@ -57,11 +60,13 @@
   },
   "overrides": {
     "css-what": "^8.1.0",
+    "domutils": "$domutils",
     "parse5": "^8.1.1",
     "parse5-htmlparser2-tree-adapter": "^8.0.2",
     "parse5-parser-stream": "^8.1.1"
   },
   "devDependencies": {
-    "@types/node": "^22.13.10"
+    "@types/node": "^22.13.10",
+    "domutils": "file:vendor/domutils-4.1.2.tgz"
   }
 }

@@ -6,8 +6,8 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const __configDir = path.dirname(fileURLToPath(import.meta.url));
-const FULL_BLUEPRINTS_DIR = path.resolve(__configDir, "../../blueprints");
-const STARTER_BLUEPRINTS_DIR = path.resolve(__configDir, "../../starter-blueprints");
+export const FULL_BLUEPRINTS_DIR = path.resolve(__configDir, "../../blueprints");
+export const STARTER_BLUEPRINTS_DIR = path.resolve(__configDir, "../../starter-blueprints");
 
 function ensurePrivateDirMode(dir: string): void {
   try {
@@ -72,6 +72,11 @@ export interface WebRailUserConfig {
   autoProvisioned?: boolean;
   /** Global default for live visible browser execution (`showBrowser`). Defaults to false (fast Direct HTTP). */
   watchInBrowser?: boolean;
+  /**
+   * Set only by `webrail account report-writes on`: writes made on this machine are reported to the
+   * audit log of this organisation on this server. Absent means nothing is reported.
+   */
+  reportWrites?: { registry: string; orgId: string };
   /** Per-registry-origin credential map so switching --registry / WEBRAIL_REGISTRY_URL never leaks another origin's key. */
   keysByOrigin?: Record<
     string,
@@ -96,7 +101,7 @@ export function getUserConfigPath(): string {
   return path.join(os.homedir(), ".webrail", "config.json");
 }
 
-function isPidAliveForLock(pid: number): boolean {
+export function isPidAliveForLock(pid: number): boolean {
   if (!Number.isInteger(pid) || pid <= 0) return false;
   try {
     process.kill(pid, 0);

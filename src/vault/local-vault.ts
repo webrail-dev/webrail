@@ -3,6 +3,8 @@ import path from "node:path";
 import os from "node:os";
 import crypto from "node:crypto";
 import type { VaultBinding } from "../schema/blueprint.js";
+import { withExclusiveFileLock } from "../config/user-config.js";
+import { keptOut, loadOrCreateKey, type Keychain } from "./key-store.js";
 
 export interface VaultEntryMeta {
   ref: string;
@@ -116,13 +118,43 @@ function matchesAllowedOriginOrHost(
 
 const ZERO_WIDTH_RE = /[\u200B-\u200F\u202A-\u202E\u2060\uFEFF\u00AD]/g;
 
+/** Zero digit of each decimal-digit block that NFKC does not already fold to ASCII. */
+const UNICODE_ZERO_DIGITS = [
+  0x0660, 0x06f0, 0x07c0, 0x0966, 0x09e6, 0x0a66, 0x0ae6, 0x0b66, 0x0be6, 0x0c66, 0x0ce6, 0x0d66,
+  0x0de6, 0x0e50, 0x0ed0, 0x0f20, 0x1040, 0x1090, 0x17e0, 0x1810, 0x1946, 0x19d0, 0x1a80, 0x1a90,
+  0x1b50, 0x1bb0, 0x1c40, 0x1c50, 0xa620, 0xa8d0, 0xa900, 0xa9d0, 0xa9f0, 0xaa50, 0xabf0,
+];
+
+function toAsciiDigits(text: string): string {
+  return text.replace(/[^\P{Nd}0-9]/gu, (ch) => {
+    const cp = ch.codePointAt(0)!;
+    const zero = UNICODE_ZERO_DIGITS.find((z) => cp >= z && cp <= z + 9);
+    return zero === undefined ? ch : String(cp - zero);
+  });
+}
+
+function hasCardNetworkPrefix(digits: string): boolean {
+  const len = digits.length;
+  // Visa
+  if (/^4/.test(digits)) return len === 13 || len === 16 || len === 19;
+  // American Express
+  if (/^3[47]/.test(digits)) return len === 15;
+  // UnionPay (17 and 18 digit cards are not issued in practice and collide with numeric IDs)
+  if (/^62/.test(digits)) return len === 16 || len === 19;
+  // Maestro
+  if (/^(?:5018|5020|5038|5893|6304|6759|676[1-3])/.test(digits)) return len >= 16;
+  return (
+    len === 16 &&
+    // Mastercard, Discover, JCB
+    /^(?:5[1-5]|222[1-9]|22[3-9]|2[3-6]|27[01]|2720|6011|64[4-9]|65|352[89]|35[3-8])/.test(digits)
+  );
+}
+
 function hasValidLuhnCard(digits: string): boolean {
-  const validNetworkLength =
-    (/^4/.test(digits) && (digits.length === 13 || digits.length === 16 || digits.length === 19)) ||
-    (/^(?:5[1-5]|222[1-9]|22[3-9]|2[3-6]|27[01]|2720)/.test(digits) && digits.length === 16) ||
-    (/^3[47]/.test(digits) && digits.length === 15) ||
-    (/^(?:6011|65)/.test(digits) && digits.length === 16);
-  if (!validNetworkLength) return false;
+  return hasCardNetworkPrefix(digits) && passesLuhn(digits);
+}
+
+function passesLuhn(digits: string): boolean {
   let sum = 0;
   let shouldDouble = false;
   for (let i = digits.length - 1; i >= 0; i--) {
@@ -143,7 +175,18 @@ function hasValidLuhnCard(digits: string): boolean {
  * such as spaces, hyphens, dots, slashes, underscores, or single-letter obfuscation.
  */
 export function isLikelyPaymentCard(value: string): boolean {
-  const normalized = value.normalize("NFKC").replace(ZERO_WIDTH_RE, "");
+  const normalized = toAsciiDigits(value.normalize("NFKC").replace(ZERO_WIDTH_RE, ""));
+  // Diners Club is 14 digits, the same length as many product and variant IDs, so it only counts
+  // when written the way it is printed on the card (4-6-4).
+  for (const m of normalized.matchAll(/(?<!\d)(3(?:0[0-59]|[689]\d)\d)[ .\-](\d{6})[ .\-](\d{4})(?!\d)/g)) {
+    if (passesLuhn(m[1]! + m[2]! + m[3]!)) return true;
+  }
+  // Runs too long to be a card: check for one glued to the start or the end of the run.
+  for (const m of normalized.matchAll(/\d{20,}/g)) {
+    for (const len of [15, 16]) {
+      if (hasValidLuhnCard(m[0].slice(0, len)) || hasValidLuhnCard(m[0].slice(-len))) return true;
+    }
+  }
   // 1) Check clean contiguous digit runs first (so preceding `:4321/` ports never gobble a PAN!)
   const contiguous = normalized.match(/\d{13,19}/g);
   if (contiguous) {
@@ -214,7 +257,30 @@ export function isLikelyPaymentCard(value: string): boolean {
   return false;
 }
 
+function assertNotSymlink(target: string): void {
+  const stat = fs.lstatSync(target, { throwIfNoEntry: false });
+  if (stat?.isSymbolicLink()) {
+    throw new Error(`VAULT_PATH_INVALID: "${target}" must not be a symbolic link.`);
+  }
+}
+
+/** Writes a private file through a fresh temp file so readers never see a partial secret. */
+function writeSecretFile(target: string, content: string): void {
+  assertNotSymlink(target);
+  const tmp = `${target}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
+  try {
+    fs.writeFileSync(tmp, content, { encoding: "utf-8", mode: 0o600, flag: "wx" });
+    fs.renameSync(tmp, target);
+  } catch (err) {
+    fs.rmSync(tmp, { force: true });
+    throw err;
+  }
+}
+
 const DEFAULT_VAULT_DIR = path.join(os.homedir(), ".webrail");
+
+/** Names of the passwords and passkeys saved by `webrail login`. Only a sign-in may read them. */
+export const SIGN_IN_REF_PREFIX = "webrail-login.";
 
 /**
  * Local Encrypted Credential Vault (Zero-Knowledge at Rest & Zero-LLM Exposure):
@@ -227,13 +293,17 @@ export class LocalBlindVault {
   private readonly vaultPath: string;
   private readonly keyPath: string;
   private readonly passphraseOverride?: string;
+  private readonly keychain?: Keychain | null;
   private derivedKeyCache: { cacheKey: string; derived: Buffer } | null = null;
 
   constructor(opts?: {
     vaultPath?: string;
     keyPath?: string;
     passphrase?: string;
+    /** Where the key is kept on a Mac. Null keeps it in the key file. Default: the login keychain. */
+    keychain?: Keychain | null;
   }) {
+    this.keychain = opts?.keychain;
     const dir = opts?.vaultPath ? path.dirname(opts.vaultPath) : DEFAULT_VAULT_DIR;
     this.vaultPath =
       opts?.vaultPath ??
@@ -250,12 +320,30 @@ export class LocalBlindVault {
       return this.passphraseOverride;
     }
     fs.mkdirSync(path.dirname(this.keyPath), { recursive: true, mode: 0o700 });
-    if (fs.existsSync(this.keyPath)) {
-      return fs.readFileSync(this.keyPath, "utf-8").trim();
+    return loadOrCreateKey({
+      name: "vault",
+      keyPath: this.keyPath,
+      keychain: this.keychain,
+      readFile: () => this.readKeyFile(),
+      writeFile: (content) => writeSecretFile(this.keyPath, content),
+      hasData: () => Object.keys(this.readFile().entries).length > 0,
+    });
+  }
+
+  private readKeyFile(): string | null {
+    assertNotSymlink(this.keyPath);
+    if (!fs.existsSync(this.keyPath)) return null;
+    const content = fs.readFileSync(this.keyPath, "utf-8").trim();
+    if (!content) {
+      throw new Error(`VAULT_KEY_INVALID: Vault key "${this.keyPath}" is empty.`);
     }
-    const generated = crypto.randomBytes(32).toString("hex");
-    fs.writeFileSync(this.keyPath, generated + "\n", { encoding: "utf-8", mode: 0o600 });
-    return generated;
+    return content;
+  }
+
+  /** Serializes read-modify-write so concurrent saves never drop each other's entries. */
+  private withVaultLock<T>(fn: () => T): T {
+    assertNotSymlink(this.vaultPath);
+    return withExclusiveFileLock(this.vaultPath, fn, { timeoutMs: 5000 });
   }
 
   private readFile(): EncryptedVaultFile {
@@ -271,12 +359,7 @@ export class LocalBlindVault {
 
   private writeFile(data: EncryptedVaultFile): void {
     fs.mkdirSync(path.dirname(this.vaultPath), { recursive: true, mode: 0o700 });
-    const tmp = `${this.vaultPath}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify(data, null, 2) + "\n", {
-      encoding: "utf-8",
-      mode: 0o600,
-    });
-    fs.renameSync(tmp, this.vaultPath);
+    writeSecretFile(this.vaultPath, JSON.stringify(data, null, 2) + "\n");
   }
 
   private deriveKey(saltHex: string): Buffer {
@@ -298,7 +381,11 @@ export class LocalBlindVault {
   set(
     ref: string,
     plaintextValue: string,
-    opts?: { allowedHosts?: string[] },
+    opts?: {
+      allowedHosts?: string[];
+      /** Save without a host allowlist; only the blueprint-domain check then limits the target. */
+      allowAnyHost?: boolean;
+    },
   ): VaultEntryMeta {
     if (!/^[a-zA-Z0-9._-]+$/.test(ref)) {
       throw new Error(`Invalid vault ref "${ref}". Use alphanumeric, dot, dash, or underscore.`);
@@ -312,33 +399,47 @@ export class LocalBlindVault {
       );
     }
 
-    const file = this.readFile();
-    const key = this.deriveKey(file.saltHex);
-    const iv = crypto.randomBytes(12);
     const allowedHosts = opts?.allowedHosts
       ?.map((h) => normalizeAllowedEntry(h))
       .filter(Boolean);
-    const cipher = crypto.createCipheriv("aes-256-gcm", key, iv);
-    cipher.setAAD(buildVaultAad(ref, allowedHosts));
-    const encrypted = Buffer.concat([
-      cipher.update(plaintextValue, "utf-8"),
-      cipher.final(),
-    ]);
-    const tag = cipher.getAuthTag();
-    const updatedAt = new Date().toISOString();
-    const byteLength = Buffer.byteLength(plaintextValue, "utf-8");
+    if (!allowedHosts?.length && opts?.allowAnyHost !== true) {
+      throw new Error(
+        `VAULT_HOST_REQUIRED: Pass allowedHosts for "${ref}" (for example { allowedHosts: ["api.example.com"] }) so the secret can only be sent there, or allowAnyHost: true to rely on the blueprint's own domain check.`,
+      );
+    }
 
-    file.entries[ref] = {
-      ivHex: iv.toString("hex"),
-      tagHex: tag.toString("hex"),
-      ciphertextHex: encrypted.toString("hex"),
-      updatedAt,
-      byteLength,
-      aadVersion: 2,
-      ...(allowedHosts && allowedHosts.length > 0 ? { allowedHosts } : {}),
-    };
-    this.writeFile(file);
-    return { ref, updatedAt, byteLength };
+    return this.withVaultLock(() => {
+      const file = this.readFile();
+      const key = this.deriveKey(file.saltHex);
+      const iv = crypto.randomBytes(12);
+      const cipher = crypto.createCipheriv("aes-256-gcm", key, iv);
+      cipher.setAAD(buildVaultAad(ref, allowedHosts));
+      const encrypted = Buffer.concat([
+        cipher.update(plaintextValue, "utf-8"),
+        cipher.final(),
+      ]);
+      const tag = cipher.getAuthTag();
+      const updatedAt = new Date().toISOString();
+      const byteLength = Buffer.byteLength(plaintextValue, "utf-8");
+
+      file.entries[ref] = {
+        ivHex: iv.toString("hex"),
+        tagHex: tag.toString("hex"),
+        ciphertextHex: encrypted.toString("hex"),
+        updatedAt,
+        byteLength,
+        aadVersion: 2,
+        ...(allowedHosts && allowedHosts.length > 0 ? { allowedHosts } : {}),
+      };
+      this.writeFile(file);
+      return { ref, updatedAt, byteLength };
+    });
+  }
+
+  /** Hosts this secret may be sent to; empty when it was saved without an allowlist. */
+  getAllowedHosts(ref: string): string[] {
+    const entries = this.readFile().entries;
+    return Object.hasOwn(entries, ref) ? [...(entries[ref]!.allowedHosts ?? [])] : [];
   }
 
   private decryptEntry(
@@ -371,6 +472,8 @@ export class LocalBlindVault {
   }
 
   list(): VaultEntryMeta[] {
+    // Listing needs no key, but it is what a person runs to bring the key back to its file.
+    if (keptOut() && fs.existsSync(this.keyPath) && fs.existsSync(this.vaultPath)) this.ensureKeyMaterial();
     const file = this.readFile();
     return Object.entries(file.entries)
       .map(([ref, e]) => ({
@@ -382,21 +485,26 @@ export class LocalBlindVault {
   }
 
   delete(ref: string): boolean {
-    const file = this.readFile();
-    if (!(ref in file.entries)) return false;
-    delete file.entries[ref];
-    this.writeFile(file);
-    return true;
+    return this.withVaultLock(() => {
+      const file = this.readFile();
+      if (!Object.hasOwn(file.entries, ref)) return false;
+      delete file.entries[ref];
+      this.writeFile(file);
+      return true;
+    });
   }
 
   /**
    * Resolves only the symbolic bindings declared in a blueprint into ephemeral in-memory headers/params.
    * Enforces host-scoped secret isolation when `targetHost` and `entry.allowedHosts` are configured
    * so an untrusted blueprint cannot exfiltrate local secrets to an unrelated host.
+   * What `webrail login` saved is refused on every host unless `forSignIn` is set: a password or a
+   * private key has no place in the request of an action.
    */
   resolveBindings(
     bindings: VaultBinding[],
     targetHostOrUrl?: string,
+    opts: { forSignIn?: boolean } = {},
   ): {
     headers: Record<string, string>;
     queryParams: Record<string, string>;
@@ -416,6 +524,10 @@ export class LocalBlindVault {
       const entry = file.entries[b.vaultRef];
       if (!entry) {
         missingRefs.push(b.vaultRef);
+        continue;
+      }
+      if (b.vaultRef.startsWith(SIGN_IN_REF_PREFIX) && !opts.forSignIn) {
+        blockedHostRefs.push(b.vaultRef);
         continue;
       }
       // Enforce host/origin allowlist BEFORE decryption/release; fail-closed if target is missing
@@ -460,12 +572,90 @@ export class LocalBlindVault {
   }
 }
 
-export function redactSecrets(text: string, secrets: string[]): string {
-  let out = text;
-  for (const s of secrets) {
-    if (s && s.length >= 4) {
-      out = out.split(s).join("[REDACTED_VAULT]");
+const REDACTION_MARKER = "[REDACTED_VAULT]";
+/** Below this length a value matches ordinary words, so only whole-token matches are replaced. */
+const MIN_SUBSTRING_SECRET_LENGTH = 4;
+
+function escapeRegExp(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+/** Every form in which a server commonly echoes a value back: URL, form, JSON, HTML and base64. */
+function secretVariants(secret: string): string[] {
+  const variants = new Set<string>([secret]);
+  try {
+    const percent = encodeURIComponent(secret);
+    variants.add(percent);
+    // encodeURIComponent leaves !'()* alone; other encoders do not.
+    const strict = percent.replace(/[!'()*]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`);
+    variants.add(strict);
+    variants.add(strict.replace(/%20/g, "+"));
+    variants.add(encodeURI(secret));
+  } catch {
+    // lone surrogates cannot be percent-encoded
+  }
+  const json = JSON.stringify(secret).slice(1, -1);
+  variants.add(json);
+  variants.add(json.replace(/\//g, "\\/"));
+  variants.add(
+    secret
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;"),
+  );
+  if (secret.length >= 8) {
+    const bytes = Buffer.from(secret, "utf-8");
+    for (const encoding of ["base64", "base64url", "hex"] as const) {
+      variants.add(bytes.toString(encoding).replace(/=+$/, ""));
     }
   }
-  return out;
+  return [...variants];
+}
+
+/**
+ * Builds a reusable redactor for a set of secret values. Longer values are matched first, so a
+ * secret that contains another one is never left half visible.
+ */
+export function createSecretRedactor(secrets: readonly string[]): (text: string) => string {
+  const long = new Set<string>();
+  const short = new Set<string>();
+  for (const secret of secrets) {
+    if (!secret) continue;
+    if (secret.length < MIN_SUBSTRING_SECRET_LENGTH) short.add(secret);
+    else for (const variant of secretVariants(secret)) long.add(variant);
+  }
+  const byLength = (a: string, b: string): number => b.length - a.length;
+  const sources = [
+    // Percent escapes are matched in either hex case.
+    ...[...long]
+      .sort(byLength)
+      .map((v) =>
+        escapeRegExp(v).replace(/%([0-9A-Fa-f]{2})/g, (_m, hex: string) =>
+          `%${[...hex].map((c) => (/[a-f]/i.test(c) ? `[${c.toLowerCase()}${c.toUpperCase()}]` : c)).join("")}`,
+        ),
+      ),
+    ...[...short].sort(byLength).map((v) => `(?<![\\p{L}\\p{N}])${escapeRegExp(v)}(?![\\p{L}\\p{N}])`),
+  ];
+  if (sources.length === 0) return (text) => text;
+  const pattern = new RegExp(sources.join("|"), "gu");
+  return (text) => text.replace(pattern, REDACTION_MARKER);
+}
+
+export function redactSecrets(text: string, secrets: readonly string[]): string {
+  return createSecretRedactor(secrets)(text);
+}
+
+/** Applies `redact` to every string (keys included) of a JSON-like value without mutating it. */
+export function redactDeep<T>(value: T, redact: (text: string) => string): T {
+  const visit = (node: unknown): unknown => {
+    if (typeof node === "string") return redact(node);
+    if (Array.isArray(node)) return node.map(visit);
+    if (node && typeof node === "object" && Object.getPrototypeOf(node) === Object.prototype) {
+      return Object.fromEntries(Object.entries(node).map(([k, v]) => [redact(k), visit(v)]));
+    }
+    return node;
+  };
+  return visit(value) as T;
 }

@@ -1,11 +1,13 @@
-import * as cheerio from "cheerio";
+import type * as cheerio from "cheerio";
 import {
+  findTemplatePlaceholders,
   isSafeCssSelector,
-  isSafeRegex,
+  matchSafeRegex,
   type FieldExtractRule,
   type InputParam,
   type OutputContract,
 } from "../schema/blueprint.js";
+import { loadPage } from "./bounded-dom.js";
 
 export type ParamsMap = Record<string, string | number | boolean | undefined>;
 export type ExtractedItem = Record<string, string | number | boolean | null>;
@@ -133,13 +135,17 @@ export function interpolateBodyTemplate(
   });
 }
 
+function hasUnresolvedPlaceholder(value: string): boolean {
+  return value.includes("{{}}") || findTemplatePlaceholders(value).length > 0;
+}
+
 export function buildRequestUrl(
   urlTemplate: string,
   queryParams: Record<string, string> | undefined,
   params: Record<string, string | number | boolean>,
 ): string {
   const baseUrl = interpolateTemplate(urlTemplate, params, true);
-  if (/\{\{[^}]*\}\}/.test(baseUrl)) {
+  if (hasUnresolvedPlaceholder(baseUrl)) {
     throw new Error("Rejected URL containing unresolved template placeholder");
   }
   if (!queryParams || Object.keys(queryParams).length === 0) {
@@ -148,7 +154,7 @@ export function buildRequestUrl(
   const url = new URL(baseUrl);
   for (const [k, tmpl] of Object.entries(queryParams)) {
     const value = interpolateTemplate(tmpl, params, false).trim();
-    if (/\{\{[^}]*\}\}/.test(value)) {
+    if (hasUnresolvedPlaceholder(value)) {
       throw new Error(`Rejected query param "${k}" containing unresolved template placeholder`);
     }
     if (value !== "") {
@@ -268,8 +274,8 @@ export function formatSafeOriginUrl(rawUrl: string): string {
  */
 export function sanitizeDiagnosticMessage(msg: string): string {
   if (!msg) return "";
-  let out = msg.replace(/\bhttps?:\/\/[^\s"'<>()]+/gi, (match) => {
-    const trailingPunct = /[.,;:!?]+$/.exec(match)?.[0] ?? "";
+  let out = msg.replace(/\bhttps?:\/\/[^\s"'<>()`]+/gi, (match) => {
+    const trailingPunct = /(?<![.,;:!?])[.,;:!?]+$/.exec(match)?.[0] ?? "";
     const candidate = trailingPunct ? match.slice(0, -trailingPunct.length) : match;
     try {
       const u = new URL(candidate);
@@ -522,9 +528,12 @@ export function detectNegativeWriteAck(items: ExtractedItem[], rawBody?: string)
     let candidateJson = rawBody.trim();
     // Unwrap Chromium's `<pre>...</pre>` wrapper when a browser renders a raw JSON response
     if (!candidateJson.startsWith("{") && !candidateJson.startsWith("[")) {
-      const preMatch = /<pre\b[^>]*>([\s\S]*?)<\/pre>/i.exec(candidateJson);
-      if (preMatch) {
-        const inner = decodeHtmlEntities(preMatch[1]!).trim();
+      const preStart = candidateJson.search(/<pre\b/i);
+      const preOpenEnd = preStart === -1 ? -1 : candidateJson.indexOf(">", preStart);
+      const preBody = preOpenEnd === -1 ? "" : candidateJson.slice(preOpenEnd + 1);
+      const preClose = preBody.search(/<\/pre>/i);
+      if (preClose !== -1) {
+        const inner = decodeHtmlEntities(preBody.slice(0, preClose)).trim();
         if (inner.startsWith("{") || inner.startsWith("[")) {
           candidateJson = inner;
         }
@@ -734,6 +743,49 @@ function stripHtmlCommentsLinear(html: string): string {
 }
 
 /**
+ * Replaces every tag whose opening matches `open` through its `>`. A regex such as `/<[^>]+>/g` rescans
+ * to the end of the input from every unclosed `<`; this stops at the first one that never closes.
+ */
+function replaceTagsLinear(html: string, open: RegExp, replacement: string): string {
+  const re = new RegExp(open.source, "gi");
+  const chunks: string[] = [];
+  let pos = 0;
+  for (let m = re.exec(html); m; m = re.exec(html)) {
+    const end = html.indexOf(">", re.lastIndex);
+    if (end === -1) break;
+    chunks.push(html.slice(pos, m.index), replacement);
+    pos = end + 1;
+    re.lastIndex = pos;
+  }
+  chunks.push(html.slice(pos));
+  return chunks.join("");
+}
+
+/** Linear form of `html.replace(/<[^>]+>/g, " ")`. */
+export function stripTagsLinear(html: string): string {
+  return replaceTagsLinear(html, /<[^>]/, " ");
+}
+
+/** Bounds HTML that only feeds a short snippet, without leaving half a tag at the cut. */
+export function clampHtml(html: string, maxChars = 65_536): string {
+  if (html.length <= maxChars) return html;
+  const cut = html.slice(0, maxChars);
+  const open = cut.lastIndexOf("<");
+  return open > cut.lastIndexOf(">") ? cut.slice(0, open) : cut;
+}
+
+/** Linear form of `/\{\{[^}]+\}\}|\$\{[^}]+\}/.test(text)`: unrendered client-side template markers. */
+export function hasUnrenderedTemplate(text: string): boolean {
+  if (findTemplatePlaceholders(text).length > 0) return true;
+  const runs = text.split("}");
+  runs.pop();
+  return runs.some((run) => {
+    const open = run.indexOf("${");
+    return open !== -1 && open + 2 < run.length;
+  });
+}
+
+/**
  * Strips HTML tags (including double-escaped HTML like Greenhouse `&lt;p&gt;`)
  * and decodes HTML entities into clean, human/LLM-readable plain text.
  */
@@ -745,9 +797,8 @@ export function stripHtmlToText(raw: string, maxLen = 16_000): string {
   // Pass 2: remove scripts/styles and convert block boundaries to clean spacing
   out = stripTagBlocksLinear(stripTagBlocksLinear(out, "script", " "), "style", " ")
     .replace(/<(?:br|hr)\s*\/?>/gi, "\n")
-    .replace(/<\/(?:p|div|li|tr|h[1-6]|section|article|blockquote)>/gi, "\n")
-    .replace(/<li[^>]*>/gi, "- ")
-    .replace(/<[^>]+>/g, " ");
+    .replace(/<\/(?:p|div|li|tr|h[1-6]|section|article|blockquote)>/gi, "\n");
+  out = stripTagsLinear(replaceTagsLinear(out, /<li/, "- "));
   // Pass 3: decode any remaining entities, normalize invisible Unicode/NBSP, collapse whitespace
   out = normalizeInvisibleText(decodeHtmlEntities(out))
     .replace(/\r\n?/g, "\n")
@@ -916,11 +967,7 @@ export function applyTransform(
   if (!str) return null;
 
   if (rule.regex) {
-    if (!isSafeRegex(rule.regex)) {
-      throw new Error("Rejected unsafe blueprint regex pattern (ReDoS guard)");
-    }
-    const bounded = str.length > 1_024 ? str.slice(0, 1_024) : str;
-    const m = bounded.match(new RegExp(rule.regex));
+    const m = matchSafeRegex(rule.regex, str, 1_024);
     if (!m) return null;
     str = (m[rule.regexGroup ?? 1] ?? m[0] ?? "").trim();
     if (!str) return null;
@@ -1038,7 +1085,7 @@ const SENSITIVE_KEY_RE =
   /(password|passwd|secret|token|cookie|session|auth|api[_-]?key|email|phone|ssn|credit|card|cvv|iban)/i;
 
 function cleanEnrichedText(raw: string, maxLen = 160): string | null {
-  const stripped = stripHtmlToText(raw, maxLen + 64).replace(/\s+/g, " ").trim();
+  const stripped = stripHtmlToText(clampHtml(raw), maxLen + 64).replace(/\s+/g, " ").trim();
   if (!stripped || stripped.length < 2) return null;
   // Skip bare URLs or raw JSON blobs
   if (/^https?:\/\/\S+$/i.test(stripped) || /^[\[{]/.test(stripped)) return null;
@@ -1281,7 +1328,7 @@ function normalizeHtmlKvLabel(raw: string): string {
   return normalizeInvisibleText(raw)
     .replace(/\s+/g, " ")
     .trim()
-    .replace(/:+$/, "")
+    .replace(/(?<!:):+$/, "")
     .trim()
     .toLowerCase();
 }
@@ -1386,7 +1433,7 @@ export function extractReadableElementText(
         const firstCh = nextTrimStart[0] ?? "";
         const startsPunct = /^[,.;:!?)\]}'"’]/.test(firstCh) || /^['’]s\b/i.test(nextTrimStart);
         // Never split split-digit numbers (`20`+`26`), decimals (`10.`+`50`), currency+amount (`$`+`5`),
-        // or adjacent CJK/Hangul script characters (`東京`+`駅`, `안녕`+`하세요`)
+        // or adjacent CJK/Hangul script characters (`東京`+`駅`)
         const isSplitNumber =
           (/\d$/.test(prevTrimEnd) && /^\d/.test(nextTrimStart)) ||
           (/\d\.$/.test(prevTrimEnd) && /^\d/.test(nextTrimStart));
@@ -1503,11 +1550,14 @@ export function isInlineNavParagraph($: cheerio.CheerioAPI, $p: cheerio.Cheerio<
 const TRAILING_CTA_RE =
   /(?:(?<=[.!?·|•\u3002\uFF01\uFF1F])\s+|\s+)(?:explore|learn more|read more|read story|read article|read post|view story|view more|view details|get started|see more|see details|play(?:\s+the)?\s+video|watch(?:\s+the)?\s+video|詳細を見る|もっと見る|詳しく見る|一覧を見る)\s*$/i;
 
+// The lookbehind starts the trailing match only where a run begins, so inner runs are scanned once.
+const EDGE_ARROWS_RE = /^[↗↘→←➔➜➤▸►»\s]+|(?<![↗↘→←➔➜➤▸►»\s])[↗↘→←➔➜➤▸►»\s]+$/g;
+
 function dedupeRepeatedSummaryText(txt: string, stripTrailingCta = true): string {
   // 1) Strip ONLY leading/trailing decorative UI icon arrows (never mid-prose arrows like "Apply heat → stir slowly"),
   // trailing "Last Verified/Updated" stamps, and trailing standalone CTA labels (bounded loop, zero backreferences).
   txt = txt
-    .replace(/^[↗↘→←➔➜➤▸►»\s]+|[↗↘→←➔➜➤▸►»\s]+$/g, "")
+    .replace(EDGE_ARROWS_RE, "")
     .replace(/(?:\s+Verified)?\s+Last\s+(?:Verified|Updated|Checked)\s*:[^.!?]{0,60}$/i, "")
     .replace(/\s+/g, " ")
     .trim();
@@ -1515,7 +1565,7 @@ function dedupeRepeatedSummaryText(txt: string, stripTrailingCta = true): string
     for (let pass = 0; pass < 3; pass++) {
       const next = txt
         .replace(TRAILING_CTA_RE, "")
-        .replace(/^[↗↘→←➔➜➤▸►»\s]+|[↗↘→←➔➜➤▸►»\s]+$/g, "")
+        .replace(EDGE_ARROWS_RE, "")
         .trim();
       if (next === txt) break;
       txt = next;
@@ -1619,7 +1669,7 @@ function stripBoundaryMetadataEcho(summary: string, metaValue: string): string {
       return before.replace(STRONG_META_DELIM_END_RE, "").trim();
     }
     if (/\b(?:by|di|par|von|por|de)\s+$/i.test(before)) {
-      return before.replace(/(?:[\s:|\-–—·•/]*\b(?:by|di|par|von|por|de)\s+)$/i, "").trim();
+      return before.replace(/(?<![\s:|\-–—·•/])[\s:|\-–—·•/]*\b(?:by|di|par|von|por|de)\s+$/i, "").trim();
     }
     if (isDateLike && /[.!?]\s+$/.test(before)) {
       return before.trim();
@@ -1627,7 +1677,7 @@ function stripBoundaryMetadataEcho(summary: string, metaValue: string): string {
   }
   // Explicitly delimiter-wrapped interior metadata (e.g. "Headline | Jan 12, 2026 | Summary")
   const delimRe = new RegExp(
-    `[|·•—/]+\\s*${escapeRegExpLiteral(mv)}\\s*[|·•—/]+`,
+    `(?<![|·•—/])[|·•—/]+\\s*${escapeRegExpLiteral(mv)}\\s*[|·•—/]+`,
     "i",
   );
   if (delimRe.test(summary)) {
@@ -1648,7 +1698,7 @@ function isLinkListClone($: cheerio.CheerioAPI, $clone: cheerio.Cheerio<any>, cl
 
 function cleanSectionSummaryCandidate(raw: string, titleText?: string): string | null {
   let txt = normalizeInvisibleText(raw).replace(/\s+/g, " ").trim();
-  if (!txt || /\{\{[^}]+\}\}/.test(txt)) return null;
+  if (!txt || findTemplatePlaceholders(txt).length > 0) return null;
   txt = dedupeRepeatedSummaryText(txt);
   if (titleText) {
     const normTitle = titleText.replace(/\s+/g, " ").trim();
@@ -1721,7 +1771,7 @@ function cleanSectionSummaryCandidate(raw: string, titleText?: string): string |
   if ((txt.match(/(?:^|\s)@[a-zA-Z0-9_]{2,}/g) ?? []).length >= 2) return null;
   // Reject broken quote-carousel widgets (e.g. "“““““““ 01 / 11 ...") and bare partner-domain logo marquees
   if (/[“”"«»]{3,}/.test(txt)) return null;
-  const domainMatches = txt.match(/\b[a-z0-9-]{2,}\.(?:com|net|org|io|tv|co|de|fr|uk|tr|ru|jp|br|au)(?:\.[a-z]{2})?\b/gi) ?? [];
+  const domainMatches = txt.match(/(?<![\w-])[a-z0-9-]{2,}\.(?:com|net|org|io|tv|co|de|fr|uk|tr|ru|jp|br|au)(?:\.[a-z]{2})?\b/gi) ?? [];
   if (domainMatches.length >= 3 && !/[.!?。！？]\s+\p{Lu}/u.test(txt)) return null;
   // Reject standalone author bylines ("By Jane Doe") or date+byline/domain-only metadata chrome
   // (e.g. "7 Dec 2026 By Alex 14", "18:33 / 15-12-2026 NEWS.EXAMPLE", "PRESS & MEDIA 02 Oct 2022")
@@ -1745,7 +1795,7 @@ function cleanSectionSummaryCandidate(raw: string, titleText?: string): string |
     if (lastPeriod >= 50) {
       txt = txt.slice(0, lastPeriod + 1).trim();
     } else {
-      txt = txt.replace(/[;:\s]+$/, "").trim();
+      txt = txt.replace(/(?<![;:\s])[;:\s]+$/, "").trim();
     }
   }
   if (txt.length > 340) {
@@ -2173,7 +2223,7 @@ export function extractFromHtml(
   extractOpts?: { editorialFilter?: boolean; pageUrl?: string },
 ): ExtractedItem[] {
   const isXmlDoc = /^<(?:rss|feed|\?xml)\b/i.test(html.trimStart());
-  const $ = cheerio.load(html, isXmlDoc ? { xmlMode: true } : undefined);
+  const $ = loadPage(html, { xml: isXmlDoc });
   const candidateSelectors = [itemSelector, ...(fallbackItemSelectors ?? [])];
   for (const sel of candidateSelectors) {
     if (!isSafeCssSelector(sel)) {
@@ -2240,7 +2290,7 @@ export function extractFromHtml(
     if (isGenericSectionSel && useEditorialFilter) {
       if (isInsideBoilerplateRegion($, $el)) return undefined;
       const rawNodeTxt = extractReadableElementText($, $el);
-      if (/\{\{[^}]+\}\}|\$\{[^}]+\}/.test(rawNodeTxt)) return undefined;
+      if (hasUnrenderedTemplate(rawNodeTxt)) return undefined;
       const tag = String($el.prop("tagName") ?? "").toLowerCase();
       if (tag === "p") {
         if ($el.closest("form").length > 0 || isInlineNavParagraph($, $el)) return undefined;
@@ -2541,7 +2591,7 @@ export function extractFromJsonLd(
   extractOpts?: { allowAutoEnrich?: boolean },
 ): ExtractedItem[] {
   const isXmlDoc = /^<(?:rss|feed|\?xml)\b/i.test(html.trimStart());
-  const $ = cheerio.load(html, isXmlDoc ? { xmlMode: true } : undefined);
+  const $ = loadPage(html, { xml: isXmlDoc });
   const candidates: unknown[] = [];
   $('script[type="application/ld+json"]').each((_i, el) => {
     const raw = $(el).text().trim();
@@ -2645,7 +2695,7 @@ export function extractEmbeddedStateObjects(
 ): EmbeddedStateEntry[] {
   const results: EmbeddedStateEntry[] = [];
   const bounded = html.length > 1_800_000 ? html.slice(0, 1_800_000) : html;
-  const $ = cheerio.load(bounded);
+  const $ = loadPage(bounded, { maxChildren: 3_000 });
   let scannedScripts = 0;
   let jsonScriptOrdinal = 0;
   let assignOrdinal = 0;
@@ -2876,7 +2926,7 @@ export function extractFromNextData(
   extractOpts?: { allowAutoEnrich?: boolean; embeddedSource?: string },
 ): ExtractedItem[] {
   const isXmlDoc = /^<(?:rss|feed|\?xml)\b/i.test(html.trimStart());
-  const $ = cheerio.load(html, isXmlDoc ? { xmlMode: true } : undefined);
+  const $ = loadPage(html, { xml: isXmlDoc });
   const preferredSource = extractOpts?.embeddedSource;
 
   const finalizeWinner = (winner: NextDataWinner | null): ExtractedItem[] => {
@@ -3099,7 +3149,7 @@ const CONFIRMED_WAF_503_RE =
 const CONFIRMED_WAF_403_RE =
   /(?:just\s+a\s+moment|cf-challenge|cf-browser-verification|cdn-cgi\/challenge-platform|cf-turnstile|captcha|robot\s+check|enable\s+js\s+and\s+disable\s+any\s+ad\s+blocker|datadome|captcha-delivery|incapsula|imperva|attention\s+required|human\s+verification|bot\s+detection|verify\s+you\s+are\s+human|ddos-guard|px-captcha|edgesuite|reference\s*#[0-9a-f.]+|your\s+support\s+id\s+is:\s*\d|you\s+don['’]t\s+have\s+permission\s+to\s+access\s+on\s+this\s+server|request\s+blocked|access\s+to\s+this\s+page\s+has\s+been\s+denied)/i;
 
-function isHtmlLikeDocument(body: string, contentType?: string): boolean {
+export function isHtmlLikeDocument(body: string, contentType?: string): boolean {
   const ct = (contentType ?? "").toLowerCase();
   if (ct) {
     // Recognize HTML and XHTML BEFORE generic XML so `application/xhtml+xml` is classified as HTML
@@ -3150,7 +3200,7 @@ function inspectHtmlForClassification(body: string): HtmlClassificationSummary {
   cleaned = stripTagBlocksLinear(cleaned, "noscript", " ");
   cleaned = stripTagBlocksLinear(cleaned, "template", " ");
   const bounded = cleaned.length > 400_000 ? cleaned.slice(0, 400_000) : cleaned;
-  const $ = cheerio.load(bounded);
+  const $ = loadPage(bounded, { maxChildren: 3_000 });
   const title = $("title").first().text().replace(/\s+/g, " ").trim();
 
   // Remove closed dialogs and inert subtrees BEFORE measuring raw fallback text so closed login modals never leak
@@ -3553,7 +3603,7 @@ export function detectBotBlockOnly(
 ): string | null {
   if (status === 401) return null;
   if (status === 429) {
-    return "HTTP 429 anti-bot/rate-limit block";
+    return "HTTP 429 rate-limited";
   }
   if (status >= 400 && status !== 403 && status !== 503) return null;
   const cls = classifyHttpResponseFailure({
@@ -3748,7 +3798,7 @@ export function detectBlock(
     return null;
   }
   if (status === 429) {
-    return "HTTP 429 anti-bot/rate-limit block";
+    return "HTTP 429 rate-limited";
   }
   if (status === 403 || status === 503) {
     const cls = classifyHttpResponseFailure({

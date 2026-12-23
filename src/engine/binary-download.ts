@@ -35,6 +35,7 @@ export interface BinaryDownloadOptions {
 
 export interface StagedBinaryDownload {
   tmpPath: string;
+  /** Planned destination. `commit()` moves to the next free name (also in `file`) if it was taken meanwhile. */
   finalPath: string;
   file: DownloadedFile;
   commit: () => DownloadedFile;
@@ -112,15 +113,9 @@ export function normalizeMimeType(raw?: string): string {
 
 export function detectMagicBytesMime(buf?: Buffer | Uint8Array): string | null {
   if (!buf || buf.byteLength < 4) return null;
-  // %PDF-
-  if (
-    buf.byteLength >= 5 &&
-    buf[0] === 0x25 &&
-    buf[1] === 0x50 &&
-    buf[2] === 0x44 &&
-    buf[3] === 0x46 &&
-    buf[4] === 0x2d
-  ) {
+  // %PDF-, which PDF readers also accept after a byte order mark or blank lines
+  const head = Buffer.from(buf.buffer, buf.byteOffset, Math.min(buf.byteLength, 1024)).toString("latin1");
+  if (/^(?:\xef\xbb\xbf)?[\s\x00]*%PDF-/.test(head)) {
     return "application/pdf";
   }
   // PNG: 89 50 4E 47 0D 0A 1A 0A
@@ -667,19 +662,46 @@ function ensureSafeDirectory(dirPath: string, allowedRoots?: string[]): string {
   return realDir;
 }
 
+interface DownloadDestination {
+  finalPath: string;
+  dir: string;
+  filename: string;
+  /** True only when the user named this exact file; a name picked for them never replaces a file. */
+  overwrite: boolean;
+  /** The folder already holds this exact file, so nothing has to be written. */
+  alreadySaved?: boolean;
+}
+
+type FileContent = Pick<DownloadedFile, "bytes" | "sha256">;
+
+function hasSameContent(filePath: string, content: FileContent): boolean {
+  try {
+    const st = fs.lstatSync(filePath);
+    if (!st.isFile() || st.size !== content.bytes) return false;
+    return crypto.createHash("sha256").update(fs.readFileSync(filePath)).digest("hex") === content.sha256;
+  } catch {
+    return false;
+  }
+}
+
 function allocateCollisionFreeDestination(
   safeDir: string,
   desiredFilename: string,
   usedPaths?: Set<string>,
-): { finalPath: string; dir: string; filename: string } {
+  overwrite = false,
+  content?: FileContent,
+): DownloadDestination {
   const initialPath = path.join(safeDir, desiredFilename);
   if (!isPathWithinRoot(initialPath, safeDir)) {
     throw new Error("INVALID_DOWNLOAD_PATH: Resolved filename escapes target directory.");
   }
-  if (!usedPaths || !usedPaths.has(initialPath)) {
-    assertNotSymlinkTarget(initialPath);
+  if (!usedPaths?.has(initialPath) && (!isExistingFile(initialPath) || overwrite)) {
     usedPaths?.add(initialPath);
-    return { finalPath: initialPath, dir: safeDir, filename: desiredFilename };
+    return { finalPath: initialPath, dir: safeDir, filename: desiredFilename, overwrite };
+  }
+  if (content && !usedPaths?.has(initialPath) && hasSameContent(initialPath, content)) {
+    usedPaths?.add(initialPath);
+    return { finalPath: initialPath, dir: safeDir, filename: desiredFilename, overwrite, alreadySaved: true };
   }
   const ext = path.extname(desiredFilename);
   const stem = ext ? desiredFilename.slice(0, -ext.length) : desiredFilename;
@@ -689,10 +711,9 @@ function allocateCollisionFreeDestination(
     if (!isPathWithinRoot(candidatePath, safeDir)) {
       throw new Error("INVALID_DOWNLOAD_PATH: Resolved filename escapes target directory.");
     }
-    if (!usedPaths.has(candidatePath)) {
-      assertNotSymlinkTarget(candidatePath);
-      usedPaths.add(candidatePath);
-      return { finalPath: candidatePath, dir: safeDir, filename: candidateName };
+    if (!usedPaths?.has(candidatePath) && !isExistingFile(candidatePath)) {
+      usedPaths?.add(candidatePath);
+      return { finalPath: candidatePath, dir: safeDir, filename: candidateName, overwrite: false };
     }
   }
   throw new Error("INVALID_DOWNLOAD_PATH: Exhausted unique filename candidates in target directory.");
@@ -701,7 +722,8 @@ function allocateCollisionFreeDestination(
 export function resolveSafeDownloadDestination(
   inferredFilename: string,
   opts: BinaryDownloadOptions = {},
-): { finalPath: string; dir: string; filename: string } {
+  content?: FileContent,
+): DownloadDestination {
   const safeHint = opts.filenameHint
     ? sanitizeFilename(opts.filenameHint, path.extname(inferredFilename).replace(/^\./, "") || "bin")
     : sanitizeFilename(inferredFilename);
@@ -734,7 +756,7 @@ export function resolveSafeDownloadDestination(
 
     if (treatAsDir) {
       const safeDir = ensureSafeDirectory(absSave, opts.allowedDownloadRoots);
-      return allocateCollisionFreeDestination(safeDir, safeHint, opts.usedPaths);
+      return allocateCollisionFreeDestination(safeDir, safeHint, opts.usedPaths, false, content);
     }
 
     const parentDir = path.dirname(absSave);
@@ -743,12 +765,12 @@ export function resolveSafeDownloadDestination(
     if (!rawBase || rawBase === "." || rawBase === ".." || /[\\/]/.test(rawBase)) {
       throw new Error("INVALID_DOWNLOAD_PATH: Target filename contains unsafe characters.");
     }
-    return allocateCollisionFreeDestination(safeDir, rawBase, opts.usedPaths);
+    return allocateCollisionFreeDestination(safeDir, rawBase, opts.usedPaths, true);
   }
 
   if (opts.downloadDir !== undefined) {
     const safeDir = ensureSafeDirectory(opts.downloadDir, opts.allowedDownloadRoots);
-    return allocateCollisionFreeDestination(safeDir, safeHint, opts.usedPaths);
+    return allocateCollisionFreeDestination(safeDir, safeHint, opts.usedPaths, false, content);
   }
 
   // Default isolated per-user temporary download directory
@@ -760,19 +782,113 @@ export function resolveSafeDownloadDestination(
   const uniqueName = `${crypto.randomUUID().slice(0, 8)}-${safeHint}`;
   const finalPath = path.join(baseTmp, uniqueName);
   opts.usedPaths?.add(finalPath);
-  return { finalPath, dir: baseTmp, filename: safeHint };
+  return { finalPath, dir: baseTmp, filename: safeHint, overwrite: false };
 }
 
-function assertNotSymlinkTarget(filePath: string): void {
+/** Throws when the path is a symlink or directory, which a download must never replace. */
+function isExistingFile(filePath: string): boolean {
   try {
     const lst = fs.lstatSync(filePath);
     if (lst.isSymbolicLink() || lst.isDirectory()) {
       throw new Error(`INVALID_DOWNLOAD_PATH: Refused to overwrite symlink or directory "${filePath}".`);
     }
+    return true;
   } catch (err) {
-    if ((err as NodeJS.ErrnoException)?.code === "ENOENT") return;
+    if ((err as NodeJS.ErrnoException)?.code === "ENOENT") return false;
     throw err;
   }
+}
+
+const NO_HARD_LINK_CODES = new Set(["EPERM", "ENOTSUP", "EOPNOTSUPP", "ENOSYS", "EMLINK", "EXDEV", "EACCES"]);
+
+/** Moves `tmpPath` to `finalPath`, failing with EEXIST instead of replacing whatever is there. */
+function moveWithoutReplacing(tmpPath: string, finalPath: string): void {
+  try {
+    fs.linkSync(tmpPath, finalPath);
+  } catch (err) {
+    if (!NO_HARD_LINK_CODES.has((err as NodeJS.ErrnoException)?.code ?? "")) throw err;
+    // Filesystem without hard links: an exclusive create still cannot replace an existing file.
+    const fd = fs.openSync(finalPath, "wx", 0o600);
+    try {
+      fs.writeFileSync(fd, fs.readFileSync(tmpPath));
+      fs.fsyncSync(fd);
+    } catch (copyErr) {
+      fs.unlinkSync(finalPath);
+      throw copyErr;
+    } finally {
+      fs.closeSync(fd);
+    }
+  }
+  fs.unlinkSync(tmpPath);
+}
+
+/**
+ * Wraps a fully written temp file as a staged download. The directory may change between staging and
+ * commit, so commit re-resolves the name whenever another file has claimed it.
+ */
+function stageTempFile(
+  tmpPath: string,
+  dest: DownloadDestination,
+  inferredFilename: string,
+  meta: Omit<DownloadedFile, "savedPath" | "filename">,
+  opts: BinaryDownloadOptions,
+): StagedBinaryDownload {
+  if (!dest.overwrite) {
+    // The content is known now, so a file that is already in the folder is not saved twice.
+    opts.usedPaths?.delete(dest.finalPath);
+    dest = resolveSafeDownloadDestination(inferredFilename, opts, meta);
+  }
+  const file: DownloadedFile = { savedPath: dest.finalPath, filename: dest.filename, ...meta };
+  let finalized = false;
+  const abort = () => {
+    if (finalized) return;
+    finalized = true;
+    try {
+      fs.unlinkSync(tmpPath);
+    } catch {
+      // ignore cleanup error
+    }
+    opts.usedPaths?.delete(file.savedPath);
+  };
+  const place = () => {
+    let target = dest;
+    for (let attempt = 0; ; attempt++) {
+      if (target.overwrite) {
+        isExistingFile(target.finalPath);
+        fs.renameSync(tmpPath, target.finalPath);
+        return;
+      }
+      if (target.alreadySaved && hasSameContent(target.finalPath, meta)) {
+        fs.unlinkSync(tmpPath);
+        return;
+      }
+      try {
+        moveWithoutReplacing(tmpPath, target.finalPath);
+        return;
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException)?.code !== "EEXIST" || attempt >= 100) throw err;
+      }
+      target = resolveSafeDownloadDestination(inferredFilename, opts);
+      opts.usedPaths?.delete(file.savedPath);
+      file.savedPath = target.finalPath;
+      file.filename = target.filename;
+    }
+  };
+  const commit = (): DownloadedFile => {
+    if (finalized) return file;
+    try {
+      if (opts.signal?.aborted) {
+        throw new Error("DOWNLOAD_FAILED: Download cancelled before committing file.");
+      }
+      place();
+      finalized = true;
+      return file;
+    } catch (err) {
+      abort();
+      throw err;
+    }
+  };
+  return { tmpPath, finalPath: dest.finalPath, file, commit, abort };
 }
 
 export function stageBinaryFileSafely(
@@ -847,45 +963,19 @@ export function stageBinaryFileSafely(
     throw err;
   }
 
-  const file: DownloadedFile = {
-    savedPath: dest.finalPath,
-    filename: dest.filename,
-    contentType: effectiveContentType,
-    bytes: buffer.byteLength,
-    sha256,
-    url: meta.url,
-    source: meta.source,
-  };
-
-  let finalized = false;
-  const abort = () => {
-    if (finalized) return;
-    finalized = true;
-    try {
-      fs.unlinkSync(tmpPath);
-    } catch {
-      // ignore cleanup error
-    }
-    opts.usedPaths?.delete(dest.finalPath);
-  };
-  const commit = (): DownloadedFile => {
-    if (finalized) return file;
-    if (opts.signal?.aborted) {
-      abort();
-      throw new Error("DOWNLOAD_FAILED: Download cancelled before committing file.");
-    }
-    try {
-      assertNotSymlinkTarget(dest.finalPath);
-      fs.renameSync(tmpPath, dest.finalPath);
-      finalized = true;
-      return file;
-    } catch (err) {
-      abort();
-      throw err;
-    }
-  };
-
-  return { tmpPath, finalPath: dest.finalPath, file, commit, abort };
+  return stageTempFile(
+    tmpPath,
+    dest,
+    inferred,
+    {
+      contentType: effectiveContentType,
+      bytes: buffer.byteLength,
+      sha256,
+      url: meta.url,
+      source: meta.source,
+    },
+    opts,
+  );
 }
 
 export function writeBinaryFileSafely(
@@ -975,45 +1065,19 @@ export async function stagePlaywrightDownload(
       // ignore chmod errors on filesystems without POSIX permissions
     }
 
-    const file: DownloadedFile = {
-      savedPath: dest.finalPath,
-      filename: dest.filename,
-      contentType: effectiveContentType,
-      bytes: buf.byteLength,
-      sha256,
-      url: dlUrl,
-      source: "playwright_download",
-    };
-
-    let finalized = false;
-    const abort = () => {
-      if (finalized) return;
-      finalized = true;
-      try {
-        fs.unlinkSync(tmpPath);
-      } catch {
-        // ignore cleanup error
-      }
-      opts.usedPaths?.delete(dest.finalPath);
-    };
-    const commit = (): DownloadedFile => {
-      if (finalized) return file;
-      if (opts.signal?.aborted) {
-        abort();
-        throw new Error("DOWNLOAD_FAILED: Download cancelled before committing browser file.");
-      }
-      try {
-        assertNotSymlinkTarget(dest.finalPath);
-        fs.renameSync(tmpPath, dest.finalPath);
-        finalized = true;
-        return file;
-      } catch (err) {
-        abort();
-        throw err;
-      }
-    };
-
-    return { tmpPath, finalPath: dest.finalPath, file, commit, abort };
+    return stageTempFile(
+      tmpPath,
+      dest,
+      inferred,
+      {
+        contentType: effectiveContentType,
+        bytes: buf.byteLength,
+        sha256,
+        url: dlUrl,
+        source: "playwright_download",
+      },
+      opts,
+    );
   } catch (err) {
     try {
       fs.unlinkSync(tmpPath);

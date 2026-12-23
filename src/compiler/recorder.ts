@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import { addPaging } from "./paging-infer.js";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
@@ -14,6 +15,8 @@ import {
   type PersistentProfileConnection,
 } from "../engine/cdp-fallback.js";
 import { discoverTier15Http } from "./tier15-discovery.js";
+import { assessDiscoveryQuality, describeLowQuality } from "./discovery-quality.js";
+import { scopeFromName } from "../registry/address-scope.js";
 import {
   DEFAULT_BLOCK_INDICATORS,
   isPaymentCardText,
@@ -71,7 +74,13 @@ import {
   type RecordedHtmlPage,
 } from "./html-infer.js";
 import { compileMultiStepChain } from "./chain-compiler.js";
-import { assertSafePublicUrl, isPrivateOrReservedIp } from "../engine/net-guard.js";
+import {
+  assertSafePublicUrl,
+  isLocalhostAllowedByEnv,
+  isPrivateOrReservedIp,
+} from "../engine/net-guard.js";
+import { isProfileDomain, profileDomainRefusal } from "../engine/profile-domains.js";
+import { getRegistrableDomain } from "../engine/public-suffix.js";
 import {
   classifyHttpResponseFailure,
   detectGeoRestriction,
@@ -120,7 +129,8 @@ const ANALYTICS_BLOCKLIST = [
   "cookielaw.org",
 ];
 
-const NOISE_PATH_REGEX =
+/** Settings, logging and tracking endpoints, which are never the point of an action. */
+export const NOISE_PATH_REGEX =
   /(?:\/(?:feature[-_]?flags?|config|ad_configs?|analytics_config|hero-banner|maintenance|metrics|telemetry|analytics|collect|exlog|log(?:ger|ging)?|translations?|settings|context|consent|cookies?|browsing_context|ravenconfig|revenuesourcemaps|envelope|session|auth\/session|health|ping|geo-?chk|geoip|ip-?check|country-?check|region-?check|build-manifest|tags|header-lazy|country_regions|location|manifest\.json|site\.webmanifest|asset-manifest\.json|browserconfig\.xml|gfp|ads|adserver|pixel|beacon|(?:analytics|track|telemetry|ingest|beacon|pixel)[-_]?events?|banner\/v\d+|widget-config|theme|lottie|animations?|bubbles\.json)(?:\/|$)|\/(?:_assets|_nuxt\/builds|_next\/static)\/|\/_next\/data\/[^/]+\/index\.json(?:$|\?))/i;
 
 const NICHE_SIDEBAR_PATH_REGEX =
@@ -129,23 +139,9 @@ const NICHE_SIDEBAR_PATH_REGEX =
 const DATA_ENDPOINT_HINT_REGEX =
   /\/(search|suggest|products?|jobs?|items?|catalog|collection|listings?|repos?|repositories|packages?|mods?|projects?|articles?|stories|topics?|headlines?|news|date|matches|fixtures|papers?|books?|issues?|graphql|query)\b/i;
 
-const TWO_PART_PUBLIC_SUFFIXES = new Set([
-  "co.uk", "org.uk", "ac.uk", "gov.uk", "me.uk",
-  "com.au", "net.au", "org.au", "edu.au", "gov.au",
-  "co.nz", "org.nz", "co.jp", "ne.jp", "or.jp", "ac.jp", "go.jp",
-  "co.kr", "or.kr", "ne.kr", "go.kr", "ac.kr",
-  "com.br", "org.br", "net.br", "com.mx", "com.sg", "com.hk", "com.tw", "com.cn",
-  "co.in", "org.in", "co.za", "co.il", "com.tr", "com.ar", "co.id",
-]);
-
 function rootSiteDomain(hostname: string): string {
-  const parts = normalizeDomain(hostname).split(".").filter(Boolean);
-  if (parts.length <= 2) return parts.join(".");
-  const lastTwo = parts.slice(-2).join(".");
-  if (TWO_PART_PUBLIC_SUFFIXES.has(lastTwo) && parts.length >= 3) {
-    return parts.slice(-3).join(".");
-  }
-  return lastTwo;
+  const host = normalizeDomain(hostname);
+  return getRegistrableDomain(host) ?? host;
 }
 
 export interface RecordedExchange {
@@ -164,6 +160,20 @@ export interface RecordedExchange {
   hadPci?: boolean;
   status: number;
   responseJson: unknown;
+}
+
+interface CompileOptions {
+  skipLiveVerify?: boolean;
+  intent?: string;
+  domain?: string;
+  actionKind?: "read" | "write";
+  visibility?: "public" | "private";
+  orgId?: string;
+  allowLlmAssist?: boolean;
+  llmCall?: LlmTransportFn;
+  requiredFields?: string[];
+  visibleTextSamples?: string[];
+  visibleDomCues?: DomTextCue[];
 }
 
 export interface SessionRecorderOptions {
@@ -292,8 +302,9 @@ function hasSensitiveQueryOrBodyToken(opts: {
   return false;
 }
 
+// Proxy-Authorization is left out: it is addressed to the local egress proxy, not to the site.
 const API_AUTH_HEADER_RE =
-  /^(?:authorization|proxy-authorization|x-api-key|api-key|apikey|x-auth-token|x-access-token|x-session-token|x-user-token|x-secret-key)$/i;
+  /^(?:authorization|x-api-key|api-key|apikey|x-auth-token|x-access-token|x-session-token|x-user-token|x-secret-key)$/i;
 
 function hasApiAuthRequestHeader(headers?: Record<string, string>): boolean {
   if (!headers) return false;
@@ -353,6 +364,7 @@ export function classifyRecordedVisibility(opts: {
   ) {
     return "private";
   }
+  if (scopeFromName(h) === "internal") return "private";
   return opts.explicitVisibility ?? "public";
 }
 
@@ -1643,19 +1655,14 @@ export function createSessionRecorder(
       page.off("framenavigated", trackPageHost);
     },
 
-    async compileAndVerify(verifyOpts?: {
-      skipLiveVerify?: boolean;
-      intent?: string;
-      domain?: string;
-      actionKind?: "read" | "write";
-      visibility?: "public" | "private";
-      orgId?: string;
-      allowLlmAssist?: boolean;
-      llmCall?: LlmTransportFn;
-      requiredFields?: string[];
-      visibleTextSamples?: string[];
-      visibleDomCues?: DomTextCue[];
-    }): Promise<CompiledRecordingResult> {
+    async compileAndVerify(verifyOpts?: CompileOptions): Promise<CompiledRecordingResult> {
+      const result = await this.compileFirstPage(verifyOpts);
+      if (!result.ok || !result.verifiedDirect || !result.blueprint) return result;
+      // The recording holds one page. Whether the list goes on is asked from the site, not guessed.
+      return { ...result, blueprint: await addPaging(result.blueprint) };
+    },
+
+    async compileFirstPage(verifyOpts?: CompileOptions): Promise<CompiledRecordingResult> {
       await this.flush();
       if (
         verifyOpts?.visibleTextSamples === undefined &&
@@ -1800,7 +1807,7 @@ export function createSessionRecorder(
           let candidate = (m?.[1] ?? `input_${idx + 1}`)
             .toLowerCase()
             .replace(/[^a-z0-9]+/g, "_")
-            .replace(/^_+|_+$/g, "");
+            .replace(/^_+|(?<!_)_+$/g, "");
           if (!candidate || candidate === "limit") candidate = `input_${idx + 1}`;
           let unique = candidate;
           let suffix = 2;
@@ -3098,7 +3105,7 @@ export function createSessionRecorder(
           }
           if (isSensitiveParamKey(k) || isSensitiveSecretValue(v)) {
             inlineScrubbedCount++;
-            const safeParam = k.replace(/[^a-zA-Z0-9_]+/g, "_").replace(/^_+|_+$/g, "") || "token";
+            const safeParam = k.replace(/[^a-zA-Z0-9_]+/g, "_").replace(/^_+|(?<!_)_+$/g, "") || "token";
             queryParams[k] = `{{${safeParam}}}`;
             inputs[safeParam] = {
               type: "string",
@@ -3118,7 +3125,7 @@ export function createSessionRecorder(
             } else {
               let pName = !inputs.query
                 ? "query"
-                : k.replace(/[^a-zA-Z0-9_]+/g, "_").replace(/^_+|_+$/g, "") || "query";
+                : k.replace(/[^a-zA-Z0-9_]+/g, "_").replace(/^_+|(?<!_)_+$/g, "") || "query";
               if (inputs[pName]) {
                 let n = 2;
                 while (inputs[`${pName}_${n}`]) n++;
@@ -3702,7 +3709,7 @@ export function createSessionRecorder(
           const domainSlug =
             domain
               .replace(/[^a-zA-Z0-9]+/g, "_")
-              .replace(/^_+|_+$/g, "")
+              .replace(/^_+|(?<!_)_+$/g, "")
               .toLowerCase()
               .slice(0, 32) || "site";
           const authHeaderName =
@@ -3804,7 +3811,7 @@ export function createSessionRecorder(
             Boolean(primary.authKind) || observedAuthOnHtml;
           const domainSlug = domain
             .replace(/[^a-zA-Z0-9]+/g, "_")
-            .replace(/^_+|_+$/g, "")
+            .replace(/^_+|(?<!_)_+$/g, "")
             .toLowerCase()
             .slice(0, 32) || "site";
           const authHeaderName =
@@ -3946,14 +3953,18 @@ export async function recordInteractiveSession(opts: {
   requiredFields?: string[];
   /** Optional bounded visible DOM text samples for 0-LLM-token DOM-to-JSON cross-matching. */
   visibleTextSamples?: string[];
+  /** Project policy, applied to direct-HTTP discovery as well as to the browser. */
+  policyCheck?: (url: string, actionKind: "read" | "write") => void;
 }): Promise<CompiledRecordingResult> {
-  const allowLocal =
-    opts.allowLocalhost ??
-    (process.env.VITEST === "true" || process.env.WEBRAIL_ALLOW_LOCALHOST === "true");
+  const allowLocal = opts.allowLocalhost ?? isLocalhostAllowedByEnv();
   await assertSafePublicUrl(opts.url, { allowLocalhost: allowLocal });
 
   const cdpUrl = resolveConfiguredCdpUrl(opts.cdpUrl);
   const useProfile = !cdpUrl && opts.useProfile === true;
+  if (useProfile && !isProfileDomain(opts.url)) {
+    const refusal = profileDomainRefusal(opts.url);
+    throw new Error(`${refusal.errorCode}: ${refusal.error} ${refusal.hint}`);
+  }
   const effectiveVisibility: "public" | "private" | undefined =
     cdpUrl || useProfile ? "private" : opts.visibility;
   // Resolve inferred write intent BEFORE selecting a compilation strategy:
@@ -3974,11 +3985,13 @@ export async function recordInteractiveSession(opts: {
       const t15 = await discoverTier15Http({
         url: opts.url,
         intent: opts.intent,
+        useExampleInputs: true,
         requiredFields: opts.requiredFields,
         visibility: opts.visibility,
         orgId: opts.orgId,
         timeoutMs: opts.timeoutMs ? Math.max(2800, Math.min(opts.timeoutMs, 4700)) : 4700,
         allowLocalhost: allowLocal,
+        policyCheck: opts.policyCheck,
       });
       if (t15.ok && t15.blueprint) {
         const respType =
@@ -4362,6 +4375,28 @@ export async function recordInteractiveSession(opts: {
       llmCall: opts.llmCall,
       requiredFields: opts.requiredFields,
     });
+    // Nobody watched a headless run, so do not save a menu as if it were the requested list.
+    const resultT1 = result.blueprint?.tier1_http;
+    const quality =
+      result.ok && opts.headless && effectiveActionKind !== "write"
+        ? assessDiscoveryQuality({
+            items: result.sampleItems,
+            intent: opts.intent,
+            requestedUrl: opts.url,
+            source: resultT1?.itemSelector ?? resultT1?.itemsPath,
+          })
+        : null;
+    if (quality && !quality.ok) {
+      return {
+        ...result,
+        ok: false,
+        blueprint: undefined,
+        verifiedDirect: false,
+        sampleItems: [],
+        tierUsed,
+        summary: describeLowQuality(quality, requestedDomain),
+      };
+    }
     const axSnapshot =
       !result.ok && !page.isClosed()
         ? await captureCompactAxTree(page).catch(() => undefined)

@@ -1,16 +1,14 @@
 import crypto from "node:crypto";
-import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
-import { WebRailClient } from "../adapter/playwright-dropin.js";
+import { VERSION } from "../version.js";
+import { WebRailClient, type ReadPageOptions, type ScanSiteOptions } from "../adapter/playwright-dropin.js";
 import type { ParamsMap } from "../engine/extractor.js";
 import type { RunOptions, RunResult } from "../engine/runner.js";
 import { assertZeroPciParams } from "../engine/safety-policy.js";
 import type { Blueprint, InputParam, Tier2Dom } from "../schema/blueprint.js";
 import { LocalBlindVault } from "../vault/local-vault.js";
 
-const __sidecarDir = path.dirname(fileURLToPath(import.meta.url));
 const MAX_BODY_BYTES = 1024 * 1024; // Strict 1 MiB payload cap
 const BODY_READ_TIMEOUT_MS = 15_000;
 const DEFAULT_DISCOVER_LIMIT = 50;
@@ -18,21 +16,6 @@ const MAX_DISCOVER_LIMIT = 200;
 const DEFAULT_MAX_CONCURRENT_RUNS = 16;
 const ALLOWED_LOOPBACK_BIND_HOSTS = new Set(["127.0.0.1", "::1"]);
 const FORBIDDEN_OBJECT_KEYS = new Set(["__proto__", "constructor", "prototype"]);
-
-function readPackageVersion(): string {
-  try {
-    const pkgPath = path.resolve(__sidecarDir, "../../package.json");
-    const raw = JSON.parse(fs.readFileSync(pkgPath, "utf-8")) as { version?: unknown };
-    if (typeof raw.version === "string" && raw.version.trim()) {
-      return raw.version.trim();
-    }
-  } catch {
-    // fall back cleanly
-  }
-  return "1.4.0";
-}
-
-const PACKAGE_VERSION = readPackageVersion();
 
 export interface LocalSidecarOptions {
   /** Loopback bind address: strictly `127.0.0.1` (default) or `::1`. Non-loopback hosts throw. */
@@ -53,9 +36,15 @@ export interface LocalSidecarOptions {
   vaultPassphrase?: string;
   /**
    * Optional static Bearer token (falls back to `WEBRAIL_SIDECAR_TOKEN` env var when undefined).
+   * When neither is set a random token is generated and returned as `generatedToken`.
    * Explicitly blank tokens throw `SIDECAR_TOKEN_INVALID` rather than silently disabling auth.
    */
   token?: string;
+  /**
+   * Run without auth when no token is configured, so any local process can execute actions with
+   * this sidecar's vault. Defaults to `false`.
+   */
+  allowUnauthenticated?: boolean;
   /** Optional org/tenant ID to strictly pin discover & run requests to one org. */
   orgId?: string;
   /**
@@ -73,7 +62,7 @@ export interface LocalSidecarOptions {
    * Defaults to `false` so internal operational details are never exposed to ordinary API callers.
    */
   allowDebugDiagnostics?: boolean;
-  /** Maximum concurrent `/v1/run` executions before returning HTTP 503 (default 16). */
+  /** Maximum concurrent `/v1/run`, `/v1/read` and `/v1/scan` executions before returning HTTP 503 (default 16). */
   maxConcurrentRuns?: number;
   /** When true, enforces offline mode across all `/v1/run` requests. */
   offline?: boolean;
@@ -81,6 +70,8 @@ export interface LocalSidecarOptions {
   autoLearnOnMiss?: boolean;
   /** Optional default `allowBrowserFallback` when caller omits it in `/v1/run`. */
   defaultAllowBrowserFallback?: boolean;
+  /** Folder for the trace each request leaves (defaults to the project's or ~/.webrail/traces); `false` writes none. */
+  traces?: string | false;
 }
 
 export interface SidecarDiscoverEntry {
@@ -107,6 +98,8 @@ export interface LocalSidecarHandle {
   port: number;
   url: string;
   authMode: "bearer" | "none";
+  /** Set only when no token was configured: the caller must show it once, it is stored nowhere. */
+  generatedToken?: string;
   close: () => Promise<void>;
 }
 
@@ -302,7 +295,7 @@ function readJsonBodyStrict(req: http.IncomingMessage): Promise<Record<string, u
   });
 }
 
-function mapRunResultStatusCode(result: RunResult): number {
+function mapRunResultStatusCode(result: Pick<RunResult, "ok" | "errorCode">): number {
   if (result.ok) return 200;
   const code = result.errorCode ?? "";
   if (
@@ -310,6 +303,7 @@ function mapRunResultStatusCode(result: RunResult): number {
     code === "INVALID_PARAMS" ||
     code === "INVALID_PARAM" ||
     code === "MISSING_REQUIRED_PARAM" ||
+    code === "INVALID_URL" ||
     code === "SHOW_BROWSER_REQUIRES_PAGE" ||
     code === "CDP_URL_UNSAFE"
   ) {
@@ -320,9 +314,11 @@ function mapRunResultStatusCode(result: RunResult): number {
   }
   if (
     code.startsWith("POLICY_") ||
+    code === "PERMISSION_DENIED" ||
     code === "SSRF_BLOCKED" ||
     code === "CDP_MUTATION_BLOCKED" ||
     code === "VAULT_HOST_BLOCKED" ||
+    code === "ROBOTS_DISALLOWED" ||
     code === "OFFLINE_BLOCKED"
   ) {
     return 403;
@@ -386,6 +382,7 @@ function extractSafeRunOptions(
   serverOpts: {
     pinnedOrgId?: string;
     allowClientTenantScope: boolean;
+    hasToken: boolean;
     allowCdp: boolean;
     allowDebugDiagnostics: boolean;
     pinnedOffline?: boolean;
@@ -502,6 +499,31 @@ function extractSafeRunOptions(
   } else if (serverOpts.defaultAllowBrowserFallback !== undefined) {
     out.allowBrowserFallback = serverOpts.defaultAllowBrowserFallback;
   }
+  if (rawOptions.useSession !== undefined) {
+    if (typeof rawOptions.useSession !== "boolean") {
+      return { ok: false, status: 400, errorCode: "INVALID_PARAMS", error: "options.useSession must be a boolean." };
+    }
+    if (rawOptions.useSession && (serverOpts.pinnedOrgId || !serverOpts.hasToken)) {
+      return {
+        ok: false,
+        status: 403,
+        errorCode: "SESSION_NOT_ALLOWED",
+        error: serverOpts.pinnedOrgId
+          ? "Saved sessions belong to the person running the sidecar and are off when --org-id is set."
+          : "Start the sidecar with --token to let callers use saved sessions.",
+      };
+    }
+    out.useSession = rawOptions.useSession;
+  }
+  if (rawOptions.sessionProfile !== undefined) {
+    if (typeof rawOptions.sessionProfile !== "string" || !/^[\w-]{1,48}$/.test(rawOptions.sessionProfile)) {
+      return { ok: false, status: 400, errorCode: "INVALID_PARAMS", error: "options.sessionProfile must be 1-48 letters, digits, - or _." };
+    }
+    if (out.useSession !== true) {
+      return { ok: false, status: 400, errorCode: "INVALID_PARAMS", error: "options.sessionProfile requires options.useSession: true." };
+    }
+    out.sessionProfile = rawOptions.sessionProfile;
+  }
   if (rawOptions.autoHeal !== undefined) {
     if (typeof rawOptions.autoHeal !== "boolean") {
       return { ok: false, status: 400, errorCode: "INVALID_PARAMS", error: "options.autoHeal must be a boolean." };
@@ -586,6 +608,37 @@ function extractSafeRunOptions(
   return { ok: true, options: out };
 }
 
+/** Lowest and highest value of each number in the options of `/v1/read` and `/v1/scan`. */
+type NumberLimits = Record<string, readonly [number, number]>;
+const READ_LIMITS: NumberLimits = { timeoutMs: [500, 20_000], maxItems: [1, 200], maxMainTextChars: [0, 20_000] };
+const SCAN_LIMITS: NumberLimits = { timeoutMs: [1500, 15_000], maxScripts: [0, 8] };
+
+function parseReadRequest(
+  body: Record<string, unknown>,
+  limits: NumberLimits,
+  switches: readonly string[],
+): { ok: true; url: string; options: ReadPageOptions & ScanSiteOptions } | { ok: false; error: string } {
+  const url = typeof body.url === "string" ? body.url.trim() : "";
+  if (!url || url.length > 2048) {
+    return { ok: false, error: "Field `url` must be a non-empty string (<= 2048 chars)." };
+  }
+  const raw = body.options ?? {};
+  if (!isPlainObject(raw)) return { ok: false, error: "options must be a JSON object." };
+  for (const [key, value] of Object.entries(raw)) {
+    const range = limits[key];
+    if (range) {
+      if (!Number.isInteger(value) || (value as number) < range[0] || (value as number) > range[1]) {
+        return { ok: false, error: `options.${key} must be an integer between ${range[0]} and ${range[1]}.` };
+      }
+    } else if (!switches.includes(key)) {
+      return { ok: false, error: `Unknown option "${key.slice(0, 40)}".` };
+    } else if (typeof value !== "boolean") {
+      return { ok: false, error: `options.${key} must be a boolean.` };
+    }
+  }
+  return { ok: true, url, options: raw };
+}
+
 /**
  * Starts a stateless loopback-only HTTP sidecar for non-JS stacks (Python Playwright, Go, Java, Ruby)
  * inside a local workstation or AWS VPC container.
@@ -594,7 +647,8 @@ function extractSafeRunOptions(
  * - Strictly binds ONLY to `127.0.0.1` or `::1` (hard-throws on `0.0.0.0` or non-loopback hosts)
  * - DNS-rebinding protection: rejects any Host header not strictly matching loopback + bound port (403)
  * - Browser CSRF protection: rejects ANY request carrying an `Origin` header (403)
- * - Optional constant-time Bearer token auth (`token` or `WEBRAIL_SIDECAR_TOKEN`) (401); blank tokens throw
+ * - Constant-time Bearer token auth (`token`, `WEBRAIL_SIDECAR_TOKEN`, or a generated token) (401);
+ *   blank tokens throw, and only `allowUnauthenticated: true` turns auth off
  * - Server-controlled tenantScope & CDP capabilities (fail-closed by default)
  * - Bounded concurrency (`maxConcurrentRuns`), strict 1 MiB body limit (413), strict `application/json` (415)
  * - Zero internal stack traces or filesystem paths leaked in HTTP responses
@@ -622,6 +676,11 @@ export async function startLocalSidecarServer(
     }
     effectiveToken = trimmed;
   }
+  let generatedToken: string | undefined;
+  if (!effectiveToken && opts.allowUnauthenticated !== true) {
+    generatedToken = crypto.randomBytes(32).toString("base64url");
+    effectiveToken = generatedToken;
+  }
   const expectedTokenDigest = effectiveToken ? sha256Digest(effectiveToken) : null;
   const authMode: "bearer" | "none" = expectedTokenDigest ? "bearer" : "none";
 
@@ -648,6 +707,7 @@ export async function startLocalSidecarServer(
     apiKey: opts.apiKey,
     autoLearnOnMiss: opts.autoLearnOnMiss ?? false,
     vault,
+    traces: opts.traces === false ? false : { frontDoor: "sidecar", dir: opts.traces },
   });
   if (opts.orgId) {
     client.registry.setScope({ orgId: opts.orgId });
@@ -682,6 +742,7 @@ export async function startLocalSidecarServer(
   };
 
   const server = http.createServer(async (req, res) => {
+    let holdsRunSlot = false;
     try {
       // 1) DNS-Rebinding Protection: strict Host header allowlist matching exact bound port
       const rawHostHeader = req.headers.host;
@@ -736,14 +797,14 @@ export async function startLocalSidecarServer(
         }
         sendJson(res, 200, {
           ok: true,
-          version: PACKAGE_VERSION,
+          version: VERSION,
           host,
           port: boundPort,
         });
         return;
       }
 
-      // 4) Constant-time Bearer auth on all /v1/* endpoints when token is configured
+      // 4) Constant-time Bearer auth on all /v1/* endpoints unless explicitly disabled
       if (!isAuthorized(req)) {
         sendJson(
           res,
@@ -837,13 +898,13 @@ export async function startLocalSidecarServer(
         return;
       }
 
-      // 6) POST /v1/run
-      if (pathname === "/v1/run") {
+      // 6) POST /v1/run, /v1/read and /v1/scan
+      if (pathname === "/v1/run" || pathname === "/v1/read" || pathname === "/v1/scan") {
         if (method !== "POST") {
           sendJson(
             res,
             405,
-            { ok: false, errorCode: "METHOD_NOT_ALLOWED", error: "Use POST /v1/run." },
+            { ok: false, errorCode: "METHOD_NOT_ALLOWED", error: `Use POST ${pathname}.` },
             { allow: "POST" },
           );
           return;
@@ -862,6 +923,9 @@ export async function startLocalSidecarServer(
           );
           return;
         }
+        // Reserve before the body is awaited, otherwise slow uploads all pass the check above.
+        activeRuns++;
+        holdsRunSlot = true;
 
         let body: Record<string, unknown>;
         try {
@@ -891,6 +955,25 @@ export async function startLocalSidecarServer(
             errorCode: "INVALID_JSON",
             error: "Invalid JSON request body.",
           });
+          return;
+        }
+
+        if (pathname !== "/v1/run") {
+          const request =
+            pathname === "/v1/read"
+              ? parseReadRequest(body, READ_LIMITS, ["includeRawApiData", "offline"])
+              : parseReadRequest(body, SCAN_LIMITS, ["verifyCandidates", "offline"]);
+          if (!request.ok) {
+            sendJson(res, 400, { ok: false, errorCode: "INVALID_PARAMS", error: request.error });
+            return;
+          }
+          const options = { ...request.options, ...(opts.offline ? { offline: true } : {}) };
+          const result: { ok: boolean; errorCode?: string; error?: string } =
+            pathname === "/v1/read"
+              ? await client.read(request.url, options)
+              : await client.scan(request.url, options);
+          const error = sanitizeOperationalText(result.error);
+          sendJson(res, mapRunResultStatusCode(result), error ? { ...result, error } : result);
           return;
         }
 
@@ -972,6 +1055,7 @@ export async function startLocalSidecarServer(
         const safeOptsRes = extractSafeRunOptions(body.options, {
           pinnedOrgId: opts.orgId,
           allowClientTenantScope,
+          hasToken: authMode === "bearer",
           allowCdp,
           allowDebugDiagnostics,
           pinnedOffline: opts.offline,
@@ -986,17 +1070,12 @@ export async function startLocalSidecarServer(
           return;
         }
 
-        activeRuns++;
-        try {
-          const runResult = await client.run(domain, intent, safeParams, safeOptsRes.options);
-          const sanitized = sanitizeRunResultForSidecar(
-            runResult,
-            allowDebugDiagnostics && safeOptsRes.options.debug === true,
-          );
-          sendJson(res, mapRunResultStatusCode(sanitized), sanitized);
-        } finally {
-          activeRuns = Math.max(0, activeRuns - 1);
-        }
+        const runResult = await client.run(domain, intent, safeParams, safeOptsRes.options);
+        const sanitized = sanitizeRunResultForSidecar(
+          runResult,
+          allowDebugDiagnostics && safeOptsRes.options.debug === true,
+        );
+        sendJson(res, mapRunResultStatusCode(sanitized), sanitized);
         return;
       }
 
@@ -1012,6 +1091,8 @@ export async function startLocalSidecarServer(
         errorCode: "INTERNAL_ERROR",
         error: "Internal sidecar error.",
       });
+    } finally {
+      if (holdsRunSlot) activeRuns--;
     }
   });
 
@@ -1062,6 +1143,7 @@ export async function startLocalSidecarServer(
     port: boundPort,
     url,
     authMode,
+    ...(generatedToken ? { generatedToken } : {}),
     close,
   };
 }

@@ -1,9 +1,12 @@
-import * as cheerio from "cheerio";
+import { assessDiscoveryQuality, describeLowQuality } from "./discovery-quality.js";
+import { loadPage } from "../engine/bounded-dom.js";
 import { getSharedBrowser } from "../engine/dom-runner.js";
 import { executeHttp } from "../engine/http-client.js";
-import { assertSafePublicUrl } from "../engine/net-guard.js";
+import { assertSafePublicUrl, isLocalhostAllowedByEnv } from "../engine/net-guard.js";
 import {
   connectToLocalCdp,
+  DOM_MUTATION_BLOCKED,
+  installBinaryResourceBlocker,
   installPageSsrfGuards,
   launchPersistentProfilePage,
   resolveConfiguredCdpUrl,
@@ -304,7 +307,7 @@ function discoverDomBlueprintFromHtml(
   requiredFields: string[],
   limit: number,
 ): DomDiscoveryCandidate | null {
-  const $ = cheerio.load(html);
+  const $ = loadPage(html);
   let best: DomDiscoveryCandidate | null = null;
 
   for (const cardSel of CANDIDATE_CARD_SELECTORS) {
@@ -438,6 +441,50 @@ function discoverDomBlueprintFromHtml(
 }
 
 export async function learnFromUrl(opts: LearnOptions): Promise<LearnResult> {
+  // First the way `compile` and agents read a page, so that every command saves the same action for it.
+  if (!opts.querySampleValue && !opts.requiredFields && !isWriteIntentName(opts.intent)) {
+    const { discoverTier15Http } = await import("./tier15-discovery.js");
+    const found = await discoverTier15Http({
+      url: opts.url,
+      intent: opts.intent,
+      ...(opts.domain ? { domain: opts.domain } : {}),
+      ...(opts.limit ? { limit: opts.limit } : {}),
+      ...(opts.private ? { visibility: "private" as const } : {}),
+      ...(opts.policyCheck ? { policyCheck: opts.policyCheck } : {}),
+      allowLocalhost: opts.allowLocalhost,
+      offline: opts.offline,
+    }).catch(() => null);
+    if (found?.ok && found.blueprint) {
+      return {
+        ok: true,
+        blueprint: found.blueprint,
+        items: found.items,
+        tier1Verified: true,
+        summary: found.summary,
+        llmTokensUsed: 0,
+      };
+    }
+  }
+  const learned = await learnFromUrlUnchecked(opts);
+  if (!learned.ok || opts.querySampleValue) return learned;
+  const t1 = learned.blueprint?.tier1_http;
+  const quality = assessDiscoveryQuality({
+    items: learned.items,
+    intent: opts.intent,
+    requestedUrl: opts.url,
+    source: t1?.itemSelector ?? t1?.itemsPath,
+  });
+  if (quality.ok) return learned;
+  return {
+    ok: false,
+    items: [],
+    tier1Verified: false,
+    summary: describeLowQuality(quality, normalizeDomain(opts.domain ?? new URL(opts.url).hostname)),
+    llmTokensUsed: learned.llmTokensUsed,
+  };
+}
+
+async function learnFromUrlUnchecked(opts: LearnOptions): Promise<LearnResult> {
   // Enforce offline mode strictly before ANY HTTP or Playwright browser network activity
   if (isOfflineMode(opts.offline)) {
     return {
@@ -457,9 +504,7 @@ export async function learnFromUrl(opts: LearnOptions): Promise<LearnResult> {
       llmTokensUsed: 0,
     };
   }
-  const allowLocal =
-    opts.allowLocalhost ??
-    (process.env.VITEST === "true" || process.env.WEBRAIL_ALLOW_LOCALHOST === "true");
+  const allowLocal = opts.allowLocalhost ?? isLocalhostAllowedByEnv();
   // Enforce policy BEFORE DNS/browser/HTTP traffic
   opts.policyCheck?.(opts.url, "read");
   const urlObj = await assertSafePublicUrl(opts.url, { allowLocalhost: allowLocal });
@@ -482,27 +527,25 @@ export async function learnFromUrl(opts: LearnOptions): Promise<LearnResult> {
   let finalUrl = opts.url;
   let effectiveVisibleTextSamples: string[] = sanitizeVisibleTextSamples(opts.visibleTextSamples);
   let effectiveVisibleDomCues: DomTextCue[] = [];
+  let ssrfGuard: { dispose: () => void } | null = null;
   try {
-    await context.route("**/*", async (route) => {
-      const t = route.request().resourceType();
-      if (t === "image" || t === "font" || t === "media") {
-        return route.abort();
-      }
-      try {
-        await assertSafePublicUrl(route.request().url(), { allowLocalhost: allowLocal });
-        if (
-          opts.policyCheck &&
-          (route.request().isNavigationRequest() || t === "fetch" || t === "xhr")
-        ) {
-          opts.policyCheck(route.request().url(), "read");
-        }
-      } catch {
-        return route.abort("blockedbyclient");
-      }
-      return route.continue();
-    });
-
     const page = await context.newPage();
+    // Guards every redirect hop as well, which `context.route` alone does not.
+    let blockedNavigation: string | null = null;
+    ssrfGuard = await installPageSsrfGuards(page, {
+      allowLocalhost: allowLocal,
+      isolatedContext: true,
+      policyCheck: opts.policyCheck,
+      cwd: opts.cwd,
+      policyPath: opts.policyPath,
+      skipPolicy: opts.skipPolicy,
+      actionKind: "read",
+      onNavigationBlock: (reason) => {
+        blockedNavigation ??= reason;
+      },
+    });
+    // Registered after the guard so that it runs first and hands everything else on to it.
+    await installBinaryResourceBlocker(context);
     page.on("response", async (resp) => {
       try {
         if (resp.status() !== 200) return;
@@ -526,10 +569,20 @@ export async function learnFromUrl(opts: LearnOptions): Promise<LearnResult> {
       }
     });
 
-    await page.goto(opts.url, { waitUntil: "domcontentloaded", timeout: 20000 });
+    try {
+      await page.goto(opts.url, { waitUntil: "domcontentloaded", timeout: 20000 });
+    } catch (err) {
+      throw blockedNavigation ? new Error(blockedNavigation) : err;
+    }
     await page.waitForTimeout(1800);
     renderedHtml = await page.content();
     finalUrl = page.url();
+    // Checked after reading, so a navigation in between cannot slip past. A blocked navigation
+    // leaves the browser's own error page behind, whose URL is not http(s).
+    if (!/^https?:\/\//i.test(finalUrl)) {
+      throw new Error(blockedNavigation ?? `Could not load ${opts.url}.`);
+    }
+    await assertSafePublicUrl(finalUrl, { allowLocalhost: allowLocal });
     if (effectiveVisibleTextSamples.length === 0 && !page.isClosed()) {
       const capturedDom = await captureVisibleDomTextSamples(page, { timeoutMs: 1_500 }).catch(
         () => ({ visibleTextSamples: [] as string[], visibleDomCues: [] as DomTextCue[] }),
@@ -538,6 +591,7 @@ export async function learnFromUrl(opts: LearnOptions): Promise<LearnResult> {
       effectiveVisibleDomCues = capturedDom.visibleDomCues;
     }
   } finally {
+    ssrfGuard?.dispose();
     await context.close().catch(() => {});
   }
 
@@ -718,7 +772,7 @@ export async function learnFromUrl(opts: LearnOptions): Promise<LearnResult> {
   }
 
   // Signal 2: Inline Next.js __NEXT_DATA__ structured JSON (immune to CSS layout churn)
-  const $rendered = cheerio.load(renderedHtml);
+  const $rendered = loadPage(renderedHtml);
   const nextRaw = $rendered("script#__NEXT_DATA__").first().text().trim();
   if (nextRaw) {
     try {
@@ -1197,6 +1251,30 @@ export async function learnFromUrl(opts: LearnOptions): Promise<LearnResult> {
 }
 
 export async function healBlueprint(
+  ...args: Parameters<typeof healBlueprintUnchecked>
+): Promise<HealResult> {
+  const healed = await healBlueprintUnchecked(...args);
+  const [broken] = args;
+  // Only plain lists: a search result is already checked against its query.
+  if (!healed.ok || Object.keys(broken.inputs).some((k) => k !== "limit")) return healed;
+  const goto = broken.tier2_dom?.steps.find((s) => s.action === "goto");
+  const t1 = healed.repairedBlueprint?.tier1_http;
+  const quality = assessDiscoveryQuality({
+    items: healed.items,
+    intent: broken.intent,
+    requestedUrl: (goto?.action === "goto" ? goto.urlTemplate : broken.tier1_http?.urlTemplate) ?? "",
+    source: t1?.itemSelector ?? t1?.itemsPath,
+  });
+  if (quality.ok) return healed;
+  return {
+    ok: false,
+    items: [],
+    summary: describeLowQuality(quality, broken.domain),
+    llmTokensUsed: healed.llmTokensUsed,
+  };
+}
+
+async function healBlueprintUnchecked(
   broken: Blueprint,
   params: Record<string, string | number | boolean>,
   limit = 10,
@@ -1220,9 +1298,7 @@ export async function healBlueprint(
     };
   }
 
-  const allowLocal =
-    healOpts.allowLocalhost ??
-    (process.env.VITEST === "true" || process.env.WEBRAIL_ALLOW_LOCALHOST === "true");
+  const allowLocal = healOpts.allowLocalhost ?? isLocalhostAllowedByEnv();
   const allowLlm =
     healOpts.allowLlmAssist !== undefined
       ? healOpts.allowLlmAssist
@@ -1307,6 +1383,7 @@ export async function healBlueprint(
       policyPath: healOpts.policyPath,
       skipPolicy: healOpts.skipPolicy,
       actionKind: "read",
+      blockStateChanges: true,
       onNavigationBlock: (reason) => {
         if (!navigationSsrfError) navigationSsrfError = reason;
       },
@@ -1397,7 +1474,9 @@ export async function healBlueprint(
         return {
           ok: false,
           items: [],
-          summary: `Self-heal blocked by SSRF guard: ${navigationSsrfError}`,
+          summary: String(navigationSsrfError).startsWith(DOM_MUTATION_BLOCKED)
+            ? String(navigationSsrfError)
+            : `Self-heal blocked by SSRF guard: ${navigationSsrfError}`,
           llmTokensUsed: 0,
         };
       }

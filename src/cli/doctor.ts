@@ -1,3 +1,4 @@
+import { keyIsInKeychain } from "../vault/key-store.js";
 import fs from "node:fs";
 import http from "node:http";
 import https from "node:https";
@@ -749,6 +750,16 @@ function resolveClaudeDesktopConfigPath(
   return path.join(homeDir, ".config", "Claude", "claude_desktop_config.json");
 }
 
+/** Names of the agents on this machine that have webrail connected. */
+export function findConnectedAgents(homeDir: string): string[] {
+  try {
+    const { details } = checkMcpClients(homeDir, process.platform, process.env);
+    return (details as { configuredClients?: string[] } | undefined)?.configuredClients ?? [];
+  } catch {
+    return [];
+  }
+}
+
 function checkMcpClients(
   homeDir: string,
   platform: NodeJS.Platform,
@@ -992,7 +1003,9 @@ function checkLocalState(
           info: { path: formatDisplayPath(vaultKeyPath, homeDir), exists: false, isSymlink: true },
           canReadFile: false,
         }
-      : inspectPathMode(vaultKeyPath, homeDir, platform, "0600", "file");
+      : keyIsInKeychain(vaultKeyPath)
+        ? { info: { path: `${formatDisplayPath(vaultKeyPath, homeDir)} (key in the login keychain)`, exists: true }, canReadFile: false }
+        : inspectPathMode(vaultKeyPath, homeDir, platform, "0600", "file");
   const profileCheck =
     !profileExplicit && webrailDirSymlink
       ? {

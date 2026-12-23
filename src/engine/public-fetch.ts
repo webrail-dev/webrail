@@ -4,12 +4,20 @@ import https from "node:https";
 import net from "node:net";
 import zlib from "node:zlib";
 import type * as cheerio from "cheerio";
+import { flattenExcessDomDepth } from "./bounded-dom.js";
 import {
   DEFAULT_MAX_DOWNLOAD_BYTES,
   detectBinaryContent,
   HARD_MAX_DOWNLOAD_BYTES,
 } from "./binary-download.js";
-import { hasRawUrlUserinfo, isPrivateOrReservedIp } from "./net-guard.js";
+import {
+  assertTlsOrLoopback,
+  hasRawUrlUserinfo,
+  isPrivateOrReservedIp,
+  requireTlsForPublicUrl,
+  pinnedLookup,
+} from "./net-guard.js";
+import { getRegistrableDomain } from "./public-suffix.js";
 import { assertNetworkAllowed } from "./safety-policy.js";
 import {
   buildHttpCoalesceKey,
@@ -390,6 +398,7 @@ export function assertSafePublicUrlSync(
  * Normalizes and validates a user-supplied URL across CLI, MCP, and SDK entrypoints.
  * - Rejects control chars / CRLF / whitespace / lengths > 2048 chars.
  * - Rejects non-HTTP(S) schemes (file:, javascript:, ftp:, data:, chrome:, etc.) with SSRF_BLOCKED.
+ * - Moves external `http://` addresses to `https://`; plain http pages are never read.
  * - Auto-prepends `https://` for bare public domains (e.g. `example.com`, `en.wikipedia.org/wiki/HTTP`).
  * - Rejects bare loopback/private/metadata hosts (e.g. `localhost:8788/...`, `127.0.0.1/...`,
  *   `169.254.169.254/...`, `[::1]/...`) with unambiguous `SSRF_BLOCKED` errors.
@@ -457,7 +466,7 @@ export function normalizeUserInputUrl(
     }
   }
 
-  return parsed.toString();
+  return requireTlsForPublicUrl(parsed.toString());
 }
 
 export function makeTimeoutError(timeoutMs: number): Error & { code: string; isTimeout: boolean } {
@@ -987,6 +996,13 @@ interface HopResult {
   isBinary?: boolean;
   bytesRead: number;
   rawBytesRead: number;
+  setCookie?: string[];
+}
+
+/** Cookie storage consulted on every hop, so redirects that set cookies behave as in a browser. */
+export interface HopCookieJar {
+  headerFor(url: string): string | undefined;
+  store(setCookie: string[], url: string): unknown;
 }
 
 async function executePinnedNativeHop(opts: {
@@ -1048,20 +1064,7 @@ async function executePinnedNativeHop(opts: {
       reqHeaders["accept-encoding"] = "gzip, deflate, br";
     }
 
-    const lookup: NonNullable<http.RequestOptions["lookup"]> = (_hostname, lookupOpts, cb) => {
-      if (typeof lookupOpts === "object" && lookupOpts !== null && "all" in lookupOpts && lookupOpts.all) {
-        (cb as (err: NodeJS.ErrnoException | null, addresses: Array<{ address: string; family: number }>) => void)(
-          null,
-          resolvedIps.map((ip) => ({ address: ip.address, family: ip.family })),
-        );
-      } else {
-        (cb as (err: NodeJS.ErrnoException | null, address: string, family: number) => void)(
-          null,
-          pinned.address,
-          pinned.family,
-        );
-      }
-    };
+    const lookup = pinnedLookup(resolvedIps);
 
     const mod = isHttps ? https : http;
     let settled = false;
@@ -1102,6 +1105,7 @@ async function executePinnedNativeHop(opts: {
           outHeaders[k.toLowerCase()] = Array.isArray(v) ? v.join(", ") : String(v);
         }
 
+        const setCookie = res.headers["set-cookie"];
         const rawContentLenHeader = res.headers["content-length"];
         const contentLen = rawContentLenHeader !== undefined ? Number(rawContentLenHeader) : NaN;
 
@@ -1150,6 +1154,7 @@ async function executePinnedNativeHop(opts: {
             body: "",
             bytesRead: 0,
             rawBytesRead: redirectRaw,
+            ...(setCookie ? { setCookie } : {}),
           });
           return;
         }
@@ -1278,6 +1283,7 @@ async function executePinnedNativeHop(opts: {
             ...(isBin ? { isBinary: true } : {}),
             bytesRead: totalDecoded,
             rawBytesRead: rawWireBytes,
+            ...(setCookie ? { setCookie } : {}),
           });
         });
         stream.on("error", (err) => {
@@ -1340,6 +1346,8 @@ export interface PinnedPublicHttpOptions {
   policyCheck?: (url: string, actionKind: "read" | "write") => void;
   /** When true, preserves exact raw bytes in `rawBody` and permits binary downloads up to maxBytes (default 25 MiB). */
   returnRawBytes?: boolean;
+  /** Per-visitor cookies. Requests that use a jar are never shared with other callers. */
+  cookieJar?: HopCookieJar;
   onBeforeRedirect?: (
     nextUrl: string,
     prevOrigin: string,
@@ -1458,11 +1466,13 @@ async function fetchPinnedPublicHttpUncoalesced(
         deadlineTimedOut = true;
         throw makeTimeoutError(timeoutMs);
       }
+      assertTlsOrLoopback(verifiedHop);
+      const jarCookie = opts.cookieJar?.headerFor(currentUrl);
       hopRes = await executePinnedNativeHop({
         url: verifiedHop.url,
         resolvedIps: verifiedHop.resolvedIps,
         method,
-        headers,
+        headers: jarCookie ? { ...headers, cookie: jarCookie } : headers,
         timeoutMs: remainingMs,
         totalTimeoutMs: timeoutMs,
         maxBytes,
@@ -1473,6 +1483,7 @@ async function fetchPinnedPublicHttpUncoalesced(
         isDeadlineTimedOut: () => deadlineTimedOut,
       });
       totalHopRawBytes += hopRes.rawBytesRead ?? 0;
+      if (hopRes.setCookie) opts.cookieJar?.store(hopRes.setCookie, currentUrl);
 
       if (hopRes.status >= 300 && hopRes.status < 400) {
         const loc = hopRes.headers.location;
@@ -1481,7 +1492,7 @@ async function fetchPinnedPublicHttpUncoalesced(
           throw new Error(`REDIRECT_LIMIT: Exceeded ${maxRedirects} redirects`);
         }
         const prevOrigin = verifiedHop.url.origin;
-        const nextUrl = new URL(loc, currentUrl).toString();
+        const nextUrl = requireTlsForPublicUrl(new URL(loc, currentUrl).toString());
         if (visitedRedirects.has(nextUrl)) {
           throw new Error(`REDIRECT_LOOP: Cyclic redirect detected to ${nextUrl}`);
         }
@@ -1614,7 +1625,7 @@ export async function fetchPinnedPublicHttp(
   if (opts.deadlineAt !== undefined && opts.deadlineAt - Date.now() <= 0) {
     throw makeTimeoutError(opts.timeoutMs ?? 1);
   }
-  if (!opts.policyCheck && !opts.returnRawBytes && canCoalesceHttpRequest({ ...opts, method })) {
+  if (!opts.policyCheck && !opts.returnRawBytes && !opts.cookieJar && canCoalesceHttpRequest({ ...opts, method })) {
     const maxBytes = opts.returnRawBytes
     ? Math.max(1, Math.min(opts.maxBytes ?? DEFAULT_MAX_DOWNLOAD_BYTES, HARD_MAX_DOWNLOAD_BYTES))
     : Math.max(1, Math.min(opts.maxBytes ?? 2 * 1024 * 1024, 4 * 1024 * 1024));
@@ -1665,23 +1676,13 @@ export async function fetchPinnedPublicHttp(
   return fetchPinnedPublicHttpUncoalesced({ ...opts, method });
 }
 
-const MULTI_TENANT_OR_PUBLIC_SUFFIXES = new Set([
-  "co.uk", "org.uk", "ac.uk", "gov.uk",
-  "com.au", "net.au", "org.au", "edu.au",
-  "co.jp", "ne.jp", "or.jp", "ac.jp", "go.jp",
-  "co.kr", "or.kr", "go.kr", "ac.kr",
-  "com.br", "org.br", "gov.br",
-  "com.cn", "net.cn", "org.cn", "gov.cn",
-  "com.mx", "com.sg", "com.hk", "com.tw", "co.in", "co.nz", "co.za", "com.tr", "com.ua",
-]);
-
-const PAAS_SHARED_ROOTS = new Set([
-  "github.io", "gitlab.io", "vercel.app", "netlify.app", "pages.dev",
-  "workers.dev", "herokuapp.com", "azurewebsites.net", "azurecontainerapps.io",
-  "cloudfront.net", "amazonaws.com", "storage.googleapis.com", "appspot.com",
-  "firebaseapp.com", "web.app", "fly.dev", "railway.app", "onrender.com",
-  "myshopify.com", "wixsite.com", "squarespace.com", "webflow.io",
-  "substack.com", "wordpress.com", "blogspot.com", "tumblr.com", "medium.com",
+/**
+ * Hosts that are ordinary domains for cookies but publish unrelated users' content on subdomains,
+ * so two subdomains never count as the same first party here.
+ */
+const USER_CONTENT_ROOTS = new Set([
+  "amazonaws.com", "storage.googleapis.com", "squarespace.com", "substack.com", "wordpress.com",
+  "blogspot.com", "tumblr.com", "medium.com",
 ]);
 
 export function getRegistrableSite(hostname: string): string {
@@ -1690,12 +1691,12 @@ export function getRegistrableSite(hostname: string): string {
     .replace(/\.+$/, "");
   if (!host || net.isIP(host)) return host;
   const parts = host.split(".").filter(Boolean);
-  if (parts.length <= 2) return host;
-  const lastTwo = parts.slice(-2).join(".");
-  if (PAAS_SHARED_ROOTS.has(lastTwo) || MULTI_TENANT_OR_PUBLIC_SUFFIXES.has(lastTwo)) {
-    return parts.slice(-3).join(".");
+  for (const depth of [3, 2]) {
+    if (parts.length > depth && USER_CONTENT_ROOTS.has(parts.slice(-depth).join("."))) {
+      return parts.slice(-depth - 1).join(".");
+    }
   }
-  return lastTwo;
+  return getRegistrableDomain(host) ?? host;
 }
 
 export function isSameFirstPartySite(candidateHost: string, pageHost: string): boolean {
@@ -1788,88 +1789,25 @@ export interface HtmlRenderingEvidence {
   domItemSignals: number;
   formsCount: number;
   hasEmbeddedStructuredState: boolean;
+  recordsWrittenByScript: boolean;
 }
 
-const MAX_SAFE_DOM_DEPTH = 256;
+const WRITES_MARKUP_RE =
+  /document\.write(?:ln)?\(\s*(?!["'`]\s*<[\s\\/]*(?:script|iframe|img|link|noscript)\b)|\.(?:innerHTML|outerHTML)\s*\+?=|insertAdjacentHTML\(|\.(?:append|html)\(/;
+const LOOPS_OVER_RECORDS_RE = /\bfor\s*\(|\.(?:forEach|map|each)\(/;
+const RECORDS_LITERAL_RE = /=\s*\[\s*\{/;
 
-/**
- * Iteratively flattens pathological HTML/XML DOM nesting beyond `maxDepth` (e.g. 50,000 nested tags)
- * while hoisting leaf text, so downstream Cheerio operations (`.clone()`, `.text()`, `.find()`)
- * NEVER trigger `RangeError: Maximum call stack size exceeded`.
- */
-export type CheerioAnyNode = ReturnType<cheerio.CheerioAPI>[number];
-type CheerioElement = Extract<CheerioAnyNode, { tagName: string }>;
-
-export function flattenExcessDomDepth(
-  root: CheerioAnyNode | undefined,
-  maxDepth = MAX_SAFE_DOM_DEPTH,
-): void {
-  if (!root || !("children" in root) || !Array.isArray(root.children)) return;
-  const stack: Array<{ node: CheerioAnyNode; depth: number }> = [{ node: root, depth: 0 }];
-  while (stack.length > 0) {
-    const { node, depth } = stack.pop()!;
-    if (!("children" in node) || !Array.isArray(node.children) || node.children.length === 0) {
-      continue;
-    }
-    if (depth >= maxDepth) {
-      const hoisted: string[] = [];
-      let hoistedChars = 0;
-      const sub: CheerioAnyNode[] = [];
-      for (let i = node.children.length - 1; i >= 0; i--) {
-        sub.push(node.children[i]!);
-      }
-      while (sub.length > 0 && hoistedChars < 4_000) {
-        const cur = sub.pop()!;
-        if (cur.type === "text") {
-          const data = String((cur as { data?: string }).data ?? "");
-          if (data) {
-            hoisted.push(data);
-            hoistedChars += data.length;
-          }
-        } else if (cur.type === "tag") {
-          const el = cur as CheerioElement;
-          const tag = String(el.name ?? "").toLowerCase();
-          if (
-            tag === "script" ||
-            tag === "style" ||
-            tag === "noscript" ||
-            tag === "svg" ||
-            tag === "template"
-          ) {
-            continue;
-          }
-          if (Array.isArray(el.children)) {
-            for (let i = el.children.length - 1; i >= 0; i--) {
-              sub.push(el.children[i]!);
-            }
-          }
-        } else if ("children" in cur && Array.isArray(cur.children)) {
-          for (let i = cur.children.length - 1; i >= 0; i--) {
-            sub.push(cur.children[i]!);
-          }
-        }
-      }
-      if (hoisted.length > 0) {
-        const textNode = {
-          type: "text",
-          data: hoisted.join(" ").slice(0, 4_000),
-          parent: node,
-          prev: null,
-          next: null,
-        } as unknown as CheerioAnyNode;
-        (node as CheerioElement).children = [textNode] as unknown as CheerioElement["children"];
-      } else {
-        (node as CheerioElement).children = [];
-      }
-      continue;
-    }
-    for (let i = node.children.length - 1; i >= 0; i--) {
-      const ch = node.children[i];
-      if (ch && "children" in ch) {
-        stack.push({ node: ch, depth: depth + 1 });
-      }
-    }
-  }
+/** An inline script that holds a list of records and writes them into the page: without it the list is missing. */
+function writesRecordsWithScript($: cheerio.CheerioAPI): boolean {
+  return $("script:not([src])")
+    .toArray()
+    .slice(0, 40)
+    .some((el) => {
+      const type = ($(el).attr("type") ?? "").toLowerCase();
+      if (type && !/javascript|module/.test(type)) return false;
+      const code = ($(el).html() ?? "").slice(0, 400_000);
+      return RECORDS_LITERAL_RE.test(code) && LOOPS_OVER_RECORDS_RE.test(code) && WRITES_MARKUP_RE.test(code);
+    });
 }
 
 export function extractHtmlRenderingEvidence($: cheerio.CheerioAPI): HtmlRenderingEvidence {
@@ -1910,6 +1848,7 @@ export function extractHtmlRenderingEvidence($: cheerio.CheerioAPI): HtmlRenderi
     domItemSignals,
     formsCount,
     hasEmbeddedStructuredState: structuredState,
+    recordsWrittenByScript: domItemSignals === 0 && writesRecordsWithScript($),
   };
 }
 
@@ -1927,6 +1866,7 @@ export function classifyPageRendering(opts: {
   hasRawApiData?: boolean;
   unrenderedTemplates?: number;
   noscriptRequiresJs?: boolean;
+  recordsWrittenByScript?: boolean;
 }): RenderingClassification {
   const {
     hasRootMount,
@@ -1937,6 +1877,7 @@ export function classifyPageRendering(opts: {
     hasRawApiData = false,
     unrenderedTemplates = 0,
     noscriptRequiresJs = false,
+    recordsWrittenByScript = false,
   } = opts;
   if (unrenderedTemplates >= 2) {
     return { needsBrowser: true, reason: "Unrendered client template expressions detected" };
@@ -1945,6 +1886,9 @@ export function classifyPageRendering(opts: {
     itemsCount > 0 || formsCount > 0 || actionableJsEndpointsCount > 0 || hasRawApiData;
   if (hasRootMount && bodyTextLen < 220 && !hasActionableStaticData) {
     return { needsBrowser: true, reason: "Client-side SPA mount shell with empty SSR body" };
+  }
+  if (bodyTextLen < 400 && recordsWrittenByScript) {
+    return { needsBrowser: true, reason: "The page's list is written by a script" };
   }
   if (bodyTextLen < 120 && noscriptRequiresJs && !hasActionableStaticData) {
     return { needsBrowser: true, reason: "Page explicitly requires JavaScript execution" };
@@ -1965,6 +1909,7 @@ export function classifyHtmlDocumentRendering($: cheerio.CheerioAPI): RenderingC
     hasRawApiData: ev.hasEmbeddedStructuredState,
     unrenderedTemplates: ev.unrenderedTemplates,
     noscriptRequiresJs: ev.noscriptRequiresJs,
+    recordsWrittenByScript: ev.recordsWrittenByScript,
   });
 }
 

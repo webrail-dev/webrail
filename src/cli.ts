@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { execFileSync, spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import { VERSION } from "./version.js";
 import type { Blueprint } from "./schema/blueprint.js";
 import type { BlueprintRegistry } from "./registry/store.js";
 import type { WebRailRunner } from "./engine/runner.js";
@@ -19,9 +20,39 @@ import {
   resolveRuntimeConnection,
   saveUserConfig,
 } from "./config/user-config.js";
+import { isLocalhostAllowedByEnv } from "./engine/net-guard.js";
 import { normalizeUserInputUrl, safeSlicePrefix } from "./engine/public-fetch.js";
+import { sanitizeForTerminal } from "./engine/text-sanitize.js";
+import { createLiveBrowserSessionCapture } from "./engine/live-login-capture.js";
+import {
+  BENCH_HELP,
+  COMPILE_HELP,
+  DASHBOARD_HELP,
+  DISCOVER_HELP,
+  DOCTOR_HELP,
+  DOWNLOAD_HELP,
+  INIT_CI_HELP,
+  LEARN_HELP,
+  LLM_KEYS,
+  MCP_HELP,
+  PLAYWRIGHT_MCP_HELP,
+  POLICY_HELP,
+  PROMOTE_HELP,
+  READ_HELP,
+  REPLAY_HELP,
+  REPORT_HELP,
+  RUN_HELP,
+  SCAN_HELP,
+  SESSION_HELP,
+  SITES_HELP,
+  SNAPSHOT_HELP,
+  STATS_HELP,
+  STUDIO_HELP,
+  VAULT_HELP,
+  requestedHelp,
+  unknownCommand,
+} from "./cli/help.js";
 
-const DEFAULT_BLUEPRINTS_DIR = resolveDefaultBlueprintsDir();
 
 function mergeJsonMcpServer(configPath: string): boolean {
   try {
@@ -159,6 +190,7 @@ const KNOWN_BOOLEAN_FLAGS = new Set([
 
 const RUN_BOOLEAN_FLAGS = new Set([
   "no-heal",
+  "no-share",
   "no-cache",
   "no-discover",
   "no-llm",
@@ -437,149 +469,25 @@ function extractRunSessionOption(args: string[]): {
   return { useSession, sessionProfile, remainingArgs };
 }
 
-function createLiveBrowserSessionCapture(opts: {
-  context: import("playwright").BrowserContext;
-  initialPage: import("playwright").Page;
-  getTargetDomain: () => string;
-  onMainFrameNavigate?: (url: string) => void;
-  profile: string;
-  sessionManager: import("./engine/session-manager.js").SessionManager;
-  intervalMs?: number;
-}) {
-  let disposed = false;
-  let inFlight: Promise<void> | null = null;
-  let liveSnapshotCompleted = false;
-  let lastCaptured:
-    | { domain: string; profile: string; capturedCount: number; liveCookieCount: number }
-    | undefined;
-  const trackedPages = new Set<import("playwright").Page>();
-  const pageCleanups: Array<() => void> = [];
-
-  const captureSnapshotOnce = async (): Promise<void> => {
-    if (disposed) return;
-    if (inFlight) {
-      await inFlight.catch(() => {});
-      return;
+/** Explains what still keeps automatic sign-in from working, so it is not discovered at expiry. */
+function describeIncompleteReauth(
+  config: import("./engine/session-manager.js").PortalSessionConfig,
+  vault: import("./vault/local-vault.js").LocalBlindVault,
+): string[] {
+  const refs = config.vaultRefs;
+  if (!config.reauthMode && !config.reauthUrl && !refs) return [];
+  const out: string[] = [];
+  if (!config.reauthUrl) out.push("Automatic sign-in is off until --login-url <url> is set.");
+  if (!refs?.usernameRef && !refs?.passwordRef) {
+    out.push("Automatic sign-in is off until --vault-profile <name> (or --username-ref / --password-ref) is set.");
+  }
+  const saved = new Set(vault.list().map((e) => e.ref));
+  for (const ref of [refs?.usernameRef, refs?.passwordRef, refs?.totpRef]) {
+    if (ref && !saved.has(ref)) {
+      out.push(`Vault entry "${ref}" does not exist yet. Add it with: webrail vault set ${ref} --host <login host>`);
     }
-    const targetDomain = opts.getTargetDomain().trim();
-    if (!targetDomain || targetDomain === "(unknown host)") return;
-    const task = (async () => {
-      try {
-        const cap = await Promise.race([
-          opts.sessionManager.captureFromPlaywrightContext(opts.context, targetDomain, {
-            profile: opts.profile,
-            verify: false,
-            reconcileDeletions: true,
-          }),
-          new Promise<null>((r) => {
-            const t = setTimeout(() => r(null), 1500);
-            if (typeof t.unref === "function") t.unref();
-          }),
-        ]);
-        if (cap) {
-          liveSnapshotCompleted = true;
-          if (cap.capturedCount > 0) {
-            lastCaptured = {
-              domain: cap.metadata.domain,
-              profile: cap.metadata.profile,
-              capturedCount: cap.capturedCount,
-              liveCookieCount: cap.liveCookieCount,
-            };
-          }
-        }
-      } catch {
-        // context may already be closing or closed; preserve previous live snapshot
-      }
-    })();
-    inFlight = task.finally(() => {
-      if (inFlight === task) inFlight = null;
-    });
-    await inFlight;
-  };
-
-  const attachPage = (p: import("playwright").Page) => {
-    if (disposed || trackedPages.has(p)) return;
-    trackedPages.add(p);
-    const onNav = (frame: import("playwright").Frame) => {
-      try {
-        if (frame === p.mainFrame()) {
-          opts.onMainFrameNavigate?.(frame.url());
-          void captureSnapshotOnce();
-        }
-      } catch {
-        // ignore detached frame
-      }
-    };
-    const onLoad = () => {
-      void captureSnapshotOnce();
-    };
-    p.on("framenavigated", onNav);
-    p.on("load", onLoad);
-    pageCleanups.push(() => {
-      try {
-        p.off("framenavigated", onNav);
-        p.off("load", onLoad);
-      } catch {
-        // ignore closed page cleanup
-      }
-    });
-  };
-
-  attachPage(opts.initialPage);
-  const onNewPage = (p: import("playwright").Page) => attachPage(p);
-  opts.context.on("page", onNewPage);
-
-  const timer = setInterval(() => {
-    void captureSnapshotOnce();
-  }, opts.intervalMs ?? 1500);
-  if (typeof timer.unref === "function") timer.unref();
-
-  return {
-    captureNow: captureSnapshotOnce,
-    async finalize(optsFinalize: { markVerified?: boolean } = {}): Promise<{
-      captured?: { domain: string; profile: string; capturedCount: number };
-      liveSnapshotCompleted: boolean;
-    }> {
-      clearInterval(timer);
-      try {
-        opts.context.off("page", onNewPage);
-      } catch {
-        // ignore
-      }
-      for (const fn of pageCleanups) fn();
-      pageCleanups.length = 0;
-
-      if (inFlight) {
-        await Promise.race([
-          inFlight.catch(() => {}),
-          new Promise<void>((r) => {
-            const t = setTimeout(r, 1500);
-            if (typeof t.unref === "function") t.unref();
-          }),
-        ]);
-      }
-      await captureSnapshotOnce();
-      disposed = true;
-
-      if (optsFinalize.markVerified !== false && lastCaptured && lastCaptured.capturedCount > 0) {
-        try {
-          opts.sessionManager.markVerified(lastCaptured.domain, lastCaptured.profile);
-        } catch {
-          // non-fatal
-        }
-      }
-      return {
-        captured: lastCaptured
-          ? {
-              domain: lastCaptured.domain,
-              profile: lastCaptured.profile,
-              capturedCount: lastCaptured.capturedCount,
-            }
-          : undefined,
-        liveSnapshotCompleted,
-      };
-    },
-  };
+  }
+  return out;
 }
 
 function parseCommandOptions(
@@ -704,8 +612,40 @@ function parseStrictNumericFlag(
   return n;
 }
 
-function sanitizeSingleLineDisplay(input: string): string {
-  return input.replace(/[\r\n\x00-\x1f\x7f]+/g, " ").trim();
+const sanitizeSingleLineDisplay = sanitizeForTerminal;
+
+/**
+ * Page titles, server messages and file names all end up in the terminal, where control characters
+ * can recolour, move or rewrite what is on screen. The CLI itself prints plain text only, so every
+ * control character except newline and tab is dropped at the one place all output passes through.
+ */
+function guardTerminalOutput(): void {
+  const clean = (value: unknown): unknown =>
+    typeof value === "string"
+      ? value.replace(/[\u0000-\u0008\u000B-\u001F\u007F-\u009F]/g, "")
+      : value;
+  for (const method of ["log", "info", "warn", "error"] as const) {
+    const original = console[method].bind(console);
+    console[method] = (...args: unknown[]) => original(...args.map(clean));
+  }
+}
+
+/** Reads one line from the terminal without echoing it. */
+async function promptHidden(label: string): Promise<string> {
+  const { createInterface } = await import("node:readline");
+  const { Writable } = await import("node:stream");
+  process.stderr.write(label);
+  const muted = new Writable({ write: (_chunk, _encoding, done) => done() });
+  const rl = createInterface({ input: process.stdin, output: muted, terminal: true });
+  try {
+    return await new Promise<string>((resolve) => {
+      rl.once("line", resolve);
+      rl.once("close", () => resolve(""));
+    });
+  } finally {
+    rl.close();
+    process.stderr.write("\n");
+  }
 }
 
 function extractDomainFromUrl(rawUrl: string): string {
@@ -721,16 +661,88 @@ function extractDomainFromUrl(rawUrl: string): string {
   }
 }
 
+/** Starts the background check that keeps saved sessions signed in while this process runs. */
+async function keepSessionsWhileRunning(profile?: string): Promise<void> {
+  const { isAutopilotDisabled, startSessionAutopilot } = await import("./engine/session-autopilot.js");
+  if (isAutopilotDisabled()) return;
+  const { SessionManager } = await import("./engine/session-manager.js");
+  startSessionAutopilot({
+    sessions: new SessionManager(),
+    ...(profile !== undefined ? { profile } : {}),
+    policyCheck: await buildCliPolicyChecker(process.cwd()),
+    onEvent: (res) => {
+      // stdout carries the MCP protocol, so notes go to stderr.
+      if (res.recovered || res.renewed) {
+        console.error(`[session] ${res.domain} (${res.profile}): signed in again automatically.`);
+      } else if (!res.ok && res.handoff) {
+        console.error(
+          `[session] ${res.domain} (${res.profile}): a person has to sign in once. Run: npx webrail resume ${res.handoff.id}`,
+        );
+      }
+    },
+  });
+}
+
+/** Runs `use` once the saved browser is free. A background check may be using it for a few seconds. */
+async function whenBrowserIsFree<T>(use: () => T | Promise<T>): Promise<T> {
+  const until = Date.now() + 20_000;
+  for (let told = false; ; ) {
+    try {
+      return await use();
+    } catch (err) {
+      if (!/PROFILE_IN_USE/.test(String(err)) || Date.now() > until) throw err;
+      if (!told) console.error("The saved browser is busy with a background check. Waiting for it...");
+      told = true;
+      await new Promise((r) => setTimeout(r, 700));
+    }
+  }
+}
+
+/** Plain sentences on how a session will be kept, from its current settings. */
+function describeSessionCare(
+  config: import("./engine/session-manager.js").PortalSessionConfig,
+  domain: string,
+  intervalMs: number,
+): { keeps: string[]; canSignInAgain: boolean } {
+  const keeps: string[] = [];
+  const minutes = Math.max(1, Math.round(intervalMs / 60_000));
+  if (config.keepaliveUrl) {
+    keeps.push(
+      config.keepaliveVia === "browser"
+        ? `Opens ${domain} in the saved browser about every ${minutes} min so the session does not go idle.`
+        : `Checks ${new URL(config.keepaliveUrl).origin}${new URL(config.keepaliveUrl).pathname} about every ${minutes} min so the session does not go idle.`,
+    );
+  }
+  if (config.deviceBound) {
+    keeps.push(`Renews ${domain} in the saved browser, because this site ties the sign-in to that browser.`);
+  }
+  if (config.ssoParentDomain) {
+    keeps.push(`Signs in again through ${config.ssoParentDomain} when ${domain} ends the session.`);
+    const steps = config.ssoSteps?.length ?? 0;
+    const knows = [
+      ...(config.ssoPress?.label ? [`the button "${sanitizeSingleLineDisplay(config.ssoPress.label)}"`] : config.ssoPress ? ["the button you pressed"] : []),
+      ...(config.ssoAccounts && Object.keys(config.ssoAccounts).length > 0 ? ["which account you use there"] : []),
+      ...(steps > 0 ? [`${steps} button${steps === 1 ? "" : "s"} you pressed there on the way`] : []),
+    ];
+    if (knows.length > 0) {
+      keeps.push(`Remembers for that, on this computer only: ${knows.join(", ")}. Nothing you typed. To forget it: webrail session forget ${domain}`);
+    }
+  }
+  const saved = [
+    ...(config.vaultRefs?.passkeyRef ? ["passkey"] : []),
+    ...(config.vaultRefs?.passwordRef ? ["password"] : []),
+  ];
+  if (saved.length > 0) keeps.push(`Signs in again with the saved ${saved.join(" or ")} when nothing else works.`);
+  return { keeps, canSignInAgain: saved.length > 0 };
+}
+
 async function buildCliPolicyChecker(
   cwd: string,
   ctx?: import("./policy/policy-engine.js").PolicyUrlCheckContext,
 ): Promise<((url: string, actionKind: "read" | "write") => void) | undefined> {
-  const { createPolicyUrlChecker, loadPolicy, resolvePolicyPath } = await import(
-    "./policy/policy-engine.js"
-  );
-  const resolved = resolvePolicyPath(cwd);
-  if (!resolved.exists) return undefined;
-  const loaded = loadPolicy({ cwd });
+  const { createPolicyUrlChecker, loadActivePolicy } = await import("./policy/policy-engine.js");
+  const loaded = loadActivePolicy({ cwd });
+  if (!loaded) return undefined;
   return createPolicyUrlChecker(loaded, ctx);
 }
 
@@ -926,356 +938,59 @@ function formatPromoteSnapshotCommand(
   return parts.join(" ");
 }
 
-const READ_HELP = [
-  "Usage: webrail read <url> [options]",
-  "",
-  "Read any public URL into a compact structured summary over direct HTTP (0 MB Chrome RAM).",
-  "Detects binary files (PDF, PNG, ZIP, etc.) cleanly without printing binary garbage.",
-  "",
-  "Options:",
-  "  --out <path>          Save binary response directly to file or directory",
-  "  --download-dir <dir>  Save binary response into directory using inferred filename",
-  "  --max-bytes <n>       Maximum binary download size in bytes (default: 25 MiB)",
-  "  --max-items <n>       Maximum items to return (1-200)",
-  "  --max-text <n>        Maximum mainText characters (0-20000)",
-  "  --timeout <ms>        HTTP request timeout in ms (500-20000, default: 8000)",
-  "  --json                Output full structured response as JSON",
-  "  --pretty              Pretty-print JSON output (implies --json)",
-  "  --quiet               Suppress quiet trace and next-step footer",
-  "  --offline             Disable outbound network calls",
-  "  -h, --help            Show this help message",
-].join("\n");
+/** Next step for a site that has no saved action yet. */
+function noActionHint(domain?: string, intent = "<action>"): string {
+  const site = sanitizeSingleLineDisplay(domain ?? "<site>");
+  return (
+    `No saved action. See what the site offers: webrail scan https://${site}\n` +
+    `Then save one: webrail compile <page url> ${sanitizeSingleLineDisplay(intent)}`
+  );
+}
 
-const DOWNLOAD_HELP = [
-  "Usage: webrail download <url> [options]",
-  "",
-  "Download any binary file (PDF, PNG, CSV, ZIP, etc.) directly to disk over SSRF-pinned HTTP.",
-  "Verifies file magic bytes, writes atomically with SHA-256, and fails closed on HTML login walls.",
-  "",
-  "Options:",
-  "  --out <path>          Output file path or directory",
-  "  --dir <dir>           Output directory (filename inferred from Content-Disposition or URL)",
-  "  --expect <mime>       Expected MIME type or comma-separated list (e.g. application/pdf,image/png)",
-  "  --max-bytes <n>       Maximum file size in bytes (default: 25 MiB, max: 100 MiB)",
-  "  --timeout <ms>        HTTP request timeout in ms (500-60000, default: 15000)",
-  "  --session [profile]   Send encrypted saved session cookies and auto-recover on 401 (default: default)",
-  "  --no-auto-recover     Disable automatic session recovery on 401/403",
-  "  --json                Output download receipt as JSON",
-  "  --pretty              Pretty-print JSON output (implies --json)",
-  "  --quiet               Suppress quiet trace footer",
-  "  --offline             Disable outbound network calls",
-  "  -h, --help            Show this help message",
-].join("\n");
-
-const SCAN_HELP = [
-  "Usage: webrail scan <url> [options]",
-  "",
-  "Discover available forms, feeds, platforms, and candidate blueprints on any public URL (0 browser launches).",
-  "",
-  "Options:",
-  "  --max-scripts <n> Maximum first-party scripts to scan (0-8, default: 5)",
-  "  --verify          Live-verify up to 3 read-only GET candidate blueprints",
-  "  --save            Save validated/verified candidates to local blueprint registry",
-  "  --timeout <ms>    Total scan timeout budget in ms (1500-15000, default: 5500)",
-  "  --json            Output full scan report as JSON",
-  "  --pretty          Pretty-print JSON output (implies --json)",
-  "  --quiet           Suppress quiet trace and next-step footer",
-  "  --offline         Disable outbound network calls",
-  "  -h, --help        Show this help message",
-].join("\n");
-
-const REPLAY_HELP = [
-  "Usage: webrail replay [traceId|--last] [options]",
-  "",
-  "Replay a recorded flight trace with 0 network calls, 0 browser launches, and 0 side effects.",
-  "Verifies SHA-256 payload integrity and re-checks current webrail.policy.json rules for drift.",
-  "",
-  "Options:",
-  "  --last               Replay the most recent trace (default when no traceId is passed)",
-  "  --list               List recent recorded traces instead of replaying",
-  "  --limit <n>          Maximum traces to show with --list (1-200, default: 20)",
-  "  --policy <path>      Path to webrail.policy.json for policy drift evaluation",
-  "  --export-html <path> Export a standalone privacy-scrubbed, public read-only HTML report",
-  "  --json               Output replay result as JSON",
-  "  --pretty             Pretty-print JSON output (implies --json)",
-  "  -h, --help           Show this help message",
-].join("\n");
-
-const REPORT_HELP = [
-  "Usage: webrail report <url> [options]",
-  "",
-  "Grade any public URL on Agent-Readiness (A+ to F) over direct HTTP (0 MB Chrome RAM).",
-  "Compares standard browser token, RAM, and cost tax against direct HTTP extraction.",
-  "",
-  "Options:",
-  "  --svg <path>      Write a 1200x630 OG-ready SVG Report Card inside the current directory",
-  "  --no-scan         Skip lightweight action discovery scan",
-  "  --timeout <ms>    HTTP request timeout in ms (500-20000, default: 8000)",
-  "  --json            Output full report card result as JSON",
-  "  --pretty          Pretty-print JSON output (implies --json)",
-  "  --quiet           Suppress quiet trace and next-step footer",
-  "  --offline         Disable outbound network calls",
-  "  -h, --help        Show this help message",
-].join("\n");
-
-const STATS_HELP = [
-  "Usage: webrail stats [options]",
-  "",
-  "Show local speed, token, and browser RAM savings recorded on this machine (zero PII).",
-  "",
-  "Options:",
-  "  --card            Print a formatted Webrail Savings Receipt box and share blurb",
-  "  --svg <path>      Write a 960x540 SVG Savings Receipt inside the current directory",
-  "  --json            Output raw local stats as JSON",
-  "  --pretty          Pretty-print JSON output (implies --json)",
-  "  --reset           Reset local stats counter on this machine",
-  "  -h, --help        Show this help message",
-].join("\n");
-
-const INIT_CI_HELP = [
-  "Usage: webrail init-ci [options]",
-  "",
-  "Scaffold a GitHub Actions workflow (.github/workflows/webrail-check.yml)",
-  "for zero-network contract checks and sticky PR comment reports.",
-  "",
-  "Options:",
-  "  --out <path>      Output workflow path inside the current directory",
-  "  --force           Overwrite an existing workflow file",
-  "  --json            Output result as JSON",
-  "  -h, --help        Show this help message",
-].join("\n");
-
-const PROMOTE_HELP = [
-  "Usage: webrail promote <traceId|domain/intent> [options]",
-  "",
-  "Promote a recorded trace or action into Git-safe project assets:",
-  "webrail.lock, .webrail/generated.d.ts, .webrail/tools/<slug>.json, and optional offline CI fixtures.",
-  "",
-  "Options:",
-  "  --name <slug>     Custom tool slug (lowercase letters, digits, _, -)",
-  "  --pin-mcp         Opt in to register this tool directly in local MCP (max 5 pinned)",
-  "  --with-ci         Generate .github/workflows/webrail-check.yml for 0ms offline CI",
-  "  --force-ci        Overwrite existing .github/workflows/webrail-check.yml",
-  "  --no-fixture      Skip writing an offline replay fixture into .webrail/fixtures/",
-  "  --share-public    Explicitly contribute scrubbed public blueprint after 4 safety gates",
-  "  --list            List promoted project tools in .webrail/tools/",
-  "  --offline         Disable outbound network calls",
-  "  --json            Output promotion result as JSON",
-  "  --pretty          Pretty-print JSON output (implies --json)",
-  "  -h, --help        Show this help message",
-].join("\n");
-
-const POLICY_HELP = [
-  "Usage: webrail policy <init|show|check> [options]",
-  "",
-  "Manage and test Policy-as-Code rules in webrail.policy.json (Zero-PCI card guard always on).",
-  "",
-  "Subcommands:",
-  "  webrail policy init [--out <path>] [--audit] [--force] [--json]",
-  "  webrail policy show [--policy <path>] [--json]",
-  "  webrail policy check <domain> <read|write> [--amount <n>] [--idempotency-key <k>] [--dry-run] [--policy <path>] [--json]",
-  "",
-  "Exit codes for policy check: 0 = allow, 2 = require_watch, 1 = deny or error.",
-].join("\n");
-
-const STUDIO_HELP = [
-  "Usage: webrail studio [options]",
-  "",
-  "Start the local Webrail Studio visual inspector and AP-402 action sandbox.",
-  "",
-  "Options:",
-  "  --port <n>        Localhost port to bind (default: 8788)",
-  "  --no-open         Do not automatically open a browser window",
-  "  -h, --help        Show this help message",
-].join("\n");
-
-const PLAYWRIGHT_MCP_HELP = [
-  "Usage: webrail playwright-mcp [options]",
-  "",
-  "Start the 1-line drop-in MCP replacement for @playwright/mcp over stdio.",
-  "Uses fast direct HTTP reads first and escalates to SSRF-guarded Playwright only when needed.",
-  "",
-  "Options:",
-  "  --show-browser    Launch a visible local browser window (implies --browser-only)",
-  "  --headless        Run escalated browser headlessly (default: true)",
-  "  --browser-only    Skip direct HTTP fast path and always use local Playwright",
-  "  --cdp <url>       Attach to an existing local Chrome CDP endpoint",
-  "  --offline         Disable outbound network calls",
-  "  -h, --help        Show this help message",
-].join("\n");
-
-const MCP_HELP = [
-  "Usage: webrail mcp [options]",
-  "",
-  "Start the local Webrail MCP server over stdio for Claude Code, Cursor, Codex, or other MCP clients.",
-  "",
-  "Options:",
-  "  --offline         Disable outbound network calls and remote catalog sync",
-  "  --debug           Print detailed stack traces on errors",
-  "  -h, --help        Show this help message",
-].join("\n");
-
-const RUN_HELP = [
-  "Usage: webrail run <domain> <intent> [options]",
-  "",
-  "Run a compiled direct-HTTP action or promoted project tool.",
-  "",
-  "Options:",
-  "  --<param> <val>       Action input parameter (or pass --params '<json>')",
-  "  --limit <n>           Maximum items to return (default: 5)",
-  "  --out <path>          Output file path or directory for binary/download blueprints",
-  "  --download-dir <dir>  Output directory for binary/download blueprints",
-  "  --max-bytes <n>       Maximum binary download size in bytes (default: 25 MiB)",
-  "  --dry-run             Preview a write action without transmitting a live request",
-  "  --idempotency-key <k> Deduplication key for write actions",
-  "  --show-browser        Run visibly in a local browser window for review",
-  "  --cdp <url>           Reuse an existing local Chrome CDP session",
-  "  --profile             Reuse saved local browser profile from `webrail login`",
-  "  --session [profile]   Bind encrypted portal session cookies and auto-recover on 401",
-  "  --no-auto-recover     Disable automatic Layer 3/4 session recovery on AUTH_REQUIRED",
-  "  --no-cache            Bypass the read cache",
-  "  --offline             Disable outbound network calls",
-  "  -h, --help            Show this help message",
-].join("\n");
-
-const DISCOVER_HELP = [
-  "Usage: webrail discover [options]",
-  "",
-  "Search compiled direct-HTTP actions across the local and remote catalog.",
-  "",
-  "Options:",
-  "  --domain <domain> Filter actions by website domain (e.g. github.com)",
-  "  --intent <intent> Filter actions by intent name (e.g. search_products)",
-  "  --query <text>    Search action IDs and descriptions by keyword",
-  "  --limit <n>       Maximum actions to display",
-  "  --all             Show all matching actions instead of the compact summary",
-  "  --offline         Search local catalog only without network calls",
-  "  -h, --help        Show this help message",
-].join("\n");
-
-const DASHBOARD_HELP = [
-  "Usage: webrail dashboard [options]",
-  "",
-  "Open your Webrail web account dashboard using a single-use login ticket.",
-  "",
-  "Options:",
-  "  --tab <name>      Target tab: usage, private, writes, or team",
-  "  --url <origin>    Dashboard origin (https:// or loopback http:// only)",
-  "  --no-open         Print the single-use login link without opening a browser",
-  "  --json            Output errors as JSON",
-  "  -h, --help        Show this help message",
-].join("\n");
-
-const DOCTOR_HELP = [
-  "Usage: webrail doctor [options]",
-  "",
-  "Run fast local diagnostics for Node.js, Playwright/Chromium, MCP clients,",
-  "local state permissions, project lockfile/policy, and hosted catalog reachability.",
-  "",
-  "Options:",
-  "  --json            Output full diagnostic report as JSON",
-  "  --pretty          Pretty-print JSON output (implies --json)",
-  "  --offline         Skip outbound hosted catalog health check",
-  "  --policy <path>   Validate a specific webrail.policy.json file",
-  "  --lock <path>     Validate a specific webrail.lock file",
-  "  -h, --help        Show this help message",
-].join("\n");
-
-const SESSION_HELP = [
-  "Usage: webrail session <subcommand> [options]",
-  "",
-  "Manage 4-layer encrypted local portal sessions (AES-256-GCM, 0600).",
-  "Cookies and secrets stay strictly on your machine and never touch LLMs or remote servers.",
-  "",
-  "Subcommands:",
-  "  webrail session list [--json]",
-  "  webrail session status <domain> [--profile <name>] [--json]",
-  "  webrail session import <domain> --from <storageState.json> [--profile <name>] [--json]",
-  "  webrail session configure <domain> [--profile <name>] [config options] [--json]",
-  "  webrail session keepalive <domain> [--profile <name>] [--daemon] [--interval <sec>] [--json]",
-  "  webrail session recover <domain> [--profile <name>] [--force] [--json]",
-  "  webrail session totp [<secret-or-otpauth-uri> | --stdin | --vault-ref <ref>] [--json]",
-  "  webrail session delete <domain> [--profile <name>] [--json]",
-  "",
-  "Configure options:",
-  "  --keepalive-url <url>          Heartbeat URL to prevent idle timeouts (Layer 2)",
-  "  --keepalive-interval <sec>     Seconds between keepalive pings (10-86400, default: 600)",
-  "  --keepalive-method <m>         GET, HEAD, or POST (default: GET)",
-  "  --sso-parent <domain>          Parent portal domain for SSO child re-jumps (Layer 3A)",
-  "  --sso-jump-url <url>           Parent/IdP redirect URL that mints child cookies",
-  "  --reauth-strategy <mode>       http_form, http_json, or browser_form (Layer 3B)",
-  "  --login-url <url>              Portal login endpoint URL for auto-reauth",
-  "  --vault-profile <name>         LocalBlindVault ref prefix (<name>.username / <name>.password)",
-  "  --totp-vault-field <field>     Vault field or ref storing the Base32 TOTP secret or otpauth:// URI",
-  "  --username-ref <ref>           Explicit vault ref for username",
-  "  --password-ref <ref>           Explicit vault ref for password",
-  "  --totp-ref <ref>               Explicit vault ref for TOTP secret",
-  "  --webhook-url <url>            SSRF-checked webhook URL for zero-secret MFA alerts (Layer 4)",
-  "  --webhook-format <fmt>         slack, discord, or generic (default: generic)",
-  "  -h, --help                     Show this help message",
-].join("\n");
+/**
+ * Says that `--llm` exists when a page could be opened but not read. A block, a sign-in page or a
+ * refused request (`SOME_CODE: ...`) has another cause, so it gets no hint.
+ */
+function printLlmHint(result: { summary: string; failureKind?: string }, llmUsed: boolean): void {
+  if (llmUsed || result.failureKind || /^[A-Z]+_[A-Z_]+:|HTTP [45]\d\d/.test(result.summary)) return;
+  console.error(
+    `Hint: add --llm to let a language model find the data on this page. It needs ${LLM_KEYS}. ` +
+      "Page text goes to that provider after cookies, tokens, emails and phone numbers are removed.",
+  );
+}
 
 async function main() {
+  guardTerminalOutput();
   const [, , cmd, ...rest] = process.argv;
 
   if (cmd === "--version" || cmd === "-v" || cmd === "version") {
-    console.log("1.4.0");
+    console.log(VERSION);
     return;
   }
 
-  const usageText = [
-    "webrail CLI v1.4.0",
-    "",
-    "Quickstart:",
-    "  webrail read https://en.wikipedia.org/wiki/HTTP     Read any public page over direct HTTP (0 browser RAM)",
-    "  webrail scan https://en.wikipedia.org/wiki/HTTP     Discover forms, feeds, and reusable API actions",
-    "  webrail replay --last                               Deterministic 0-network replay with SHA-256 verification",
-    "",
-    "Core:",
-    "  webrail read <url> [--out <path>] [--max-items <n>] [--json]       Extract structured page content (or save binary PDF/PNG)",
-    "  webrail download <url> [--out <path>] [--session] [--json]         Download binary PDF/PNG/file directly to disk with SHA-256",
-    "  webrail report <url> [--svg <path>] [--json]                       Grade Agent-Readiness (A+ to F) and compare browser vs direct HTTP",
-    "  webrail scan <url> [--verify] [--save] [--json]                    Discover endpoints and candidate actions (0 Chrome)",
-    "  webrail discover [--domain <d>] [--query <q>] [--intent <i>]       Search compiled catalog and project actions",
-    "  webrail run <domain> <intent> [--show-browser] [--session]         Run a compiled action or promoted project tool",
-    "  webrail compile <url> <intent> [--actionKind read|write]           Compile a reusable direct-HTTP action from a URL",
-    "",
-    "Project & Replay:",
-    "  webrail replay [traceId|--last] [--list] [--export-html <path>]    Replay a flight trace (0 network) or export public read-only HTML",
-    "  webrail promote <traceId|domain/intent> [--pin-mcp] [--with-ci]    Pin lockfile, TypeScript SDK, fixture, and 0ms CI workflow",
-    "  webrail policy <init|show|check> [...] [--json]                    Manage Policy-as-Code rules in webrail.policy.json",
-    "  webrail check [--lock webrail.lock] [--offline] [--live] [--json]  Verify locked contracts and offline replay fixtures",
-    "  webrail snapshot <domain> <intent> [--fixtures .webrail/fixtures]  Record an offline replay fixture for a read action",
-    "  webrail codegen [--domains a,b] [--out .webrail/generated.d.ts]    Generate webrail.lock and TypeScript declarations",
-    "  webrail init-ci [--out .github/workflows/webrail-check.yml]        Scaffold a GitHub Actions contract check workflow",
-    "",
-    "Runtime & Tools:",
-    "  webrail mcp                                                        Start local MCP server over stdio",
-    "  webrail playwright-mcp [--show-browser] [--browser-only]           Start drop-in MCP replacement for @playwright/mcp",
-    "  webrail studio [--port 8788] [--no-open]                           Open local visual inspector and policy sandbox",
-    "  webrail init [claude-code|cursor|codex] [--key <apiKey>]           Configure MCP clients and optional cloud catalog sync",
-    "  webrail serve [--port 8787] [--token <t>]                          Start loopback-only local HTTP sidecar",
-    "  webrail stats [--card] [--svg <path>] [--json] [--reset]           Show local savings summary or shareable Savings Receipt card",
-    "  webrail doctor [--json] [--offline] [--policy <p>] [--lock <p>]    Run fast environment, MCP, permissions, and contract diagnostics",
-    "",
-    "Auth & Vault:",
-    "  webrail login [url] [--status] [--profile <name>]                  One-time local browser sign-in (~/.webrail/chrome-profile)",
-    "  webrail resume [handoffId] [--profile <name>]                      Complete human verification/login, then resume agent",
-    "  webrail logout                                                     Wipe saved local browser profile cookies",
-    "  webrail session <subcommand> [options]                             Manage encrypted portal sessions (4-layer persistence)",
-    "  webrail vault <set|list|delete> ...                                Store host-scoped credentials in local encrypted vault",
-    "  webrail dashboard [--tab usage|private|writes|team]                Open web account dashboard",
-    "  webrail whoami | webrail upgrade pro                               Inspect account identity or upgrade to Pro",
-    "",
-    "Examples:",
-    "  webrail commerce search <query> [--domains a,b] [--maxPrice 100]   Parallel multi-store product search",
-    "  webrail jobs search [query] [--domains a,b] [--remote]             Parallel multi-company job search",
-  ].join("\n");
+  // Someone who already uses webrail sees what they have. Everyone else sees how to start.
+  if (!cmd && (process.env.WEBRAIL_REGISTRY_DIR || fs.existsSync(path.join(os.homedir(), ".webrail")))) {
+    const [{ BlueprintRegistry }, { buildHome, formatHome }, { SessionManager }] = await Promise.all([
+      import("./registry/store.js"),
+      import("./sites/home.js"),
+      import("./engine/session-manager.js"),
+    ]);
+    const home = buildHome(new BlueprintRegistry(resolveDefaultBlueprintsDir()), {
+      sessionManager: new SessionManager(),
+    });
+    if (home.sites.length > 0) {
+      console.log(formatHome(home));
+      return;
+    }
+  }
 
-  if (!cmd || cmd === "--help" || cmd === "-h" || cmd === "help") {
-    console.log(usageText);
+  // Before anything else: help must not create files, call the network or ask questions.
+  const helpText = requestedHelp(process.argv.slice(2), VERSION);
+  if (helpText !== null) {
+    console.log(helpText);
     return;
   }
+  const DEFAULT_BLUEPRINTS_DIR = resolveDefaultBlueprintsDir();
 
   const parseCliOfflineFlag = (args: string[]): boolean => {
     let seen: boolean | undefined;
@@ -1316,7 +1031,7 @@ async function main() {
 
   const loadRuntimeContext = async () => {
     const registry = await getRegistry();
-    const autoProvisionCmds = new Set(["discover", "run", "codegen"]);
+    const autoProvisionCmds = new Set(["discover", "run", "codegen", "commerce", "jobs"]);
     const conn =
       !cliOffline && autoProvisionCmds.has(cmd)
         ? await ensureAutoProvisionedConnection(undefined, { offline: cliOffline })
@@ -1332,14 +1047,31 @@ async function main() {
     const syncHooks = remoteUrl
       ? createRemoteSyncHooks(remoteUrl, apiKey, orgId, { readOnly: syncReadOnly })
       : undefined;
+    const { recordingRunner } = await import("./engine/recorded-run.js");
     const runner = new WebRailRunner(registry, syncHooks, { vault });
-    const canonical = createCanonicalNamespaces(registry, runner);
+    // Used by `commerce` and `jobs`, where each store or job board is a run of its own.
+    const canonical = createCanonicalNamespaces(
+      registry,
+      recordingRunner(runner, registry, { frontDoor: "cli_run" }),
+    );
     return { registry, conn, remoteUrl, apiKey, vault, syncHooks, runner, canonical };
   };
 
   let mayUseSharedBrowser = false;
 
   try {
+    if (cmd === "approvals") {
+      const { runApprovalsCommand } = await import("./cli/approvals.js");
+      await runApprovalsCommand(rest);
+      return;
+    }
+
+    if (cmd === "account") {
+      const { runAccountGroup } = await import("./cli/account.js");
+      await runAccountGroup(rest);
+      return;
+    }
+
     if (cmd === "download") {
       const preWantJson = hasJsonFlag(rest);
       let parsedOpts: ReturnType<typeof parseCommandOptions>;
@@ -1354,10 +1086,6 @@ async function main() {
           wantJson: preWantJson,
           helpText: DOWNLOAD_HELP,
         });
-      }
-      if (parsedOpts.help) {
-        console.log(DOWNLOAD_HELP);
-        return;
       }
       const { flags, positionals } = parsedOpts;
       const wantJson = flags.json === "true" || flags.pretty === "true";
@@ -1389,7 +1117,7 @@ async function main() {
         emitCliValidationError(err instanceof Error ? err.message : String(err), { wantJson });
       }
       const allowLocalhost =
-        process.env.VITEST === "true" || process.env.WEBRAIL_ALLOW_LOCALHOST === "true";
+        isLocalhostAllowedByEnv();
 
       let targetUrl: string;
       try {
@@ -1482,7 +1210,8 @@ async function main() {
       const dlNoAutoRecover = flags["no-auto-recover"] === "true";
       const dlPolicyCheck = await buildCliPolicyChecker(process.cwd());
       const { WebRailClient } = await import("./adapter/playwright-dropin.js");
-      const dlClient = new WebRailClient({ registryDir: DEFAULT_BLUEPRINTS_DIR });
+      // This command records its own trace below.
+      const dlClient = new WebRailClient({ registryDir: DEFAULT_BLUEPRINTS_DIR, traces: false });
       const dlResult = await dlClient.download(targetUrl, {
         saveTo: flags.out,
         downloadDir: flags.dir ?? flags["download-dir"],
@@ -1558,6 +1287,8 @@ async function main() {
               `Hint:        Sign in once locally with \`npx webrail login ${sanitizeSingleLineDisplay(targetUrl)}\`, pass \`--session\`, or call \`fast.download(url, { saveTo })\` inside your authenticated Playwright page.`,
             );
           }
+        } else if (code === "PERMISSION_DENIED") {
+          console.error("Hint:        The session works. Use an account that has access to this file.");
         } else if (code === "UNEXPECTED_CONTENT_TYPE") {
           console.error(
             "Hint:        The server did not return the expected binary file (for example, an HTML login/error page or a different file type). Check the URL or adjust --expect.",
@@ -1602,10 +1333,6 @@ async function main() {
           helpText: READ_HELP,
         });
       }
-      if (parsedOpts.help) {
-        console.log(READ_HELP);
-        return;
-      }
       const { flags, positionals } = parsedOpts;
       const wantJson = flags.json === "true" || flags.pretty === "true";
       const rawTargetUrl = positionals[0];
@@ -1648,7 +1375,7 @@ async function main() {
         emitCliValidationError(err instanceof Error ? err.message : String(err), { wantJson });
       }
       const allowLocalhost =
-        process.env.VITEST === "true" || process.env.WEBRAIL_ALLOW_LOCALHOST === "true";
+        isLocalhostAllowedByEnv();
 
       let targetUrl: string;
       try {
@@ -1824,6 +1551,8 @@ async function main() {
         mode: isPublicOk ? "direct" : "failed",
         domain: finalReadDomain,
         intent: "read_page",
+        // Plain HTTP without cookies or stored credentials.
+        authenticated: false,
         method: "GET",
         url: ps.finalUrl || targetUrl,
         httpStatus: ps.status,
@@ -1918,10 +1647,10 @@ async function main() {
       }
 
       if (ps.title) {
-        console.log(`Title:       ${ps.title}`);
+        console.log(`Title:       ${sanitizeSingleLineDisplay(ps.title)}`);
       }
       if (ps.description) {
-        console.log(`Description: ${ps.description}`);
+        console.log(`Description: ${sanitizeSingleLineDisplay(ps.description)}`);
       }
 
       if (ps.accessBoundary === "robots_disallowed") {
@@ -1976,7 +1705,7 @@ async function main() {
 
       if (ps.pageType === "binary" && ps.binary) {
         console.log(
-          `Binary File: ${ps.binary.filename} (${ps.binary.contentType}, ${ps.binary.bytes.toLocaleString("en-US")} bytes)`,
+          `Binary File: ${sanitizeSingleLineDisplay(`${ps.binary.filename} (${ps.binary.contentType}`)}, ${ps.binary.bytes.toLocaleString("en-US")} bytes)`,
         );
         console.log(`SHA-256:     ${ps.binary.sha256}`);
         if (ps.binary.savedPath) {
@@ -2004,7 +1733,7 @@ async function main() {
         const shownHeadings = ps.headings.slice(0, 10);
         console.log(`\nHeadings (${ps.headings.length}):`);
         for (const h of shownHeadings) {
-          console.log(`  - ${h}`);
+          console.log(`  - ${sanitizeSingleLineDisplay(h)}`);
         }
         if (ps.headings.length > shownHeadings.length) {
           console.log(`  ... (+${ps.headings.length - shownHeadings.length} more)`);
@@ -2019,7 +1748,7 @@ async function main() {
         for (const item of shownItems) {
           const priceStr = item.price !== undefined ? ` [${item.price}${item.currency ? ` ${item.currency}` : ""}]` : "";
           const urlStr = item.url ? ` (${item.url})` : "";
-          console.log(`  - ${item.title}${priceStr}${urlStr}`);
+          console.log(`  - ${sanitizeSingleLineDisplay(`${item.title}${priceStr}${urlStr}`)}`);
         }
         if (totalItems > shownItems.length) {
           console.log(`  ... (+${totalItems - shownItems.length} more)`);
@@ -2035,7 +1764,9 @@ async function main() {
             .slice(0, 6)
             .map((i) => `${i.name}:${inferFormInputParamType(i)}`)
             .join(", ");
-          console.log(`  - [${f.method}] ${f.purpose} -> ${f.action}${inpSummary ? ` (${inpSummary})` : ""}`);
+          console.log(
+            `  - ${sanitizeSingleLineDisplay(`[${f.method}] ${f.purpose} -> ${f.action}${inpSummary ? ` (${inpSummary})` : ""}`)}`,
+          );
         }
         if (ps.forms.length > shownForms.length) {
           console.log(`  ... (+${ps.forms.length - shownForms.length} more)`);
@@ -2047,7 +1778,9 @@ async function main() {
         console.log(`\nTables (${ps.tables.length}):`);
         for (const t of shownTables) {
           const hdrs = t.headers.filter(Boolean).join(" | ");
-          console.log(`  - ${t.id}: ${t.totalRows} row(s)${hdrs ? ` [${hdrs}]` : ""}`);
+          console.log(
+            `  - ${sanitizeSingleLineDisplay(`${t.id}: ${t.totalRows} row(s)${hdrs ? ` [${hdrs}]` : ""}`)}`,
+          );
         }
         if (ps.tables.length > shownTables.length) {
           console.log(`  ... (+${ps.tables.length - shownTables.length} more)`);
@@ -2058,7 +1791,9 @@ async function main() {
         const shownImages = ps.images.slice(0, 6);
         console.log(`\nImages (${ps.images.length}, 0 binary downloads):`);
         for (const img of shownImages) {
-          console.log(`  - ${img.imageUrl}${img.alt ? ` (alt: "${img.alt}")` : ""}`);
+          console.log(
+            `  - ${sanitizeSingleLineDisplay(`${img.imageUrl}${img.alt ? ` (alt: "${img.alt}")` : ""}`)}`,
+          );
         }
         if (ps.images.length > shownImages.length) {
           console.log(`  ... (+${ps.images.length - shownImages.length} more)`);
@@ -2088,10 +1823,6 @@ async function main() {
           wantJson: preWantJson,
           helpText: REPORT_HELP,
         });
-      }
-      if (parsedOpts.help) {
-        console.log(REPORT_HELP);
-        return;
       }
       const { flags, positionals } = parsedOpts;
       const wantJson = flags.json === "true" || flags.pretty === "true";
@@ -2134,7 +1865,7 @@ async function main() {
         emitCliValidationError(err instanceof Error ? err.message : String(err), { wantJson });
       }
       const allowLocalhost =
-        process.env.VITEST === "true" || process.env.WEBRAIL_ALLOW_LOCALHOST === "true";
+        isLocalhostAllowedByEnv();
 
       let targetUrl: string;
       try {
@@ -2272,9 +2003,14 @@ async function main() {
       const isPublicOk = ps.accessBoundary === "public_ok" && !ps.needsBrowser;
       let scanActionsCount = 0;
       let scanStructuredCount = 0;
-      let hasWellKnownManifest = ps.links.some((l) =>
-        l.url.toLowerCase().includes("/.well-known/webrail.json"),
-      );
+      const { loadSiteOwnerFile } = await import("./compiler/site-owner-file.js");
+      const siteOwnerFile = isPublicOk
+        ? await loadSiteOwnerFile(ps.finalUrl || targetUrl, {
+            allowLocalhost,
+            ...(reportPolicyCheck ? { policyCheck: reportPolicyCheck } : {}),
+          })
+        : undefined;
+      const hasWellKnownManifest = Boolean(siteOwnerFile && siteOwnerFile.actions.length > 0);
 
       if (flags["no-scan"] !== "true" && isPublicOk) {
         try {
@@ -2293,15 +2029,6 @@ async function main() {
               scanReport.jsEndpoints.length + scanReport.candidateBlueprints.length;
             scanStructuredCount =
               scanReport.feedsAndSpecs.length + scanReport.jsonLdActions.length;
-            if (
-              scanReport.feedsAndSpecs.some(
-                (spec) =>
-                  typeof spec.url === "string" &&
-                  spec.url.toLowerCase().includes("/.well-known/webrail.json"),
-              )
-            ) {
-              hasWellKnownManifest = true;
-            }
           }
         } catch {
           // Optional lightweight scan must not fail the report card
@@ -2317,7 +2044,7 @@ async function main() {
         computeAgentReadinessGrade,
         formatAgentReportCardText,
         renderAgentReportCardSvg,
-      } = await import("./viral/report-card.js");
+      } = await import("./share/report-card.js");
 
       const reportCard = computeAgentReadinessGrade({
         domain: finalReportDomain,
@@ -2335,6 +2062,7 @@ async function main() {
         extractedItemsCount: ps.items.length,
         hasStructuredData: structuredSignalsCount > 0,
         hasWellKnownManifest,
+        wellKnownProblem: siteOwnerFile?.problem,
         blockedReason: ps.blocked?.reason,
       });
 
@@ -2345,6 +2073,8 @@ async function main() {
         mode: isPublicOk ? "direct" : "failed",
         domain: finalReportDomain,
         intent: "agent_report",
+        // Plain HTTP without cookies or stored credentials.
+        authenticated: false,
         method: "GET",
         url: ps.finalUrl || targetUrl,
         httpStatus: ps.status,
@@ -2458,10 +2188,6 @@ async function main() {
           helpText: SCAN_HELP,
         });
       }
-      if (parsedOpts.help) {
-        console.log(SCAN_HELP);
-        return;
-      }
       const { flags, positionals } = parsedOpts;
       const wantJson = flags.json === "true" || flags.pretty === "true";
       const wantSave = flags.save === "true";
@@ -2496,7 +2222,7 @@ async function main() {
         emitCliValidationError(err instanceof Error ? err.message : String(err), { wantJson });
       }
       const allowLocalhost =
-        process.env.VITEST === "true" || process.env.WEBRAIL_ALLOW_LOCALHOST === "true";
+        isLocalhostAllowedByEnv();
 
       let targetUrl: string;
       try {
@@ -2747,6 +2473,8 @@ async function main() {
         mode: report.ok && !saveFailed ? "direct" : "failed",
         domain: finalScanDomain,
         intent: "scan_site",
+        // Plain HTTP without cookies or stored credentials.
+        authenticated: false,
         candidateBlueprint: topCandidateBp,
         method: "GET",
         url: report.finalUrl ?? report.url,
@@ -2837,9 +2565,9 @@ async function main() {
         if (report.blockedByRobots) {
           console.log(`Reason:      ${report.robotsReason ?? "Disallowed by robots.txt"}`);
         } else if (report.blocked) {
-          console.log(`Reason:      ${report.blocked.reason}`);
+          console.log(`Reason:      ${sanitizeSingleLineDisplay(report.blocked.reason)}`);
         } else if (report.error) {
-          console.log(`Reason:      ${report.error}`);
+          console.log(`Reason:      ${sanitizeSingleLineDisplay(report.error)}`);
         } else if (report.status && report.status >= 400) {
           console.log(`Reason:      Target returned HTTP ${report.status}`);
         }
@@ -2855,13 +2583,17 @@ async function main() {
       if (report.forms.length > 0) {
         console.log(`\nForms (${report.forms.length}):`);
         for (const f of report.forms.slice(0, 8)) {
-          console.log(`  - [${f.method}] ${f.purpose} -> ${f.action} (${f.inputs.length} input(s))`);
+          console.log(
+            `  - ${sanitizeSingleLineDisplay(`[${f.method}] ${f.purpose} -> ${f.action} (${f.inputs.length} input(s))`)}`,
+          );
         }
       }
       if (report.feedsAndSpecs.length > 0) {
         console.log(`\nFeeds & Specs (${report.feedsAndSpecs.length}):`);
         for (const fd of report.feedsAndSpecs.slice(0, 8)) {
-          console.log(`  - [${fd.kind}] ${fd.url}${fd.title ? ` (${fd.title})` : ""}`);
+          console.log(
+            `  - ${sanitizeSingleLineDisplay(`[${fd.kind}] ${fd.url}${fd.title ? ` (${fd.title})` : ""}`)}`,
+          );
         }
       }
       if (report.jsEndpoints.length > 0) {
@@ -2870,14 +2602,22 @@ async function main() {
         console.log(`\nDiscovered Endpoints (${concrete.length} endpoints, ${leads} leads):`);
         for (const ep of report.jsEndpoints.slice(0, 12)) {
           const tag = ep.informationalOnly ? "lead" : ep.detector;
-          console.log(`  - [${ep.method}] ${ep.urlTemplate} (${tag})`);
+          console.log(`  - ${sanitizeSingleLineDisplay(`[${ep.method}] ${ep.urlTemplate} (${tag})`)}`);
+        }
+      }
+      if (report.siteOwnerFile) {
+        const { actions, rejected, problem } = report.siteOwnerFile;
+        console.log(`\nSite owner file (/.well-known/webrail.json): ${actions} official action(s)`);
+        if (problem) console.log(`  ${sanitizeSingleLineDisplay(problem)}`);
+        for (const r of rejected.slice(0, 8)) {
+          console.log(`  - ${sanitizeSingleLineDisplay(`${r.intent} not used: ${r.reason}`)}`);
         }
       }
       if (report.candidateBlueprints.length > 0) {
         console.log(`\nCandidate Blueprints (${report.candidateBlueprints.length}):`);
         for (const c of report.candidateBlueprints) {
           console.log(
-            `  - ${c.blueprint.id} [${c.lifecycle}] (${c.blueprint.tier1_http.method} ${c.blueprint.tier1_http.urlTemplate})`,
+            `  - ${c.blueprint.id} [${c.source === "site_owner" ? "official, " : ""}${c.lifecycle}] (${c.blueprint.tier1_http.method} ${c.blueprint.tier1_http.urlTemplate})`,
           );
         }
       } else {
@@ -2934,10 +2674,6 @@ async function main() {
           wantJson: preWantJson,
           helpText: REPLAY_HELP,
         });
-      }
-      if (parsedOpts.help) {
-        console.log(REPLAY_HELP);
-        return;
       }
       const { flags, positionals } = parsedOpts;
       const wantJson = flags.json === "true" || flags.pretty === "true";
@@ -3051,7 +2787,7 @@ async function main() {
       }
 
       if (exportHtmlFlag) {
-        const { exportVerifiedPublicReplay } = await import("./viral/report-card.js");
+        const { exportVerifiedPublicReplay } = await import("./share/report-card.js");
         const exported = exportVerifiedPublicReplay(replayed.trace);
         if (!exported.ok) {
           if (wantJson) {
@@ -3185,7 +2921,7 @@ async function main() {
             : "";
       console.log(`Latency:     ${tr.response.latencyMs}ms${savedLine}`);
       if (tr.response.title) {
-        console.log(`Title:       ${tr.response.title}`);
+        console.log(`Title:       ${sanitizeSingleLineDisplay(tr.response.title)}`);
       }
       const outItems = Array.isArray(tr.response.output?.items)
         ? (tr.response.output.items as Array<Record<string, unknown>>)
@@ -3231,10 +2967,6 @@ async function main() {
           wantJson: preWantJson,
           helpText: PROMOTE_HELP,
         });
-      }
-      if (parsedOpts.help) {
-        console.log(PROMOTE_HELP);
-        return;
       }
       const { flags, positionals } = parsedOpts;
       const wantJson = flags.json === "true" || flags.pretty === "true";
@@ -3462,7 +3194,7 @@ async function main() {
       }
       if (promoted.publicShare) {
         console.log(
-          `PublicShare: ${promoted.publicShare.ok ? "accepted" : `blocked (${promoted.publicShare.code ?? "REJECTED"}: ${promoted.publicShare.reason ?? "not shared"})`}`,
+          `PublicShare: ${promoted.publicShare.ok ? (promoted.publicShare.status ?? "accepted") : `blocked (${promoted.publicShare.code ?? "REJECTED"}: ${promoted.publicShare.reason ?? "not shared"})`}`,
         );
       }
       const hasOfflineFixture =
@@ -3486,7 +3218,7 @@ async function main() {
     }
 
     if (cmd === "policy") {
-      if (rest.length === 0 || rest[0] === "-h" || rest[0] === "--help") {
+      if (rest.length === 0) {
         console.log(POLICY_HELP);
         return;
       }
@@ -3508,10 +3240,6 @@ async function main() {
             wantJson: preWantJson,
             helpText: POLICY_HELP,
           });
-        }
-        if (parsedOpts.help) {
-          console.log(POLICY_HELP);
-          return;
         }
         const { flags } = parsedOpts;
         const wantJson = flags.json === "true" || flags.pretty === "true";
@@ -3564,10 +3292,6 @@ async function main() {
             wantJson: preWantJson,
             helpText: POLICY_HELP,
           });
-        }
-        if (parsedOpts.help) {
-          console.log(POLICY_HELP);
-          return;
         }
         const { flags } = parsedOpts;
         const wantJson = flags.json === "true" || flags.pretty === "true";
@@ -3659,10 +3383,6 @@ async function main() {
             helpText: POLICY_HELP,
           });
         }
-        if (parsedOpts.help) {
-          console.log(POLICY_HELP);
-          return;
-        }
         const { flags, positionals } = parsedOpts;
         const wantJson = flags.json === "true" || flags.pretty === "true";
         const domain = positionals[0];
@@ -3741,16 +3461,13 @@ async function main() {
         parsedOpts = parseCommandOptions(rest, {
           booleans: new Set(["show-browser", "headless", "browser-only", "offline", "debug"]),
           values: new Set(["cdp"]),
+          optionalValues: new Set(["session"]),
         });
       } catch (err) {
         console.error(
           `Error: ${err instanceof Error ? err.message : String(err)}\n\n${PLAYWRIGHT_MCP_HELP}`,
         );
         process.exit(1);
-      }
-      if (parsedOpts.help) {
-        console.log(PLAYWRIGHT_MCP_HELP);
-        return;
       }
       const { flags } = parsedOpts;
       const showBrowser = flags["show-browser"] === "true";
@@ -3767,7 +3484,13 @@ async function main() {
         browserOnly,
         cdpUrl,
         offline: cliOffline,
+        ...(flags.session
+          ? { sessionProfile: flags.session === "true" ? "default" : flags.session }
+          : {}),
       });
+      if (flags.session && !cliOffline) {
+        await keepSessionsWhileRunning(flags.session === "true" ? "default" : flags.session);
+      }
       return;
     }
 
@@ -3783,10 +3506,6 @@ async function main() {
           `Error: ${err instanceof Error ? err.message : String(err)}\n\n${STUDIO_HELP}`,
         );
         process.exit(1);
-      }
-      if (parsedOpts.help) {
-        console.log(STUDIO_HELP);
-        return;
       }
       let port: number;
       try {
@@ -3810,7 +3529,7 @@ async function main() {
           opts?: { offline?: boolean },
         ) => {
           server?: { closeAllConnections?: () => void };
-          start: () => Promise<{ url: string; port?: number }>;
+          start: () => Promise<{ url: string; launchUrl: string; port?: number }>;
           stop?: () => Promise<void>;
         };
       };
@@ -3833,7 +3552,7 @@ async function main() {
         process.exit(1);
       }
       const studio = mod.createStudioServer(DEFAULT_BLUEPRINTS_DIR, port, { offline: cliOffline });
-      let started: { url: string; port?: number };
+      let started: { url: string; launchUrl: string; port?: number };
       try {
         started = await studio.start();
       } catch (err) {
@@ -3855,12 +3574,12 @@ async function main() {
         Boolean(process.stdout.isTTY);
       if (shouldOpen) {
         try {
-          openBrowserUrl(started.url);
+          openBrowserUrl(started.launchUrl);
         } catch {
           // Non-fatal: local Studio URL is printed below
         }
       }
-      console.log(`webrail studio running locally at ${started.url}`);
+      console.log(`webrail studio running locally at ${started.launchUrl}`);
 
       let shuttingDown = false;
       const shutdown = async () => {
@@ -3906,10 +3625,6 @@ async function main() {
         );
         process.exit(1);
       }
-      if (parsedOpts.help) {
-        console.log(MCP_HELP);
-        return;
-      }
       if (parsedOpts.positionals.length > 0) {
         console.error(
           `Error: Unexpected extra argument "${parsedOpts.positionals[0]}".\n\n${MCP_HELP}`,
@@ -3923,9 +3638,58 @@ async function main() {
       const server = createWebRailMcpServer(DEFAULT_BLUEPRINTS_DIR, {
         disableRemoteSync: cliOffline,
         offline: cliOffline,
+        siteChecks: true,
       });
       const transport = new StdioServerTransport();
       await server.connect(transport);
+      if (!cliOffline) await keepSessionsWhileRunning();
+      return;
+    }
+
+    if (cmd === "sites") {
+      const wantJson = hasJsonFlag(rest);
+      let parsed: ReturnType<typeof parseCommandOptions>;
+      try {
+        parsed = parseCommandOptions(rest, { booleans: new Set(["json", "offline"]), values: new Set() });
+      } catch (err) {
+        emitCliValidationError(err instanceof Error ? err.message : String(err), { wantJson, helpText: SITES_HELP });
+      }
+      const checkNow = parsed.positionals[0] === "check";
+      const [domain, extra] = checkNow ? parsed.positionals.slice(1) : parsed.positionals;
+      if (extra) emitCliValidationError(`Unexpected extra argument "${extra}".`, { wantJson, helpText: SITES_HELP });
+      const { checkMySites, formatSites, isSourceCatalog, listMySites, takeSiteNotices } = await import(
+        "./sites/my-sites.js"
+      );
+      const filter = domain ? { domain } : {};
+      if (checkNow && !domain && isSourceCatalog(await getRegistry())) {
+        emitCliValidationError(
+          "This is a source checkout, so its folder holds the whole catalog. Name a site, or set WEBRAIL_REGISTRY_DIR.",
+          { wantJson },
+        );
+      }
+      if (checkNow && cliOffline) emitCliValidationError("Sites cannot be checked while offline.", { wantJson });
+      if (checkNow) {
+        const { registry, syncHooks } = await loadRuntimeContext();
+        const { SessionManager } = await import("./engine/session-manager.js");
+        const checked = await checkMySites(
+          { registry, sync: syncHooks, sessionManager: new SessionManager() },
+          {
+            ...filter,
+            force: true,
+            maxBrowserRepairs: 5,
+            onResult: (row) => {
+              if (!wantJson) console.error(`checked ${row.id}: ${row.record?.state.replace("_", " ")}`);
+            },
+          },
+        );
+        mayUseSharedBrowser = true;
+        if (!checked) {
+          emitCliValidationError("Another webrail process is checking your sites. Try again in a few minutes.", { wantJson });
+        }
+        takeSiteNotices(); // shown right here
+      }
+      const rows = listMySites(await getRegistry(), filter);
+      console.log(wantJson ? JSON.stringify({ ok: true, sites: rows }, null, 2) : formatSites(rows));
       return;
     }
 
@@ -3942,10 +3706,6 @@ async function main() {
           wantJson: preWantJson,
           helpText: STATS_HELP,
         });
-      }
-      if (parsedOpts.help) {
-        console.log(STATS_HELP);
-        return;
       }
       const { flags } = parsedOpts;
       const wantJson = flags.json === "true" || flags.pretty === "true";
@@ -3991,7 +3751,7 @@ async function main() {
       const stats = loadLocalStats();
       let savedSvgPath: string | undefined;
       if (flags.svg) {
-        const { renderSavingsReceiptSvg } = await import("./viral/report-card.js");
+        const { renderSavingsReceiptSvg } = await import("./share/report-card.js");
         try {
           savedSvgPath = await writeSafeOutputWithinCwd(
             flags.svg,
@@ -4014,7 +3774,7 @@ async function main() {
         }
       }
       if (wantJson) {
-        const { computeSavingsReceiptMetrics } = await import("./viral/report-card.js");
+        const { computeSavingsReceiptMetrics } = await import("./share/report-card.js");
         console.log(
           JSON.stringify(
             {
@@ -4033,7 +3793,7 @@ async function main() {
         return;
       }
       if (flags.card === "true" || savedSvgPath) {
-        const { formatSavingsReceiptText } = await import("./viral/report-card.js");
+        const { formatSavingsReceiptText } = await import("./share/report-card.js");
         console.log(formatSavingsReceiptText(stats));
         if (savedSvgPath) {
           console.log(`\nSaved SVG receipt: ${savedSvgPath}`);
@@ -4057,10 +3817,6 @@ async function main() {
           wantJson: preWantJson,
           helpText: DOCTOR_HELP,
         });
-      }
-      if (parsedOpts.help) {
-        console.log(DOCTOR_HELP);
-        return;
       }
       const { flags, positionals } = parsedOpts;
       const wantJson = flags.json === "true" || flags.pretty === "true";
@@ -4086,18 +3842,68 @@ async function main() {
       return;
     }
 
+    if (cmd === "bench") {
+      const [sub, ...subArgs] = rest;
+      let runs: number | undefined;
+      let rounds: number | undefined;
+      try {
+        if (sub !== "concurrency") throw new Error("Name the benchmark to run: concurrency");
+        const { flags, positionals } = parseCommandOptions(subArgs, {
+          booleans: new Set(["debug"]),
+          values: new Set(["runs", "rounds"]),
+        });
+        if (positionals.length > 0) throw new Error(`Unexpected extra argument "${positionals[0]}".`);
+        runs = parseStrictNumericFlag(flags.runs, "runs", { min: 1, max: 20_000, integer: true });
+        rounds = parseStrictNumericFlag(flags.rounds, "rounds", { min: 1, max: 20, integer: true });
+      } catch (err) {
+        emitCliValidationError(err instanceof Error ? err.message : String(err), {
+          wantJson: false,
+          helpText: BENCH_HELP,
+        });
+      }
+      const { measureConcurrency } = await import("./bench/concurrency-benchmark.js");
+      await measureConcurrency(runs, rounds);
+      return;
+    }
+
     if (cmd === "logout") {
-      const { wipeSavedChromeProfile } = await import("./engine/cdp-fallback.js");
-      const res = wipeSavedChromeProfile();
+      const extra = rest.find((a) => a !== "--json" && a !== "--pretty");
+      if (extra) {
+        emitCliValidationError(`\`webrail logout\` signs out of every site and takes no argument (got "${extra}").`, {
+          wantJson: hasJsonFlag(rest),
+          hint: `To sign out of one site only, run \`webrail session delete ${sanitizeSingleLineDisplay(extra)}\`.`,
+        });
+      }
+      const { listChromeProfileDirs, wipeSavedChromeProfile } = await import("./engine/cdp-fallback.js");
+      const { SessionManager } = await import("./engine/session-manager.js");
+      const sessions = new SessionManager();
+      const sessionsDeleted = sessions.deleteAll();
+      const loginSecretsDeleted = sessions.forgetSignInSecrets();
+      const { clearProfileDomains } = await import("./engine/profile-domains.js");
+      clearProfileDomains();
+      const res = await whenBrowserIsFree(() => wipeSavedChromeProfile());
+      for (const dir of listChromeProfileDirs()) {
+        if ((await whenBrowserIsFree(() => wipeSavedChromeProfile(dir))).wiped) res.wiped = true;
+      }
+      const removed = [
+        ...(res.wiped ? ["the saved browser profile"] : []),
+        ...(sessionsDeleted > 0
+          ? [`${sessionsDeleted} encrypted session${sessionsDeleted === 1 ? "" : "s"}`]
+          : []),
+        ...(loginSecretsDeleted > 0 ? ["the passwords and passkeys saved by `webrail login`"] : []),
+      ];
       console.log(
         JSON.stringify(
           {
             ok: true,
-            wiped: res.wiped,
+            wiped: res.wiped || sessionsDeleted > 0 || loginSecretsDeleted > 0,
+            profileWiped: res.wiped,
+            sessionsDeleted,
             profileDir: res.profileDir,
-            message: res.wiped
-              ? "Removed saved local webrail browser profile and cookies."
-              : "No saved local webrail browser profile found.",
+            message:
+              removed.length > 0
+                ? `Removed ${removed.join(", ").replace(/, ([^,]*)$/, " and $1")}.`
+                : "Nothing to remove: no saved browser profile or encrypted session was found.",
           },
           null,
           2,
@@ -4119,10 +3925,6 @@ async function main() {
           wantJson: preWantJson,
           helpText: INIT_CI_HELP,
         });
-      }
-      if (parsedOpts.help) {
-        console.log(INIT_CI_HELP);
-        return;
       }
       const wantJsonInitCi =
         parsedOpts.flags.json === "true" || parsedOpts.flags.pretty === "true";
@@ -4196,18 +3998,20 @@ async function main() {
     if (cmd === "vault") {
       const { LocalBlindVault } = await import("./vault/local-vault.js");
       const vault = new LocalBlindVault();
-      const [sub, ...vaultRest] = rest;
+      const [sub, ...vaultArgs] = rest;
+      const readFromStdin = vaultArgs.some((t) => t === "--stdin" || t === "-");
+      const vaultRest = vaultArgs.filter((t) => t !== "--stdin" && t !== "-");
       const flags = parseFlags(vaultRest);
       const positional = vaultRest.filter(
         (t, idx) => !t.startsWith("--") && !(idx > 0 && vaultRest[idx - 1].startsWith("--")),
       );
       const ref = positional[0];
-      const value = positional[1] ?? process.env.WEBRAIL_VAULT_VALUE;
       if (sub === "set") {
-        if (!ref || !value) {
-          console.error(
-            "Usage: webrail vault set <ref> <secretValue> --host <domain> (or set WEBRAIL_VAULT_VALUE env)",
-          );
+        const setUsage =
+          "Usage: webrail vault set <ref> --host <domain>            (asks for the secret, hidden)\n" +
+          "       webrail vault set <ref> --host <domain> --stdin    (reads the secret from a pipe)";
+        if (!ref) {
+          console.error(setUsage);
           process.exit(1);
         }
         const allowedHosts = flags.host
@@ -4219,8 +4023,26 @@ async function main() {
         if (!allowedHosts || allowedHosts.length === 0) {
           console.error(
             "Error: --host <domain> is required when storing a vault secret so credentials can never be sent to unintended domains.\n" +
-              "Usage: webrail vault set <ref> <secretValue> --host <domain>",
+              setUsage,
           );
+          process.exit(1);
+        }
+        let value: string | undefined;
+        if (readFromStdin) {
+          value = fs.readFileSync(0, "utf-8").replace(/\r?\n$/, "");
+        } else if (positional[1] !== undefined) {
+          value = positional[1];
+          console.error(
+            "Warning: a secret passed as an argument stays in your shell history and is visible in the process list. Leave it out to be asked for it, or use --stdin.",
+          );
+        } else {
+          value = process.env.WEBRAIL_VAULT_VALUE;
+          if (!value && process.stdin.isTTY) {
+            value = await promptHidden(`Secret for ${sanitizeSingleLineDisplay(ref)} (hidden): `);
+          }
+        }
+        if (!value) {
+          console.error(`Error: No secret value received.\n${setUsage}`);
           process.exit(1);
         }
         const meta = vault.set(ref, value, { allowedHosts });
@@ -4245,7 +4067,7 @@ async function main() {
         console.log(JSON.stringify({ ok: true, deleted: vault.delete(ref) }, null, 2));
         return;
       }
-      console.error("Usage: webrail vault <set|list|delete> ...");
+      console.error(VAULT_HELP);
       process.exit(1);
     }
 
@@ -4258,6 +4080,7 @@ async function main() {
       }
       const {
         SessionManager,
+        maskSessionMetadata,
         MIN_KEEPALIVE_INTERVAL_SECONDS,
         validateKeepaliveIntervalSeconds,
       } = await import("./engine/session-manager.js");
@@ -4280,7 +4103,7 @@ async function main() {
         cliMinKeepaliveMs !== undefined ? { minKeepaliveIntervalMs: cliMinKeepaliveMs } : {},
       );
       const allowLocal =
-        process.env.VITEST === "true" || process.env.WEBRAIL_ALLOW_LOCALHOST === "true";
+        isLocalhostAllowedByEnv();
 
       if (sub === "list") {
         let parsed: ReturnType<typeof parseCommandOptions>;
@@ -4309,7 +4132,7 @@ async function main() {
             },
           );
         }
-        const sessions = sessionMgr.list();
+        const sessions = sessionMgr.list().map(maskSessionMetadata);
         if (wantJson) {
           console.log(JSON.stringify({ ok: true, count: sessions.length, sessions }, null, 2));
           return;
@@ -4359,7 +4182,8 @@ async function main() {
         const domainArg = parsed.positionals[0]!;
         const profile = parsed.flags.profile ?? "default";
         try {
-          const meta = sessionMgr.getStatus(domainArg, profile);
+          const rawMeta = sessionMgr.getStatus(domainArg, profile);
+          const meta = rawMeta && maskSessionMetadata(rawMeta);
           if (!meta) {
             const hint = `Sign in locally with \`webrail login https://${sanitizeSingleLineDisplay(domainArg)}\` or import cookies via \`webrail session import ${sanitizeSingleLineDisplay(domainArg)} --from <storageState.json>\`.`;
             if (wantJson) {
@@ -4395,11 +4219,14 @@ async function main() {
           if (meta.lastKeepaliveAt) console.log(`Keepalive At: ${meta.lastKeepaliveAt}`);
           if (meta.lastReauthAt) console.log(`Reauth At:    ${meta.lastReauthAt}`);
           if (meta.config.keepaliveUrl) {
-            const ivSec = Math.round((meta.config.keepaliveIntervalMs ?? 600_000) / 1000);
+            const ivSec = Math.round(sessionMgr.keepaliveIntervalFor(meta) / 1000);
             console.log(
-              `Keepalive:    ${meta.config.keepaliveMethod ?? "GET"} ${meta.config.keepaliveUrl} (every ${ivSec}s)`,
+              `Keepalive:    ${meta.config.keepaliveVia === "browser" ? "saved browser" : (meta.config.keepaliveMethod ?? "GET")} ${meta.config.keepaliveUrl} (every ${ivSec}s)`,
             );
           }
+          const { describeLifetime } = await import("./engine/session-lifetime.js");
+          const limits = describeLifetime(meta.lifetime);
+          if (limits) console.log(`Site Limits:  ${limits}`);
           if (meta.config.ssoParentDomain) {
             console.log(`SSO Parent:   ${meta.config.ssoParentDomain}`);
           }
@@ -4462,7 +4289,8 @@ async function main() {
                   invalidCount: res.invalidCount,
                   unmatchedCount: res.unmatchedCount,
                   liveCookieCount: res.liveCookieCount,
-                  session: res.metadata,
+                  storageOriginCount: res.storageOriginCount,
+                  session: maskSessionMetadata(res.metadata),
                 },
                 null,
                 2,
@@ -4471,8 +4299,13 @@ async function main() {
             return;
           }
           console.log(
-            `Imported ${res.importedCount} cookies for ${res.metadata.domain} (profile: ${res.metadata.profile}, status: ${res.metadata.status}).`,
+            `Imported ${res.importedCount} cookies${res.storageOriginCount > 0 ? ` and web storage for ${res.storageOriginCount} origin${res.storageOriginCount === 1 ? "" : "s"}` : ""} for ${res.metadata.domain} (profile: ${res.metadata.profile}, status: ${res.metadata.status}).`,
           );
+          if (res.metadata.status === "empty") {
+            console.error(
+              "Warning: the file holds no sign-in cookie or token for this site. Export it again after signing in.",
+            );
+          }
           return;
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
@@ -4490,6 +4323,7 @@ async function main() {
               "keepalive-url",
               "keepalive-interval",
               "keepalive-method",
+              "keepalive-expect",
               "sso-parent",
               "sso-parent-profile",
               "sso-jump-url",
@@ -4559,6 +4393,7 @@ async function main() {
             }
             patch.keepaliveMethod = m;
           }
+          if (f["keepalive-expect"]) patch.keepaliveExpectText = f["keepalive-expect"];
           if (f["sso-parent"]) patch.ssoParentDomain = f["sso-parent"];
           if (f["sso-parent-profile"]) patch.ssoParentProfile = f["sso-parent-profile"];
           if (f["sso-jump-url"] || f["sso-refresh-url"]) {
@@ -4620,9 +4455,17 @@ async function main() {
             patch.webhookFormat = fmt;
           }
 
-          const meta = sessionMgr.configure(domainArg, patch, profile);
+          const meta = maskSessionMetadata(sessionMgr.configure(domainArg, patch, profile));
+          const { LocalBlindVault } = await import("./vault/local-vault.js");
+          const missing = describeIncompleteReauth(meta.config, new LocalBlindVault());
           if (wantJson) {
-            console.log(JSON.stringify({ ok: true, session: meta }, null, 2));
+            console.log(
+              JSON.stringify(
+                { ok: true, session: meta, ...(missing.length > 0 ? { warnings: missing } : {}) },
+                null,
+                2,
+              ),
+            );
             return;
           }
           const effIvInfo = meta.config.keepaliveIntervalMs
@@ -4631,6 +4474,7 @@ async function main() {
           console.log(
             `Configured session persistence for ${meta.domain} (profile: ${meta.profile}, status: ${meta.status}${effIvInfo}).`,
           );
+          for (const w of missing) console.error(`Warning: ${w}`);
           return;
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
@@ -4642,7 +4486,7 @@ async function main() {
         let parsed: ReturnType<typeof parseCommandOptions>;
         try {
           parsed = parseCommandOptions(subRest, {
-            booleans: new Set(["json", "pretty", "daemon", "offline", "no-auto-recover"]),
+            booleans: new Set(["json", "pretty", "daemon", "offline", "no-auto-recover", "all"]),
             values: new Set(["profile", "interval", "timeout"]),
           });
         } catch (err) {
@@ -4656,10 +4500,47 @@ async function main() {
           return;
         }
         const wantJson = parsed.flags.json === "true" || parsed.flags.pretty === "true";
+        if (parsed.flags.all === "true" && parsed.positionals.length === 0) {
+          const { startSessionAutopilot } = await import("./engine/session-autopilot.js");
+          const daemon = parsed.flags.daemon === "true";
+          const keeper = startSessionAutopilot({
+            sessions: sessionMgr,
+            ...(parsed.flags.profile ? { profile: parsed.flags.profile } : {}),
+            policyCheck: await buildCliPolicyChecker(process.cwd()),
+            allowLocalhost: allowLocal,
+            unref: !daemon,
+            onEvent: (res) => {
+              if (wantJson) console.log(JSON.stringify(res));
+              else {
+                const state = !res.ok
+                  ? (res.errorCode ?? "failed")
+                  : res.recovered || res.renewed
+                    ? "signed in again"
+                    : res.verified === false
+                      ? "sent (sign-in not confirmed)"
+                      : "ok";
+                console.log(`[keepalive] ${res.domain} (${res.profile}): ${state}`);
+              }
+            },
+          });
+          if (daemon) {
+            console.error("[keepalive] Keeping every saved session signed in. Press Ctrl+C to stop.");
+            await new Promise<void>((resolve) => {
+              process.once("SIGINT", resolve);
+              process.once("SIGTERM", resolve);
+            });
+          } else {
+            const results = await keeper.runOnce();
+            if (results.length === 0 && !wantJson) console.log("No saved session needs a check now.");
+            if (results.some((r) => !r.ok)) process.exitCode = 1;
+          }
+          await keeper.stop();
+          return;
+        }
         if (parsed.positionals.length !== 1) {
           const msg =
             parsed.positionals.length === 0
-              ? "Usage: webrail session keepalive <domain> [--profile <name>] [--daemon] [--interval <sec>] [--json]"
+              ? "Usage: webrail session keepalive <domain|--all> [--profile <name>] [--daemon] [--interval <sec>] [--json]"
               : `Unexpected extra argument "${parsed.positionals[1]}" for \`webrail session keepalive\`.`;
           emitCliValidationError(msg, {
             wantJson,
@@ -4694,6 +4575,7 @@ async function main() {
           let daemon: ReturnType<typeof sessionMgr.startKeepalive>;
           try {
             daemon = sessionMgr.startKeepalive([domainArg], {
+              policyCheck: await buildCliPolicyChecker(process.cwd()),
               profile,
               intervalMs,
               timeoutMs,
@@ -4706,7 +4588,7 @@ async function main() {
                   console.log(JSON.stringify(tickRes));
                 } else {
                   console.log(
-                    `[keepalive] ${tickRes.domain} (${tickRes.profile}): ${tickRes.ok ? "ok" : tickRes.errorCode ?? "failed"} (status=${tickRes.status}, rotated=${tickRes.rotatedCookies}, ${tickRes.latencyMs}ms)`,
+                    `[keepalive] ${tickRes.domain} (${tickRes.profile}): ${tickRes.ok ? (tickRes.verified === false ? "sent (sign-in not confirmed)" : "ok") : tickRes.errorCode ?? "failed"} (status=${tickRes.status}, rotated=${tickRes.rotatedCookies}, ${tickRes.latencyMs}ms)`,
                   );
                 }
               },
@@ -4744,19 +4626,121 @@ async function main() {
           allowLocalhost: allowLocal,
           offline: cliOffline,
           autoRecover,
+          policyCheck: await buildCliPolicyChecker(process.cwd()),
         });
         if (wantJson) {
           console.log(JSON.stringify(res, null, 2));
         } else if (res.ok) {
           console.log(
-            `Keepalive OK for ${res.domain} (${res.profile}): status=${res.status}, rotated=${res.rotatedCookies}${res.recovered ? `, recovered via ${res.recoveryMethod}` : ""} (${res.latencyMs}ms)`,
+            `Keepalive ${res.verified === false ? "sent, sign-in not confirmed" : "OK"} for ${res.domain} (${res.profile}): status=${res.status}, rotated=${res.rotatedCookies}${res.recovered ? `, recovered via ${res.recoveryMethod}` : ""} (${res.latencyMs}ms)`,
           );
+          if (res.warning) console.error(`Warning: ${res.warning}`);
         } else {
           console.error(
             `Keepalive failed for ${res.domain} (${res.errorCode ?? "KEEPALIVE_FAILED"}): ${res.error ?? "Unknown error"}`,
           );
         }
         process.exitCode = res.ok ? 0 : 1;
+        return;
+      }
+
+      if (sub === "learn") {
+        const wantJson = hasJsonFlag(subRest);
+        let parsed: ReturnType<typeof parseCommandOptions>;
+        try {
+          parsed = parseCommandOptions(subRest, {
+            booleans: new Set(["json", "pretty"]),
+            values: new Set(["profile", "url"]),
+          });
+          if (parsed.positionals.length !== 1) {
+            throw new Error("Usage: webrail session learn <domain> [--url <page>] [--profile <name>] [--json]");
+          }
+        } catch (err) {
+          emitCliValidationError(err instanceof Error ? err.message : String(err), { wantJson });
+        }
+        const domain = parsed.positionals[0]!;
+        const meta = await sessionMgr
+          .learnByVisiting(domain, {
+            profile: parsed.flags.profile,
+            allowLocalhost: allowLocal,
+            offline: cliOffline,
+            policyCheck: await buildCliPolicyChecker(process.cwd()),
+            ...(parsed.flags.url ? { url: parsed.flags.url } : {}),
+          })
+          .catch((err) => emitCliValidationError(err instanceof Error ? err.message : String(err), { wantJson }));
+        if (!meta) {
+          emitCliValidationError(`${sanitizeSingleLineDisplay(domain)} is not signed in.`, {
+            wantJson,
+            hint: `Run \`webrail login https://${sanitizeSingleLineDisplay(domain)}\` first.`,
+          });
+        }
+        const care = describeSessionCare(meta.config, meta.domain, sessionMgr.keepaliveIntervalFor(meta));
+        if (wantJson) {
+          console.log(JSON.stringify({ ok: true, session: maskSessionMetadata(meta), keepsSessionBy: care.keeps }, null, 2));
+        } else {
+          console.log(`Learned how to keep ${meta.domain} (${meta.profile}) signed in:`);
+          for (const line of care.keeps) console.log(`- ${line}`);
+          if (care.keeps.length === 0) console.log("- Nothing found. The site gives no sign of whether you are signed in.");
+        }
+        return;
+      }
+
+      if (sub === "forget") {
+        const wantJson = hasJsonFlag(subRest);
+        let parsed: ReturnType<typeof parseCommandOptions>;
+        try {
+          parsed = parseCommandOptions(subRest, { booleans: new Set(["json", "pretty"]), values: new Set(["profile"]) });
+          if (parsed.positionals.length !== 1) {
+            throw new Error("Usage: webrail session forget <domain> [--profile <name>] [--json]");
+          }
+        } catch (err) {
+          emitCliValidationError(err instanceof Error ? err.message : String(err), {
+            wantJson,
+            hint: "Forgets how you signed in to the site. The session itself stays; `webrail session delete` removes that.",
+          });
+        }
+        const domain = parsed.positionals[0]!;
+        const forgotten = sessionMgr.forgetSignIn(domain, parsed.flags.profile);
+        const shown = sanitizeSingleLineDisplay(domain);
+        if (wantJson) console.log(JSON.stringify({ ok: true, domain, forgotten }, null, 2));
+        else {
+          console.log(
+            forgotten
+              ? `Forgot how you signed in to ${shown}. You stay signed in, and are asked when the site ends the session.`
+              : `Nothing was remembered about how you signed in to ${shown}.`,
+          );
+        }
+        return;
+      }
+
+      if (sub === "autostart") {
+        const { autostartState, disableAutostart, enableAutostart } = await import("./config/autostart.js");
+        const action = subRest.find((a) => !a.startsWith("-")) ?? "status";
+        const wantJson = hasJsonFlag(subRest);
+        if (!["on", "off", "status"].includes(action)) {
+          emitCliValidationError("Usage: webrail session autostart <on|off|status> [--json]", { wantJson });
+        }
+        try {
+          const state =
+            action === "on"
+              ? await enableAutostart()
+              : action === "off"
+                ? await disableAutostart()
+                : autostartState();
+          if (wantJson) console.log(JSON.stringify({ ok: state.supported || action === "status", ...state }, null, 2));
+          else if (!state.supported) {
+            console.log("This system has no supported autostart. Run `webrail session keepalive --all --daemon` instead.");
+          } else {
+            console.log(
+              state.enabled
+                ? `On: saved sessions are kept signed in whenever you are logged in to this computer (${state.file}).`
+                : "Off: saved sessions are kept signed in only while an agent or `webrail mcp` is running.",
+            );
+          }
+          if (!state.supported && action === "on") process.exitCode = 1;
+        } catch (err) {
+          emitCliValidationError(err instanceof Error ? err.message : String(err), { wantJson });
+        }
         return;
       }
 
@@ -4808,6 +4792,7 @@ async function main() {
           webhookUrl: parsed.flags["webhook-url"],
           allowLocalhost: allowLocal,
           offline: cliOffline,
+          policyCheck: await buildCliPolicyChecker(process.cwd()),
         });
         if (wantJson) {
           console.log(JSON.stringify(res, null, 2));
@@ -4824,6 +4809,8 @@ async function main() {
             console.error(
               `Hint: Complete sign-in/MFA locally with \`${res.resumeCommand}\` to refresh this encrypted session.`,
             );
+          } else if (res.errorCode === "PERMISSION_DENIED") {
+            console.error("Hint: The session works. Use an account that has access to this page.");
           } else if (res.errorCode === "SESSION_RECOVERY_COOLDOWN") {
             console.error(
               "Hint: Wait for cooldown to expire or re-run with `--force` after verifying credentials.",
@@ -4872,7 +4859,7 @@ async function main() {
         if (vaultRefFlag) {
           if (parsed.positionals.length > 0) {
             emitCliValidationError(
-              `Unexpected positional argument "${parsed.positionals[0]}" when using \`--vault-ref\`.`,
+              "Unexpected extra argument when using `--vault-ref`.",
               { wantJson, hint: totpHint },
             );
           }
@@ -4884,7 +4871,7 @@ async function main() {
               emitCliValidationError(`Vault reference "${vaultRefFlag}" not found.`, {
                 wantJson,
                 errorCode: "VAULT_SECRET_MISSING",
-                hint: `Store your TOTP secret first with \`webrail vault set ${sanitizeSingleLineDisplay(vaultRefFlag)} --host <domain> <secret>\`.`,
+                hint: `Store your TOTP secret first with \`webrail vault set ${sanitizeSingleLineDisplay(vaultRefFlag)} --host <domain>\`.`,
               });
             }
             secretInput = val;
@@ -4905,7 +4892,7 @@ async function main() {
             !(parsed.positionals.length === 1 && parsed.positionals[0] === "-")
           ) {
             emitCliValidationError(
-              `Unexpected positional argument "${parsed.positionals[0]}" when using \`--stdin\`.`,
+              "Unexpected extra argument when using `--stdin`.",
               { wantJson, hint: totpHint },
             );
           }
@@ -4929,7 +4916,7 @@ async function main() {
             const msg =
               parsed.positionals.length === 0
                 ? "Usage: webrail session totp [<secret-or-otpauth-uri> | --stdin | --vault-ref <ref>] [--json]"
-                : `Unexpected extra argument "${parsed.positionals[1]}" for \`webrail session totp\`.`;
+                : "Unexpected extra argument for `webrail session totp`. Quote the secret if it contains spaces.";
             emitCliValidationError(msg, { wantJson, hint: totpHint });
           }
           secretInput = parsed.positionals[0]!;
@@ -4997,7 +4984,7 @@ async function main() {
         const domainArg = parsed.positionals[0]!;
         const profile = parsed.flags.profile ?? "default";
         try {
-          const deleted = sessionMgr.delete(domainArg, profile);
+          const deleted = sessionMgr.signOut(domainArg, profile);
           if (wantJson) {
             console.log(
               JSON.stringify({ ok: true, domain: domainArg, profile, deleted }, null, 2),
@@ -5031,6 +5018,8 @@ async function main() {
         "registry-dir",
         "vault",
         "token",
+        "token-file",
+        "no-auth",
         "org-id",
         "offline",
         "allow-cdp",
@@ -5039,7 +5028,7 @@ async function main() {
       ]);
       for (const k of Object.keys(flags)) {
         if (!allowedServeFlags.has(k)) {
-          console.error(`Error: Unknown flag "--${k}" for \`webrail serve\`.`);
+          console.error(`Error: Unknown flag "--${k}" for \`webrail serve\`. See \`webrail serve --help\`.`);
           process.exit(1);
         }
       }
@@ -5065,7 +5054,30 @@ async function main() {
           : DEFAULT_BLUEPRINTS_DIR;
       const vaultPath =
         flags.vault && flags.vault !== "true" ? path.resolve(flags.vault) : undefined;
-      const token = flags.token;
+      const noAuth = flags["no-auth"] === "true";
+      let token = flags.token;
+      if (flags["token-file"] !== undefined) {
+        if (token !== undefined) {
+          console.error("Error: Use either --token or --token-file, not both.");
+          process.exit(1);
+        }
+        try {
+          token = fs.readFileSync(path.resolve(flags["token-file"]), "utf-8").trim();
+        } catch (err) {
+          console.error(
+            `Error: Could not read --token-file (${(err as NodeJS.ErrnoException).code ?? "unreadable"}).`,
+          );
+          process.exit(1);
+        }
+        if (!token) {
+          console.error("Error: --token-file is empty.");
+          process.exit(1);
+        }
+      }
+      if (noAuth && (token !== undefined || process.env.WEBRAIL_SIDECAR_TOKEN)) {
+        console.error("Error: --no-auth cannot be combined with a token.");
+        process.exit(1);
+      }
       const sidecarOrgId =
         flags["org-id"] && flags["org-id"] !== "true" ? flags["org-id"] : orgId;
       const maxConcurrentRuns =
@@ -5077,6 +5089,7 @@ async function main() {
         registryDir,
         vaultPath,
         token,
+        ...(noAuth ? { allowUnauthenticated: true } : {}),
         orgId: sidecarOrgId,
         offline: cliOffline,
         allowCdp: flags["allow-cdp"] === "true",
@@ -5088,6 +5101,16 @@ async function main() {
       console.log(
         `webrail local sidecar listening at ${handle.url} (loopback-only, auth=${handle.authMode}, registry=${registryDir})`,
       );
+      if (handle.generatedToken) {
+        console.error(
+          `Token for this run: ${handle.generatedToken}\n` +
+            "Send it as `Authorization: Bearer <token>`. To keep the same token across restarts, set WEBRAIL_SIDECAR_TOKEN or pass --token-file <path>.",
+        );
+      } else if (noAuth) {
+        console.error(
+          "Warning: --no-auth lets any program on this computer run actions with your saved credentials.",
+        );
+      }
 
       let shuttingDown = false;
       const shutdown = async (sig: string) => {
@@ -5113,10 +5136,6 @@ async function main() {
       const apiKey = cliOffline ? undefined : conn.apiKey;
 
       if (cmd === "dashboard") {
-        if (hasHelpFlag(rest)) {
-          console.log(DASHBOARD_HELP);
-          return;
-        }
         const flags = parseFlags(rest);
         const wantJson = flags.json === "true" || flags.pretty === "true";
         let webBase: string;
@@ -5207,6 +5226,19 @@ async function main() {
           signal: AbortSignal.timeout(10_000),
         });
         const data = (await resp.json()) as Record<string, unknown>;
+        if (resp.ok && !conn.autoProvisioned) {
+          const mine = await fetch(`${remoteUrl.replace(/\/+$/, "")}/v1/account/contributions`, {
+            headers: { "x-webrail-key": apiKey },
+            redirect: "error",
+            signal: AbortSignal.timeout(5_000),
+          })
+            .then((r) => (r.ok ? (r.json() as Promise<Record<string, unknown>>) : null))
+            .catch(() => null);
+          if (mine) {
+            const { ok: _ok, ...contributions } = mine;
+            data.contributions = contributions;
+          }
+        }
         const localStats = loadLocalStats();
         if (localStats.totalCalls > 0) {
           data.localStats = {
@@ -5223,45 +5255,25 @@ async function main() {
       }
 
       if (cmd === "upgrade") {
-        const requestedTier = (rest[0] ?? "pro").trim().toLowerCase();
-        if (requestedTier === "scale" || requestedTier === "enterprise") {
-          console.log(
-            "Enterprise plans (unlimited private workflows, custom seats, self-hosted registry, SSO/RBAC, and SLA) are provisioned directly. Email hello@webrail.dev to get started, or run `webrail upgrade pro` for the $29/mo Pro plan.",
-          );
-          return;
-        }
-        if (requestedTier !== "pro") {
-          console.error(
-            `Unknown plan "${rest[0]}". Run \`webrail upgrade pro\` for the $29/mo Pro plan, or email hello@webrail.dev for Enterprise.`,
-          );
-          process.exit(1);
-        }
-        const tier = "pro";
-        if (!remoteUrl || !apiKey) {
-          console.error(
-            "No webrail API key configured. Run `npx webrail init` first.",
-          );
-          process.exit(1);
-        }
-        const resp = await fetch(
-          `${remoteUrl.replace(/\/+$/, "")}/v1/billing/checkout`,
-          {
+        // Nothing is sold here. A workspace that already pays gets the address of its billing page.
+        if (remoteUrl && apiKey) {
+          const billing = await fetch(`${remoteUrl.replace(/\/+$/, "")}/v1/billing/checkout`, {
             method: "POST",
-            headers: {
-              "content-type": "application/json",
-              "x-webrail-key": apiKey,
-            },
+            headers: { "content-type": "application/json", "x-webrail-key": apiKey },
             redirect: "error",
             signal: AbortSignal.timeout(10_000),
-            body: JSON.stringify({ tier }),
-          },
-        );
-        const data = (await resp.json()) as { ok?: boolean; url?: string; error?: string };
-        if (!resp.ok || !data.url) {
-          console.error(data.error ?? `Checkout failed (HTTP ${resp.status})`);
-          process.exit(1);
+            body: "{}",
+          })
+            .then((resp) => resp.json() as Promise<{ url?: string }>)
+            .catch(() => undefined);
+          if (billing?.url) {
+            console.log(`Manage your current plan:\n${billing.url}`);
+            return;
+          }
         }
-        console.log(`Open Stripe Checkout to upgrade to ${tier.toUpperCase()}:\n${data.url}`);
+        console.log(
+          "webrail is free on your own machine, without limits.\nFor companies (shared private actions, company sign-in, roles, audit export, your own server): hello@webrail.dev",
+        );
         return;
       }
     }
@@ -5273,19 +5285,22 @@ async function main() {
         let parsedLogin: ReturnType<typeof parseCommandOptions>;
         try {
           parsedLogin = parseCommandOptions(rest, {
-            booleans: new Set(["status", "force", "offline", "json", "pretty"]),
+            booleans: new Set([
+              "status",
+              "force",
+              "offline",
+              "json",
+              "pretty",
+              "save-password",
+              "add-passkey",
+              "no-stay-signed-in",
+            ]),
             values: new Set(["profile", "session-profile"]),
           });
         } catch (err) {
           emitCliValidationError(err instanceof Error ? err.message : String(err), {
             wantJson: preWantJson,
           });
-        }
-        if (parsedLogin.help) {
-          console.log(
-            "Usage: webrail login [url] [--profile <name>] [--status] [--force]\n\nSign into portals locally and sync encrypted session cookies.",
-          );
-          return;
         }
         const flags = parsedLogin.flags;
         const wantJson = flags.json === "true" || flags.pretty === "true";
@@ -5305,13 +5320,15 @@ async function main() {
           emitCliValidationError(err instanceof Error ? err.message : String(err), { wantJson });
         }
         const {
-          getDefaultChromeProfileDir,
+          chromeProfileDirFor,
           hasSavedChromeProfile,
           launchPersistentProfilePage,
           watchInteractiveProfileClose,
         } = await import("./engine/cdp-fallback.js");
         const { assertSafePublicUrl } = await import("./engine/net-guard.js");
-        const profileDir = getDefaultChromeProfileDir();
+        const profileDir = chromeProfileDirFor(loginSessionProfile);
+        const savePassword = flags["save-password"] === "true";
+        const addPasskey = flags["add-passkey"] === "true";
         if (flags.status === "true") {
           console.log(
             JSON.stringify(
@@ -5340,28 +5357,71 @@ async function main() {
           process.exit(1);
         }
         const startUrl = parsedLogin.positionals[0];
+        if ((savePassword || addPasskey) && !startUrl) {
+          emitCliValidationError(
+            `${savePassword ? "--save-password" : "--add-passkey"} needs the address of the site, so that what is saved can be used only there.`,
+            { wantJson, hint: "For example: webrail login https://app.example.com --save-password" },
+          );
+        }
         if (startUrl) {
           const allowLocal =
-            process.env.VITEST === "true" || process.env.WEBRAIL_ALLOW_LOCALHOST === "true";
+            isLocalhostAllowedByEnv();
           await assertSafePublicUrl(startUrl, { allowLocalhost: allowLocal });
         }
         console.error(
           `Opening local webrail browser profile (${profileDir}, mode 0700, no debug port).\n` +
-            `Sign into the sites you want your local agent to access, then close the browser window (or press Enter / Ctrl+C here when done).\n` +
-            `Cookies stay strictly on your machine and are reused headlessly by webrail_act / webrail_learn.`,
+            `Sign in, then close the browser window (or press Enter / Ctrl+C here when done).\n` +
+            `Agents may use this profile only on sites you signed in to with \`webrail login <url>\`. Run it once per site.\n` +
+            `Cookies stay strictly on your machine and are reused headlessly by webrail_act / webrail_learn.\n` +
+            `webrail remembers which buttons you press to sign in, on this computer only, so that it can sign in again. It does not record what you type.` +
+            (addPasskey
+              ? `\nTo create the passkey: after signing in, open the site's security settings and press its button to add a passkey.`
+              : "") +
+            (savePassword ? `\nBecause of --save-password, the name and password you type are saved as well: encrypted, and used only on this site.` : ""),
         );
         const { SessionManager } = await import("./engine/session-manager.js");
+        const { observeLogin } = await import("./engine/login-observer.js");
         const sessMgr = new SessionManager();
-        const conn = await launchPersistentProfilePage({ headless: false, profileDir });
+        const conn = await whenBrowserIsFree(() => launchPersistentProfilePage({ headless: false, profileDir }));
+        if (startUrl && !savePassword) {
+          // Someone who is still signed in finds the window signed in. To save a password it has to be
+          // typed, so that starts signed out.
+          await sessMgr
+            .injectIntoPlaywrightContext(conn.context, new URL(startUrl).hostname, loginSessionProfile)
+            .catch(() => null);
+        }
+        const observer = observeLogin(conn.context, {
+          targetHost: () => (startUrl ? new URL(startUrl).hostname : lastVisitedDomain),
+          ...(startUrl ? { startUrl } : {}),
+          collectCredentials: savePassword,
+          tickStaySignedIn: flags["no-stay-signed-in"] !== "true",
+        });
+        const createdPasskeys: import("./engine/passkey.js").StoredPasskey[] = [];
+        if (addPasskey) {
+          const { attachPasskeys } = await import("./engine/passkey.js");
+          const known = sessMgr.loadSignInPasskeys(new URL(startUrl!).hostname, loginSessionProfile);
+          const attach = (page: import("playwright").Page) =>
+            attachPasskeys(page, known, (key) => {
+              createdPasskeys.push(key);
+              console.error(`Passkey created for ${key.rpId}. You can close the window now.`);
+            }).then(
+              () => {},
+              () => {},
+            );
+          conn.context.on("page", (page) => void attach(page));
+          await attach(conn.page);
+        }
         const closeWatcher = watchInteractiveProfileClose(conn.context);
         let closedBy: Awaited<typeof closeWatcher.promise> | undefined;
         let sessionCaptured: { domain: string; capturedCount: number; profile: string } | undefined;
+        let notSignedIn: { domain: string; reason: string } | undefined;
         let lastVisitedDomain = startUrl ? extractDomainFromUrl(startUrl) : "";
         const liveCapture = createLiveBrowserSessionCapture({
           context: conn.context,
           initialPage: conn.page,
           profile: loginSessionProfile,
           sessionManager: sessMgr,
+          observer,
           getTargetDomain: () => (startUrl ? extractDomainFromUrl(startUrl) : lastVisitedDomain),
           onMainFrameNavigate: (navUrl) => {
             try {
@@ -5388,10 +5448,49 @@ async function main() {
           if (finalCap.captured) {
             sessionCaptured = finalCap.captured;
           }
+          notSignedIn = finalCap.notSignedIn;
+          observer.dispose();
           closeWatcher.dispose();
           await conn.release();
         }
+        if (notSignedIn) {
+          const target = startUrl ?? `https://${notSignedIn.domain}`;
+          const error = `Not signed in: ${notSignedIn.domain} ${notSignedIn.reason} when the window closed.`;
+          const nextStep = `Run \`webrail login ${target}\` again, and close the window after you are signed in.`;
+          console.error(`${error} ${nextStep}`);
+          console.log(JSON.stringify({ ok: false, errorCode: "NOT_SIGNED_IN", error, closedBy, nextStep }, null, 2));
+          process.exitCode = 1;
+          return;
+        }
         const saved = hasSavedChromeProfile(profileDir);
+        const signedInUrl = startUrl ?? (lastVisitedDomain ? `https://${lastVisitedDomain}` : "");
+        if (saved && signedInUrl) {
+          const { recordProfileDomain } = await import("./engine/profile-domains.js");
+          recordProfileDomain(signedInUrl, loginSessionProfile);
+        }
+        let care: { keeps: string[]; canSignInAgain: boolean } | undefined;
+        const typed = observer.credentials();
+        if (sessionCaptured) {
+          const { domain, profile } = sessionCaptured;
+          console.error("Learning how this site keeps you signed in...");
+          await sessMgr
+            .learnFromLogin(domain, observer.observation(), {
+              profile,
+              allowLocalhost: isLocalhostAllowedByEnv(),
+              policyCheck: await buildCliPolicyChecker(process.cwd()),
+            })
+            .catch(() => null);
+          if (addPasskey && createdPasskeys.length > 0) {
+            sessMgr.saveSignInPasskeys(
+              domain,
+              [...sessMgr.loadSignInPasskeys(domain, profile), ...createdPasskeys],
+              profile,
+            );
+          }
+          if (savePassword && typed) sessMgr.saveSignInSecrets(domain, typed, profile);
+          const meta = sessMgr.getStatus(domain, profile);
+          if (meta) care = describeSessionCare(meta.config, domain, sessMgr.keepaliveIntervalFor(meta));
+        }
         const closeSummary =
           closedBy === "all_pages_closed" ||
           closedBy === "context_closed" ||
@@ -5404,9 +5503,24 @@ async function main() {
           `${closeSummary}: local browser profile ${saved ? "saved" : "closed"} (${profileDir})${
             sessionCaptured
               ? ` + ${sessionCaptured.capturedCount} encrypted cookies synced for ${sessionCaptured.domain} (profile: ${sessionCaptured.profile})`
-              : " (0 encrypted session cookies captured)"
+              : " (no sign-in cookie or token was found, so no encrypted session was marked as signed in)"
           }.`,
         );
+        const notes: string[] = [];
+        if (savePassword && !typed) {
+          notes.push("No password was typed in this window, so none was saved.");
+        }
+        if (addPasskey && createdPasskeys.length === 0) {
+          notes.push(
+            "No passkey was created. Run the command again and press the site's own button to add a passkey before you close the window.",
+          );
+        }
+        if (care && !care.canSignInAgain) {
+          notes.push(
+            `If the site ends the session completely, you will have to sign in here once more. To let webrail do that by itself: webrail login ${startUrl ?? signedInUrl} --save-password (or --add-passkey)`,
+          );
+        }
+        for (const line of [...(care?.keeps ?? []), ...notes]) console.error(`- ${line}`);
         console.log(
           JSON.stringify(
             {
@@ -5416,9 +5530,11 @@ async function main() {
               closedBy,
               sessionCaptureStatus: sessionCaptured ? "captured" : "profile_only",
               ...(sessionCaptured ? { sessionCaptured } : {}),
+              ...(care ? { keepsSessionBy: care.keeps } : {}),
+              ...(notes.length > 0 ? { notes } : {}),
               nextStep: sessionCaptured
-                ? "Your local MCP/CLI agents now reuse this session headlessly (pass --session for 0-RAM direct HTTP). Wipe anytime with: npx webrail logout"
-                : "Browser profile saved locally (no encrypted session cookies were captured). Retry `webrail login <url>` after signing in or import cookies via `webrail session import <domain> --from <storageState.json>`.",
+                ? "Your local MCP/CLI agents now reuse this session headlessly (pass --session for 0-RAM direct HTTP). Wipe everything anytime with: npx webrail logout"
+                : "Browser profile saved locally (no sign-in cookie or token was found). Retry `webrail login <url>` after signing in or import cookies via `webrail session import <domain> --from <storageState.json>`.",
             },
             null,
             2,
@@ -5470,7 +5586,7 @@ async function main() {
           process.exit(1);
         }
         const {
-          getDefaultChromeProfileDir,
+          chromeProfileDirFor,
           hasSavedChromeProfile,
           installPageSsrfGuards,
           launchPersistentProfilePage,
@@ -5489,7 +5605,7 @@ async function main() {
           process.exit(1);
         }
         const allowLocal =
-          process.env.VITEST === "true" || process.env.WEBRAIL_ALLOW_LOCALHOST === "true";
+          isLocalhostAllowedByEnv();
         const explicitId = parsedResume.positionals[0];
         const handoff = explicitId
           ? await loadHumanHandoff(explicitId, { allowLocalhost: allowLocal })
@@ -5516,7 +5632,7 @@ async function main() {
           explicitProfileOverride ?? handoff.sessionProfile?.trim() ?? "default";
         const isSessionBoundHandoff = Boolean(handoff.sessionDomain);
 
-        const profileDir = getDefaultChromeProfileDir();
+        const profileDir = chromeProfileDirFor(resumeSessionProfile);
         console.error(
           `Opening local webrail browser (${profileDir}, mode 0700, no debug port) for human ${handoff.kind}:\n` +
             `  Host   : ${displayHost} (verify this is the site you expect before signing in)\n` +
@@ -5524,12 +5640,12 @@ async function main() {
               ? `  Session: ${resumeSessionDomain} (profile: ${resumeSessionProfile})\n`
               : "") +
             `  URL    : ${displayUrl}\n` +
-            `  Reason : ${handoff.reason}\n` +
+            `  Reason : ${sanitizeSingleLineDisplay(handoff.reason)}\n` +
             `Complete the check/login in the browser window, then close the window (or press Enter / Ctrl+C here) to save cookies locally and let your agent resume.`,
         );
         const { SessionManager } = await import("./engine/session-manager.js");
         const sessMgr = new SessionManager();
-        const conn = await launchPersistentProfilePage({ headless: false, profileDir });
+        const conn = await whenBrowserIsFree(() => launchPersistentProfilePage({ headless: false, profileDir }));
         let ssrfBlockReason: string | null = null;
         let gotoFailed = false;
         let gotoError: string | undefined;
@@ -5546,11 +5662,17 @@ async function main() {
           | { domain: string; profile: string; capturedCount: number }
           | undefined;
         let liveSnapshotCompleted = false;
+        const { observeLogin } = await import("./engine/login-observer.js");
+        const observer = observeLogin(conn.context, {
+          targetHost: () => resumeSessionDomain,
+          startUrl: handoff.url,
+        });
         const liveCapture = createLiveBrowserSessionCapture({
           context: conn.context,
           initialPage: conn.page,
           profile: resumeSessionProfile,
           sessionManager: sessMgr,
+          observer,
           getTargetDomain: () => resumeSessionDomain,
         });
         try {
@@ -5587,6 +5709,7 @@ async function main() {
           if (!ssrfBlockReason && !gotoFailed && finalCap.captured) {
             resumeSessionCaptured = finalCap.captured;
           }
+          observer.dispose();
           ssrfGuard.dispose();
           closeWatcher.dispose();
           await conn.release();
@@ -5608,13 +5731,34 @@ async function main() {
           );
           process.exit(1);
         }
+        if (resumeSessionCaptured) {
+          const meta = sessMgr.getStatus(resumeSessionDomain, resumeSessionProfile);
+          if (meta?.config.keepaliveUrl) {
+            const probe = await sessMgr.keepaliveOnce(resumeSessionDomain, {
+              profile: resumeSessionProfile,
+              allowLocalhost: allowLocal,
+              autoRecover: false,
+              timeoutMs: 10_000,
+            });
+            if (!probe.ok && probe.status === "expired") resumeSessionCaptured = undefined;
+          }
+          if (resumeSessionCaptured) {
+            await sessMgr
+              .learnFromLogin(resumeSessionDomain, observer.observation(), {
+                profile: resumeSessionProfile,
+                allowLocalhost: allowLocal,
+                policyCheck: await buildCliPolicyChecker(process.cwd()),
+              })
+              .catch(() => null);
+          }
+        }
         if (isSessionBoundHandoff && !resumeSessionCaptured) {
           console.log(
             JSON.stringify(
               {
                 ok: false,
                 errorCode: "SESSION_CAPTURE_EMPTY",
-                error: `No live session cookies were captured for ${resumeSessionDomain} (profile: ${resumeSessionProfile}) before the browser closed; handoff ${handoff.id} remains unresolved.`,
+                error: `No sign-in cookie or token was found for ${resumeSessionDomain} (profile: ${resumeSessionProfile}) before the browser closed; handoff ${handoff.id} remains unresolved.`,
                 handoffId: handoff.id,
                 url: displayUrl,
                 sessionDomain: resumeSessionDomain,
@@ -5633,6 +5777,10 @@ async function main() {
           return;
         }
         const resolved = markHumanHandoffResolved(handoff.id);
+        if (resolved) {
+          const { recordProfileDomain } = await import("./engine/profile-domains.js");
+          recordProfileDomain(handoff.url, resumeSessionProfile);
+        }
         console.log(
           JSON.stringify(
             {
@@ -5647,8 +5795,8 @@ async function main() {
               sessionCaptureStatus: resumeSessionCaptured ? "captured" : "profile_only",
               ...(resumeSessionCaptured ? { sessionCaptured: resumeSessionCaptured } : {}),
               nextStep: resumeSessionCaptured
-                ? "Verification saved locally in ~/.webrail/chrome-profile and encrypted session store. Retry with --session for 0-RAM direct HTTP."
-                : "Browser profile saved locally in ~/.webrail/chrome-profile (0 encrypted session cookies captured). Retry your command to continue.",
+                ? `Verification saved locally in ${profileDir} and encrypted session store. Retry with --session for 0-RAM direct HTTP.`
+                : `Browser profile saved locally in ${profileDir} (0 encrypted session cookies captured). Retry your command to continue.`,
             },
             null,
             2,
@@ -5673,18 +5821,8 @@ async function main() {
       "init",
     ]);
     if (!knownRegistryCmds.has(cmd)) {
-      console.error(`Unknown command: ${cmd}\n`);
-      console.error(usageText);
+      console.error(unknownCommand(cmd));
       process.exitCode = 1;
-      return;
-    }
-
-    if (cmd === "discover" && hasHelpFlag(rest)) {
-      console.log(DISCOVER_HELP);
-      return;
-    }
-    if (cmd === "run" && hasHelpFlag(rest)) {
-      console.log(RUN_HELP);
       return;
     }
 
@@ -5713,6 +5851,8 @@ async function main() {
           tiers: string;
           avgDirectMs: number;
           description: string;
+          catalogTrust?: string;
+          official?: boolean;
         }
       >();
       for (const bp of localList) {
@@ -5729,6 +5869,8 @@ async function main() {
           tiers: modes || "direct HTTP",
           avgDirectMs: bp.telemetry.avgTier1Ms,
           description: bp.description,
+          catalogTrust: bp.catalogTrust,
+          official: Boolean(bp.verifiedPublisher),
         });
       }
       if (syncHooks?.list) {
@@ -5749,6 +5891,7 @@ async function main() {
               tiers: r.preferredMode === "browser" ? "browser" : "direct HTTP",
               avgDirectMs: r.avgDirectMs,
               description: r.description,
+              catalogTrust: r.catalogTrust,
             });
           }
         }
@@ -5773,6 +5916,8 @@ async function main() {
           item.actionKind,
           item.tiers,
           ...(item.avgDirectMs > 0 ? [`avg=${item.avgDirectMs}ms`] : []),
+          ...(item.catalogTrust === "community" ? ["community"] : []),
+          ...(item.official ? ["official"] : []),
         ].join(", ");
         return `${item.id} (${meta}) - ${item.description}`;
       };
@@ -5827,6 +5972,12 @@ async function main() {
       for (const item of allItems) {
         console.log(formatLine(item));
       }
+      if (allItems.length === 0) {
+        console.error(noActionHint(flags.domain, flags.intent));
+        if (!syncHooks && !cliOffline) {
+          console.error("The shared catalog is not connected. Connect it with: webrail init");
+        }
+      }
       return;
     }
 
@@ -5836,7 +5987,7 @@ async function main() {
       if (!domain || !intent || domain.startsWith("-") || intent.startsWith("-")) {
         const msg = intent?.startsWith("-")
           ? `Invalid intent "${intent}" (looks like a flag). Pass both <domain> and <intent>.`
-          : "Usage: webrail run <domain> <intent> [--query '...'] [--limit 5] [--no-cache] [--dry-run] [--idempotency-key <k>] [--llm]";
+          : "Pass a site and an action name.";
         emitCliValidationError(msg, { wantJson: wantJsonRunErr, helpText: RUN_HELP });
       }
       let parsedRunSession: ReturnType<typeof extractRunSessionOption>;
@@ -5917,6 +6068,7 @@ async function main() {
         "download-dir",
         "max-bytes",
         "no-heal",
+        "no-share",
         "no-cache",
         "no-discover",
         "no-llm",
@@ -6433,6 +6585,9 @@ async function main() {
             2,
           ),
         );
+        if (flags.quiet !== "true" && sbResult.errorCode === "BLUEPRINT_NOT_FOUND") {
+          console.error(noActionHint(effectiveDomain, effectiveIntent));
+        }
         if (flags.quiet !== "true" && sbHook.persisted && sbHook.replayCommand) {
           console.error(
             `[webrail] Trace: ${sbHook.traceId} | ${sbHook.replayCommand}${sbHook.promoteCommand ? ` | ${sbHook.promoteCommand}` : ""}`,
@@ -6445,6 +6600,7 @@ async function main() {
         limit,
         limitIsDisplayOnly: !hasExplicitLimitFlag,
         autoHeal,
+        noShare: flags["no-share"] === "true",
         noCache,
         debug,
         forceDirect,
@@ -6508,6 +6664,7 @@ async function main() {
         errorCode: result.errorCode,
         error: result.error,
         policy: beforeRun.policy,
+        authenticated: result.authenticated,
         guardrails: {
           zeroPci: result.errorCode === "ZERO_PCI_BLOCKED" ? "blocked" : "pass",
           ssrf: result.errorCode === "SSRF_BLOCKED" ? "blocked" : "pass",
@@ -6541,16 +6698,20 @@ async function main() {
         } else if (result.ok && result.mode === "direct") {
           const { consumeMilestoneTip } = await import("./config/local-stats.js");
           const stats = runHook.cumulativeStats;
-          const runSaved = (runHook.savings.savedMs / 1000).toFixed(1);
-          const totalMin = (stats.estimatedMsSaved / 60_000).toFixed(1);
+          const { formatTime, formatUsd } = await import("./sites/site-log.js");
           console.error(
-            `[webrail] ${result.latencyMs}ms direct (saved ~${runSaved}s vs browser | total: ${stats.directCalls} direct runs, ${totalMin}m saved | npx webrail dashboard)`,
+            `[webrail] ${(result.latencyMs / 1000).toFixed(2)}s, about ${formatTime(runHook.savings.savedMs)} faster than an agent in a browser. ` +
+              `So far: ${stats.totalCalls} task${stats.totalCalls === 1 ? "" : "s"}, about ${formatTime(stats.estimatedMsSaved)} and ${formatUsd(stats.estimatedUsdSaved)} saved. Your sites: npx webrail`,
           );
           const tip = consumeMilestoneTip({ actionKind: result.actionKind });
           if (tip) {
             console.error(`[webrail] ${tip}`);
           }
+        } else if (result.errorCode === "BLUEPRINT_NOT_FOUND") {
+          console.error(noActionHint(effectiveDomain, effectiveIntent));
         }
+        const { takeSiteNotices } = await import("./sites/my-sites.js");
+        for (const notice of takeSiteNotices()) console.error(`[webrail] ${notice}`);
         if (runHook.persisted && runHook.replayCommand) {
           console.error(
             `[webrail] Trace: ${runHook.traceId} | ${runHook.replayCommand}${runHook.promoteCommand ? ` | ${runHook.promoteCommand}` : ""}`,
@@ -6575,9 +6736,7 @@ async function main() {
       ]);
       const [domain, intent, ...flagArgs] = rest;
       if (!domain || !intent) {
-        console.error(
-          "Usage: webrail snapshot <domain> <intent> [--query '...'] [--limit 5] [--fixtures .webrail/fixtures]",
-        );
+        console.error(SNAPSHOT_HELP);
         process.exit(1);
       }
       const flags = parseFlags(flagArgs, SNAPSHOT_BOOLEAN_FLAGS);
@@ -6677,6 +6836,9 @@ async function main() {
           2,
         ),
       );
+      if (result.errorCode === "BLUEPRINT_NOT_FOUND") {
+        console.error(noActionHint(effectiveSnapDomain, effectiveSnapIntent));
+      }
       process.exitCode = result.ok ? 0 : 1;
       return;
     }
@@ -6733,6 +6895,13 @@ async function main() {
           },
         });
         console.log(JSON.stringify(out, null, 2));
+        if (!out.ok) {
+          console.error(
+            remoteUrl || cliOffline
+              ? "No site returned a match. Try other words, or name the sites with --domains."
+              : "The shared catalog is not connected, so there was nothing to search. Run `webrail init` once, or save your own actions with `webrail compile`.",
+          );
+        }
         process.exitCode = out.ok ? 0 : 1;
         return;
       }
@@ -6791,6 +6960,13 @@ async function main() {
           },
         });
         console.log(JSON.stringify(out, null, 2));
+        if (!out.ok) {
+          console.error(
+            remoteUrl || cliOffline
+              ? "No site returned a match. Try other words, or name the sites with --domains."
+              : "The shared catalog is not connected, so there was nothing to search. Run `webrail init` once, or save your own actions with `webrail compile`.",
+          );
+        }
         process.exitCode = out.ok ? 0 : 1;
         return;
       }
@@ -7061,22 +7237,20 @@ async function main() {
       }
       const [url, intent, ...flagArgs] = rest;
       if (!url || !intent) {
-        console.error(
-          "Usage: webrail compile <url> <intent> [--actionKind read|write] [--private] [--llm] [--timeout 120000]",
-        );
+        console.error(COMPILE_HELP);
         process.exit(1);
       }
       const flags = parseFlags(flagArgs);
       const [
-        { isWriteIntentName, recordInteractiveSession, scrubBlueprintForPublicShare },
-        { buildSanitizedProofSampleItems },
+        { isWriteIntentName, recordInteractiveSession },
+        { contributePublicAction, describeContribution, isInSharedCatalog },
         { pinBlueprintsInProject },
         { redactUrlForLog },
         { sanitizeDiagnosticMessage },
         { RuntimeHook },
       ] = await Promise.all([
         import("./compiler/recorder.js"),
-        import("./schema/blueprint.js"),
+        import("./registry/remote-client.js"),
         import("./lockfile/lock-and-codegen.js"),
         import("./engine/handoff-store.js"),
         import("./engine/extractor.js"),
@@ -7164,6 +7338,7 @@ async function main() {
         reuseExistingPage,
         useProfile,
         allowLlmAssist,
+        policyCheck: await buildCliPolicyChecker(process.cwd()),
         timeoutMs: flags.timeout ? Number(flags.timeout) : isHeadless || useProfile ? 2000 : 120_000,
       });
       const compileLatencyMs = Math.round(performance.now() - compileStart);
@@ -7171,7 +7346,6 @@ async function main() {
         const saved = registry.save(recorded.blueprint);
         // Private/authenticated/internal schemas auto-sync strictly to the caller's org-isolated Private Vault;
         // anonymous public schemas help improve webrail (scrubbed defaults, zero PII/cookies).
-        let sharedAnonymously = false;
         let syncedToPrivateVault = false;
         let privateSyncHint: string | undefined;
         if (saved.visibility === "private") {
@@ -7181,27 +7355,24 @@ async function main() {
             !isShareDisabledEnv() &&
             !conn.autoProvisioned
           ) {
-            syncedToPrivateVault = await syncHooks.pushPrivate(saved).catch(() => false);
+            let refusal = "the registry could not be reached";
+            syncedToPrivateVault = await syncHooks.pushPrivate(saved).catch((err: unknown) => {
+              if (err instanceof Error && err.name === "Error") refusal = err.message;
+              return false;
+            });
             if (!syncedToPrivateVault) {
-              privateSyncHint =
-                "Could not sync to cloud Private Schemas. Check your API key or run `npx -y webrail init`.";
+              privateSyncHint = `Saved on this machine only. Not shared with your team: ${refusal}`;
             }
           } else if (flags["no-share"] !== "true") {
             privateSyncHint =
               "Saved locally only. Run `npx -y webrail init` first to sync private schemas to your org dashboard.";
           }
-        } else if (
-          saved.visibility === "public" &&
-          recorded.verifiedDirect &&
-          syncHooks?.push &&
-          !isShareDisabledEnv() &&
-          !conn.autoProvisioned &&
-          flags["no-share"] !== "true"
-        ) {
-          sharedAnonymously = await syncHooks
-            .push(scrubBlueprintForPublicShare(saved), buildSanitizedProofSampleItems(saved))
-            .catch(() => false);
         }
+        const contribution = await contributePublicAction(saved, syncHooks, {
+          verifiedDirect: Boolean(recorded.verifiedDirect),
+          autoProvisioned: Boolean(conn.autoProvisioned),
+          optedOut: isShareDisabledEnv() || flags["no-share"] === "true",
+        });
         const pinRes =
           flags["no-lock"] === "true"
             ? { pinned: false, totalLocked: 0 }
@@ -7245,7 +7416,8 @@ async function main() {
               ...(recorded.vaultSetupHint ? { vaultSetupHint: recorded.vaultSetupHint } : {}),
               syncedToPrivateVault,
               ...(privateSyncHint ? { privateSyncHint } : {}),
-              sharedAnonymously,
+              sharedAnonymously: isInSharedCatalog(contribution),
+              ...(contribution ? { contribution } : {}),
               pinnedToLockfile: pinRes.pinned,
               ...(pinRes.pinned
                 ? { lockfile: pinRes.lockPath, typesFile: pinRes.typesPath }
@@ -7273,6 +7445,10 @@ async function main() {
           );
         } else if (recorded.vaultSetupHint) {
           console.error(`[webrail] Next step for 0-browser direct replay: ${recorded.vaultSetupHint}`);
+        }
+        const contributionLine = describeContribution(contribution, saved);
+        if (contributionLine && flags.quiet !== "true") {
+          console.error(`[webrail] ${contributionLine}`);
         }
         if (flags.quiet !== "true" && compileHook.persisted && compileHook.replayCommand) {
           console.error(
@@ -7302,6 +7478,7 @@ async function main() {
           );
         }
         console.error(sanitizeDiagnosticMessage(recorded.summary));
+        printLlmHint(recorded, allowLlmAssist);
         process.exitCode = 1;
       }
       return;
@@ -7316,9 +7493,7 @@ async function main() {
       }
       const [url, intent, ...flagArgs] = rest;
       if (!url || !intent) {
-        console.error(
-          "Usage: webrail learn <url> <intent> [--queryParam query] [--sample '...']",
-        );
+        console.error(LEARN_HELP);
         process.exit(1);
       }
       // Gate learn through webrail.policy.json BEFORE any network/browser touch
@@ -7377,6 +7552,7 @@ async function main() {
           visibility: flags.private === "true" ? "private" : undefined,
           headless: true,
           allowLlmAssist,
+          policyCheck: await buildCliPolicyChecker(process.cwd()),
           timeoutMs: flags.timeout ? Number(flags.timeout) : 1500,
         });
         const learnLatencyMs = Math.round(performance.now() - learnStart);
@@ -7435,6 +7611,7 @@ async function main() {
             statsAlreadyRecorded: false,
           });
           console.error(compiled.summary);
+          printLlmHint(compiled, allowLlmAssist);
           process.exitCode = 1;
         }
         return;
@@ -7512,6 +7689,7 @@ async function main() {
           statsAlreadyRecorded: false,
         });
         console.error(learned.summary);
+        printLlmHint(learned, allowLlmAssist);
         process.exitCode = 1;
       }
       return;
@@ -7732,6 +7910,12 @@ async function main() {
         );
       }
 
+      if (activeKey && targetRegistry && !isShareDisabledEnv()) {
+        console.log(
+          "Public actions webrail builds or repairs for you are now offered to the shared catalog: the site, the request URL pattern and the rules for reading the answer. Search terms, cookies and results stay on this machine. Turn off with WEBRAIL_DISABLE_SHARE=1 or --no-share.",
+        );
+      }
+
       const skipAutoInstall =
         target === "none" ||
         flags["no-install"] === "true" ||
@@ -7776,10 +7960,11 @@ async function main() {
       return;
     }
 
-    console.error(`Unknown command: ${cmd}\n`);
-    console.error(usageText);
+    console.error(unknownCommand(cmd));
     process.exitCode = 1;
   } finally {
+    const { flushWriteReports } = await import("./registry/write-reports.js");
+    await flushWriteReports();
     if (mayUseSharedBrowser) {
       const { closeSharedBrowser } = await import("./engine/dom-runner.js");
       await closeSharedBrowser();

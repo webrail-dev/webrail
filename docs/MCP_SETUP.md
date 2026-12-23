@@ -2,13 +2,17 @@
 
 `webrail` ships two local stdio MCP servers (plus a hosted Streamable HTTP endpoint) so you can either drop into existing Playwright MCP setups or mount native workflow tools directly.
 
-## Option A: `@playwright/mcp` Drop-In (`npx -y webrail playwright-mcp`, 11 tools)
+## Option A: `@playwright/mcp` Drop-In (`npx -y webrail playwright-mcp`, 14 tools)
 
-Exposes 8 compatible browser tools plus 3 native Webrail tools:
-- `browser_navigate`, `browser_snapshot`, `browser_click`, `browser_type`, `browser_press_key`, `browser_select_option`, `browser_navigate_back`, `browser_close`
-- `webrail_run`, `webrail_page_state`, `webrail_scan_site`
+Exposes 10 compatible browser tools plus 4 native Webrail tools:
+- `browser_navigate`, `browser_snapshot`, `browser_click`, `browser_type`, `browser_press_key`, `browser_select_option`, `browser_navigate_back`, `browser_wait_for`, `browser_take_screenshot`, `browser_close`
+- `webrail_run`, `webrail_fanout`, `webrail_page_state`, `webrail_scan_site`
 
-Pages load over direct HTTPS first (~0.2-0.4s, 0 MB browser RAM) and launch an SSRF-guarded local browser only when JavaScript rendering, interactive UI steps, or a login is required. Zero-eval by default (`browser_evaluate` is not registered).
+Pages load over direct HTTPS first (~0.2-0.4s, 0 MB browser RAM) and launch an SSRF-guarded local browser only when JavaScript rendering, interactive UI steps, or a login is required. A page whose HTML still shows a placeholder (`--`, "Loading", an empty data table) counts as needing JavaScript. Cookies carry over from direct reads into the browser, and controls inside iframes are listed and clickable. Zero-eval by default (`browser_evaluate` is not registered).
+
+Add `--session` (or `--session <profile>`) to the command to browse with sign-ins saved by `npx webrail login` or `npx webrail session import`. Rotated cookies are saved back. Without the flag, saved sign-ins are never used.
+
+With a `webrail.policy.json` that requires an idempotency key for writes, following a link counts as a read, while clicking a button needs `idempotencyKey`.
 
 ## Option B: Native Webrail MCP (`npx -y webrail mcp`, 7 tools)
 
@@ -23,27 +27,27 @@ Exposes **7 lean MCP tools** locally with **3,363 catalog actions across 1,070 s
 
 ### Optional: Signed-In Apps & Human Verification (`webrail login` / `webrail resume` / `--cdp`)
 
-For authenticated or internal apps, run `npx webrail login [url]` once in your local terminal to sign in via an isolated browser profile (`~/.webrail/chrome-profile`, `0700` owner-only, full Chromium sandbox, no debug port). After you close that window, `webrail_act` and `webrail_learn` reuse your session **headlessly** (zero surprise browser popups on backends or CI; wipe anytime with `npx webrail logout`). If an agent hits a CAPTCHA or login wall, run `npx webrail resume` in your terminal to complete the check visually in the same profile and let the agent continue.
+For authenticated or internal apps, run `npx webrail login <url>` once per site in your local terminal to sign in via an isolated browser profile (`~/.webrail/chrome-profile`, `0700` owner-only, full Chromium sandbox, no debug port). After you close that window, `webrail_act` and `webrail_learn` reuse your session **headlessly** on that site only (other sites open without the profile; zero surprise browser popups on backends or CI; `npx webrail logout` deletes the profile and all saved sessions). If an agent hits a CAPTCHA or login wall, run `npx webrail resume` in your terminal to complete the check visually in the same profile and let the agent continue.
 
 Prefer attaching to an already-running Chrome? Launch Chrome with `--remote-debugging-port=9222` and set `WEBRAIL_CDP_URL=http://127.0.0.1:9222` (or `--cdp http://127.0.0.1:9222`, plus `--reuse-tab` on CLI `run`/`compile` to stay inside the existing tab). `webrail` only allows loopback CDP hosts, closes only tabs it opens without shutting down your browser, strips detected session cookies/tokens from compiled schemas, applies payment/card-input guardrails with human checkout handoff (policy guardrail, not PCI DSS certification), and syncs private schemas strictly to your org workspace.
 
 ### Optional: Live `showBrowser` Toggle, Local Studio & Python Sidecar
 
 - **Unified `showBrowser` Mode**: By default `webrail_run` executes over fast direct HTTPS (`showBrowser: false`). Pass `showBrowser: true` on local stdio MCP (or `--show-browser` in CLI / `accelerate(page).run(..., { showBrowser: true })` in Playwright SDK) to watch compiled browser steps fill live inside a visible browser window. `autoSubmit` defaults to `false` so execution stops strictly before submit for human review; pass `autoSubmit: true` (or `--auto-submit`) to submit automatically. Hosted `https://api.webrail.dev/mcp` stays direct HTTPS only for tenant isolation.
-- **Local Studio Dashboard (`npx -y webrail studio`)**: Run `npx -y webrail studio` (default `http://127.0.0.1:8788`) for the interactive local browser vs direct HTTPS race on `/demo/ap402`, Any-URL Inspector, Catalog browser, and the 1-click `[Watch in Browser: OFF / ON]` toggle persisted in `~/.webrail/config.json`.
-- **Python Playwright / Non-Node VPC Sidecar (`npx -y webrail serve`)**: Start a loopback-only HTTP sidecar (`127.0.0.1:8787`, optional `--token` / `WEBRAIL_SIDECAR_TOKEN`, strict Host/Origin protection) exposing `GET /health`, `GET /v1/discover`, and `POST /v1/run` for Python, Go, Java, or container workloads.
+- **Local Studio Dashboard (`npx -y webrail studio`)**: Run `npx -y webrail studio` and open the link it prints (default port 8788; the link carries a token that unlocks changes for that run) for the interactive local browser vs direct HTTPS race on `/demo/ap402`, Any-URL Inspector, Catalog browser, and the 1-click `[Watch in Browser: OFF / ON]` toggle persisted in `~/.webrail/config.json`.
+- **Python Playwright / Non-Node VPC Sidecar (`npx -y webrail serve`)**: Start a loopback-only HTTP sidecar (`127.0.0.1:8787`, bearer token required: printed at startup unless you set `WEBRAIL_SIDECAR_TOKEN` or `--token-file <path>`, strict Host/Origin protection) exposing `GET /health`, `GET /v1/discover`, `POST /v1/read`, `POST /v1/scan`, and `POST /v1/run` for Python, Go, Java, or container workloads. `"options": {"useSession": true, "sessionProfile": "default"}` runs with a saved sign-in.
 
 ### Offline & Auto-Provisioning Controls
 
 Local config (`~/.webrail/config.json`), encrypted site credentials (`~/.webrail/vault.enc.json`, AES-256-GCM), and optional browser profile state (`~/.webrail/chrome-profile`) live under `~/.webrail/`. Flight traces are stored locally in project-local `.webrail/traces/` when running inside a project (when `webrail.lock`, `webrail.policy.json`, `.webrail`, or `package.json` is present) and in `~/.webrail/traces/` outside a project (or overridden via `WEBRAIL_TRACES_DIR`).
 
-If you connect local stdio MCP (`npx -y webrail mcp` or `npx -y webrail playwright-mcp`) before running `npx -y webrail init`, the first read-catalog call (`webrail_discover`, `webrail_run`, or `webrail_fanout`) lazily provisions a free **read-only** catalog key stored at `~/.webrail/config.json` (`0600`, notice logged to `stderr`) so all 3,363 hosted public catalog actions across 1,070 sites work out of the box (in addition to the 4 starter blueprints bundled offline; free hosted Remote MCP enforces a 5,000 hosted units/day fair-use cap per org and per IP plus 120 catalog req/min and 30 hosted exec units/min per API key, where multi-domain `webrail_fanout` calls consume 1 hosted unit per target domain, e.g., a 5-domain fan-out = 5 hosted units). Auto-provisioned keys send `x-webrail-no-share: 1` and never upload locally learned blueprints (`webrail_learn` / `webrail_act`) or miss telemetry. Set `WEBRAIL_NO_AUTO_INIT=1` to disable auto-provisioning, `WEBRAIL_OFFLINE=1` (or `--offline`) to block all outbound network calls (both registry and target HTTP/browser traffic), or `WEBRAIL_DISABLE_SHARE=1` to disable all schema uploads.
+If you connect local stdio MCP (`npx -y webrail mcp` or `npx -y webrail playwright-mcp`) before running `npx -y webrail init`, the first read-catalog call (`webrail_discover`, `webrail_run`, or `webrail_fanout`) lazily provisions a free **read-only** catalog key stored at `~/.webrail/config.json` (`0600`, notice logged to `stderr`) so all 3,363 hosted public catalog actions across 1,070 sites work out of the box (in addition to the 4 starter blueprints bundled offline; free hosted Remote MCP enforces a 5,000 hosted units/day fair-use cap per org and per IP plus 120 catalog req/min and 30 hosted exec units/min per API key, where multi-domain `webrail_fanout` calls consume 1 hosted unit per target domain, e.g., a 5-domain fan-out = 5 hosted units). Auto-provisioned keys send `x-webrail-no-share: 1` and never upload locally learned blueprints (`webrail_learn` / `webrail_act`) or miss telemetry. Set `WEBRAIL_NO_AUTO_INIT=1` to disable auto-provisioning, `WEBRAIL_OFFLINE=1` (or `--offline`) to block all outbound network calls (both registry and target HTTP/browser traffic), or `WEBRAIL_DISABLE_SHARE=1` to disable all schema uploads. Internal addresses are never sent to the registry; add your own with `WEBRAIL_PRIVATE_DOMAINS=acme.com`.
 
 ---
 
 ## 1. Claude Code (CLI)
 
-Drop-in `@playwright/mcp` replacement (11 tools, recommended):
+Drop-in `@playwright/mcp` replacement (14 tools, recommended):
 
 ```bash
 claude mcp add webrail -- npx -y webrail playwright-mcp

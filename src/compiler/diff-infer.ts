@@ -1,5 +1,5 @@
 import crypto from "node:crypto";
-import * as cheerio from "cheerio";
+import { loadPage } from "../engine/bounded-dom.js";
 import { encodeJsonKeySegment, parseLocalePriceNumber } from "../engine/extractor.js";
 import {
   detectPlaintextSecretOrCard,
@@ -422,7 +422,7 @@ export function generalizeRecordedRequestBody(
 
   const allocateParamName = (rawKey: string, preferQuery = false): string => {
     if (preferQuery && !inputs.query) return "query";
-    const base = rawKey.replace(/[^a-zA-Z0-9_]+/g, "_").replace(/^_+|_+$/g, "") || "param";
+    const base = rawKey.replace(/[^a-zA-Z0-9_]+/g, "_").replace(/^_+|(?<!_)_+$/g, "") || "param";
     if (!inputs[base]) return base;
     let n = 2;
     while (inputs[`${base}_${n}`]) n++;
@@ -2898,7 +2898,7 @@ export function alignSemanticFields(
         continue;
       }
       if (isSensitiveParamKey(rawKey)) continue;
-      const cleanKey = rawKey.replace(/[^a-zA-Z0-9_]/g, "_").replace(/^_+|_+$/g, "").slice(0, 32);
+      const cleanKey = rawKey.replace(/[^a-zA-Z0-9_]/g, "_").replace(/^_+|(?<!_)_+$/g, "").slice(0, 32);
       if (
         !cleanKey ||
         cleanKey === "__proto__" ||
@@ -2944,7 +2944,7 @@ export function synthesizePreFlightCsrfStep(
   html: string,
   pageUrl: string,
 ): PreFlightStep | null {
-  const $ = cheerio.load(html);
+  const $ = loadPage(html);
 
   const metaSelectors = [
     'meta[name="csrf-token"]',

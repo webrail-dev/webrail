@@ -2,6 +2,10 @@ import crypto from "node:crypto";
 import type {
   Browser,
   BrowserContext,
+  Frame,
+  JSHandle,
+  CDPSession,
+  Locator,
   Page,
   Request as PwRequest,
   Response as PwResponse,
@@ -17,15 +21,25 @@ import {
   type CompactAxSnapshot,
   type LocalCdpConnection,
   type PersistentProfileConnection,
+  PAYMENT_IFRAME_HOST_RE,
 } from "./cdp-fallback.js";
-import { assertSafePublicUrl, hasRawUrlUserinfo } from "./net-guard.js";
+import { assertSafePublicUrl, hasRawUrlUserinfo, isLocalhostAllowedByEnv } from "./net-guard.js";
+import { isProfileDomain, profileDomainRefusal } from "./profile-domains.js";
+import { isSameSiteHost } from "./public-suffix.js";
 import {
   isEffectiveWriteBlueprint,
   isOfflineMode,
+  isStateChangingGetUrl,
   isStrictReadOnlyLookupPost,
   isWriteIntentName,
 } from "./safety-policy.js";
 import { detectBlock } from "./extractor.js";
+import {
+  computeWriteRequestFingerprint,
+  type ExecutionLedger,
+  type WritePolicyConfig,
+  type WriteReservation,
+} from "./write-guard.js";
 import { isLikelyPaymentCard } from "../vault/local-vault.js";
 import { createHumanHandoff, redactUrlForLog } from "./handoff-store.js";
 import {
@@ -112,8 +126,6 @@ const CHECKOUT_URL_RE =
 const PAYMENT_FORM_ACTION_HOST_RE =
   /^https?:\/\/(?:[^/]*\.)?(?:donate|checkout|pay|payments|billing)\./i;
 
-const PAYMENT_IFRAME_HOST_RE =
-  /(?:stripe\.com|paypal\.com|braintreegateway\.com|adyen\.com|square(?:up)?\.com|square\.site|klarna\.com|shop\.app|pay\.google\.com|apple\.com\/apple-pay|toss\.im|tosspayments\.com|iamport\.kr|inicis\.com|kakaopay\.com|checkout\.com|worldpay\.com|cybersource\.com|authorize\.net)/i;
 
 const FINAL_PAYMENT_SUBMIT_RE =
   /(?:^(?:pay|purchase|buy|order|checkout|check\s*out|subscribe|donate|payer|kaufen|bezahlen|comprar|pagar|acquista|결제|구매|주문|支払う?|購入する?|注文する?|下单|付款|结算)$|\bpay\s*(?:now|with|by|for|using|via|online|order|total|invoice|balance|card|apple\s*pay|google\s*pay|paypal|usd|eur|gbp|krw|jpy|cad|aud|[$€£¥₩₹]|\d)|\b(?:place\s+(?:your\s+)?order|buy\s+(?:now|with|it\s+now|today)|order\s+now|express\s+checkout|purchase\s+now|confirm\s*(?:&|and|\+)?\s*(?:pay|purchase|order|payment|booking|subscription)|complete\s+(?:your\s+)?(?:purchase|order|payment|checkout|transaction|booking)|finish\s+(?:your\s+)?(?:purchase|order|payment|checkout)|finalize\s+(?:your\s+)?(?:purchase|order|payment|checkout)|submit\s+(?:your\s+)?(?:payment|order|purchase)|authorize\s+(?:payment|card|charge)|send\s+payment|donate(?:\s+now)?|subscribe(?:\s+now)?|charge\s+(?:card|my)|proceed\s+to\s+pay|make\s+payment|process\s+payment|confirm\s+checkout|payer\s+maintenant|passer\s+la\s+commande|confirmer\s+et\s+payer|valider\s+(?:la\s+commande|et\s+payer)|acheter\s+maintenant|jetzt\s+(?:kaufen|bezahlen|bestellen)|zahlungspflichtig\s+bestellen|kostenpflichtig\s+bestellen|bestellung\s+abschließen|comprar\s+ahora|pagar\s+ahora|realizar\s+pedido|finalizar\s+compra|confirmar\s+y\s+pagar|paga\s+ora|conferma\s+e\s+paga)\b|결제\s*(?:하기|진행|완료|확정)|구매\s*(?:하기|확정|완료)|주문\s*(?:하기|완료|확정)|바로\s*(?:구매|결제|주문)|송금\s*하기|후원\s*하기|注文\s*(?:する|を確定|を完了)|購入\s*(?:する|を確定|を完了)|支払\s*(?:う|いを確定|いを完了)|立即购买|立即下单|提交订单|确认支付|立即支付|去付款|去结算|确认下单)/i;
@@ -244,7 +256,7 @@ interface PaymentClickContext {
   reasonHint?: string;
 }
 
-function isBlockedPaymentAction(ctx: PaymentClickContext): { blocked: boolean; reason?: string } {
+export function isBlockedPaymentAction(ctx: PaymentClickContext): { blocked: boolean; reason?: string } {
   const rawParts = (ctx.labelParts && ctx.labelParts.length > 0 ? ctx.labelParts : [ctx.label])
     .map((p) => normalizeForGuard(p))
     .filter(Boolean);
@@ -292,6 +304,593 @@ function isBlockedPaymentAction(ctx: PaymentClickContext): { blocked: boolean; r
   return { blocked: false };
 }
 
+export interface PaymentGuardRefusal {
+  errorCode: "PAYMENT_HANDOFF_REQUIRED" | "PAYMENT_GUARD_UNCERTAIN" | "ZERO_PCI_BLOCKED";
+  error: string;
+  checkoutHandoffUrl: string;
+}
+
+const PAYMENT_GUARD_READ_TIMEOUT_MS = 8000;
+
+/**
+ * Runs inside the page (self-contained, serialized by Playwright). Reads the labels and field
+ * metadata of one control, of the form it belongs to, and of the page around it.
+ */
+function readPaymentGuardFacts(
+  start: Element | null,
+  arg: { mode: "click" | "field" | "press"; paymentIframe: string },
+) {
+  const paymentIframeRe = new RegExp(arg.paymentIframe, "i");
+  const clean = (raw: string | null | undefined) => (raw || "").replace(/\s+/g, " ").trim();
+  const ACTION_SELECTOR =
+    "a, button, input, select, textarea, summary, label, [role='button'], [role='link'], " +
+    "[role='menuitem'], [role='tab'], [role='option'], [role='switch'], [role='radio']";
+
+  // Judge the control the browser will activate, not an icon inside it or a box around it.
+  const resolveControl = (node: Element): Element => {
+    if (arg.mode === "press") return node;
+    if (arg.mode === "field" && (node as HTMLElement).isContentEditable) return node;
+    let control = node.closest(ACTION_SELECTOR);
+    if (!control && arg.mode === "click") {
+      node.scrollIntoView({ block: "center", inline: "center" });
+      const box = node.getBoundingClientRect();
+      const hit = document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2);
+      if (hit && node.contains(hit)) control = hit.closest(ACTION_SELECTOR);
+    }
+    if (control?.tagName === "LABEL") control = (control as HTMLLabelElement).control ?? control;
+    return control ?? node;
+  };
+  const isPageRoot = !start || start === document.body || start === document.documentElement;
+  const el = !start || (arg.mode === "press" && isPageRoot) ? null : resolveControl(start);
+
+  const readFieldMeta = (node: Element) => {
+    const nid = node.getAttribute("id") || "";
+    const forLabel = nid
+      ? (node.getRootNode() as ParentNode).querySelector(`label[for="${CSS.escape(nid)}"]`)
+      : null;
+    const labelText = clean(forLabel?.textContent);
+    const wrapText = clean(node.closest("label")?.textContent);
+    const prev = node.previousElementSibling;
+    const siblingText =
+      !labelText && !wrapText && prev && prev.tagName === "LABEL" && !prev.getAttribute("for")
+        ? clean(prev.textContent)
+        : "";
+    return [
+      node.getAttribute("autocomplete") || "",
+      node.getAttribute("name") || "",
+      nid,
+      labelText,
+      wrapText,
+      siblingText,
+      node.getAttribute("placeholder") || "",
+      node.getAttribute("aria-label") || "",
+    ].join(" ");
+  };
+  const isDataEntryControl = (node: Element) => {
+    const t = node.tagName.toLowerCase();
+    if (t === "select" || t === "textarea") return true;
+    if (t !== "input") return false;
+    const it = (node.getAttribute("type") || "text").toLowerCase();
+    return !/^(?:radio|checkbox|hidden|submit|button|reset|image|file|range|color)$/.test(it);
+  };
+  const hasPaymentIframe = (root: ParentNode) =>
+    Array.from(root.querySelectorAll("iframe")).some((f) =>
+      paymentIframeRe.test((f.getAttribute("src") || "") + " " + (f.getAttribute("name") || "")),
+    );
+
+  // `form="id"` links a control to a form it is not nested in, so compare owners.
+  const formOf = (node: Element | null): HTMLFormElement | null => {
+    const owner = (node as HTMLInputElement | null)?.form;
+    return owner instanceof HTMLFormElement ? owner : (node?.closest("form") ?? null);
+  };
+  const form = formOf(el);
+  const ownedByForm = (selector: string) =>
+    form
+      ? Array.from((form.getRootNode() as ParentNode).querySelectorAll(selector)).filter(
+          (n) => formOf(n) === form,
+        )
+      : [];
+
+  const tag = el ? el.tagName.toLowerCase() : "";
+  const inputType = (el?.getAttribute("type") || "").toLowerCase();
+  const role = (el?.getAttribute("role") || "").toLowerCase();
+  const isInputButton = tag === "input" && /^(?:submit|button|image|reset)$/.test(inputType);
+  const isFormField = !isInputButton && (tag === "input" || tag === "textarea" || tag === "select");
+
+  const labelParts: string[] = [];
+  if (el) {
+    labelParts.push(el.getAttribute("aria-label") || "", el.getAttribute("title") || "");
+    if (isInputButton) {
+      labelParts.push(el.getAttribute("alt") || "", (el as HTMLInputElement).value || "");
+    } else if (!isFormField) {
+      // A focused container is not a control: its text would pull in unrelated banners and links.
+      const isContainer =
+        arg.mode === "press" &&
+        !/^(?:a|button|summary)$/.test(tag) &&
+        !/^(?:button|link|menuitem|tab|option|switch)$/.test(role) &&
+        (/^(?:main|header|nav|footer|aside|article|section|form|dialog)$/.test(tag) ||
+          el.querySelector(
+            'form, nav, header, footer, main, a, button, input:not([type="hidden"]), select, textarea',
+          ) !== null);
+      if (!isContainer) labelParts.push((el as HTMLElement).innerText || el.textContent || "");
+    }
+  }
+
+  const submitEl = ownedByForm(
+    'button[type="submit"], button:not([type]), input[type="submit"], input[type="image"]',
+  )[0] as HTMLElement | undefined;
+  const submitLabelParts = submitEl
+    ? [
+        submitEl.getAttribute("aria-label") || "",
+        submitEl.getAttribute("title") || "",
+        submitEl.getAttribute("alt") || "",
+        submitEl.innerText || submitEl.textContent || "",
+        (submitEl as HTMLInputElement).value || "",
+      ]
+    : [];
+
+  const rawHref = tag === "a" ? (el?.getAttribute("href") || "").trim() : "";
+  return {
+    fieldMeta: el ? readFieldMeta(el) : "",
+    labelParts: labelParts.map(clean).filter(Boolean),
+    submitLabelParts: submitLabelParts.map(clean).filter(Boolean),
+    // Only real links inside top-level <nav> or <header> (never <footer>, forms, or dialogs)
+    isHeaderNavLink:
+      Boolean(rawHref) &&
+      role !== "button" &&
+      !rawHref.startsWith("#") &&
+      !/^javascript:/i.test(rawHref) &&
+      !form &&
+      !el?.closest("[role='dialog'], dialog") &&
+      Boolean(el?.closest("nav, header")),
+    isActionTag:
+      tag === "button" ||
+      tag === "a" ||
+      (tag === "input" && /^(?:submit|button|image|radio)$/.test(inputType)) ||
+      /^(?:button|link|menuitem|tab|option|switch|radio)$/.test(role),
+    isSubmitButton:
+      (tag === "button" && (!inputType || inputType === "submit")) ||
+      (tag === "input" && (inputType === "submit" || inputType === "image")),
+    inForm: Boolean(form),
+    formAction: form?.getAttribute("action") || "",
+    formInputMetas: ownedByForm("input, select, textarea").map(readFieldMeta),
+    allInputMetas: Array.from(document.querySelectorAll("input, select, textarea"))
+      .filter(isDataEntryControl)
+      .map(readFieldMeta),
+    formHasPaymentIframe: form ? hasPaymentIframe(form) : false,
+    pageHasPaymentIframe: hasPaymentIframe(document),
+    pageTextSample: (document.title || "") + " " + (document.body?.innerText || "").slice(0, 3000),
+  };
+}
+
+/** Refuses a click on a final payment control. Fails closed when the target cannot be inspected. */
+export async function checkPaymentClick(
+  page: Page,
+  target: Locator,
+): Promise<PaymentGuardRefusal | null> {
+  const checkoutHandoffUrl = page.url();
+  let clickCtx: PaymentClickContext;
+  try {
+    const facts = await target.evaluate(
+      readPaymentGuardFacts,
+      { mode: "click", paymentIframe: PAYMENT_IFRAME_HOST_RE.source } as const,
+      { timeout: PAYMENT_GUARD_READ_TIMEOUT_MS },
+    );
+    const pay = summarizePagePaymentContext({ pageUrl: checkoutHandoffUrl, ...facts });
+    const label = facts.labelParts.join(" ").trim();
+    const isRealNavLink =
+      facts.isHeaderNavLink &&
+      ![label, ...facts.labelParts].some((p) => COMMIT_ACTION_NAV_RE.test(normalizeForGuard(p)));
+    const isActionControl = !isRealNavLink && facts.isActionTag;
+    clickCtx = {
+      label,
+      labelParts: facts.labelParts,
+      isActionControl,
+      isPaymentFormControl: pay.formHasPayment && (facts.isSubmitButton || isActionControl),
+      isCheckoutSubmit:
+        (pay.onCheckoutUrl || pay.pageHasPaymentIframe || pay.pageHasPaymentField) &&
+        (facts.isSubmitButton || (facts.inForm && isActionControl)),
+      hasPaymentIframeOnPage: pay.pageHasPaymentIframe,
+      hasPaymentFieldOnPage: pay.pageHasPaymentField,
+      onCheckoutUrl: pay.onCheckoutUrl,
+    };
+  } catch {
+    return {
+      errorCode: "PAYMENT_GUARD_UNCERTAIN",
+      error:
+        "Could not verify clickable target label for payment handoff guard. Refresh snapshot or hand off URL to user.",
+      checkoutHandoffUrl,
+    };
+  }
+  const verdict = isBlockedPaymentAction(clickCtx);
+  if (!verdict.blocked) return null;
+  return {
+    errorCode: "PAYMENT_HANDOFF_REQUIRED",
+    error: `Refused to auto-click ${verdict.reason}. Hand off the live checkout URL to the user to complete payment safely.`,
+    checkoutHandoffUrl,
+  };
+}
+
+/** Refuses typing into a card or CVV field, and (with `submit`) submitting a payment form. */
+export async function checkPaymentFieldEntry(
+  page: Page,
+  target: Locator,
+  submit: boolean,
+): Promise<PaymentGuardRefusal | null> {
+  const checkoutHandoffUrl = page.url();
+  let facts: ReturnType<typeof readPaymentGuardFacts>;
+  try {
+    facts = await target.evaluate(
+      readPaymentGuardFacts,
+      { mode: "field", paymentIframe: PAYMENT_IFRAME_HOST_RE.source } as const,
+      { timeout: PAYMENT_GUARD_READ_TIMEOUT_MS },
+    );
+  } catch {
+    return {
+      errorCode: "PAYMENT_GUARD_UNCERTAIN",
+      error:
+        "Could not verify target input field safety metadata. Refresh snapshot or hand off URL to user.",
+      checkoutHandoffUrl,
+    };
+  }
+  const pay = summarizePagePaymentContext({ pageUrl: checkoutHandoffUrl, ...facts });
+  if (classifyPaymentInput(facts.fieldMeta, pay)) {
+    return {
+      errorCode: "ZERO_PCI_BLOCKED",
+      error:
+        "ZERO_PCI_BLOCKED: Refused to fill a payment card / CVV input field. Hand off the checkout URL to the user.",
+      checkoutHandoffUrl,
+    };
+  }
+  if (!submit) return null;
+  const verdict = isBlockedPaymentAction({
+    label: facts.submitLabelParts.join(" ").trim(),
+    labelParts: facts.submitLabelParts,
+    isPaymentFormControl: pay.formHasPayment,
+    isCheckoutSubmit: pay.onCheckoutUrl || pay.pageHasPaymentIframe || pay.pageHasPaymentField,
+    hasPaymentIframeOnPage: pay.pageHasPaymentIframe,
+    hasPaymentFieldOnPage: pay.pageHasPaymentField,
+    onCheckoutUrl: pay.onCheckoutUrl,
+  });
+  if (!verdict.blocked) return null;
+  return {
+    errorCode: "PAYMENT_HANDOFF_REQUIRED",
+    error: `Refused to auto-submit ${verdict.reason}. Hand off the live checkout URL to the user to complete payment safely.`,
+    checkoutHandoffUrl,
+  };
+}
+
+/** Refuses changing a card or expiration dropdown. */
+export async function checkPaymentSelect(
+  page: Page,
+  target: Locator,
+): Promise<PaymentGuardRefusal | null> {
+  const checkoutHandoffUrl = page.url();
+  let fieldMeta: string;
+  try {
+    const facts = await target.evaluate(
+      readPaymentGuardFacts,
+      { mode: "field", paymentIframe: PAYMENT_IFRAME_HOST_RE.source } as const,
+      { timeout: PAYMENT_GUARD_READ_TIMEOUT_MS },
+    );
+    fieldMeta = facts.fieldMeta;
+  } catch {
+    return {
+      errorCode: "PAYMENT_GUARD_UNCERTAIN",
+      error:
+        "Could not verify select control safety metadata. Refresh snapshot or hand off URL to user.",
+      checkoutHandoffUrl,
+    };
+  }
+  if (!PAYMENT_FIELD_RE.test(normalizeForGuard(fieldMeta))) return null;
+  return {
+    errorCode: "ZERO_PCI_BLOCKED",
+    error:
+      "ZERO_PCI_BLOCKED: Refused to modify a payment card / expiration select field. Hand off the checkout URL to the user.",
+    checkoutHandoffUrl,
+  };
+}
+
+/**
+ * Refuses a key press that would activate a payment control or submit a payment form. Labels come
+ * from the focused control and its own form, so a Donate banner elsewhere on the page has no effect.
+ */
+export async function checkPaymentKeyPress(
+  page: Page,
+  key: string,
+): Promise<PaymentGuardRefusal | null> {
+  const checkoutHandoffUrl = page.url();
+  let pressCtx: PaymentClickContext;
+  try {
+    // Focus can sit inside an iframe, where the outer page only sees the frame element.
+    let scope: Page | Frame = page;
+    let active: JSHandle<Element | null>;
+    for (;;) {
+      active = await scope.evaluateHandle(() => {
+        let el = document.activeElement;
+        while (el?.shadowRoot?.activeElement) el = el.shadowRoot.activeElement;
+        return el;
+      });
+      const inner: Frame | null = (await active.asElement()?.contentFrame()) ?? null;
+      if (!inner) break;
+      scope = inner;
+    }
+    const facts = await active.evaluate(readPaymentGuardFacts, {
+      mode: "press",
+      paymentIframe: PAYMENT_IFRAME_HOST_RE.source,
+    } as const);
+    await active.dispose().catch(() => {});
+    const pay = summarizePagePaymentContext({ pageUrl: checkoutHandoffUrl, ...facts });
+    const labelParts = [...facts.labelParts, ...facts.submitLabelParts];
+    pressCtx = {
+      label: labelParts.join(" ").trim(),
+      labelParts,
+      isActionControl: true,
+      isPaymentFormControl: pay.formHasPayment,
+      isCheckoutSubmit:
+        (pay.onCheckoutUrl || pay.pageHasPaymentIframe || pay.pageHasPaymentField) && facts.inForm,
+      hasPaymentIframeOnPage: pay.pageHasPaymentIframe,
+      hasPaymentFieldOnPage: pay.pageHasPaymentField,
+      onCheckoutUrl: pay.onCheckoutUrl,
+    };
+  } catch {
+    return {
+      errorCode: "PAYMENT_GUARD_UNCERTAIN",
+      error:
+        "Could not verify active element before keyboard submission. Hand off checkout URL to user.",
+      checkoutHandoffUrl,
+    };
+  }
+  const verdict = isBlockedPaymentAction(pressCtx);
+  if (!verdict.blocked) return null;
+  return {
+    errorCode: "PAYMENT_HANDOFF_REQUIRED",
+    error: `Refused to submit ${verdict.reason} via keyboard (${key}). Hand off the live checkout URL to the user to complete payment safely.`,
+    checkoutHandoffUrl,
+  };
+}
+
+export interface InteractiveWriteLimits {
+  ledger: ExecutionLedger;
+  /** Daily caps from the enforced project policy. */
+  policy?: WritePolicyConfig;
+  idempotencyKey?: string;
+}
+
+export interface InteractiveWriteRefusal {
+  errorCode: string;
+  error: string;
+}
+
+export interface InteractiveWriteScope {
+  /** Starts counting for the next action of a batch: each action counts as at most one write. */
+  nextAction(): void;
+  /** Set when a request of the current action was blocked. */
+  refusal(): Promise<InteractiveWriteRefusal | null>;
+}
+
+/** Requests that follow an action with a delay (debounced saves) still belong to it. */
+const LATE_WRITE_WINDOW_MS = 10_000;
+
+const THIRD_PARTY_TELEMETRY_HOST_RE =
+  /(?:^|\.)(?:google-analytics\.com|analytics\.google\.com|googletagmanager\.com|doubleclick\.net|segment\.(?:io|com)|sentry\.io|datadoghq\.(?:com|eu)|hotjar\.(?:com|io)|clarity\.ms|amplitude\.com|mixpanel\.com|fullstory\.com|nr-data\.net)$/i;
+
+interface PausedBrowserRequest {
+  requestId: string;
+  resourceType: string;
+  request: { url: string; method: string; postData?: string };
+}
+
+function isStateChangingBrowserRequest(ev: PausedBrowserRequest, pageHost: string): boolean {
+  const { url, postData } = ev.request;
+  const method = ev.request.method.toUpperCase();
+  if (method === "OPTIONS" || ev.resourceType === "Ping") return false;
+  if (method === "GET" || method === "HEAD") {
+    return /^(?:Document|XHR|Fetch)$/.test(ev.resourceType) && isStateChangingGetUrl(url);
+  }
+  const host = hostnameOf(url);
+  if (THIRD_PARTY_TELEMETRY_HOST_RE.test(host) && !isSameSiteHost(host, pageHost)) return false;
+  return !isStrictReadOnlyLookupPost({ method, url, bodyTemplate: postData });
+}
+
+function hostnameOf(url: string): string {
+  try {
+    return new URL(url).hostname.toLowerCase();
+  } catch {
+    return "";
+  }
+}
+
+/** One idempotency key, held from before the action until a write is sent or the action ends. */
+class IdempotencyClaim {
+  private storageKey: string | null = null;
+  private sent = false;
+
+  constructor(
+    private readonly ledger: ExecutionLedger,
+    private readonly key: string,
+    private readonly host: string,
+  ) {}
+
+  take(): InteractiveWriteRefusal | null {
+    if (this.storageKey) return null;
+    const blueprintId = `interactive:${this.host}`;
+    const reserved = this.ledger.reserveIdempotency({
+      key: this.key,
+      blueprintId,
+      requestFingerprint: computeWriteRequestFingerprint({ blueprintId, params: {} }),
+    });
+    if (reserved.action !== "proceed") {
+      return {
+        errorCode: "WRITE_OUTCOME_UNCERTAIN",
+        error: `idempotencyKey "${this.key}" was already used for a write on ${this.host}. Check the result on the site, and pass a new key only for a new write.`,
+      };
+    }
+    this.storageKey = reserved.storageKey;
+    return null;
+  }
+
+  markSent(): void {
+    if (!this.storageKey) return;
+    this.ledger.markIdempotencySent(this.storageKey);
+    this.sent = true;
+  }
+
+  releaseIfUnsent(): void {
+    if (!this.storageKey || this.sent) return;
+    this.ledger.abortIdempotencyBeforeSend(this.storageKey);
+    this.storageKey = null;
+  }
+}
+
+interface MeteredAction {
+  limits: InteractiveWriteLimits;
+  host: string;
+  claim: IdempotencyClaim | null;
+  admission: Promise<InteractiveWriteRefusal | null> | null;
+  acceptsUntil: number;
+}
+
+/** Watches the requests a page sends and lets a write through only while the limits allow it. */
+class PageWriteMeter {
+  private action: MeteredAction | null = null;
+
+  static async attach(page: Page): Promise<PageWriteMeter> {
+    const meter = new PageWriteMeter();
+    const cdp = await page.context().newCDPSession(page);
+    cdp.on("Fetch.requestPaused", (ev) => void meter.onRequestPaused(cdp, ev));
+    await cdp.send("Fetch.enable", { patterns: [{ urlPattern: "*", requestStage: "Request" }] });
+    return meter;
+  }
+
+  begin(limits: InteractiveWriteLimits, host: string, claim: IdempotencyClaim | null): void {
+    this.action = { limits, host, claim, admission: null, acceptsUntil: Number.POSITIVE_INFINITY };
+  }
+
+  end(): void {
+    if (this.action) this.action.acceptsUntil = Date.now() + LATE_WRITE_WINDOW_MS;
+  }
+
+  async refusal(): Promise<InteractiveWriteRefusal | null> {
+    return (await this.action?.admission) ?? null;
+  }
+
+  private async onRequestPaused(cdp: CDPSession, ev: PausedBrowserRequest): Promise<void> {
+    const action = this.action;
+    let refused = false;
+    if (action && Date.now() <= action.acceptsUntil && isStateChangingBrowserRequest(ev, action.host)) {
+      action.admission ??= this.admit(action);
+      refused = (await action.admission) !== null;
+    }
+    const { requestId } = ev;
+    const reply = !refused
+      ? cdp.send("Fetch.continueRequest", { requestId })
+      : ev.resourceType === "Document"
+        ? // 204 cancels the navigation and keeps the current page.
+          cdp.send("Fetch.fulfillRequest", { requestId, responseCode: 204 })
+        : cdp.send("Fetch.failRequest", { requestId, errorReason: "BlockedByClient" });
+    await reply.catch(() => {});
+  }
+
+  private async admit(action: MeteredAction): Promise<InteractiveWriteRefusal | null> {
+    const { ledger, policy, idempotencyKey } = action.limits;
+    let reservation: WriteReservation | undefined;
+    try {
+      const claimRefusal = action.claim?.take();
+      if (claimRefusal) return claimRefusal;
+      const verdict = await ledger.evaluateWritePolicy(
+        {
+          blueprintId: `interactive:${action.host}`,
+          domain: action.host,
+          intent: "interactive_step",
+          params: {},
+          idempotencyKey,
+        },
+        policy,
+      );
+      if (!verdict.allowed) {
+        return {
+          errorCode: verdict.code ?? "POLICY_DENIED",
+          error: verdict.reason ?? "Write blocked by webrail.policy.json.",
+        };
+      }
+      reservation = verdict.reservation;
+      action.claim?.markSent();
+      reservation?.commit();
+      return null;
+    } catch (err) {
+      reservation?.release();
+      return {
+        errorCode: "LEDGER_PERSIST_FAILED",
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
+  }
+}
+
+const pageWriteMeters = new WeakMap<Page, Promise<PageWriteMeter>>();
+
+const UNLIMITED_WRITE_SCOPE: InteractiveWriteScope = {
+  nextAction: () => {},
+  refusal: async () => null,
+};
+
+/**
+ * Runs an interactive action under the daily write caps and the idempotency key. Whether a click
+ * navigates, searches, or submits is only known when the browser sends the request, so that is
+ * where a write is counted, or blocked once a cap is reached. A used idempotency key is refused
+ * before the action runs.
+ */
+export async function runWithWriteLimits<T>(
+  page: Page,
+  limits: InteractiveWriteLimits | undefined,
+  run: (scope: InteractiveWriteScope) => Promise<T>,
+): Promise<{ refusal: InteractiveWriteRefusal | null; value?: T }> {
+  const hasCaps =
+    limits?.policy?.maxWritesPerDay !== undefined || limits?.policy?.maxAmountUsdPerDay !== undefined;
+  if (!limits || (!hasCaps && !limits.idempotencyKey)) {
+    return { refusal: null, value: await run(UNLIMITED_WRITE_SCOPE) };
+  }
+  const host = hostnameOf(page.url());
+  const claim = limits.idempotencyKey
+    ? new IdempotencyClaim(limits.ledger, limits.idempotencyKey, host)
+    : null;
+  let meter: PageWriteMeter;
+  try {
+    const refusal = claim?.take();
+    if (refusal) return { refusal };
+    let attached = pageWriteMeters.get(page);
+    if (!attached) {
+      attached = PageWriteMeter.attach(page);
+      pageWriteMeters.set(page, attached);
+      attached.catch(() => pageWriteMeters.delete(page));
+    }
+    meter = await attached;
+  } catch (err) {
+    claim?.releaseIfUnsent();
+    const message = err instanceof Error ? err.message : String(err);
+    return {
+      refusal: {
+        errorCode: /^LEDGER_PERSIST_FAILED/.test(message)
+          ? "LEDGER_PERSIST_FAILED"
+          : "WRITE_LIMIT_UNVERIFIED",
+        error: message,
+      },
+    };
+  }
+  meter.begin(limits, host, claim);
+  try {
+    const value = await run({
+      nextAction: () => meter.begin(limits, host, claim),
+      refusal: () => meter.refusal(),
+    });
+    return { refusal: await meter.refusal(), value };
+  } finally {
+    meter.end();
+    claim?.releaseIfUnsent();
+  }
+}
+
 const ALLOWED_PRESS_KEYS = new Set([
   "Enter",
   "Tab",
@@ -305,7 +904,7 @@ const ALLOWED_PRESS_KEYS = new Set([
 ]);
 
 const AUTO_COMPILE_AUTH_HEADER_RE =
-  /^(?:authorization|proxy-authorization|x-api-key|api-key|apikey|x-auth-token|x-access-token|x-session-token|x-session-id|x-user-token|x-secret-key|x-csrf-token|x-xsrf-token)$/i;
+  /^(?:authorization|x-api-key|api-key|apikey|x-auth-token|x-access-token|x-session-token|x-session-id|x-user-token|x-secret-key|x-csrf-token|x-xsrf-token)$/i;
 
 const SENSITIVE_AUTO_COMPILE_PATH_RE =
   /(?:^|\/)(?:login|log[-_]?in|signin|sign[-_]?in|signup|sign[-_]?up|register|auth|oauth|sso|logout|session|sessions|password|reset[-_]?password|account|accounts|billing|invoice|invoices|checkout|check[-_]?out|payment|payments|pay|order[-_]?confirm|purchase|subscribe|subscription|donate|admin|internal|private|secret|vault)(?:\/|$)/i;
@@ -439,7 +1038,7 @@ function isPrivateOrInternalHostname(hostname: string): boolean {
   return PRIVATE_HOSTNAME_SUFFIXES.some((suffix) => h.endsWith(suffix));
 }
 
-function hasCookieAuthOrSecret(cookieHeader?: string): boolean {
+export function hasCookieAuthOrSecret(cookieHeader?: string): boolean {
   if (!cookieHeader || !cookieHeader.trim()) return false;
   if (hasSessionAuthCookie(cookieHeader)) return true;
   for (const part of cookieHeader.split(";")) {
@@ -543,7 +1142,7 @@ function sanitizeAutoCompileIntentSegment(raw: string): string {
   return raw
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, "_")
-    .replace(/^_+|_+$/g, "")
+    .replace(/^_+|(?<!_)_+$/g, "")
     .slice(0, 48);
 }
 
@@ -556,7 +1155,7 @@ function resolveValidReadIntentHint(intentHint?: string): string | null {
   return null;
 }
 
-function deriveSafeAutoCompileIntentFromUrl(
+export function deriveSafeAutoCompileIntentFromUrl(
   candidateUrl: string,
   finalUrl: string,
   extraQueryKeys: readonly string[] = [],
@@ -599,7 +1198,170 @@ function deriveSafeAutoCompileIntentFromUrl(
   return "read_items";
 }
 
-async function extractStableElementSelector(
+export interface PageAuthAudit {
+  readonly visitedUrls: Set<string>;
+  readonly state: { hadAuthSignal: boolean; hadSensitivePathOrSecret: boolean; hadAuditError: boolean };
+  /** Waits for requests still being inspected. False when some are left at the end of `timeoutMs`. */
+  flush: (timeoutMs?: number) => Promise<boolean>;
+  /** Stops at once: a request sent afterwards is not part of the session. */
+  dispose: () => void;
+}
+
+/**
+ * Lightweight passive auth/cookie/sensitive-path observer. Automatic saving relies on it to tell a
+ * public page from one behind a login, so anything it cannot read counts as a problem.
+ */
+export function auditPageAuth(page: Page, initialUrl: string): PageAuthAudit {
+  const visitedUrls = new Set<string>([initialUrl]);
+  const recordVisitedUrl = (rawUrl: string) => {
+    if (!rawUrl || rawUrl === "about:blank") return;
+    if (isSensitiveAutoCompileUrl(rawUrl)) {
+      auditState.hadSensitivePathOrSecret = true;
+    }
+    if (visitedUrls.size < MAX_AUDITED_VISITED_URLS) {
+      visitedUrls.add(rawUrl);
+    }
+  };
+  const auditState = {
+    hadAuthSignal: false,
+    hadSensitivePathOrSecret: isSensitiveAutoCompileUrl(initialUrl),
+    hadAuditError: false,
+  };
+  const authAuditPending = new Set<Promise<void>>();
+  let authAuditDisposed = false;
+  const shouldAuditRequest = (req: PwRequest): boolean => {
+    if (authAuditDisposed) return false;
+    if (typeof req.resourceType === "function") {
+      try {
+        if (SKIP_AUDIT_RESOURCE_TYPES.has(req.resourceType())) return false;
+      } catch {
+        // continue auditing fail-closed
+      }
+    }
+    return true;
+  };
+  const onAuditFrameNav = (frame: { url: () => string }) => {
+    try {
+      if (!authAuditDisposed) recordVisitedUrl(frame.url());
+    } catch {
+      // ignore
+    }
+  };
+  const onAuditRequest = (req: PwRequest) => {
+    if (!shouldAuditRequest(req)) return;
+    const task = (async () => {
+      try {
+        recordVisitedUrl(req.url());
+        const syncHeaders = req.headers();
+        if (hasAuthOrSessionRequestHeaders(syncHeaders)) {
+          auditState.hadAuthSignal = true;
+        }
+        const allHeaders = await req.allHeaders().catch(() => syncHeaders);
+        if (hasAuthOrSessionRequestHeaders(allHeaders)) {
+          auditState.hadAuthSignal = true;
+        }
+        const postData = req.postData() ?? undefined;
+        if (hasSensitiveRequestPayload(postData)) {
+          auditState.hadSensitivePathOrSecret = true;
+        }
+      } catch {
+        auditState.hadAuditError = true;
+      }
+    })();
+    authAuditPending.add(task);
+    const done = () => {
+      authAuditPending.delete(task);
+    };
+    void task.then(done, done);
+  };
+  const onAuditResponse = (response: PwResponse) => {
+    const req = response.request();
+    if (!shouldAuditRequest(req)) return;
+    const task = (async () => {
+      try {
+        const resUrl = response.url();
+        recordVisitedUrl(resUrl);
+        const status = response.status();
+        if (status === 401 || status === 403) {
+          auditState.hadAuthSignal = true;
+        }
+        const [reqHdrs, resHdrs] = await Promise.all([
+          req.allHeaders().catch(() => req.headers()),
+          response.allHeaders().catch(() => response.headers()),
+        ]);
+        if (hasAuthOrSessionRequestHeaders(reqHdrs)) {
+          auditState.hadAuthSignal = true;
+        }
+        if (resHdrs["www-authenticate"]) {
+          auditState.hadAuthSignal = true;
+        }
+        if (hasSetCookieAuthOrSecret(resHdrs["set-cookie"])) {
+          auditState.hadAuthSignal = true;
+        }
+        const loc = resHdrs["location"];
+        if (loc) {
+          try {
+            const resolvedLoc = new URL(loc, resUrl || initialUrl).toString();
+            recordVisitedUrl(resolvedLoc);
+          } catch {
+            auditState.hadSensitivePathOrSecret = true;
+          }
+        }
+      } catch {
+        auditState.hadAuditError = true;
+      }
+    })();
+    authAuditPending.add(task);
+    const done = () => {
+      authAuditPending.delete(task);
+    };
+    void task.then(done, done);
+  };
+  page.on("framenavigated", onAuditFrameNav);
+  page.on("request", onAuditRequest);
+  page.on("response", onAuditResponse);
+  const disposeAuthAudit = () => {
+    if (authAuditDisposed) return;
+    authAuditDisposed = true;
+    try {
+      page.off("framenavigated", onAuditFrameNav);
+      page.off("request", onAuditRequest);
+      page.off("response", onAuditResponse);
+    } catch {
+      // ignore
+    }
+  };
+  const flush = async (timeoutMs = 2000): Promise<boolean> => {
+    const deadline = Date.now() + timeoutMs;
+    for (let pass = 0; pass < 50 && authAuditPending.size > 0; pass++) {
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) return false;
+      const tasks = Array.from(authAuditPending);
+      let timer: NodeJS.Timeout | undefined;
+      let timedOut = false;
+      try {
+        await Promise.race([
+          Promise.allSettled(tasks),
+          new Promise<void>((resolve) => {
+            timer = setTimeout(() => {
+              timedOut = true;
+              resolve();
+            }, remaining);
+            if (typeof timer.unref === "function") timer.unref();
+          }),
+        ]);
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+      if (timedOut) return false;
+    }
+    return authAuditPending.size === 0;
+  };
+  return { visitedUrls, state: auditState, flush, dispose: disposeAuthAudit };
+}
+
+/** A selector that finds this element again on a later visit, and whether it takes a secret. */
+export async function extractStableElementSelector(
   loc: import("playwright").Locator,
 ): Promise<{ selector: string | null; label?: string; isSensitive: boolean }> {
   try {
@@ -701,7 +1463,7 @@ async function extractStableElementSelector(
 
       const label = (aria || text || value || placeholder || name || id || "").slice(0, 60);
       return { selector, label, name, id, isPasswordLike };
-    });
+    }, undefined, { timeout: 2_000 });
 
     const isSensitive =
       raw.isPasswordLike ||
@@ -716,34 +1478,99 @@ async function extractStableElementSelector(
       isSensitive,
     };
   } catch {
-    return { selector: null, isSensitive: false };
+    // It could be a password field, so what goes into it is not recorded.
+    return { selector: null, isSensitive: true };
   }
 }
 
-interface ActiveActSession {
+/** Selector of the element that receives key presses, or "body". */
+export async function focusedElementSelector(page: Page): Promise<string> {
+  return page
+    .evaluate(() => {
+      const el = document.activeElement;
+      if (!el || el === document.body) return "body";
+      const tag = el.tagName.toLowerCase();
+      const id = (el.getAttribute("id") || "").trim();
+      const name = (el.getAttribute("name") || "").trim();
+      if (id && /^[a-zA-Z][a-zA-Z0-9_-]{0,60}$/.test(id)) return `#${id}`;
+      if (name && /^[a-zA-Z0-9 _.:/+-]{1,64}$/.test(name)) return `${tag}[name="${name}"]`;
+      return "body";
+    })
+    .catch(() => "body");
+}
+
+/** Where a session ended, and whether that page asks for a password or a card. */
+export interface PageLook {
+  url: string;
+  hasSecretField: boolean;
+}
+
+/** Null when the page is gone or does not answer, which callers must treat as unsafe. */
+export async function readPageLook(page: Page): Promise<PageLook | null> {
+  try {
+    if (typeof page.isClosed === "function" && page.isClosed()) return null;
+    const url = page.url();
+    if (!url || url === "about:blank") return null;
+    const res = await withTimeout(
+      page.evaluate((payIframeSrc) => {
+        const payIframeRe = new RegExp(payIframeSrc, "i");
+        const hasSecretInput = Boolean(
+          document.querySelector(
+            'input[type="password"], input[autocomplete*="password"], input[autocomplete^="cc-"], select[autocomplete^="cc-"]',
+          ),
+        );
+        const hasPayIframe = Array.from(document.querySelectorAll("iframe")).some((f) =>
+          payIframeRe.test((f.getAttribute("src") || "") + " " + (f.getAttribute("name") || "")),
+        );
+        const inputMetas = Array.from(document.querySelectorAll("input, select, textarea")).map((n) =>
+          [
+            n.getAttribute("autocomplete") || "",
+            n.getAttribute("name") || "",
+            n.getAttribute("id") || "",
+            n.getAttribute("placeholder") || "",
+            n.getAttribute("aria-label") || "",
+          ].join(" "),
+        );
+        return { hasSecretField: hasSecretInput || hasPayIframe, inputMetas };
+      }, PAYMENT_IFRAME_HOST_RE.source),
+      1_500,
+    );
+    if (res.timedOut) return null;
+    const { hasSecretField, inputMetas } = res.value;
+    return {
+      url,
+      hasSecretField: hasSecretField || inputMetas.some((m) => isStrictOrPaymentCardMeta(normalizeForGuard(m))),
+    };
+  } catch {
+    return null;
+  }
+}
+
+/** A browser session as automatic saving sees it. */
+export interface AutoCompileSession {
+  recorder: ReturnType<typeof createSessionRecorder>;
+  audit: PageAuthAudit;
+  initialUrl: string;
+  intentHint?: string;
+  policyCheck?: (url: string, actionKind: "read" | "write") => void;
+  hadSecurityOrPaymentBlock: boolean;
+  cookies: () => Promise<Array<{ name: string; value: string; httpOnly: boolean }>>;
+  look: () => Promise<PageLook | null>;
+}
+
+interface ActiveActSession extends Omit<AutoCompileSession, "cookies" | "look"> {
+  page: Page;
   id: string;
   tierUsed: "tier2_cdp" | "tier2_profile" | "tier2_playwright";
-  page: Page;
   browser: Browser | null;
   context: BrowserContext | null;
   cdpConn: LocalCdpConnection | null;
   profileConn: PersistentProfileConnection | null;
-  recorder: ReturnType<typeof createSessionRecorder>;
   popups: Set<Page>;
   disposeSsrfGuard: () => void;
-  disposeAuthAudit: () => void;
   lastNavBlock: { code: string; reason: string } | null;
   opQueue: Promise<void>;
-  initialUrl: string;
-  intentHint?: string;
   offline?: boolean;
-  policyCheck?: (url: string, actionKind: "read" | "write") => void;
-  visitedUrls: Set<string>;
-  hadAuthSignal: boolean;
-  hadSensitivePathOrSecret: boolean;
-  hadSecurityOrPaymentBlock: boolean;
-  hadAuditError: boolean;
-  authAuditPending: Set<Promise<void>>;
   visibility?: "public" | "private";
   actionKind?: "read" | "write";
   createdAt: number;
@@ -764,6 +1591,7 @@ export interface ActOpenResult {
   axSnapshot?: CompactAxSnapshot;
   errorCode?: string;
   error?: string;
+  hint?: string;
   checkoutHandoffUrl?: string;
   humanActionRequired?: boolean;
   handoffId?: string;
@@ -820,7 +1648,7 @@ export interface ActFinishResult {
 }
 
 function allowLocalhostInEnv(): boolean {
-  return process.env.VITEST === "true" || process.env.WEBRAIL_ALLOW_LOCALHOST === "true";
+  return isLocalhostAllowedByEnv();
 }
 
 /**
@@ -837,6 +1665,24 @@ function allowLocalhostInEnv(): boolean {
  * - Final payment submit clicks blocked -> returns live checkout handoff URL
  * - Respects bot/CAPTCHA walls without bypass
  */
+/** Turns a blocked write into a failed step, keeping the page snapshot the caller needs to go on. */
+function applyWriteRefusal(
+  sessionId: string,
+  res: ActStepResult | undefined,
+  refusal: InteractiveWriteRefusal | null,
+): ActStepResult {
+  if (!refusal && res) return res;
+  return {
+    ok: false,
+    sessionId,
+    ...(res?.url ? { url: res.url } : {}),
+    ...(res?.title ? { title: res.title } : {}),
+    ...(res?.axSnapshot ? { axSnapshot: res.axSnapshot } : {}),
+    errorCode: refusal?.errorCode ?? "STEP_FAILED",
+    error: refusal?.error ?? "The step did not run.",
+  };
+}
+
 export class ActSessionManager {
   private readonly sessions = new Map<string, ActiveActSession>();
   private readonly closingById = new Map<string, Promise<ActCloseResult>>();
@@ -1079,10 +1925,19 @@ export class ActSessionManager {
       };
     }
 
+    const profileRequested =
+      !resolvedCdp && opts.ephemeral !== true && opts.useProfile === true;
+    const savedProfileExists = hasSavedChromeProfile();
+    if (profileRequested && savedProfileExists && !isProfileDomain(opts.url)) {
+      return { ok: false, ...profileDomainRefusal(opts.url) };
+    }
     const shouldUseProfile =
-      !resolvedCdp &&
-      opts.ephemeral !== true &&
-      (opts.useProfile === true || (opts.useProfile !== false && hasSavedChromeProfile()));
+      profileRequested ||
+      (!resolvedCdp &&
+        opts.ephemeral !== true &&
+        opts.useProfile === undefined &&
+        savedProfileExists &&
+        isProfileDomain(opts.url));
 
     let resolvePendingOpen!: () => void;
     const pendingOpenToken = new Promise<void>((resolve) => {
@@ -1159,126 +2014,8 @@ export class ActSessionManager {
         actionKind: opts.actionKind,
       });
 
-      // Lightweight passive auth/cookie/sensitive-path observer for fail-closed auto-compile on close/timeout
-      const visitedUrls = new Set<string>([opts.url]);
-      const recordVisitedUrl = (rawUrl: string) => {
-        if (!rawUrl || rawUrl === "about:blank") return;
-        if (isSensitiveAutoCompileUrl(rawUrl)) {
-          auditState.hadSensitivePathOrSecret = true;
-        }
-        if (visitedUrls.size < MAX_AUDITED_VISITED_URLS) {
-          visitedUrls.add(rawUrl);
-        }
-      };
-      const auditState = {
-        hadAuthSignal: false,
-        hadSensitivePathOrSecret: isSensitiveAutoCompileUrl(opts.url),
-        hadAuditError: false,
-      };
-      const authAuditPending = new Set<Promise<void>>();
-      const shouldAuditRequest = (req: PwRequest): boolean => {
-        if (typeof req.resourceType === "function") {
-          try {
-            if (SKIP_AUDIT_RESOURCE_TYPES.has(req.resourceType())) return false;
-          } catch {
-            // continue auditing fail-closed
-          }
-        }
-        return true;
-      };
-      const onAuditFrameNav = (frame: { url: () => string }) => {
-        try {
-          recordVisitedUrl(frame.url());
-        } catch {
-          // ignore
-        }
-      };
-      const onAuditRequest = (req: PwRequest) => {
-        if (!shouldAuditRequest(req)) return;
-        const task = (async () => {
-          try {
-            recordVisitedUrl(req.url());
-            const syncHeaders = req.headers();
-            if (hasAuthOrSessionRequestHeaders(syncHeaders)) {
-              auditState.hadAuthSignal = true;
-            }
-            const allHeaders = await req.allHeaders().catch(() => syncHeaders);
-            if (hasAuthOrSessionRequestHeaders(allHeaders)) {
-              auditState.hadAuthSignal = true;
-            }
-            const postData = req.postData() ?? undefined;
-            if (hasSensitiveRequestPayload(postData)) {
-              auditState.hadSensitivePathOrSecret = true;
-            }
-          } catch {
-            auditState.hadAuditError = true;
-          }
-        })();
-        authAuditPending.add(task);
-        const done = () => {
-          authAuditPending.delete(task);
-        };
-        void task.then(done, done);
-      };
-      const onAuditResponse = (response: PwResponse) => {
-        const req = response.request();
-        if (!shouldAuditRequest(req)) return;
-        const task = (async () => {
-          try {
-            const resUrl = response.url();
-            recordVisitedUrl(resUrl);
-            const status = response.status();
-            if (status === 401 || status === 403) {
-              auditState.hadAuthSignal = true;
-            }
-            const [reqHdrs, resHdrs] = await Promise.all([
-              req.allHeaders().catch(() => req.headers()),
-              response.allHeaders().catch(() => response.headers()),
-            ]);
-            if (hasAuthOrSessionRequestHeaders(reqHdrs)) {
-              auditState.hadAuthSignal = true;
-            }
-            if (resHdrs["www-authenticate"]) {
-              auditState.hadAuthSignal = true;
-            }
-            if (hasSetCookieAuthOrSecret(resHdrs["set-cookie"])) {
-              auditState.hadAuthSignal = true;
-            }
-            const loc = resHdrs["location"];
-            if (loc) {
-              try {
-                const resolvedLoc = new URL(loc, resUrl || opts.url).toString();
-                recordVisitedUrl(resolvedLoc);
-              } catch {
-                auditState.hadSensitivePathOrSecret = true;
-              }
-            }
-          } catch {
-            auditState.hadAuditError = true;
-          }
-        })();
-        authAuditPending.add(task);
-        const done = () => {
-          authAuditPending.delete(task);
-        };
-        void task.then(done, done);
-      };
-      page.on("framenavigated", onAuditFrameNav);
-      page.on("request", onAuditRequest);
-      page.on("response", onAuditResponse);
-      let authAuditDisposed = false;
-      const disposeAuthAudit = () => {
-        if (authAuditDisposed) return;
-        authAuditDisposed = true;
-        try {
-          page.off("framenavigated", onAuditFrameNav);
-          page.off("request", onAuditRequest);
-          page.off("response", onAuditResponse);
-        } catch {
-          // ignore
-        }
-      };
-      disposeAuthAuditFn = disposeAuthAudit;
+      const audit = auditPageAuth(page, opts.url);
+      disposeAuthAuditFn = audit.dispose;
 
       // Guard ALL http(s)/ws(s)/redirect/popup traffic on this dedicated tab against SSRF
       const navBlockState: { error: string | null } = { error: null };
@@ -1376,34 +2113,14 @@ export class ActSessionManager {
         recorder,
         popups,
         disposeSsrfGuard: ssrfGuard.dispose,
-        disposeAuthAudit,
+        audit,
         lastNavBlock: null,
         opQueue: Promise.resolve(),
         initialUrl: opts.url,
         intentHint: opts.intent?.trim() || undefined,
         offline: opts.offline,
         policyCheck: opts.policyCheck,
-        visitedUrls,
-        get hadAuthSignal() {
-          return auditState.hadAuthSignal;
-        },
-        set hadAuthSignal(v: boolean) {
-          auditState.hadAuthSignal = v;
-        },
-        get hadSensitivePathOrSecret() {
-          return auditState.hadSensitivePathOrSecret;
-        },
-        set hadSensitivePathOrSecret(v: boolean) {
-          auditState.hadSensitivePathOrSecret = v;
-        },
         hadSecurityOrPaymentBlock: false,
-        get hadAuditError() {
-          return auditState.hadAuditError;
-        },
-        set hadAuditError(v: boolean) {
-          auditState.hadAuditError = v;
-        },
-        authAuditPending,
         visibility: effectiveVisibility,
         actionKind: opts.actionKind,
         createdAt: now,
@@ -1476,6 +2193,8 @@ export class ActSessionManager {
     allowLocalhost?: boolean;
     /** Internal: skip re-stamping `[data-wr-ref]` mid-batch so remaining batch refs stay valid. */
     skipSnapshot?: boolean;
+    /** Daily write caps and idempotency key applied to the requests this step sends. */
+    writeLimits?: InteractiveWriteLimits;
   }): Promise<ActStepResult> {
     const session = this.sessions.get(opts.sessionId);
     if (!session || session.closed || session.closeRequested) {
@@ -1495,7 +2214,10 @@ export class ActSessionManager {
           error: "Interactive session not found or already closed. Call open first.",
         };
       }
-      const res = await this.stepUnlocked(session, opts);
+      const metered = await runWithWriteLimits(session.page, opts.writeLimits, () =>
+        this.stepUnlocked(session, opts),
+      );
+      const res = applyWriteRefusal(session.id, metered.value, metered.refusal);
       if (
         !res.ok &&
         res.errorCode &&
@@ -1581,146 +2303,9 @@ export class ActSessionManager {
               checkoutHandoffUrl: page.url(),
             };
           }
-          let fieldInfo: {
-            meta: string;
-            formSubmitLabel: string;
-            formSubmitLabelParts: string[];
-            formAction: string;
-            formInputMetas: string[];
-            allInputMetas: string[];
-            formHasPaymentIframe: boolean;
-            pageHasPaymentIframe: boolean;
-            pageTextSample: string;
-          };
-          try {
-            fieldInfo = await loc.evaluate((el, payIframeSrc) => {
-              const payIframeRe = new RegExp(payIframeSrc, "i");
-              const isDataEntryControl = (node: Element) => {
-                const t = node.tagName.toLowerCase();
-                if (t === "select" || t === "textarea") return true;
-                if (t !== "input") return false;
-                const it = (node.getAttribute("type") || "text").toLowerCase();
-                return !/^(?:radio|checkbox|hidden|submit|button|reset|image|file|range|color)$/.test(it);
-              };
-              const readFieldMeta = (node: Element) => {
-                const nid = node.getAttribute("id") || "";
-                let lblTxt = "";
-                if (nid) {
-                  const lbl = document.querySelector(`label[for="${CSS.escape(nid)}"]`);
-                  if (lbl) lblTxt = (lbl.textContent || "").replace(/\s+/g, " ").trim();
-                }
-                const wrapLabel = node.closest("label");
-                const wrapTxt = wrapLabel ? (wrapLabel.textContent || "").replace(/\s+/g, " ").trim() : "";
-                const prevSib = node.previousElementSibling;
-                const sibTxt =
-                  !lblTxt && !wrapTxt && prevSib && prevSib.tagName === "LABEL" && !prevSib.getAttribute("for")
-                    ? (prevSib.textContent || "").replace(/\s+/g, " ").trim()
-                    : "";
-                return [
-                  node.getAttribute("autocomplete") || "",
-                  node.getAttribute("name") || "",
-                  nid,
-                  lblTxt,
-                  wrapTxt,
-                  sibTxt,
-                  node.getAttribute("placeholder") || "",
-                  node.getAttribute("aria-label") || "",
-                ].join(" ");
-              };
-              const form = el.closest("form");
-              const submitEl = form?.querySelector(
-                'button[type="submit"], button:not([type]), input[type="submit"], input[type="image"]',
-              ) as HTMLElement | null;
-              const formSubmitLabelParts = submitEl
-                ? [
-                    submitEl.getAttribute("aria-label") || "",
-                    submitEl.getAttribute("title") || "",
-                    submitEl.getAttribute("alt") || "",
-                    submitEl.innerText || submitEl.textContent || "",
-                    (submitEl as HTMLInputElement).value || "",
-                  ]
-                    .map((s) => s.replace(/\s+/g, " ").trim())
-                    .filter(Boolean)
-                : [];
-              const formSubmitLabel = formSubmitLabelParts.join(" ").trim();
-              const allInputMetas = Array.from(
-                document.querySelectorAll("input, select, textarea"),
-              )
-                .filter(isDataEntryControl)
-                .map(readFieldMeta);
-              const formInputMetas = form
-                ? Array.from(form.querySelectorAll("input, select, textarea")).map(readFieldMeta)
-                : [];
-              const hasPayIframe = (root: ParentNode) =>
-                Array.from(root.querySelectorAll("iframe")).some((f) =>
-                  payIframeRe.test((f.getAttribute("src") || "") + " " + (f.getAttribute("name") || "")),
-                );
-              const pageTextSample =
-                (document.title || "") + " " + (document.body?.innerText || "").slice(0, 3000);
-              return {
-                meta: readFieldMeta(el),
-                formSubmitLabel,
-                formSubmitLabelParts,
-                formAction: form?.getAttribute("action") || "",
-                formInputMetas,
-                allInputMetas,
-                formHasPaymentIframe: form ? hasPayIframe(form) : false,
-                pageHasPaymentIframe: hasPayIframe(document),
-                pageTextSample,
-              };
-            }, PAYMENT_IFRAME_HOST_RE.source);
-          } catch {
-            // Fail closed: never type when payment/sensitivity metadata cannot be verified
-            return {
-              ok: false,
-              sessionId: session.id,
-              errorCode: "PAYMENT_GUARD_UNCERTAIN",
-              error:
-                "Could not verify target input field safety metadata. Refresh snapshot or hand off URL to user.",
-              checkoutHandoffUrl: page.url(),
-            };
-          }
-          const pagePayCtx = summarizePagePaymentContext({
-            pageUrl: page.url(),
-            pageTextSample: fieldInfo.pageTextSample,
-            allInputMetas: fieldInfo.allInputMetas,
-            formInputMetas: fieldInfo.formInputMetas,
-            formAction: fieldInfo.formAction,
-            formHasPaymentIframe: fieldInfo.formHasPaymentIframe,
-            pageHasPaymentIframe: fieldInfo.pageHasPaymentIframe,
-          });
-          if (classifyPaymentInput(fieldInfo.meta, pagePayCtx)) {
-            return {
-              ok: false,
-              sessionId: session.id,
-              errorCode: "ZERO_PCI_BLOCKED",
-              error:
-                "ZERO_PCI_BLOCKED: Refused to fill a payment card / CVV input field. Hand off the checkout URL to the user.",
-              checkoutHandoffUrl: page.url(),
-            };
-          }
-          if (opts.submit) {
-            const payVerdict = isBlockedPaymentAction({
-              label: fieldInfo.formSubmitLabel,
-              labelParts: fieldInfo.formSubmitLabelParts,
-              isPaymentFormControl: pagePayCtx.formHasPayment,
-              isCheckoutSubmit:
-                pagePayCtx.onCheckoutUrl ||
-                pagePayCtx.pageHasPaymentIframe ||
-                pagePayCtx.pageHasPaymentField,
-              hasPaymentIframeOnPage: pagePayCtx.pageHasPaymentIframe,
-              hasPaymentFieldOnPage: pagePayCtx.pageHasPaymentField,
-              onCheckoutUrl: pagePayCtx.onCheckoutUrl,
-            });
-            if (payVerdict.blocked) {
-              return {
-                ok: false,
-                sessionId: session.id,
-                errorCode: "PAYMENT_HANDOFF_REQUIRED",
-                error: `Refused to auto-submit ${payVerdict.reason}. Hand off the live checkout URL to the user to complete payment safely.`,
-                checkoutHandoffUrl: page.url(),
-              };
-            }
+          const fieldRefusal = await checkPaymentFieldEntry(page, loc, opts.submit === true);
+          if (fieldRefusal) {
+            return { ok: false, sessionId: session.id, ...fieldRefusal };
           }
           const selInfo = await extractStableElementSelector(loc);
           await loc.fill(text, { timeout: 8000 });
@@ -1748,176 +2333,9 @@ export class ActSessionManager {
             }
           }
         } else if (opts.action === "click") {
-          let clickCtx: PaymentClickContext;
-          try {
-            const evalData = await loc.evaluate((el, payIframeSrc) => {
-              const payIframeRe = new RegExp(payIframeSrc, "i");
-              const readFieldMeta = (node: Element) => {
-                const nid = node.getAttribute("id") || "";
-                let lblTxt = "";
-                if (nid) {
-                  const lbl = document.querySelector(`label[for="${CSS.escape(nid)}"]`);
-                  if (lbl) lblTxt = (lbl.textContent || "").replace(/\s+/g, " ").trim();
-                }
-                const wrapLabel = node.closest("label");
-                const wrapTxt = wrapLabel ? (wrapLabel.textContent || "").replace(/\s+/g, " ").trim() : "";
-                const prevSib = node.previousElementSibling;
-                const sibTxt =
-                  !lblTxt && !wrapTxt && prevSib && prevSib.tagName === "LABEL" && !prevSib.getAttribute("for")
-                    ? (prevSib.textContent || "").replace(/\s+/g, " ").trim()
-                    : "";
-                return [
-                  node.getAttribute("autocomplete") || "",
-                  node.getAttribute("name") || "",
-                  nid,
-                  lblTxt,
-                  wrapTxt,
-                  sibTxt,
-                  node.getAttribute("placeholder") || "",
-                  node.getAttribute("aria-label") || "",
-                ].join(" ");
-              };
-              const tag = el.tagName.toLowerCase();
-              const inputType = (el.getAttribute("type") || "").toLowerCase();
-              const role = (el.getAttribute("role") || "").toLowerCase();
-              const form = el.closest("form");
-              const rawHref = tag === "a" ? (el.getAttribute("href") || "").trim() : "";
-              // Only real links inside top-level <nav> or <header> (NEVER <footer>, forms, or dialogs)
-              const inHeaderOrNav =
-                tag === "a" &&
-                role !== "button" &&
-                Boolean(rawHref) &&
-                !rawHref.startsWith("#") &&
-                !/^javascript:/i.test(rawHref) &&
-                !form &&
-                !el.closest("[role='dialog'], dialog") &&
-                Boolean(el.closest("nav, header"));
-              const isActionTag =
-                tag === "button" ||
-                (tag === "input" &&
-                  (inputType === "submit" ||
-                    inputType === "button" ||
-                    inputType === "image" ||
-                    inputType === "radio")) ||
-                role === "button" ||
-                role === "link" ||
-                role === "menuitem" ||
-                role === "tab" ||
-                role === "option" ||
-                role === "switch" ||
-                role === "radio" ||
-                tag === "a";
-              const isSubmitButton =
-                (tag === "button" && (!inputType || inputType === "submit")) ||
-                (tag === "input" && (inputType === "submit" || inputType === "image"));
-
-              const isInputButton =
-                tag === "input" &&
-                (inputType === "submit" ||
-                  inputType === "button" ||
-                  inputType === "image" ||
-                  inputType === "reset");
-              const rawLabelParts = [
-                el.getAttribute("aria-label") || "",
-                el.getAttribute("title") || "",
-                isInputButton ? el.getAttribute("alt") || "" : "",
-                tag === "input" || tag === "textarea" || tag === "select"
-                  ? ""
-                  : (el as HTMLElement).innerText || el.textContent || "",
-                isInputButton ? (el as HTMLInputElement).value || "" : "",
-              ]
-                .map((s) => s.replace(/\s+/g, " ").trim())
-                .filter(Boolean);
-              const label = rawLabelParts.join(" ").trim();
-
-              const isDataEntryControl = (node: Element) => {
-                const t = node.tagName.toLowerCase();
-                if (t === "select" || t === "textarea") return true;
-                if (t !== "input") return false;
-                const it = (node.getAttribute("type") || "text").toLowerCase();
-                return !/^(?:radio|checkbox|hidden|submit|button|reset|image|file|range|color)$/.test(it);
-              };
-              const allInputMetas = Array.from(
-                document.querySelectorAll("input, select, textarea"),
-              )
-                .filter(isDataEntryControl)
-                .map(readFieldMeta);
-              const formInputMetas = form
-                ? Array.from(form.querySelectorAll("input, select, textarea")).map(readFieldMeta)
-                : [];
-              const hasPayIframe = (root: ParentNode) =>
-                Array.from(root.querySelectorAll("iframe")).some((f) =>
-                  payIframeRe.test((f.getAttribute("src") || "") + " " + (f.getAttribute("name") || "")),
-                );
-              const pageTextSample =
-                (document.title || "") + " " + (document.body?.innerText || "").slice(0, 3000);
-
-              return {
-                label,
-                labelParts: rawLabelParts,
-                inHeaderOrNav,
-                isActionTag,
-                isSubmitButton,
-                inForm: Boolean(form),
-                formAction: form?.getAttribute("action") || "",
-                formInputMetas,
-                allInputMetas,
-                formHasPaymentIframe: form ? hasPayIframe(form) : false,
-                pageHasPaymentIframe: hasPayIframe(document),
-                pageTextSample,
-              };
-            }, PAYMENT_IFRAME_HOST_RE.source);
-
-            const pagePayCtx = summarizePagePaymentContext({
-              pageUrl: page.url(),
-              pageTextSample: evalData.pageTextSample,
-              allInputMetas: evalData.allInputMetas,
-              formInputMetas: evalData.formInputMetas,
-              formAction: evalData.formAction,
-              formHasPaymentIframe: evalData.formHasPaymentIframe,
-              pageHasPaymentIframe: evalData.pageHasPaymentIframe,
-            });
-            const normLabel = normalizeForGuard(evalData.label);
-            const isRealNavLink =
-              evalData.inHeaderOrNav &&
-              !COMMIT_ACTION_NAV_RE.test(normLabel) &&
-              !evalData.labelParts.some((p) => COMMIT_ACTION_NAV_RE.test(normalizeForGuard(p)));
-            const isActionControl = !isRealNavLink && evalData.isActionTag;
-
-            clickCtx = {
-              label: evalData.label,
-              labelParts: evalData.labelParts,
-              isActionControl,
-              isPaymentFormControl: pagePayCtx.formHasPayment && (evalData.isSubmitButton || isActionControl),
-              isCheckoutSubmit:
-                (pagePayCtx.onCheckoutUrl ||
-                  pagePayCtx.pageHasPaymentIframe ||
-                  pagePayCtx.pageHasPaymentField) &&
-                (evalData.isSubmitButton || (evalData.inForm && isActionControl)),
-              hasPaymentIframeOnPage: pagePayCtx.pageHasPaymentIframe,
-              hasPaymentFieldOnPage: pagePayCtx.pageHasPaymentField,
-              onCheckoutUrl: pagePayCtx.onCheckoutUrl,
-            };
-          } catch {
-            // Fail closed: never click when button label or form context cannot be inspected for payment guard
-            return {
-              ok: false,
-              sessionId: session.id,
-              errorCode: "PAYMENT_GUARD_UNCERTAIN",
-              error:
-                "Could not verify clickable target label for payment handoff guard. Refresh snapshot or hand off URL to user.",
-              checkoutHandoffUrl: page.url(),
-            };
-          }
-          const payVerdict = isBlockedPaymentAction(clickCtx);
-          if (payVerdict.blocked) {
-            return {
-              ok: false,
-              sessionId: session.id,
-              errorCode: "PAYMENT_HANDOFF_REQUIRED",
-              error: `Refused to auto-click ${payVerdict.reason}. Hand off the live checkout URL to the user to complete payment safely.`,
-              checkoutHandoffUrl: page.url(),
-            };
+          const clickRefusal = await checkPaymentClick(page, loc);
+          if (clickRefusal) {
+            return { ok: false, sessionId: session.id, ...clickRefusal };
           }
           const clickSelInfo = await extractStableElementSelector(loc);
           await loc.click({ timeout: 8000 });
@@ -1930,45 +2348,9 @@ export class ActSessionManager {
           }
           domActionExecuted = true;
         } else if (opts.action === "select") {
-          let selectMeta: string;
-          try {
-            selectMeta = await loc.evaluate((el) => {
-              const id = el.getAttribute("id") || "";
-              let labelText = "";
-              if (id) {
-                const lbl = document.querySelector(`label[for="${CSS.escape(id)}"]`);
-                if (lbl) labelText = (lbl.textContent || "").replace(/\s+/g, " ").trim();
-              }
-              const wrapLabel = el.closest("label");
-              const wrapTxt = wrapLabel ? (wrapLabel.textContent || "").replace(/\s+/g, " ").trim() : "";
-              return [
-                el.getAttribute("autocomplete") || "",
-                el.getAttribute("name") || "",
-                id,
-                labelText,
-                wrapTxt,
-                el.getAttribute("aria-label") || "",
-              ].join(" ");
-            });
-          } catch {
-            return {
-              ok: false,
-              sessionId: session.id,
-              errorCode: "PAYMENT_GUARD_UNCERTAIN",
-              error:
-                "Could not verify select control safety metadata. Refresh snapshot or hand off URL to user.",
-              checkoutHandoffUrl: page.url(),
-            };
-          }
-          if (PAYMENT_FIELD_RE.test(normalizeForGuard(selectMeta))) {
-            return {
-              ok: false,
-              sessionId: session.id,
-              errorCode: "ZERO_PCI_BLOCKED",
-              error:
-                "ZERO_PCI_BLOCKED: Refused to modify a payment card / expiration select field. Hand off the checkout URL to the user.",
-              checkoutHandoffUrl: page.url(),
-            };
+          const selectRefusal = await checkPaymentSelect(page, loc);
+          if (selectRefusal) {
+            return { ok: false, sessionId: session.id, ...selectRefusal };
           }
           const selectSelInfo = await extractStableElementSelector(loc);
           const val = opts.value ?? opts.text ?? "";
@@ -1994,178 +2376,12 @@ export class ActSessionManager {
           };
         }
         if (key === "Enter" || key === "Space") {
-          let pressCtx: PaymentClickContext;
-          try {
-            const evalData = await page.evaluate((payIframeSrc) => {
-              const payIframeRe = new RegExp(payIframeSrc, "i");
-              const readFieldMeta = (node: Element) => {
-                const nid = node.getAttribute("id") || "";
-                let lblTxt = "";
-                if (nid) {
-                  const lbl = document.querySelector(`label[for="${CSS.escape(nid)}"]`);
-                  if (lbl) lblTxt = (lbl.textContent || "").replace(/\s+/g, " ").trim();
-                }
-                const wrapLabel = node.closest("label");
-                const wrapTxt = wrapLabel ? (wrapLabel.textContent || "").replace(/\s+/g, " ").trim() : "";
-                const prevSib = node.previousElementSibling;
-                const sibTxt =
-                  !lblTxt && !wrapTxt && prevSib && prevSib.tagName === "LABEL" && !prevSib.getAttribute("for")
-                    ? (prevSib.textContent || "").replace(/\s+/g, " ").trim()
-                    : "";
-                return [
-                  node.getAttribute("autocomplete") || "",
-                  node.getAttribute("name") || "",
-                  nid,
-                  lblTxt,
-                  wrapTxt,
-                  sibTxt,
-                  node.getAttribute("placeholder") || "",
-                  node.getAttribute("aria-label") || "",
-                ].join(" ");
-              };
-              const isDataEntryControl = (node: Element) => {
-                const t = node.tagName.toLowerCase();
-                if (t === "select" || t === "textarea") return true;
-                if (t !== "input") return false;
-                const it = (node.getAttribute("type") || "text").toLowerCase();
-                return !/^(?:radio|checkbox|hidden|submit|button|reset|image|file|range|color)$/.test(it);
-              };
-              const el = document.activeElement as HTMLElement | null;
-              const form = el?.closest("form") ?? null;
-              const parts: string[] = [];
-              if (el && el !== document.body && el !== document.documentElement) {
-                const tag = el.tagName.toLowerCase();
-                const inputType = (el.getAttribute("type") || "text").toLowerCase();
-                const role = (el.getAttribute("role") || "").toLowerCase();
-                parts.push(el.getAttribute("aria-label") || "", el.getAttribute("title") || "");
-                if (tag === "input") {
-                  if (
-                    inputType === "submit" ||
-                    inputType === "button" ||
-                    inputType === "image" ||
-                    inputType === "reset"
-                  ) {
-                    parts.push(
-                      el.getAttribute("alt") || "",
-                      (el as HTMLInputElement).value || "",
-                    );
-                  }
-                } else if (tag === "textarea" || tag === "select") {
-                  // Never treat user-typed text or dropdown options as a payment submit button label.
-                } else if (
-                  tag === "a" ||
-                  tag === "button" ||
-                  tag === "summary" ||
-                  /^(?:button|link|menuitem|tab|option|switch)$/.test(role)
-                ) {
-                  parts.push(el.innerText || el.textContent || "");
-                } else if (
-                  !/^(?:main|header|nav|footer|aside|article|section|form|dialog)$/.test(tag) &&
-                  !el.querySelector(
-                    'form, nav, header, footer, main, a, button, input:not([type="hidden"]), select, textarea',
-                  )
-                ) {
-                  // Leaf/custom clickable control (e.g. <div tabindex="0" onclick="pay()">Pay now</div>)
-                  // without slurping unrelated page/banner text (such as a top-nav Donate link).
-                  parts.push(el.innerText || el.textContent || "");
-                }
-              }
-              const sub = form?.querySelector(
-                'button[type="submit"], button:not([type]), input[type="submit"], input[type="image"]',
-              ) as HTMLElement | null;
-              if (sub) {
-                parts.push(
-                  sub.getAttribute("aria-label") || "",
-                  sub.getAttribute("title") || "",
-                  sub.getAttribute("alt") || "",
-                  sub.innerText || sub.textContent || "",
-                  (sub as HTMLInputElement).value || "",
-                );
-              }
-              const allInputMetas = Array.from(
-                document.querySelectorAll("input, select, textarea"),
-              )
-                .filter(isDataEntryControl)
-                .map(readFieldMeta);
-              const formInputMetas = form
-                ? Array.from(form.querySelectorAll("input, select, textarea")).map(readFieldMeta)
-                : [];
-              const hasPayIframe = (root: ParentNode) =>
-                Array.from(root.querySelectorAll("iframe")).some((f) =>
-                  payIframeRe.test((f.getAttribute("src") || "") + " " + (f.getAttribute("name") || "")),
-                );
-              const pageTextSample =
-                (document.title || "") + " " + (document.body?.innerText || "").slice(0, 3000);
-              const cleanParts = parts.map((s) => s.replace(/\s+/g, " ").trim()).filter(Boolean);
-              return {
-                label: cleanParts.join(" ").trim(),
-                labelParts: cleanParts,
-                inForm: Boolean(form),
-                formAction: form?.getAttribute("action") || "",
-                formInputMetas,
-                allInputMetas,
-                formHasPaymentIframe: form ? hasPayIframe(form) : false,
-                pageHasPaymentIframe: hasPayIframe(document),
-                pageTextSample,
-              };
-            }, PAYMENT_IFRAME_HOST_RE.source);
-
-            const pagePayCtx = summarizePagePaymentContext({
-              pageUrl: page.url(),
-              pageTextSample: evalData.pageTextSample,
-              allInputMetas: evalData.allInputMetas,
-              formInputMetas: evalData.formInputMetas,
-              formAction: evalData.formAction,
-              formHasPaymentIframe: evalData.formHasPaymentIframe,
-              pageHasPaymentIframe: evalData.pageHasPaymentIframe,
-            });
-            pressCtx = {
-              label: evalData.label,
-              labelParts: evalData.labelParts,
-              isActionControl: true,
-              isPaymentFormControl: pagePayCtx.formHasPayment,
-              isCheckoutSubmit:
-                (pagePayCtx.onCheckoutUrl ||
-                  pagePayCtx.pageHasPaymentIframe ||
-                  pagePayCtx.pageHasPaymentField) &&
-                evalData.inForm,
-              hasPaymentIframeOnPage: pagePayCtx.pageHasPaymentIframe,
-              hasPaymentFieldOnPage: pagePayCtx.pageHasPaymentField,
-              onCheckoutUrl: pagePayCtx.onCheckoutUrl,
-            };
-          } catch {
-            return {
-              ok: false,
-              sessionId: session.id,
-              errorCode: "PAYMENT_GUARD_UNCERTAIN",
-              error:
-                "Could not verify active element before keyboard submission. Hand off checkout URL to user.",
-              checkoutHandoffUrl: page.url(),
-            };
-          }
-          const payVerdict = isBlockedPaymentAction(pressCtx);
-          if (payVerdict.blocked) {
-            return {
-              ok: false,
-              sessionId: session.id,
-              errorCode: "PAYMENT_HANDOFF_REQUIRED",
-              error: `Refused to submit ${payVerdict.reason} via keyboard (${key}). Hand off the live checkout URL to the user to complete payment safely.`,
-              checkoutHandoffUrl: page.url(),
-            };
+          const pressRefusal = await checkPaymentKeyPress(page, key);
+          if (pressRefusal) {
+            return { ok: false, sessionId: session.id, ...pressRefusal };
           }
         }
-        const activeSel = await page
-          .evaluate(() => {
-            const el = document.activeElement;
-            if (!el || el === document.body) return "body";
-            const tag = el.tagName.toLowerCase();
-            const id = (el.getAttribute("id") || "").trim();
-            const name = (el.getAttribute("name") || "").trim();
-            if (id && /^[a-zA-Z][a-zA-Z0-9_-]{0,60}$/.test(id)) return `#${id}`;
-            if (name && /^[a-zA-Z0-9 _.:/+-]{1,64}$/.test(name)) return `${tag}[name="${name}"]`;
-            return "body";
-          })
-          .catch(() => "body");
+        const activeSel = await focusedElementSelector(page);
         await page.keyboard.press(key);
         if (isSafeCssSelector(activeSel)) {
           session.recorder.noteActionStep({
@@ -2270,6 +2486,8 @@ export class ActSessionManager {
     steps: ActBatchStep[];
     maxNodes?: number;
     allowLocalhost?: boolean;
+    /** Daily write caps (counted per step) and one idempotency key for the whole batch. */
+    writeLimits?: InteractiveWriteLimits;
   }): Promise<ActBatchResult> {
     if (!Array.isArray(opts.steps) || opts.steps.length === 0 || opts.steps.length > MAX_BATCH_STEPS) {
       return {
@@ -2401,144 +2619,173 @@ export class ActSessionManager {
           error: "Interactive session not found or already closed. Call open first.",
         };
       }
-      const allowLocal = opts.allowLocalhost ?? allowLocalhostInEnv();
-      let completed = 0;
-
-      for (let idx = 0; idx < opts.steps.length; idx++) {
-        const s = opts.steps[idx]!;
-        if (s.action === "wait") {
-          session.lastNavBlock = null;
-          const ms = Math.max(50, Math.min(Number(s.ms ?? 300) || 300, 3000));
-          try {
-            await session.page.waitForTimeout(ms);
-            await session.recorder.flush();
-          } catch (err) {
-            return {
-              ok: false,
-              sessionId: session.id,
-              completedSteps: completed,
-              totalSteps: opts.steps.length,
-              failedStepIndex: idx,
-              errorCode: "STEP_FAILED",
-              error: err instanceof Error ? err.message : String(err),
-            };
-          }
-          const blockedNav = this.consumeLastNavBlock(session);
-          if (blockedNav) {
-            session.hadSecurityOrPaymentBlock = true;
-            if (blockedNav.code === "SSRF_BLOCKED") {
-              await this.closeUnlocked(session, { skipAutoCompile: true, reason: "abort" });
-            }
-            return {
-              ok: false,
-              sessionId: session.id,
-              completedSteps: completed + 1,
-              totalSteps: opts.steps.length,
-              postActionBlocked: true,
-              blockedAfterStepIndex: idx,
-              errorCode: blockedNav.code,
-              error: blockedNav.reason,
-              url: redactUrlForLog(session.page.url()),
-            };
-          }
-          const safety = await this.checkPageSafety(session.page, allowLocal, session.tierUsed);
-          if (!safety.safe) {
-            session.hadSecurityOrPaymentBlock = true;
-            if (
-              safety.errorCode === "SSRF_BLOCKED" ||
-              (safety.errorCode === "BLOCKED" && session.tierUsed !== "tier2_cdp")
-            ) {
-              await this.closeUnlocked(session, { skipAutoCompile: true, reason: "abort" });
-            }
-            return {
-              ok: false,
-              sessionId: session.id,
-              completedSteps: completed + 1,
-              totalSteps: opts.steps.length,
-              postActionBlocked: true,
-              blockedAfterStepIndex: idx,
-              errorCode: safety.errorCode,
-              error: safety.error,
-              url: safety.url,
-              ...(safety.humanActionRequired ? { humanActionRequired: true } : {}),
-              ...(safety.handoffId ? { handoffId: safety.handoffId } : {}),
-              ...(safety.resumeCommand ? { resumeCommand: safety.resumeCommand } : {}),
-            };
-          }
-          completed++;
-          continue;
+      const metered = await runWithWriteLimits(session.page, opts.writeLimits, (writes) =>
+        this.batchUnlocked(session, opts, writes),
+      );
+      return (
+        metered.value ?? {
+          ...applyWriteRefusal(session.id, undefined, metered.refusal),
+          completedSteps: 0,
+          totalSteps: opts.steps.length,
+          failedStepIndex: 0,
         }
+      );
+    });
+  }
 
-        const res = await this.stepUnlocked(session, {
-          sessionId: opts.sessionId,
-          action: s.action,
-          ref: s.ref,
-          text: s.text,
-          value: s.value,
-          key: s.key,
-          submit: s.submit,
-          direction: s.direction,
-          maxNodes: opts.maxNodes,
-          allowLocalhost: opts.allowLocalhost,
-          skipSnapshot: true,
-        });
-        if (!res.ok) {
-          if (
-            res.errorCode &&
-            (res.errorCode === "ZERO_PCI_BLOCKED" ||
-              res.errorCode === "PAYMENT_HANDOFF_REQUIRED" ||
-              res.errorCode === "PAYMENT_GUARD_UNCERTAIN" ||
-              res.errorCode === "SSRF_BLOCKED" ||
-              res.errorCode === "BLOCKED" ||
-              res.errorCode === "POPUP_BLOCKED" ||
-              res.errorCode.startsWith("POLICY_"))
-          ) {
-            session.hadSecurityOrPaymentBlock = true;
-          }
-          // Do NOT double-snapshot if stepUnlocked already returned a fresh axSnapshot (e.g. REF_STALE)
-          const snap =
-            !res.axSnapshot && !session.closed
-              ? await captureCompactAxTree(session.page, { maxNodes: opts.maxNodes ?? 80 }).catch(
-                  () => undefined,
-                )
-              : undefined;
-          if (res.stepExecuted) {
-            // The DOM action at step `idx` ALREADY ran before a post-action challenge/block fired.
-            // Count it in completedSteps and warn caller not to blindly repeat step `idx`.
-            return {
-              ...res,
-              error: `${res.error ?? "Post-action block"} (Step ${idx} already executed before this block; do not blindly repeat mutating steps.)`,
-              ...(snap ? { axSnapshot: snap } : {}),
-              completedSteps: completed + 1,
-              totalSteps: opts.steps.length,
-              postActionBlocked: true,
-              blockedAfterStepIndex: idx,
-            };
+  private async batchUnlocked(
+    session: ActiveActSession,
+    opts: { sessionId: string; steps: ActBatchStep[]; maxNodes?: number; allowLocalhost?: boolean },
+    writes: InteractiveWriteScope,
+  ): Promise<ActBatchResult> {
+    const allowLocal = opts.allowLocalhost ?? allowLocalhostInEnv();
+    let completed = 0;
+
+    for (let idx = 0; idx < opts.steps.length; idx++) {
+      const s = opts.steps[idx]!;
+      if (s.action === "wait") {
+        session.lastNavBlock = null;
+        const ms = Math.max(50, Math.min(Number(s.ms ?? 300) || 300, 3000));
+        try {
+          await session.page.waitForTimeout(ms);
+          await session.recorder.flush();
+        } catch (err) {
+          return {
+            ok: false,
+            sessionId: session.id,
+            completedSteps: completed,
+            totalSteps: opts.steps.length,
+            failedStepIndex: idx,
+            errorCode: "STEP_FAILED",
+            error: err instanceof Error ? err.message : String(err),
+          };
+        }
+        const blockedNav = this.consumeLastNavBlock(session);
+        if (blockedNav) {
+          session.hadSecurityOrPaymentBlock = true;
+          if (blockedNav.code === "SSRF_BLOCKED") {
+            await this.closeUnlocked(session, { skipAutoCompile: true, reason: "abort" });
           }
           return {
-            ...res,
-            ...(snap ? { axSnapshot: snap } : {}),
+            ok: false,
+            sessionId: session.id,
+            completedSteps: completed + 1,
+            totalSteps: opts.steps.length,
+            postActionBlocked: true,
+            blockedAfterStepIndex: idx,
+            errorCode: blockedNav.code,
+            error: blockedNav.reason,
+            url: redactUrlForLog(session.page.url()),
+          };
+        }
+        const safety = await this.checkPageSafety(session.page, allowLocal, session.tierUsed);
+        if (!safety.safe) {
+          session.hadSecurityOrPaymentBlock = true;
+          if (
+            safety.errorCode === "SSRF_BLOCKED" ||
+            (safety.errorCode === "BLOCKED" && session.tierUsed !== "tier2_cdp")
+          ) {
+            await this.closeUnlocked(session, { skipAutoCompile: true, reason: "abort" });
+          }
+          return {
+            ok: false,
+            sessionId: session.id,
+            completedSteps: completed + 1,
+            totalSteps: opts.steps.length,
+            postActionBlocked: true,
+            blockedAfterStepIndex: idx,
+            errorCode: safety.errorCode,
+            error: safety.error,
+            url: safety.url,
+            ...(safety.humanActionRequired ? { humanActionRequired: true } : {}),
+            ...(safety.handoffId ? { handoffId: safety.handoffId } : {}),
+            ...(safety.resumeCommand ? { resumeCommand: safety.resumeCommand } : {}),
+          };
+        }
+        const lateRefusal = await writes.refusal();
+        if (lateRefusal) {
+          return {
+            ...applyWriteRefusal(session.id, undefined, lateRefusal),
             completedSteps: completed,
             totalSteps: opts.steps.length,
             failedStepIndex: idx,
           };
         }
         completed++;
+        continue;
       }
 
-      const axSnapshot = await captureCompactAxTree(session.page, { maxNodes: opts.maxNodes ?? 80 });
-      return {
-        ok: true,
-        sessionId: session.id,
-        completedSteps: completed,
-        totalSteps: opts.steps.length,
-        url: axSnapshot.url,
-        title: axSnapshot.title,
-        exchangesCaptured: session.recorder.getExchanges().length,
-        axSnapshot,
-        message: `Executed batch of ${completed}/${opts.steps.length} guarded steps in 1 round-trip. ${session.recorder.getExchanges().length} JSON exchange(s) recorded.`,
-      };
-    });
+      writes.nextAction();
+      const stepRes = await this.stepUnlocked(session, {
+        sessionId: opts.sessionId,
+        action: s.action,
+        ref: s.ref,
+        text: s.text,
+        value: s.value,
+        key: s.key,
+        submit: s.submit,
+        direction: s.direction,
+        maxNodes: opts.maxNodes,
+        allowLocalhost: opts.allowLocalhost,
+        skipSnapshot: true,
+      });
+      const res = applyWriteRefusal(session.id, stepRes, await writes.refusal());
+      if (!res.ok) {
+        if (
+          res.errorCode &&
+          (res.errorCode === "ZERO_PCI_BLOCKED" ||
+            res.errorCode === "PAYMENT_HANDOFF_REQUIRED" ||
+            res.errorCode === "PAYMENT_GUARD_UNCERTAIN" ||
+            res.errorCode === "SSRF_BLOCKED" ||
+            res.errorCode === "BLOCKED" ||
+            res.errorCode === "POPUP_BLOCKED" ||
+            res.errorCode.startsWith("POLICY_"))
+        ) {
+          session.hadSecurityOrPaymentBlock = true;
+        }
+        // Do NOT double-snapshot if stepUnlocked already returned a fresh axSnapshot (e.g. REF_STALE)
+        const snap =
+          !res.axSnapshot && !session.closed
+            ? await captureCompactAxTree(session.page, { maxNodes: opts.maxNodes ?? 80 }).catch(
+                () => undefined,
+              )
+            : undefined;
+        if (res.stepExecuted) {
+          // The DOM action at step `idx` ALREADY ran before a post-action challenge/block fired.
+          // Count it in completedSteps and warn caller not to blindly repeat step `idx`.
+          return {
+            ...res,
+            error: `${res.error ?? "Post-action block"} (Step ${idx} already executed before this block; do not blindly repeat mutating steps.)`,
+            ...(snap ? { axSnapshot: snap } : {}),
+            completedSteps: completed + 1,
+            totalSteps: opts.steps.length,
+            postActionBlocked: true,
+            blockedAfterStepIndex: idx,
+          };
+        }
+        return {
+          ...res,
+          ...(snap ? { axSnapshot: snap } : {}),
+          completedSteps: completed,
+          totalSteps: opts.steps.length,
+          failedStepIndex: idx,
+        };
+      }
+      completed++;
+    }
+
+    const axSnapshot = await captureCompactAxTree(session.page, { maxNodes: opts.maxNodes ?? 80 });
+    return {
+      ok: true,
+      sessionId: session.id,
+      completedSteps: completed,
+      totalSteps: opts.steps.length,
+      url: axSnapshot.url,
+      title: axSnapshot.title,
+      exchangesCaptured: session.recorder.getExchanges().length,
+      axSnapshot,
+      message: `Executed batch of ${completed}/${opts.steps.length} guarded steps in 1 round-trip. ${session.recorder.getExchanges().length} JSON exchange(s) recorded.`,
+    };
   }
 
   async finish(opts: {
@@ -2638,33 +2885,6 @@ export class ActSessionManager {
     });
   }
 
-  private async flushAuthAudit(session: ActiveActSession, timeoutMs = 2000): Promise<boolean> {
-    const deadline = Date.now() + timeoutMs;
-    for (let pass = 0; pass < 50 && session.authAuditPending.size > 0; pass++) {
-      const remaining = deadline - Date.now();
-      if (remaining <= 0) return false;
-      const tasks = Array.from(session.authAuditPending);
-      let timer: NodeJS.Timeout | undefined;
-      let timedOut = false;
-      try {
-        await Promise.race([
-          Promise.allSettled(tasks),
-          new Promise<void>((resolve) => {
-            timer = setTimeout(() => {
-              timedOut = true;
-              resolve();
-            }, remaining);
-            if (typeof timer.unref === "function") timer.unref();
-          }),
-        ]);
-      } finally {
-        if (timer) clearTimeout(timer);
-      }
-      if (timedOut) return false;
-    }
-    return session.authAuditPending.size === 0;
-  }
-
   private async evaluateAndRunSafeAutoCompile(
     session: ActiveActSession,
   ): Promise<ActAutoCompiledSummary | null> {
@@ -2685,101 +2905,74 @@ export class ActSessionManager {
     ) {
       return null;
     }
-    if (
-      session.hadAuthSignal ||
-      session.hadSensitivePathOrSecret ||
+    return ActSessionManager.savePublicSession(
+      {
+        ...session,
+        cookies: async () => (await session.context?.cookies()) ?? [],
+        look: () => readPageLook(session.page),
+      },
+      {
+        registry: this.registry,
+        onAutoCompile: this.onAutoCompile,
+        allowLocalhostAutoCompile: this.allowLocalhostAutoCompile,
+      },
+    );
+  }
+
+  /**
+   * Compiles what an anonymous session on a public site did and saves it on this machine. Returns
+   * null, and saves nothing, when anything hints at a login, a payment, a secret, or a write.
+   */
+  static async savePublicSession(
+    session: AutoCompileSession,
+    opts: Pick<ActSessionManagerOptions, "registry" | "onAutoCompile" | "allowLocalhostAutoCompile">,
+  ): Promise<ActAutoCompiledSummary | null> {
+    const allowLocalhostAutoCompile = opts.allowLocalhostAutoCompile ?? false;
+    const { state } = session.audit;
+    const isUnsafe = () =>
+      state.hadAuthSignal ||
+      state.hadSensitivePathOrSecret ||
       session.hadSecurityOrPaymentBlock ||
-      session.hadAuditError
-    ) {
+      state.hadAuditError;
+    if (isUnsafe()) {
       return null;
     }
 
     // Flush recorded exchanges and auth audit tasks before inspecting captured traffic
     await session.recorder.flush(2000);
-    const auditSettled = await this.flushAuthAudit(session, 2000);
-    if (
-      !auditSettled ||
-      session.hadAuthSignal ||
-      session.hadSensitivePathOrSecret ||
-      session.hadSecurityOrPaymentBlock ||
-      session.hadAuditError
-    ) {
+    const auditSettled = await session.audit.flush(2000);
+    if (!auditSettled || isUnsafe()) {
       return null;
     }
 
     // Inspect browser context cookies before closing (fail closed on timeout/error or any auth/HttpOnly/secret cookie)
-    if (session.context) {
-      try {
-        const cookieRes = await withTimeout(session.context.cookies(), 1_500);
-        if (cookieRes.timedOut) return null;
-        for (const c of cookieRes.value) {
-          if (
-            c.httpOnly ||
-            hasCookieAuthOrSecret(`${c.name}=${c.value}`) ||
-            isSensitiveParamKey(c.name) ||
-            isSensitiveSecretValue(c.value) ||
-            isPaymentCardText(c.value)
-          ) {
-            return null;
-          }
-        }
-      } catch {
-        return null;
-      }
-    }
-
-    // Inspect live page URL and DOM for password, payment card, or payment iframe signals (fail closed)
-    if (typeof session.page.isClosed === "function" && session.page.isClosed()) {
-      return null;
-    }
-    let finalUrl = "";
     try {
-      finalUrl = session.page.url();
-      if (!finalUrl || finalUrl === "about:blank" || isSensitiveAutoCompileUrl(finalUrl)) {
-        return null;
-      }
-      const domRes = await withTimeout(
-        session.page.evaluate((payIframeSrc) => {
-          const payIframeRe = new RegExp(payIframeSrc, "i");
-          const hasPasswordInput = Boolean(
-            document.querySelector('input[type="password"], input[autocomplete*="password"]'),
-          );
-          const hasCcInput = Boolean(
-            document.querySelector('input[autocomplete^="cc-"], select[autocomplete^="cc-"]'),
-          );
-          const hasPayIframe = Array.from(document.querySelectorAll("iframe")).some((f) =>
-            payIframeRe.test((f.getAttribute("src") || "") + " " + (f.getAttribute("name") || "")),
-          );
-          const inputMetas = Array.from(document.querySelectorAll("input, select, textarea")).map(
-            (n) =>
-              [
-                n.getAttribute("autocomplete") || "",
-                n.getAttribute("name") || "",
-                n.getAttribute("id") || "",
-                n.getAttribute("placeholder") || "",
-                n.getAttribute("aria-label") || "",
-              ].join(" "),
-          );
-          return { hasPasswordInput, hasCcInput, hasPayIframe, inputMetas };
-        }, PAYMENT_IFRAME_HOST_RE.source),
-        1_500,
-      );
-      if (domRes.timedOut) return null;
-      const domSignals = domRes.value;
-      if (
-        domSignals.hasPasswordInput ||
-        domSignals.hasCcInput ||
-        domSignals.hasPayIframe ||
-        domSignals.inputMetas.some((m) => isStrictOrPaymentCardMeta(normalizeForGuard(m)))
-      ) {
-        return null;
+      const cookieRes = await withTimeout(session.cookies(), 1_500);
+      if (cookieRes.timedOut) return null;
+      for (const c of cookieRes.value) {
+        if (
+          c.httpOnly ||
+          hasCookieAuthOrSecret(`${c.name}=${c.value}`) ||
+          isSensitiveParamKey(c.name) ||
+          isSensitiveSecretValue(c.value) ||
+          isPaymentCardText(c.value)
+        ) {
+          return null;
+        }
       }
     } catch {
       return null;
     }
 
+    // Inspect live page URL and DOM for password, payment card, or payment iframe signals (fail closed)
+    const look = await session.look();
+    if (!look || look.hasSecretField || !look.url || isSensitiveAutoCompileUrl(look.url)) {
+      return null;
+    }
+    const finalUrl = look.url;
+
     // Detach live listeners now that all pre-close inspection has completed
-    session.disposeAuthAudit();
+    session.audit.dispose();
     session.recorder.detach();
 
     // Require healthy main document and at least one valid captured non-error HTTP exchange
@@ -2833,7 +3026,7 @@ export class ActSessionManager {
     }
 
     // Verify every observed URL is strictly public (deduplicating DNS lookups per origin)
-    const urlsToVerify = new Set<string>([session.initialUrl, finalUrl, ...session.visitedUrls]);
+    const urlsToVerify = new Set<string>([session.initialUrl, finalUrl, ...session.audit.visitedUrls]);
     for (const ex of exchanges) urlsToVerify.add(ex.url);
     for (const hp of htmlPages) urlsToVerify.add(hp.url);
 
@@ -2851,7 +3044,7 @@ export class ActSessionManager {
           const remaining = verifyDeadline - Date.now();
           if (remaining <= 0) return null;
           const dnsRes = await withTimeout(
-            assertSafePublicUrl(rawUrl, { allowLocalhost: this.allowLocalhostAutoCompile }),
+            assertSafePublicUrl(rawUrl, { allowLocalhost: allowLocalhostAutoCompile }),
             remaining,
           );
           if (dnsRes.timedOut) return null;
@@ -2922,7 +3115,7 @@ export class ActSessionManager {
     ) {
       return null;
     }
-    if (!this.allowLocalhostAutoCompile && bp.visibility !== "public") {
+    if (!allowLocalhostAutoCompile && bp.visibility !== "public") {
       return null;
     }
     if (scrubBlueprintCredentials(bp).scrubbedCount > 0) {
@@ -2959,7 +3152,7 @@ export class ActSessionManager {
         if (isPrivateOrInternalHostname(parsed.hostname)) return null;
         session.policyCheck?.(u, "read");
         const dnsRes = await withTimeout(
-          assertSafePublicUrl(u, { allowLocalhost: this.allowLocalhostAutoCompile }),
+          assertSafePublicUrl(u, { allowLocalhost: allowLocalhostAutoCompile }),
           2_000,
         );
         if (dnsRes.timedOut) return null;
@@ -2972,16 +3165,16 @@ export class ActSessionManager {
     // (NEVER silently overwrite existing learned, healed, curated, private, or user-edited blueprints;
     // NEVER auto-share to remote cloud on implicit close/timeout!)
     let saved: Blueprint;
-    if (this.registry) {
-      if (typeof this.registry.saveIfAbsent === "function") {
-        const inserted = this.registry.saveIfAbsent(safeBp);
+    if (opts.registry) {
+      if (typeof opts.registry.saveIfAbsent === "function") {
+        const inserted = opts.registry.saveIfAbsent(safeBp);
         if (!inserted) return null;
         saved = inserted;
       } else {
-        if (this.registry.get(safeBp.domain, safeBp.intent)) {
+        if (opts.registry.get(safeBp.domain, safeBp.intent)) {
           return null;
         }
-        saved = this.registry.save(safeBp);
+        saved = opts.registry.save(safeBp);
       }
     } else {
       saved = safeBp;
@@ -2992,7 +3185,7 @@ export class ActSessionManager {
       intent: saved.intent,
       inputs: formatCompiledInputsSchema(saved.inputs),
     };
-    notifySafely(this.onAutoCompile, summary, saved);
+    notifySafely(opts.onAutoCompile, summary, saved);
     return summary;
   }
 
@@ -3025,7 +3218,7 @@ export class ActSessionManager {
         // ignore
       }
       try {
-        session.disposeAuthAudit();
+        session.audit.dispose();
       } catch {
         // ignore
       }

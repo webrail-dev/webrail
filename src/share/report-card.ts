@@ -48,7 +48,10 @@ export interface AgentReadinessInput {
   structuredSignalsCount?: number;
   discoveredActionsCount?: number;
   extractedItemsCount?: number;
+  /** The site publishes at least one valid action in /.well-known/webrail.json. */
   hasWellKnownManifest?: boolean;
+  /** Why a file that exists cannot be used. */
+  wellKnownProblem?: string;
   hasStructuredData?: boolean;
   blockedReason?: string;
 }
@@ -103,6 +106,7 @@ export interface SavingsReceiptMetrics {
 export type ReplayShareErrorCode =
   | "REPLAY_SHARE_WRITE_BLOCKED"
   | "REPLAY_SHARE_INTERNAL_BLOCKED"
+  | "REPLAY_SHARE_AUTHENTICATED_BLOCKED"
   | "REPLAY_SHARE_INTEGRITY_FAILED"
   | "REPLAY_SHARE_SECRET_BLOCKED";
 
@@ -729,6 +733,8 @@ export function computeAgentReadinessGrade(input: AgentReadinessInput): AgentRea
 
   const siteOwnerCta = hasWellKnownManifest
     ? "/.well-known/webrail.json detected (official Grade A+ agent manifest)"
+    : input.wellKnownProblem
+      ? `/.well-known/webrail.json was found but does not count yet: ${input.wellKnownProblem}`
     : grade === "A+"
       ? "Own this site? Publish /.well-known/webrail.json to declare official agent endpoints."
       : "Own this site? Add /.well-known/webrail.json to boost agent-readiness (+15 pts).";
@@ -805,7 +811,7 @@ export function formatAgentReportCardText(report: AgentReadinessReport): string 
 }
 
 /**
- * Renders a Clerk-styled 1200x630 OG-ready SVG Agent Cost Report Card matching Studio Canvas.
+ * Renders a 1200x630 OG-ready SVG Agent Cost Report Card matching Studio Canvas.
  * Strictly XML-escapes every dynamic string (zero XSS/injection, zero external assets, zero em dashes).
  */
 export function renderAgentReportCardSvg(report: AgentReadinessReport): string {
@@ -919,7 +925,7 @@ export function renderAgentReportCardSvg(report: AgentReadinessReport): string {
     </clipPath>
   </defs>
 
-  <!-- Subtle tinted Clerk canvas backdrop -->
+  <!-- Subtle tinted backdrop -->
   <rect width="1200" height="630" fill="url(#bgTint)"/>
 
   <!-- Crisp white outer card -->
@@ -1084,8 +1090,8 @@ export function computeSavingsReceiptMetrics(stats: LocalUsageStats): SavingsRec
 }
 
 /**
- * Renders a crisp Clerk-styled 960x540 SVG Savings Receipt with honest fallback reporting,
- * proper singular/plural copy, 0-run getting-started state, and low-run RAM-first viral hero.
+ * Renders a crisp 960x540 SVG Savings Receipt with honest fallback reporting,
+ * proper singular/plural copy, 0-run getting-started state, and low-run RAM-first headline.
  */
 export function renderSavingsReceiptSvg(stats: LocalUsageStats): string {
   const m = computeSavingsReceiptMetrics(stats);
@@ -2610,6 +2616,7 @@ function buildAllowlistedScrubbedTrace(trace: FlightTraceRecord): {
     mode: dto.mode,
     domain: dto.domain,
     intent: dto.intent,
+    authenticated: false,
     request: {
       method: dto.request.method,
       url: dto.request.url,
@@ -2693,6 +2700,18 @@ export function validatePublicReplayExport(
       errorCode: "REPLAY_SHARE_INTERNAL_BLOCKED",
       reason:
         "Internal, loopback, private-IP, login-walled, CSRF-authenticated, or non-http(s) traces cannot be exported for public sharing.",
+    };
+  }
+
+  // The exported page states that no cookies or tokens were used, so the recording has to say so.
+  if (trace.authenticated !== false) {
+    return {
+      ok: false,
+      errorCode: "REPLAY_SHARE_AUTHENTICATED_BLOCKED",
+      reason:
+        trace.authenticated === true
+          ? "This run used a saved login, cookie, or vault secret, so its result may be private and cannot be shared."
+          : "This recording does not state that it ran without a login. Run the action again and share the new trace.",
     };
   }
 
@@ -3646,7 +3665,7 @@ export function exportVerifiedPublicReplay(
 }
 
 /**
- * Generates a standalone, zero-external-dependency, Clerk-styled Before-vs-After HTML Replay Report.
+ * Generates a standalone, zero-external-dependency Before-vs-After HTML Replay Report.
  * Delegates strictly to `exportVerifiedPublicReplay` (throws prefixed errorCode on any lock failure).
  */
 export function renderPublicReplayHtml(trace: FlightTraceRecord): string {

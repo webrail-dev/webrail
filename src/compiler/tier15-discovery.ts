@@ -1,13 +1,15 @@
 import net from "node:net";
-import * as cheerio from "cheerio";
+import { loadPage } from "../engine/bounded-dom.js";
 import { executeHttp } from "../engine/http-client.js";
-import { assertSafePublicUrl } from "../engine/net-guard.js";
+import { assertSafePublicUrl, isLocalhostAllowedByEnv } from "../engine/net-guard.js";
 import {
   isOfflineMode,
   MAX_EXTRACTION_LIMIT,
   parseStrictReadLimitParam,
 } from "../engine/safety-policy.js";
+import { isHostBoundToDomain } from "../engine/host-binding.js";
 import {
+  buildRequestUrl,
   classifyHttpResponseFailure,
   detectLoginWall,
   encodeJsonKeySegment,
@@ -32,12 +34,30 @@ import {
   type Blueprint,
   type FieldExtractRule,
 } from "../schema/blueprint.js";
+import {
+  answerType,
+  evaluateCandidateOutputContract,
+  toCandidateBlueprint,
+  validateCandidateBlueprint,
+} from "./action-bot.js";
+import { loadSiteOwnerFile, type OfficialAction } from "./site-owner-file.js";
+import { addPaging } from "./paging-infer.js";
+import type { PageResponse } from "../engine/paging.js";
 import { classifyRecordedVisibility } from "./recorder.js";
 import { alignSemanticFields } from "./diff-infer.js";
 import { inferHtmlBlueprintFromPages } from "./html-infer.js";
+import type { RecordKind } from "./intent-subject.js";
 import { createShopifySearchBlueprint } from "./shopify-template.js";
+import {
+  assessDiscoveryQuality,
+  assessSubject,
+  describeLowQuality,
+  type DiscoveryQuality,
+  type DiscoveryQualityCode,
+} from "./discovery-quality.js";
 
 export type Tier15Strategy =
+  | "site_owner_file"
   | "direct_json"
   | "shopify_suggest"
   | "shopify_products"
@@ -53,6 +73,8 @@ export interface Tier15DiscoveryOptions {
   url: string;
   intent: string;
   query?: string;
+  /** Set when compiling: an official action may then be checked with the example its site gives. */
+  useExampleInputs?: boolean;
   requiredFields?: string[];
   visibility?: "public" | "private";
   orgId?: string;
@@ -60,7 +82,7 @@ export interface Tier15DiscoveryOptions {
   /** Optional explicit upstream `?limit=`/`?per_page=` size for paginated APIs (separate from local extraction `limit`). */
   upstreamRequestLimit?: number;
   timeoutMs?: number;
-  /** Override localhost SSRF policy explicitly (defaults to false in production, true in VITEST/WEBRAIL_ALLOW_LOCALHOST). */
+  /** Override localhost SSRF policy explicitly (defaults to false in production, true with WEBRAIL_ALLOW_LOCALHOST). */
   allowLocalhost?: boolean;
   /** Explicit offline mode override (blocks all HTTP discovery egress). */
   offline?: boolean;
@@ -77,6 +99,8 @@ export interface Tier15DiscoveryResult {
   loginRequired?: boolean;
   serviceUnavailable?: boolean;
   failureKind?: PageFailureKind;
+  /** Set when the page was readable but only held menus, category tiles, headings or an unrelated feed. */
+  lowQuality?: DiscoveryQualityCode;
   needsBrowser: boolean;
   blueprint?: Blueprint;
   items: ExtractedItem[];
@@ -84,7 +108,7 @@ export interface Tier15DiscoveryResult {
 }
 
 function allowLocalhostInEnv(): boolean {
-  return process.env.VITEST === "true" || process.env.WEBRAIL_ALLOW_LOCALHOST === "true";
+  return isLocalhostAllowedByEnv();
 }
 
 const BOILERPLATE_JSON_ARRAY_KEY_RE =
@@ -434,7 +458,7 @@ function extractQueryFromUrl(
 }
 
 function isSpaShellHtml(html: string): boolean {
-  const $ = cheerio.load(html);
+  const $ = loadPage(html);
   const bodyText = $("body").clone().find("script,style,noscript").remove().end().text().replace(/\s+/g, " ").trim();
   const hasRootMount = $("#root, #app, #__next, [data-reactroot], app-root").length > 0;
   return hasRootMount && bodyText.length < 220;
@@ -514,6 +538,67 @@ function buildVerifiedJsonBlueprint(opts: {
 }
 
 /**
+ * The site's own action for what is asked, checked against a live answer, or null when the site publishes
+ * none. Only reads: discovery never sends anything that could change the site.
+ */
+async function tryOfficialAction(
+  opts: Tier15DiscoveryOptions,
+  site: { url: string; query?: string; limit: number; timeoutMs: number; allowLocal: boolean },
+): Promise<{ blueprint: Blueprint; items: ExtractedItem[] } | null> {
+  const file = await loadSiteOwnerFile(site.url, { allowLocalhost: site.allowLocal, policyCheck: opts.policyCheck });
+  const reads = file.actions.filter(
+    ({ blueprint }) => blueprint.actionKind === "read" && blueprint.tier1_http?.method === "GET",
+  );
+  const required = ({ blueprint }: OfficialAction): string[] =>
+    Object.entries(blueprint.inputs).flatMap(([name, def]) => (def.required && def.default === undefined ? [name] : []));
+  const official =
+    reads.find(({ blueprint }) => blueprint.intent === opts.intent) ??
+    (site.query && /search|find/.test(opts.intent)
+      ? reads.find((action) => /search|find/.test(action.blueprint.intent) && required(action).length === 1)
+      : undefined);
+  if (!official) return null;
+
+  const { blueprint } = official;
+  const params: Record<string, string | number | boolean> = { limit: site.limit };
+  for (const [name, def] of Object.entries(blueprint.inputs)) {
+    if (def.default !== undefined) params[name] = def.default;
+    else if (opts.useExampleInputs && !site.query && def.example !== undefined) params[name] = def.example;
+  }
+  const open = required(official).filter((name) => params[name] === undefined);
+  if (site.query && open.length === 1) params[open[0]!] = site.query;
+  else if (open.length > 0) return null;
+
+  const candidate = toCandidateBlueprint(official);
+  if (!validateCandidateBlueprint(candidate, blueprint.domain, { allowLocalhost: site.allowLocal }).ok) return null;
+  const url = buildRequestUrl(blueprint.tier1_http!.urlTemplate, blueprint.tier1_http!.queryParams, params);
+  const res = await executeHttp({
+    url,
+    method: "GET",
+    headers: blueprint.tier1_http!.headers ?? {},
+    impersonate: "none",
+    timeoutMs: site.timeoutMs,
+    enforcePublicHost: !site.allowLocal,
+    offline: opts.offline,
+    actionKind: "read",
+    policyCheck: opts.policyCheck,
+  });
+  const finalHost = new URL(res.finalUrl || url).hostname;
+  if (res.status !== 200 || !isHostBoundToDomain(finalHost, blueprint.domain, { credentialed: true })) return null;
+  if (!official.describesAnswer) {
+    candidate.tier1_http.responseType = answerType(res.headers, candidate.tier1_http.responseType);
+  }
+  const checked = evaluateCandidateOutputContract(candidate, res, url, { limit: site.limit });
+  if (!checked.ok) return null;
+  const t1 = checked.executableBlueprint.tier1_http!;
+  const origin = new URL(url).origin;
+  const items =
+    t1.responseType === "json"
+      ? extractFromJson(res.body, t1.itemsPath, t1.fields, origin, site.limit)
+      : extractFromHtml(res.body, t1.itemSelector ?? "", t1.fallbackItemSelectors, t1.fields, origin, site.limit);
+  return items.length > 0 ? { blueprint: checked.executableBlueprint, items } : null;
+}
+
+/**
  * Automatic First-Run Direct-HTTP Discovery.
  * Attempts pure-HTTP discovery (Direct JSON, Shopify Storefront, WooCommerce/WordPress REST,
  * __NEXT_DATA__, JSON-LD, RSS/Atom, Semantic SSR HTML) in ~300-500ms with ZERO browser launched.
@@ -521,6 +606,24 @@ function buildVerifiedJsonBlueprint(opts: {
  */
 export async function discoverTier15Http(
   opts: Tier15DiscoveryOptions,
+): Promise<Tier15DiscoveryResult> {
+  const seen: { page?: PageResponse } = {};
+  const found = await discoverFirstPage(opts, seen);
+  if (!found.ok || !found.blueprint) return found;
+  return {
+    ...found,
+    blueprint: await addPaging(found.blueprint, {
+      params: opts.query ? { query: opts.query, q: opts.query } : {},
+      offline: opts.offline,
+      policyCheck: opts.policyCheck,
+      firstPage: seen.page,
+    }),
+  };
+}
+
+async function discoverFirstPage(
+  opts: Tier15DiscoveryOptions,
+  seen: { page?: PageResponse },
 ): Promise<Tier15DiscoveryResult> {
   const start = performance.now();
   if (isOfflineMode(opts.offline)) {
@@ -619,6 +722,40 @@ export async function discoverTier15Http(
   const impersonate = isLocal ? "none" : "chrome";
   const queryInfo = extractQueryFromUrl(urlObj, opts.query);
 
+  // Runs next to the page request, so a site without the file costs no extra waiting time.
+  const officialLookup = tryOfficialAction(opts, {
+    url: urlObj.toString(),
+    query: queryInfo.value,
+    limit,
+    timeoutMs: Math.min(timeoutMs, 5000),
+    allowLocal,
+  }).catch(() => null);
+  const officialResult = async (): Promise<Tier15DiscoveryResult | null> => {
+    const found = await officialLookup;
+    if (!found) return null;
+    const named = sanitizeBlueprint({
+      ...found.blueprint,
+      id: `${domain}/${opts.intent}`,
+      domain,
+      intent: opts.intent,
+      visibility: effectiveVisibility,
+      orgId: opts.orgId,
+      source: "learned",
+    });
+    const blueprint = applyCallerRequiredFields(named, found.items, found.items, limit);
+    if (!blueprint) return null;
+    return {
+      ok: true,
+      tier: "tier1.5_http_discovery",
+      strategy: "site_owner_file",
+      latencyMs: Math.round(performance.now() - start),
+      needsBrowser: false,
+      blueprint,
+      items: found.items,
+      summary: `Used the official action ${found.blueprint.intent} that ${found.blueprint.domain} publishes for agents.`,
+    };
+  };
+
   let primaryRes: Awaited<ReturnType<typeof executeHttp>>;
   try {
     primaryRes = await executeHttp({
@@ -639,6 +776,8 @@ export async function discoverTier15Http(
     if (/POLICY_[A-Z_]+/.test(rawMsg)) {
       throw err;
     }
+    const official = await officialResult();
+    if (official) return official;
     const safeErr = sanitizeDiagnosticMessage(rawMsg);
     return {
       ok: false,
@@ -650,6 +789,10 @@ export async function discoverTier15Http(
       summary: `Direct HTTP fetch failed (${safeErr}); using browser fallback.`,
     };
   }
+
+  // What the site publishes for agents comes before anything guessed from its pages.
+  const official = await officialResult();
+  if (official) return official;
 
   // Use the post-redirect final URL & origin for relative link resolution and same-origin probes,
   // while keeping `domain` bound to the caller's requested hostname so subsequent runs always find the blueprint.
@@ -723,6 +866,7 @@ export async function discoverTier15Http(
       }
     }
   }
+  seen.page = { body: primaryRes.body, headers: primaryRes.headers, url: effectiveFinalUrl };
   const effectiveOrigin = effectiveUrlObj.origin;
   // Single authoritative permitted origin for same-origin RSS/WordPress discovery across redirects
   const allowedOrigin = effectiveOrigin;
@@ -793,6 +937,39 @@ export async function discoverTier15Http(
     }
   })();
 
+  // Remembers why a well-formed but wrong candidate was turned down, so the caller hears the real reason.
+  let rejectedQuality: Extract<DiscoveryQuality, { ok: false }> | null = null;
+  const passesQuality = (
+    items: ExtractedItem[],
+    source: { path?: string; linkedFeed?: boolean; kind?: RecordKind },
+  ): boolean => {
+    const input = {
+      items,
+      intent: opts.intent,
+      requestedUrl: urlObj.toString(),
+      source: source.path,
+      ...(source.kind ? { sourceKind: source.kind } : {}),
+      ...(source.linkedFeed ? { linkedFeed: { pageHtml: primaryRes.body } } : {}),
+    };
+    // Search results were already matched against the query itself; they can still be of another kind.
+    const quality = effectiveQueryInfo.value ? assessSubject(input) : assessDiscoveryQuality(input);
+    if (quality.ok) return true;
+    rejectedQuality ??= quality;
+    return false;
+  };
+  /** For sources whose shape is already certain (a platform API, a JSON or feed URL): only the kind can be wrong. */
+  const passesSubject = (items: ExtractedItem[], path: string | undefined, kind?: RecordKind): boolean => {
+    const quality = assessSubject({
+      items,
+      intent: opts.intent,
+      requestedUrl: urlObj.toString(),
+      source: path,
+      ...(kind ? { sourceKind: kind } : {}),
+    });
+    if (!quality.ok) rejectedQuality ??= quality;
+    return quality.ok;
+  };
+
   // Strategy 1: Direct JSON endpoint
   if (
     primaryRes.status >= 200 &&
@@ -828,7 +1005,7 @@ export async function discoverTier15Http(
           for (const [k, v] of effectiveUrlObj.searchParams.entries()) {
             if (isSensitiveParamKey(k) || isSensitiveSecretValue(v)) {
               inlineScrubbed++;
-              const safeParam = k.replace(/[^a-zA-Z0-9_]+/g, "_").replace(/^_+|_+$/g, "") || "token";
+              const safeParam = k.replace(/[^a-zA-Z0-9_]+/g, "_").replace(/^_+|(?<!_)_+$/g, "") || "token";
               qp[k] = `{{${safeParam}}}`;
               inputs[safeParam] = {
                 type: "string",
@@ -907,7 +1084,7 @@ export async function discoverTier15Http(
                 outCheck.valid && outItems.length >= 1
                   ? applyCallerRequiredFields(finalBp, built.items, outItems, limit)
                   : null;
-              if (validatedJsonBp) {
+              if (validatedJsonBp && passesSubject(outItems, finalBp.tier1_http!.itemsPath)) {
                 const latencyMs = Math.round(performance.now() - start);
                 return {
                   ok: true,
@@ -963,7 +1140,7 @@ export async function discoverTier15Http(
         if (isSensitiveParamKey(k) || isSensitiveSecretValue(v)) {
           rssInlineScrubbed++;
           const safeParam =
-            k.replace(/[^a-zA-Z0-9_]+/g, "_").replace(/^_+|_+$/g, "") || "token";
+            k.replace(/[^a-zA-Z0-9_]+/g, "_").replace(/^_+|(?<!_)_+$/g, "") || "token";
           rssQp[k] = `{{${safeParam}}}`;
           rssInputs[safeParam] = {
             type: "string",
@@ -1057,7 +1234,7 @@ export async function discoverTier15Http(
             outCheck.valid && outItems.length >= 1
               ? applyCallerRequiredFields(bp, sampledItems, outItems, limit)
               : null;
-          if (validatedRssBp) {
+          if (validatedRssBp && passesSubject(outItems, undefined)) {
             const latencyMs = Math.round(performance.now() - start);
             return {
               ok: true,
@@ -1088,7 +1265,7 @@ export async function discoverTier15Http(
   }
 
   const html = primaryRes.body;
-  const $ = cheerio.load(html);
+  const $ = loadPage(html);
 
   // Strategy 2: Shopify Storefront native JSON auto-discovery (0 browser!)
   const looksShopify =
@@ -1135,7 +1312,7 @@ export async function discoverTier15Http(
             check.valid && outCheck.valid && outItems.length >= 1
               ? applyCallerRequiredFields(shopifyBp, items, outItems, limit)
               : null;
-          if (validatedShopifyBp) {
+          if (validatedShopifyBp && passesSubject(outItems, undefined, "product")) {
             const latencyMs = Math.round(performance.now() - start);
             return {
               ok: true,
@@ -1278,7 +1455,7 @@ export async function discoverTier15Http(
               !hydrationContractFailed && outCheck.valid && outItems.length >= 1
                 ? applyCallerRequiredFields(built.blueprint, built.items, outItems, limit)
                 : null;
-            if (validatedProdBp) {
+            if (validatedProdBp && passesSubject(outItems, undefined, "product")) {
               const latencyMs = Math.round(performance.now() - start);
               return {
                 ok: true,
@@ -1763,7 +1940,8 @@ export async function discoverTier15Http(
               !wpHydrationFailed && outCheck.valid && outItems.length >= 1
                 ? applyCallerRequiredFields(built.blueprint, built.items, outItems, limit)
                 : null;
-            if (!validatedWpBp) {
+            const wpKind = cand.strategy === "woocommerce_rest" ? "product" : "article";
+            if (!validatedWpBp || !passesSubject(outItems, undefined, wpKind)) {
               continue;
             }
             const latencyMs = Math.round(performance.now() - start);
@@ -1906,6 +2084,7 @@ export async function discoverTier15Http(
           0,
         );
         if (maxRssPrefixFreq >= 3) return null;
+        if (!passesQuality(sampledItems, { linkedFeed: true, kind: "article" })) return null;
         const outItems =
           limit <= DISCOVERY_SAMPLE_LIMIT
             ? sampledItems.slice(0, limit)
@@ -2108,6 +2287,9 @@ export async function discoverTier15Http(
           finalBp = undefined;
         }
       }
+      if (finalBp && !passesQuality(sampledItems, { path: t1.itemSelector ?? t1.itemsPath })) {
+        finalBp = undefined;
+      }
       if (finalBp) {
         const strategy: Tier15Strategy =
           inferred.responseType === "nextdata"
@@ -2190,6 +2372,7 @@ export async function discoverTier15Http(
 
   const spaDetected = isSpaShellHtml(html);
   const latencyMs = Math.round(performance.now() - start);
+  const rejected = rejectedQuality as Extract<DiscoveryQuality, { ok: false }> | null;
   const fallbackLoginReason = detectLoginWall(html, effectiveFinalUrl, contentType);
   if (fallbackLoginReason) {
     return {
@@ -2202,6 +2385,18 @@ export async function discoverTier15Http(
       needsBrowser: true,
       items: [],
       summary: `Login required on ${domain} (${fallbackLoginReason}, ${latencyMs}ms). Sign in once via \`npx webrail login ${safeLoginOrigin}\` or attach Chrome via: npx webrail compile <url> <intent> --private --cdp http://127.0.0.1:9222`,
+    };
+  }
+  if (rejected) {
+    return {
+      ok: false,
+      tier: "tier1.5_http_discovery",
+      strategy: "none",
+      latencyMs,
+      lowQuality: rejected.code,
+      needsBrowser: true,
+      items: [],
+      summary: describeLowQuality(rejected, domain),
     };
   }
   return {

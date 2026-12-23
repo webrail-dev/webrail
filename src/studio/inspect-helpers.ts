@@ -7,7 +7,7 @@ import {
 } from "../engine/net-guard.js";
 import type { AccessBoundaryKind, PageState } from "../engine/page-state.js";
 import { isLikelyPaymentCard } from "../vault/local-vault.js";
-import { isPrivateOrInternalReplayTarget, shellQuoteSafe } from "../viral/report-card.js";
+import { isPrivateOrInternalReplayTarget, shellQuoteSafe } from "../share/report-card.js";
 
 export interface StudioRecoveryInfo {
   kind:

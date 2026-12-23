@@ -677,7 +677,7 @@ function redactPathPartForVcr(
       const safePrefix = (matchedPrefix ?? "")
         .toLowerCase()
         .replace(/[^a-z0-9]+/g, "_")
-        .replace(/^_+|_+$/g, "");
+        .replace(/^_+|(?<!_)_+$/g, "");
       const placeholder = precededBySensitive && safePrefix ? `{{${safePrefix}_token}}` : "{{path_token}}";
       outSegs[i] = placeholder;
       modified = true;
@@ -927,6 +927,16 @@ export class VcrFixtureStore {
       path.resolve(process.cwd(), ".webrail/fixtures");
   }
 
+  /** The default folder lives in the project, so it must not be a link that leads out of it. */
+  private assertFixtureDirInsideProject(): void {
+    if (this.dir !== path.resolve(process.cwd(), ".webrail/fixtures")) return;
+    for (const dir of [path.dirname(this.dir), this.dir]) {
+      if (fs.lstatSync(dir, { throwIfNoEntry: false })?.isSymbolicLink()) {
+        throw new Error(`SYMLINK_ESCAPE_BLOCKED: Refusing to write fixtures through link "${dir}".`);
+      }
+    }
+  }
+
   private safeActionId(domain: string, intent: string): string {
     const normDom = normalizeDomain(domain);
     const cleaned = `${normDom}__${intent}`.replace(/[^a-zA-Z0-9._-]/g, "_");
@@ -1039,6 +1049,7 @@ export class VcrFixtureStore {
   ): string {
     const safeParams = scrubSensitiveParamsForVcr(params);
     const { fullPath, hash } = this.filePath(domain, intent, params, limit, actorScope);
+    this.assertFixtureDirInsideProject();
     fs.mkdirSync(this.dir, { recursive: true, mode: 0o700 });
     // Never steal ownership of a user's manual `webrail snapshot` fixture when saving a promote-managed fixture!
     let effectiveManagedBy = fixture.managedBy;
@@ -1081,10 +1092,20 @@ export class VcrFixtureStore {
       params: safeParams,
       limit,
     };
-    fs.writeFileSync(fullPath, JSON.stringify(record, null, 2) + "\n", {
-      encoding: "utf-8",
-      mode: 0o600,
-    });
+    // Write beside the target and rename: a link planted at the fixture path (for example in a
+    // cloned repository) is replaced instead of being followed to a file elsewhere.
+    const tmpPath = `${fullPath}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
+    try {
+      fs.writeFileSync(tmpPath, JSON.stringify(record, null, 2) + "\n", {
+        encoding: "utf-8",
+        mode: 0o600,
+        flag: "wx",
+      });
+      fs.renameSync(tmpPath, fullPath);
+    } catch (err) {
+      fs.rmSync(tmpPath, { force: true });
+      throw err;
+    }
     return fullPath;
   }
 }

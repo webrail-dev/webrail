@@ -7,6 +7,9 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { Browser, BrowserContext, Page } from "playwright";
 import { BlueprintRegistry, normalizeDomain } from "../registry/store.js";
+import { SessionManager } from "../engine/session-manager.js";
+import { buildHome } from "../sites/home.js";
+import { checkMySites, takeSiteNotices } from "../sites/my-sites.js";
 import { BlueprintSchema, type Blueprint } from "../schema/blueprint.js";
 import { WebRailRunner } from "../engine/runner.js";
 import { closeSharedBrowser, getSharedBrowser, launchChromiumWithFallback } from "../engine/dom-runner.js";
@@ -37,8 +40,6 @@ import {
   type CompactAxSnapshot,
 } from "../engine/cdp-fallback.js";
 import { createCanonicalNamespaces, fanoutRun } from "../canonical/interfaces.js";
-import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
-import { createWebRailMcpServer } from "../mcp/server.js";
 import {
   getWatchInBrowserPreference,
   setWatchInBrowserPreference,
@@ -73,7 +74,7 @@ import {
   isPrivateOrInternalReplayTarget,
   sanitizePublicShareUrlCanonical,
   shellQuoteSafe,
-} from "../viral/report-card.js";
+} from "../share/report-card.js";
 import {
   DEFAULT_POLICY,
   assertPolicyHasNoSecrets,
@@ -114,6 +115,9 @@ import {
   validateStudioInspectUrl,
   type StudioActionBotSummary,
 } from "./inspect-helpers.js";
+import { loadSiteOwnerFile } from "../compiler/site-owner-file.js";
+import { describeActionChange, summarizeActionChange } from "../schema/action-change.js";
+import { HealDemo } from "./heal-demo.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_BLUEPRINTS_DIR = path.resolve(__dirname, "../../blueprints");
@@ -275,6 +279,7 @@ export interface StudioServerOptions {
   inspectPageState?: typeof fetchPageState;
   /** Optional test hook overriding live runStaticActionBot. */
   inspectActionBot?: typeof runStaticActionBot;
+  inspectSiteOwnerFile?: typeof loadSiteOwnerFile;
   /** Explicit offline mode override (also honors WEBRAIL_OFFLINE=1|true). */
   offline?: boolean;
   /** Project root for webrail.lock / .webrail/tools / webrail.policy.json (defaults to process.cwd()). */
@@ -283,8 +288,33 @@ export interface StudioServerOptions {
   tracesDir?: string;
 }
 
+const sha256 = (value: string): Buffer => crypto.createHash("sha256").update(value, "utf-8").digest();
+
+/** The page is a static string, so its own inline script is allowed by hash and nothing else runs. */
+const STUDIO_SCRIPT_HASHES = [...STUDIO_HTML.matchAll(/<script>([\s\S]*?)<\/script>/g)]
+  .map((m) => `'sha256-${sha256(m[1]!).toString("base64")}'`)
+  .join(" ");
+
 const STUDIO_HTML_CSP =
-  "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; object-src 'none'; base-uri 'self'";
+  `default-src 'self'; script-src ${STUDIO_SCRIPT_HASHES}; ` +
+  "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; object-src 'none'; base-uri 'self'";
+
+function sendStudioTokenRequired(res: http.ServerResponse): void {
+  const message = "This Studio page was not opened from its launch link, so it is read-only.";
+  const hint = "Open the full link that `webrail studio` printed in the terminal.";
+  sendJson(res, 401, {
+    ok: false,
+    errorCode: "STUDIO_TOKEN_REQUIRED",
+    error: `${message} ${hint}`,
+    recovery: {
+      kind: "token_required",
+      title: "Open Studio from its launch link",
+      message,
+      hint,
+      canEscalateBrowser: false,
+    },
+  });
+}
 
 function sendStudioOfflineBlocked(res: http.ServerResponse, url?: string): void {
   sendJson(res, 503, {
@@ -431,14 +461,40 @@ export function createStudioServer(
 ) {
   const registry = new BlueprintRegistry(registryDir);
   const runner = new WebRailRunner(registry);
+  const homeSessions = new SessionManager();
   const ap402Store = new Ap402SandboxStore();
+  const healDemo = new HealDemo();
   const inspectFetcher = opts.inspectPageState ?? fetchPageState;
   const inspectScanner = opts.inspectActionBot ?? runStaticActionBot;
   const hasMockInspectors = Boolean(opts.inspectPageState || opts.inspectActionBot);
+  // Pages supplied by the caller have no site behind them to ask.
+  const readSiteOwnerFile: typeof loadSiteOwnerFile =
+    opts.inspectSiteOwnerFile ??
+    (hasMockInspectors
+      ? async (url) => ({ url, found: false, actions: [], rejected: [] })
+      : loadSiteOwnerFile);
   const isStudioOffline = () => isOfflineMode(opts.offline);
   const projectDir = path.resolve(opts.projectDir ?? process.cwd());
   const tracesDir = opts.tracesDir ? path.resolve(opts.tracesDir) : undefined;
   let boundPort = port;
+
+  // Host and Origin checks stop web pages, not other local processes. Anything that changes state
+  // must also present this per-launch secret, which only the printed launch link carries.
+  const launchToken = crypto.randomBytes(32).toString("base64url");
+  const launchTokenDigest = sha256(launchToken);
+  const isLaunchToken = (candidate: string | null | undefined): boolean =>
+    Boolean(candidate) && crypto.timingSafeEqual(launchTokenDigest, sha256(candidate!));
+  // Cookies ignore the port, so the name carries it: two Studios must not log each other out.
+  const launchCookieName = (): string => `webrail_studio_${boundPort}`;
+  const hasLaunchToken = (req: http.IncomingMessage): boolean => {
+    const header = req.headers["x-webrail-studio-token"];
+    if (typeof header === "string" && isLaunchToken(header.trim())) return true;
+    const prefix = `${launchCookieName()}=`;
+    return (req.headers.cookie ?? "")
+      .split(";")
+      .map((c) => c.trim())
+      .some((c) => c.startsWith(prefix) && isLaunchToken(c.slice(prefix.length)));
+  };
 
   const extractPrefixedCode = (err: unknown, fallback: string): { errorCode: string; error: string } => {
     const msg = err instanceof Error ? err.message : String(err ?? fallback);
@@ -725,55 +781,6 @@ export function createStudioServer(
         return;
       }
 
-      // Streamable HTTP MCP endpoint (/mcp) for local MCP clients
-      if (urlObj.pathname === "/mcp") {
-        if (reqOrigin && isExactSameOrigin(reqOrigin, reqHost)) {
-          res.setHeader("access-control-allow-origin", reqOrigin);
-          res.setHeader("vary", "Origin");
-        }
-        res.setHeader("access-control-allow-methods", "POST, OPTIONS");
-        res.setHeader(
-          "access-control-allow-headers",
-          "content-type, accept, authorization, x-webrail-key, mcp-session-id, mcp-protocol-version",
-        );
-        res.setHeader("access-control-expose-headers", "mcp-session-id");
-        if (req.method === "OPTIONS") {
-          res.writeHead(204);
-          res.end();
-          return;
-        }
-        if (req.method !== "POST") {
-          res.writeHead(405, { "content-type": "application/json", allow: "POST, OPTIONS" });
-          res.end(JSON.stringify({ ok: false, error: "Use POST /mcp" }));
-          return;
-        }
-        const rawAccept = String(req.headers.accept ?? "");
-        const wantsJsonOnly = !rawAccept.includes("text/event-stream");
-        if (!rawAccept.includes("application/json") || !rawAccept.includes("text/event-stream")) {
-          req.headers.accept = "application/json, text/event-stream";
-        }
-        console.log(`[mcp] ${req.method} ${urlObj.pathname} accept="${rawAccept}"`);
-        const mcpServer = createWebRailMcpServer(registryDir, {
-          allowLearn: false,
-          disableRemoteSync: true,
-          sharedRegistry: registry,
-          offline: isStudioOffline(),
-          projectDir,
-          tracesDir,
-        });
-        const transport = new StreamableHTTPServerTransport({
-          sessionIdGenerator: undefined,
-          enableJsonResponse: wantsJsonOnly,
-        });
-        await mcpServer.connect(transport);
-        await transport.handleRequest(req, res);
-        return;
-      }
-
-      if (urlObj.pathname.startsWith("/.well-known/") || urlObj.pathname === "/register") {
-        console.log(`[mcp-auth-probe] ${req.method} ${urlObj.pathname}`);
-      }
-
       // Studio /api/* is strictly same-origin (no cross-origin CORS reflection)
       if (urlObj.pathname.startsWith("/api/")) {
         res.setHeader("cache-control", "no-store");
@@ -782,9 +789,28 @@ export function createStudioServer(
           res.end();
           return;
         }
+        // Every non-GET route records traces, writes files, or starts a browser or live request.
+        if (req.method !== "GET" && !hasLaunchToken(req)) {
+          sendStudioTokenRequired(res);
+          return;
+        }
       }
 
       if (req.method === "GET" && urlObj.pathname === "/") {
+        const queryToken = urlObj.searchParams.get("token");
+        if (queryToken !== null) {
+          // Trade the token for a cookie and drop it from the address bar and history.
+          res.writeHead(302, {
+            location: "/",
+            "cache-control": "no-store",
+            "referrer-policy": "no-referrer",
+            ...(isLaunchToken(queryToken)
+              ? { "set-cookie": `${launchCookieName()}=${launchToken}; HttpOnly; SameSite=Strict; Path=/` }
+              : {}),
+          });
+          res.end();
+          return;
+        }
         res.writeHead(200, {
           "content-type": "text/html; charset=utf-8",
           "content-security-policy": STUDIO_HTML_CSP,
@@ -834,6 +860,31 @@ export function createStudioServer(
         return;
       }
 
+      if (req.method === "GET" && urlObj.pathname === "/api/home") {
+        sendJson(res, 200, { ok: true, ...buildHome(registry, { sessionManager: homeSessions, cwd: projectDir }) });
+        return;
+      }
+
+      if (req.method === "POST" && urlObj.pathname === "/api/home/check") {
+        const body = await readBody(req, { requireJsonContentType: true, maxBytes: 4 * 1024 });
+        const domain = typeof body.domain === "string" ? body.domain.trim() : "";
+        const intent = typeof body.intent === "string" ? body.intent.trim() : "";
+        if (!domain || !intent) {
+          sendJson(res, 400, { ok: false, error: "Name the site to check." });
+          return;
+        }
+        const checked = await checkMySites(
+          { registry, sync: runner.getSyncHooks(), sessionManager: homeSessions },
+          { domain, intent, force: true },
+        );
+        takeSiteNotices(); // the page shows it
+        sendJson(res, checked ? 200 : 409, {
+          ok: Boolean(checked),
+          ...(checked ? { site: checked[0] ?? null } : { error: "webrail is already checking your sites. Try again in a minute." }),
+        });
+        return;
+      }
+
       if (req.method === "GET" && urlObj.pathname === "/api/perception") {
         const stats = loadLocalStats();
         const allBlueprints = registry.list();
@@ -871,6 +922,7 @@ export function createStudioServer(
           });
         sendJson(res, 200, {
           ok: true,
+          unlocked: hasLaunchToken(req),
           watchInBrowser: getWatchInBrowserPreference(),
           speedupMultiplier,
           speedupLabel,
@@ -1173,18 +1225,10 @@ export function createStudioServer(
         const scanStructuredCount = actionBotSummary
           ? actionBotSummary.feedsAndSpecs.length + actionBotSummary.jsonLdActions.length
           : 0;
-        const hasWellKnownManifest = Boolean(
-          ps.links.some(
-            (l) =>
-              typeof l.url === "string" &&
-              l.url.toLowerCase().includes("/.well-known/webrail.json"),
-          ) ||
-            actionBotSummary?.feedsAndSpecs?.some(
-              (spec) =>
-                typeof spec.url === "string" &&
-                spec.url.toLowerCase().includes("/.well-known/webrail.json"),
-            ),
-        );
+        const siteOwnerFile = isPublicOk
+          ? await readSiteOwnerFile(finalUrl, { policyCheck: inspectPolicyCheck })
+          : undefined;
+        const hasWellKnownManifest = Boolean(siteOwnerFile && siteOwnerFile.actions.length > 0);
         const structuredSignalsCount =
           (ps.rawApiData ? 1 : 0) + (ps.tables.length > 0 ? 1 : 0) + scanStructuredCount;
         const discoveredActionsCount = ps.actions.length + ps.forms.length + scanActionsCount;
@@ -1196,6 +1240,8 @@ export function createStudioServer(
           actionKind: "read",
           mode: inspectMode,
           domain: finalHost,
+          // Plain HTTP without cookies or stored credentials.
+          authenticated: false,
           intent: "read_page",
           candidateBlueprint: topValidatedCandidate,
           method: "GET",
@@ -1294,6 +1340,7 @@ export function createStudioServer(
           extractedItemsCount: ps.items.length,
           hasStructuredData: structuredSignalsCount > 0,
           hasWellKnownManifest,
+          wellKnownProblem: siteOwnerFile?.problem,
           blockedReason: ps.blocked?.reason,
         });
         const shareEligible =
@@ -1892,13 +1939,8 @@ export function createStudioServer(
               rawHtmlTokensEst?: unknown;
             },
           );
-          const browserHasWellKnownManifest = Boolean(
-            renderedState.links.some(
-              (l) =>
-                typeof l.url === "string" &&
-                l.url.toLowerCase().includes("/.well-known/webrail.json"),
-            ),
-          );
+          const browserHasWellKnownManifest =
+            (await readSiteOwnerFile(resolvedFinalUrl)).actions.length > 0;
           const browserStructuredSignalsCount =
             (renderedState.rawApiData ? 1 : 0) + (renderedState.tables.length > 0 ? 1 : 0);
           const browserDiscoveredActionsCount =
@@ -2010,6 +2052,24 @@ export function createStudioServer(
             await ownedBrowser.close().catch(() => {});
           }
         }
+      }
+
+      // The same portal with its list of recent invoices, which changes its design during the self-heal demo
+      const healDemoPage =
+        req.method === "GET" ? healDemo.respond(urlObj.pathname, ap402Store.currentCsrfToken()) : null;
+      if (healDemoPage) {
+        if ("redirect" in healDemoPage) {
+          res.writeHead(302, { location: healDemoPage.redirect, "cache-control": "no-store" });
+          res.end();
+          return;
+        }
+        res.writeHead(200, {
+          "content-type": "text/html; charset=utf-8",
+          "content-security-policy": AP402_PORTAL_CSP,
+          "cache-control": "no-store",
+        });
+        res.end(healDemoPage.html);
+        return;
       }
 
       // Form AP-402 sandbox portal page: a plain server-rendered HTML form that a real
@@ -3253,6 +3313,7 @@ export function createStudioServer(
           return;
         }
         const runPolicyCheck = buildPolicyChecker();
+        const savedBefore = effectiveBp ? structuredClone(effectiveBp) : undefined;
         const result = await runner.run(
           domain,
           intent,
@@ -3292,6 +3353,7 @@ export function createStudioServer(
           actionKind: "read",
           mode: runTraceMode,
           domain: effectiveDomain,
+          authenticated: result.authenticated,
           intent: effectiveIntent,
           blueprint: effectiveBp ?? undefined,
           blueprintId: result.blueprintId,
@@ -3308,8 +3370,22 @@ export function createStudioServer(
           cwd: projectDir,
           tracesDir,
         });
+        const repairedNow = result.healed ? resolveEffectiveBlueprint(domain, intent).blueprint : undefined;
+        const repairChange =
+          savedBefore && repairedNow ? describeActionChange(savedBefore, repairedNow) : undefined;
         sendJson(res, 200, {
           ...result,
+          ...(repairChange
+            ? {
+                repair: {
+                  fromVersion: savedBefore!.version,
+                  toVersion: repairedNow!.version,
+                  change: repairChange,
+                  whatChanged: summarizeActionChange(repairChange),
+                  itemsAfter: result.items,
+                },
+              }
+            : {}),
           savings: runSavings,
           traceId: hookAfter.traceId,
           persisted: hookAfter.persisted,
@@ -3561,6 +3637,7 @@ export function createStudioServer(
             actionKind: "read",
             mode: raceTraceMode,
             domain: bp.domain,
+            authenticated: webrail.authenticated,
             intent: bp.intent,
             blueprint: bp,
             blueprintId: webrail.blueprintId,
@@ -3632,8 +3709,8 @@ export function createStudioServer(
         }
         const healPolicyBefore = RuntimeHook.beforeAction({
           frontDoor: "studio_run",
-          domain: "amazon.com",
-          intent: "search_products",
+          domain: "ap402.local",
+          intent: "list_invoices",
           actionKind: "read",
           method: "GET",
           cwd: projectDir,
@@ -3643,73 +3720,7 @@ export function createStudioServer(
           sendPolicyBlocked(res, healPolicyBefore);
           return;
         }
-        const healPolicyCheck = buildPolicyChecker();
-        const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "webrail-studio-heal-"));
-        try {
-          const tmpReg = new BlueprintRegistry(tmpDir);
-          // Isolate demo-heal runner from process.cwd/.webrail/tools/ and local stats
-          const tmpRunner = new WebRailRunner(tmpReg, undefined, {
-            disableProjectOverlay: true,
-            skipLocalStats: true,
-          });
-          const amz = registry.get("amazon.com", "search_products");
-          if (!amz) throw new Error("amazon.com/search_products not seeded");
-          const broken = structuredClone(amz);
-          if (broken.tier1_http) {
-            broken.tier1_http.itemSelector = "div.BROKEN_SELECTOR_SIM";
-            broken.tier1_http.fallbackItemSelectors = [];
-          }
-          if (broken.tier2_dom) {
-            broken.tier2_dom.itemSelector = "div.BROKEN_SELECTOR_SIM";
-            broken.tier2_dom.fallbackItemSelectors = [];
-          }
-          tmpReg.save(broken);
-          const healRun = await tmpRunner.run(
-            "amazon.com",
-            "search_products",
-            { query: "mechanical keyboard", limit: 3 },
-            {
-              autoHeal: true,
-              limit: 3,
-              cwd: projectDir,
-              disableProjectOverlay: true,
-              skipLocalStats: true,
-              policyCheck: healPolicyCheck,
-            },
-          );
-          const postHealRun = await tmpRunner.run(
-            "amazon.com",
-            "search_products",
-            { query: "usb c hub", limit: 3 },
-            {
-              autoHeal: false,
-              limit: 3,
-              cwd: projectDir,
-              disableProjectOverlay: true,
-              skipLocalStats: true,
-              policyCheck: healPolicyCheck,
-            },
-          );
-          const healOk = Boolean(healRun.ok && healRun.healed && postHealRun.ok);
-          const healError = !healRun.ok
-            ? (healRun.error || "Initial self-heal run failed.")
-            : !healRun.healed
-              ? "Selector repair did not trigger self-healing."
-              : !postHealRun.ok
-                ? (postHealRun.error || "Post-heal verification run failed.")
-                : undefined;
-          res.writeHead(200, { "content-type": "application/json" });
-          res.end(
-            JSON.stringify({
-              ok: healOk,
-              ...(healError ? { error: healError } : {}),
-              healRun,
-              postHealRun,
-            }),
-          );
-        } finally {
-          fs.rmSync(tmpDir, { recursive: true, force: true });
-        }
+        sendJson(res, 200, { ...(await healDemo.run(boundPort)) });
         return;
       }
 
@@ -3729,14 +3740,16 @@ export function createStudioServer(
 
   return {
     server,
+    launchToken,
     start: () =>
-      new Promise<{ url: string; port: number }>((resolve, reject) => {
+      new Promise<{ url: string; launchUrl: string; port: number }>((resolve, reject) => {
         server.once("error", reject);
         server.listen(port, "127.0.0.1", () => {
           const addr = server.address();
           const actual = typeof addr === "object" && addr ? addr.port : port;
           boundPort = actual;
-          resolve({ url: `http://127.0.0.1:${actual}`, port: actual });
+          const url = `http://127.0.0.1:${actual}`;
+          resolve({ url, launchUrl: `${url}/?token=${launchToken}`, port: actual });
         });
       }),
     stop: async () => {
@@ -4243,7 +4256,7 @@ if (import.meta.url === `file://${process.argv[1]}`) {
   const port = Number(process.env.WEBRAIL_STUDIO_PORT ?? 8788);
   const studio = createStudioServer(DEFAULT_BLUEPRINTS_DIR, port);
   const started = await studio.start();
-  console.log(`webrail studio running locally at ${started.url}`);
+  console.log(`webrail studio running locally at ${started.launchUrl}`);
   let stopping = false;
   const shutdown = () => {
     if (stopping) return;

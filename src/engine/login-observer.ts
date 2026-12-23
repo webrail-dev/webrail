@@ -1,0 +1,670 @@
+import type { BrowserContext, CDPSession, Frame, Page, Request, Response } from "playwright";
+import { findLoginField, isNoSignInStart, isSignUpForm, tickStaySignedIn } from "./login-form.js";
+import { PERMISSION_PLACE, accountShownOn, flowOfArrival, isRepeatable, readQuestion, type SeenStep, type WayIn } from "./provider-steps.js";
+import { isSameSiteHost } from "./public-suffix.js";
+import { isStateChangingGetUrl } from "./safety-policy.js";
+import type { PinnedDeviceFingerprint } from "./session-manager.js";
+
+export interface KeepaliveCandidate {
+  url: string;
+  score: number;
+}
+
+/** What one sign-in showed about a site, so later checks and sign-ins need no manual setup. */
+export interface LoginObservation {
+  /** Address that leads to the login form and can be opened again later. */
+  loginUrl?: string;
+  /** Host whose page held the login form. */
+  formHost?: string;
+  /** Another site that handled the sign-in, such as a company identity provider. */
+  identity?: { host: string; otherHosts: string[]; entryUrl: string; button?: string; press?: WayIn; accounts?: Record<string, string>; steps?: SeenStep[] };
+  /** Page the person ended on. */
+  landingUrl?: string;
+  /** Requests of the signed-in app, best first, that may tell whether the session is alive. */
+  candidates: KeepaliveCandidate[];
+  /** The site ties its cookies to a key inside the browser, so copies stop working after minutes. */
+  deviceBound: boolean;
+  /** The site asked for a one-time code. */
+  askedForCode: boolean;
+  fingerprint?: PinnedDeviceFingerprint;
+}
+
+export interface TypedCredentials {
+  username?: string;
+  password: string;
+  /** Host of the page they were typed on. */
+  host: string;
+}
+
+/** Query values that work only once or carry a secret, so an address with them must not be kept. */
+const ONE_TIME_QUERY_RE =
+  /^(?:state|nonce|code|code_challenge(?:_method)?|saml(?:request|response)|relaystate|ticket|flow(?:id)?|session.*|sid|.*token|assertion|sig(?:nature)?|key|api_?key|password|login_challenge|consent_challenge|execution|otp|hash|expires?|x-amz-.*)$/i;
+const CACHE_BUSTER_RE = /^(?:_|t|ts|cb|r|rnd|random|time|timestamp|nocache|cachebust(?:er)?|utm_.*|gclid|fbclid)$/i;
+const AUTH_URL_RE = /(?:^|[/._-])(?:log-?in|sign-?in|signon|sso|saml2?|oauth2?|oidc|openid.*|adfs|auth(?:enticate|orize)?|idp|connect|accounts?|identity)(?:[/?#._-]|$)/i;
+const WHO_AM_I_RE =
+  /(?:^|[/._-])(?:me|whoami|session|current[-_]?user|user(?:info|[-_]?data)?|account|profile|viewer|self|identity|keep-?alive|heartbeat|status)(?:$|[/.?_-])/i;
+const NOT_A_CHECK_RE =
+  /log-?out|sign-?out|sign-?off|track|beacon|collect|analytics|telemetry|metric|pixel|advert|sentry|captcha|csrf|manifest|locale|i18n|translation|config\b|feature-?flag/i;
+/** The way in to a sign-in. Opening one later would start a new sign-in and says nothing about this one. */
+const STARTS_SIGN_IN_RE =
+  /(?:^|[/_.-])(?:log[-_]?in|sign[-_]?in|sso|saml2?|oauth2?|authorize|initiate|callback|two[-_]?factor)(?:[/_.?-]|$)/i;
+const MAX_CANDIDATES = 40;
+
+/** The address without parts that change on every visit, or null when it cannot be opened again. */
+export function reusableUrl(raw: string): string | null {
+  let url: URL;
+  try {
+    url = new URL(raw);
+  } catch {
+    return null;
+  }
+  if (url.protocol !== "https:" && url.protocol !== "http:") return null;
+  if (url.username || url.password) return null;
+  url.hash = "";
+  for (const key of [...url.searchParams.keys()]) {
+    if (ONE_TIME_QUERY_RE.test(key)) return null;
+    if (CACHE_BUSTER_RE.test(key)) url.searchParams.delete(key);
+  }
+  return url.toString().length <= 600 ? url.toString() : null;
+}
+
+/** Like `reusableUrl`, and opening it does nothing: never an address that signs out. */
+export function startAddress(raw: string): string | null {
+  const url = reusableUrl(raw);
+  return url && !isStateChangingGetUrl(url) ? url : null;
+}
+
+/** True for an address that opens a sign-in instead of the site behind it. */
+export function startsSignIn(raw: string): boolean {
+  return URL.canParse(raw) && STARTS_SIGN_IN_RE.test(new URL(raw).pathname);
+}
+
+/** How well a request of the signed-in app would tell whether the session is alive; null when unusable. */
+export function scoreKeepaliveCandidate(opts: {
+  url: string;
+  resourceType: string;
+  contentType: string;
+  targetHost: string;
+}): KeepaliveCandidate | null {
+  const url = reusableUrl(opts.url);
+  if (!url || isStateChangingGetUrl(url)) return null;
+  const { hostname, pathname, search } = new URL(url);
+  if (!isSameSiteHost(hostname, opts.targetHost) || NOT_A_CHECK_RE.test(pathname + search) || startsSignIn(url)) return null;
+  const isJson = /json/i.test(opts.contentType);
+  const isPage = opts.resourceType === "document" && /html/i.test(opts.contentType);
+  if (!isPage && !(isJson && /^(?:xhr|fetch)$/.test(opts.resourceType))) return null;
+  let score = isJson ? 3 : 0;
+  if (WHO_AM_I_RE.test(pathname)) score += 5;
+  if (hostname === opts.targetHost) score += 1;
+  if (search) score -= 2;
+  score -= Math.min(3, pathname.split("/").length / 4);
+  return { url, score };
+}
+
+/**
+ * True when this request is the provider handing the person back, and not the person opening the site
+ * again: it is redirected or posted from there, names it as the page before, or carries its answer.
+ */
+function returnsFrom(req: Request, providers: string[]): boolean {
+  let root = req;
+  while (root.redirectedFrom()) root = root.redirectedFrom()!;
+  const hostOf = (raw: string | undefined) => (raw && URL.canParse(raw) ? new URL(raw).hostname : "");
+  return (
+    root.method() === "POST" ||
+    providers.includes(hostOf(root.url())) ||
+    providers.includes(hostOf(root.headers()["referer"])) ||
+    [...new URL(root.url()).searchParams.keys()].some((key) => ONE_TIME_QUERY_RE.test(key))
+  );
+}
+
+const only = <T>(from: Record<string, T>, hosts: string[]): Record<string, T> =>
+  Object.fromEntries(Object.entries(from).filter(([host]) => hosts.includes(host)));
+
+function inSubframe(req: Request): boolean {
+  try {
+    return req.frame().parentFrame() !== null;
+  } catch {
+    // The first request of a new window comes before the window itself is known.
+    return false;
+  }
+}
+
+/** Runs in an isolated world: the page cannot see or call it. */
+function watchTyping(collectTyped: boolean, read: () => string | null, permissionPlace: string): void {
+  const report = (m: Record<string, string>) => {
+    const send = (globalThis as unknown as { __wrLoginEvent?: (s: string) => void }).__wrLoginEvent;
+    send?.(JSON.stringify({ ...m, host: location.hostname }));
+  };
+  // Whether anything was typed on this page, and never what: such a page cannot be passed by a button.
+  let typedHere = false;
+  // Ticks and choices the person changed are theirs: the page would not come like that the next time.
+  let changedHere = false;
+  let lastAsked: string | undefined;
+  const everywhere = (selector: string, root: ParentNode = document): HTMLInputElement[] => [
+    ...root.querySelectorAll<HTMLInputElement>(selector),
+    ...Array.from(root.querySelectorAll("*")).flatMap((el) => (el.shadowRoot ? everywhere(selector, el.shadowRoot) : [])),
+  ];
+  const shownField = (selector: string) =>
+    everywhere(selector).some((i) => {
+      const r = i.getBoundingClientRect();
+      return r.width > 4 && r.height > 4 && r.right > 0 && r.bottom > 0 && r.left < innerWidth && i.getAttribute("aria-hidden") !== "true" && getComputedStyle(i).visibility !== "hidden";
+    });
+  // A page with a field still waits for the person. Whoever closes the window there has given up.
+  let waits = false;
+  setInterval(() => {
+    const now = shownField('input:not([type]), input[type="text"], input[type="email"], input[type="tel"], input[type="number"], input[type="password"]');
+    if (now !== waits) report({ t: "waits", value: now ? "1" : "" });
+    waits = now;
+  }, 200);
+  /** That the person pressed or typed something here, and whether the page still asks to sign in. Never what it was. */
+  const acted = (pressed = false) =>
+    report({ t: "acted", value: "", page: location.href, ...(pressed ? { pressed: "1" } : {}), ...(shownField('input[type="password"], input[type="email"], input[autocomplete~="username"], input[autocomplete="one-time-code"], input[name*="mail" i], input[name*="user" i], input[name*="code" i]') ? { asks: "1" } : {}) });
+  // Some forms are sent by a script and not by a click.
+  addEventListener("keydown", (e) => e.isTrusted && e.key === "Enter" && e.composedPath()[0] instanceof HTMLInputElement && acted(true), true);
+  addEventListener(
+    "input",
+    (e) => {
+      const el = e.composedPath()[0];
+      if (!e.isTrusted) return;
+      if ((el instanceof HTMLInputElement && /^(?:checkbox|radio)$/.test(el.type)) || el instanceof HTMLSelectElement) {
+        changedHere = true;
+        return;
+      }
+      typedHere = true;
+      acted(true);
+    },
+    true,
+  );
+  // Typed text leaves the page only when the person asked to save it.
+  if (collectTyped) addEventListener(
+    "input",
+    (e) => {
+      const el = e.composedPath()[0];
+      if (!(el instanceof HTMLInputElement)) return;
+      if (el.type === "password") {
+        const scope: ParentNode = el.form ?? document;
+        const before = Array.from(scope.querySelectorAll("input")).filter(
+          (i) => /^(?:text|email|tel|)$/.test(i.type) && i.value && i.offsetWidth > 4,
+        );
+        report({ t: "password", value: el.value, near: before[before.length - 1]?.value ?? "" });
+      } else if (/^(?:text|email|tel|)$/.test(el.type) && !/search|query/i.test(`${el.name} ${el.id}`)) {
+        report({ t: "text", value: el.value });
+      }
+    },
+    true,
+  );
+  addEventListener(
+    "click",
+    (e) => {
+      // A page that clicks by itself teaches nothing.
+      if (!e.isTrusted) return;
+      const el = e
+        .composedPath()
+        .find((n): n is HTMLElement => n instanceof HTMLElement && n.matches("button, a, [role=button], [role=link], [tabindex='0'], input[type=submit], input[type=button]")) ??
+        // Some buttons are boxes that only look like one.
+        e.composedPath().filter((n): n is HTMLElement => n instanceof HTMLElement && n.childElementCount < 6 && getComputedStyle(n).cursor === "pointer" && n.innerText.trim() !== "").pop();
+      acted(el !== undefined);
+      const tidy = (s: string) => s.replace(/\s+/g, " ").trim();
+      // Which account the person picks at a provider that offers several. Some hide a part of the
+      // address, as in "ki***@example.com", and what they do show is enough to find the row again.
+      const row = e.composedPath().find((n): n is HTMLElement => n instanceof HTMLElement && /@|[*•●]{2,}/.test(n.innerText ?? "") && n.innerText.length < 200);
+      const shown = row?.innerText ?? "";
+      const account = (/[^\s()<>]*[*•●]{2,}[^\s()<>]*/.exec(shown) ?? /[\w.+-]+@[\w-]+(?:\.[\w-]+)+/.exec(shown))?.[0];
+      // A phone number with a part hidden is where a code is sent. It is in no list of accounts.
+      if (account && /[^\s*•●]{2}/.test(account) && /[^\d\s*•●+().-]/.test(account)) report({ t: "account", value: account.toLowerCase() });
+      if (!el) return;
+      const image = el.querySelector("img[alt], svg title, [aria-label], [title]");
+      const label = tidy(
+        (el as HTMLInputElement).value || el.innerText || el.getAttribute("aria-label") || el.title ||
+          image?.getAttribute("alt") || image?.getAttribute("aria-label") || image?.getAttribute("title") || image?.textContent || "",
+      ).slice(0, 80);
+      const link = el.closest("a")?.href ?? "";
+      // A link to "#" leads nowhere. Every other such link on the page would look the same.
+      const to = /^https?:/.test(link) && link.split("#")[0] !== location.href.split("#")[0] ? new URL(link) : null;
+      const place = location.pathname + location.hash;
+      const permits = new RegExp(permissionPlace, "i").test(place) && !/choose|select/i.test(place);
+      if (!typedHere && !changedHere && !permits && !shownField('input[type="password"], input[autocomplete="one-time-code"]')) {
+        // The text is only compared: a hash of it is all that is kept.
+        const text = read();
+        // A click before this one on the same page can have chosen something that the page does not say.
+        if (text !== null && lastAsked !== place + text) report({ t: "step", value: account ? "" : label, id: account ? "" : el.id.slice(0, 80), page: location.pathname, text, ...(account ? { account: "1" } : {}) });
+        lastAsked = place + (text ?? "");
+      }
+      if (label || el.id || to) report({ t: "click", value: label, id: el.id.slice(0, 80), to: to ? to.host + to.pathname.slice(0, 120) : "", page: location.href });
+    },
+    true,
+  );
+}
+
+/**
+ * How this browser presents itself to sites. A page can change what its own scripts see, so nothing is
+ * read from there: the name comes from the browser, the rest from a world the page cannot reach.
+ */
+export async function readFingerprint(page: Page): Promise<PinnedDeviceFingerprint | undefined> {
+  try {
+    // Not detached afterwards: closing one connection to a page switches off passkeys on all of them.
+    // It ends with the window.
+    const cdp = await page.context().newCDPSession(page);
+    const { userAgent } = await cdp.send("Browser.getVersion");
+    const { frameTree } = await cdp.send("Page.getFrameTree");
+    const { executionContextId } = await cdp.send("Page.createIsolatedWorld", {
+      frameId: frameTree.frame.id,
+      worldName: "webrail-fingerprint",
+    });
+    const { result } = await cdp.send("Runtime.evaluate", {
+      contextId: executionContextId,
+      returnByValue: true,
+      expression:
+        "({ width: innerWidth, height: innerHeight, locale: navigator.language, zone: Intl.DateTimeFormat().resolvedOptions().timeZone })",
+    });
+    const seen = result.value as { width: number; height: number; locale: string; zone: string };
+    const name = userAgent.replace("HeadlessChrome/", "Chrome/");
+    if (!/^Mozilla\/[\x20-\x7e]{10,400}$/.test(name)) return undefined;
+    if (!/^[a-z]{2,3}(?:-[A-Za-z0-9]{2,8})*$/.test(seen.locale) || !/^[\w+/-]{1,64}$/.test(seen.zone)) return undefined;
+    const size = (n: number, fallback: number) => (Number.isInteger(n) && n >= 200 && n <= 10_000 ? n : fallback);
+    return {
+      userAgent: name,
+      viewport: { width: size(seen.width, 1280), height: size(seen.height, 860) },
+      locale: seen.locale,
+      timezoneId: seen.zone,
+    };
+  } catch {
+    return undefined;
+  }
+}
+
+export interface LoginObserver {
+  /** Tells the observer which page currently shows a login form. */
+  noteLoginForm(page: Page): Promise<void>;
+  /** Same for any other page of the window, for someone who was already signed in. */
+  noteOpenPage(page: Page): Promise<void>;
+  /** Called while a provider's page is open, to learn which account the person signs in with there. */
+  noteProviderPage(page: Page): Promise<void>;
+  observation(): LoginObservation;
+  /** What the person typed. Only collected when they asked to save it. */
+  credentials(): TypedCredentials | undefined;
+  dispose(): void;
+}
+
+/**
+ * Watches a person sign in and learns what is needed to keep the session: where the login form is,
+ * which other site handled the sign-in, and which request shows that the session is alive. Typed
+ * text is ignored unless `collectCredentials` is set.
+ */
+export function observeLogin(
+  context: BrowserContext,
+  opts: {
+    targetHost: () => string;
+    startUrl?: string;
+    collectCredentials?: boolean;
+    tickStaySignedIn?: boolean;
+  },
+): LoginObserver {
+  const candidates = new Map<string, KeepaliveCandidate>();
+  const observation: Omit<LoginObservation, "candidates"> = { deviceBound: false, askedForCode: false };
+  let lastTargetPage = opts.startUrl;
+  /**
+   * The last address of the site that can be opened again. A sign-in page is often reached through one
+   * and then shows an address with a value for one use.
+   */
+  let lastReusable = opts.startUrl ? (startAddress(opts.startUrl) ?? undefined) : undefined;
+  let lastClick: { press: WayIn; at: number } | undefined;
+  let leaving: { hosts: string[]; entryUrl: string; button?: string; press?: WayIn; steps: Array<SeenStep & { at: number }>; didAt?: number; arrivedAt?: number; closedAt?: number; waits?: boolean; movedAt?: number } | undefined;
+  let typedName: string | undefined;
+  /**
+   * The account the person used, by the exact host that showed it. A site can send the window through a
+   * page of its own that names any account, and what such a page says must not count for the provider.
+   */
+  let accounts: Record<string, string> = {};
+  /** By host: one window can show several sites, and each password belongs to its own. */
+  const typed = new Map<string, TypedCredentials>();
+  let formSeenAt: number | undefined;
+  /** How well `loginUrl` serves to start a sign-in: 2 asks for the name, 1 only for the password. */
+  let loginUrlRank = 0;
+  const tickedOn = new Set<string>();
+  const sessions: CDPSession[] = [];
+  /** The sign-in address the person gave, for when the form it led to has no address of its own. */
+  const givenLogin = () => {
+    const given = opts.startUrl && startsSignIn(opts.startUrl) && !isNoSignInStart(opts.startUrl) ? startAddress(opts.startUrl) : null;
+    return given ? { loginUrl: given } : {};
+  };
+  const onTarget = (host: string) => {
+    const target = opts.targetHost();
+    return Boolean(target) && isSameSiteHost(host, target);
+  };
+
+  /** False while only a window that closed says so, and not an answer that led back to the site. */
+  let identitySure = false;
+  /** Keeps how the person came in: the provider, the button for it and what they did there. */
+  const noteIdentity = (way: NonNullable<typeof leaving>, sure: boolean) => {
+    const host =
+      observation.formHost && way.hosts.includes(observation.formHost)
+        ? observation.formHost
+        : way.hosts[0]!;
+    // After the sign-in a site can send the person once through another site of its own company,
+    // from a page with terms to accept. That is not how they signed in.
+    const passedThrough =
+      observation.identity !== undefined &&
+      !way.hosts.some((h) => accounts[h] !== undefined || h === observation.formHost) &&
+      !startsSignIn(way.press?.page ?? way.entryUrl);
+    if (passedThrough) return;
+    identitySure = sure;
+    observation.identity = {
+      host,
+      otherHosts: way.hosts.filter((h) => h !== host),
+      entryUrl: way.entryUrl,
+      ...(way.button ? { button: way.button } : {}),
+      ...(way.press ? { press: way.press } : {}),
+      steps: way.steps.map(({ at: _at, ...step }) => step),
+      ...(way.hosts.some((h) => accounts[h]) ? { accounts: only(accounts, way.hosts) } : {}),
+    };
+  };
+  /**
+   * A provider in a small window can hand its answer to the page behind by script and close the window.
+   * Nothing leads back from its address then. Somebody who gives up closes it as well, and goes on with
+   * another way to sign in, which can belong to another account. The two differ in one thing: a script
+   * closes the window as soon as its last page is there, and nobody reads a page that fast. So it counts
+   * when a page came after what the person did there, the window closed right after that page and not on
+   * one that waits for something to be typed, and the site went on at once and by itself.
+   */
+  const cameThrough = (way: NonNullable<typeof leaving>): boolean => {
+    if (way.didAt === undefined || way.arrivedAt === undefined || way.arrivedAt < way.didAt || way.waits) return false;
+    if (way.closedAt === undefined) return Date.now() - way.arrivedAt < 2000;
+    return way.closedAt - way.arrivedAt < 1000 && Date.now() - way.closedAt < 10_000;
+  };
+  const onWindowClosed = (p: Page) => {
+    const host = URL.canParse(p.url()) ? new URL(p.url()).hostname : "";
+    if (leaving && leaving.hosts.includes(host) && context.pages().some((other) => other !== p && !other.isClosed())) leaving.closedAt = Date.now();
+    flows.delete(p);
+  };
+
+  /** The way back can be faster than what the page at the provider reports. */
+  let gone: { way: NonNullable<typeof leaving>; at: number } | undefined;
+  /** Which app each window at a provider belongs to. */
+  const flows = new Map<Page, string>();
+  /**
+   * A page at a provider that goes on by itself after a while was waiting for something else: a tap on
+   * the phone, a mail. The button that led there would ask for that again, so it is not learned.
+   */
+  const noteMove = () => {
+    if (!leaving) return;
+    if (leaving.movedAt !== undefined && Date.now() - leaving.movedAt > 4000) leaving.steps.pop();
+    leaving.movedAt = Date.now();
+  };
+
+  const noteArrival = (address: string) => {
+    if (leaving && URL.canParse(address) && leaving.hosts.includes(new URL(address).hostname)) leaving.arrivedAt = Date.now();
+  };
+
+  const onRequest = (req: Request) => {
+    try {
+      if (!req.isNavigationRequest() || inSubframe(req)) return;
+      const url = new URL(req.url());
+      if (url.protocol !== "https:" && url.protocol !== "http:") return;
+      if (onTarget(url.hostname)) {
+        let start = req;
+        while (start.redirectedFrom()) start = start.redirectedFrom()!;
+        const again = start.method() === "GET" && onTarget(new URL(start.url()).hostname) ? startAddress(start.url()) : null;
+        if (again && !leaving) lastReusable = again;
+        // From a pop-up the provider hands its answer to the page by script, and nothing leads back
+        // here from its address. An account the person picked there says the same.
+        if (leaving && leaving.hosts.length > 0) {
+          noteMove();
+          if (returnsFrom(req, leaving.hosts)) noteIdentity(leaving, true);
+          else if (cameThrough(leaving) && (leaving.closedAt !== undefined || leaving.hosts.some((h) => accounts[h] !== undefined))) noteIdentity(leaving, false);
+        }
+        if (leaving) gone = { way: leaving, at: Date.now() };
+        leaving = undefined;
+        return;
+      }
+      // Another window after one that was closed is another try.
+      if (leaving?.closedAt !== undefined) leaving = undefined;
+      if (!leaving) {
+        if (!AUTH_URL_RE.test(url.hostname + url.pathname)) return;
+        let root = req;
+        while (root.redirectedFrom()) root = root.redirectedFrom()!;
+        const entry = root !== req && root.method() === "GET" ? startAddress(root.url()) : null;
+        const fromPage = lastTargetPage ? (startAddress(lastTargetPage) ?? lastReusable ?? `${new URL(lastTargetPage).origin}/`) : null;
+        const entryUrl = entry && onTarget(new URL(entry).hostname) ? entry : fromPage;
+        if (!entryUrl) return;
+        const press = lastClick && Date.now() - lastClick.at < 15_000 ? lastClick.press : undefined;
+        const clicked = entryUrl !== entry && press?.label;
+        accounts = {};
+        leaving = { hosts: [], steps: [], entryUrl, ...(clicked ? { button: press!.label } : {}), ...(press ? { press } : {}) };
+      }
+      if (!leaving.hosts.includes(url.hostname)) leaving.hosts.push(url.hostname);
+      leaving.waits = false;
+      noteMove();
+    } catch {
+      // a request of a frame that is already gone
+    }
+  };
+
+  const onResponse = (res: Response) => {
+    try {
+      const request = res.request();
+      if (request.isNavigationRequest() && !inSubframe(request)) {
+        const p = request.frame().page();
+        noteArrival(res.url());
+        const flow = flowOfArrival(res, (h) => !onTarget(h), flows.get(p));
+        if (flow) flows.set(p, flow);
+        else flows.delete(p);
+      }
+      const headers = res.headers();
+      const host = new URL(res.url()).hostname;
+      if (!onTarget(host)) return;
+      // A page can take the answer of the provider without going anywhere. Then it is the site's new sign-in that tells.
+      if (leaving?.closedAt !== undefined && !observation.identity && cameThrough(leaving)) {
+        const way = leaving;
+        void res.allHeaders().then((all) => {
+          const signsIn = (all["set-cookie"] ?? "").split("\n").some((c) => /^[^=;]*(?:sess|auth|token|sid|jwt|login)[^=;]*=[^;]{8,}/i.test(c));
+          if (signsIn && leaving === way && !observation.identity && cameThrough(way)) noteIdentity(way, false);
+        }, () => {});
+      }
+      if (headers["secure-session-registration"] || headers["sec-session-registration"]) {
+        observation.deviceBound = true;
+      }
+      const req = res.request();
+      if (req.method() !== "GET" || res.status() !== 200 || candidates.size >= MAX_CANDIDATES) return;
+      const candidate = scoreKeepaliveCandidate({
+        url: res.url(),
+        resourceType: req.resourceType(),
+        contentType: headers["content-type"] ?? "",
+        targetHost: opts.targetHost(),
+      });
+      if (candidate) candidates.set(candidate.url, candidate);
+    } catch {
+      // unparsable address
+    }
+  };
+
+  // Each try leaves a connection to the page open, so a browser that gives no usable answer is not asked
+  // again on every check of the window.
+  let browserAsked = 0;
+  const rememberBrowser = async (page: Page) => {
+    if (observation.fingerprint || browserAsked >= 3) return;
+    browserAsked++;
+    observation.fingerprint = await readFingerprint(page);
+  };
+
+  const watchPage = async (page: Page) => {
+    page.on("domcontentloaded", () => noteArrival(page.url()));
+    page.on("framenavigated", (frame: Frame) => {
+      if (frame !== page.mainFrame()) return;
+      try {
+        if (onTarget(new URL(frame.url()).hostname)) lastTargetPage = observation.landingUrl = frame.url();
+      } catch {
+        // about:blank
+      }
+    });
+    try {
+      const cdp = await context.newCDPSession(page);
+      sessions.push(cdp);
+      cdp.on("Runtime.bindingCalled", (e: { name: string; payload: string }) => {
+        if (e.name !== "__wrLoginEvent") return;
+        const m = JSON.parse(e.payload) as {
+          t: string;
+          value: string;
+          near?: string;
+          host: string;
+          id?: string;
+          to?: string;
+          page?: string;
+          account?: string;
+          text?: string;
+          asks?: string;
+          pressed?: string;
+        };
+        // What names the account in full is not replaced by something that hides a part.
+        const known = accounts[m.host];
+        if (m.t === "account" && !onTarget(m.host) && !(known && /^[^*•●]+@/.test(known) && !/^[^*•●]+@/.test(m.value))) {
+          accounts[m.host] = m.value;
+          // The way back can be faster than this message.
+          const { identity } = observation;
+          if (identity && [identity.host, ...identity.otherHosts].includes(m.host)) {
+            identity.accounts = { ...identity.accounts, [m.host]: m.value };
+          }
+        }
+        const late = !leaving && gone && Date.now() - gone.at < 3000 && !onTarget(m.host) && gone.way.hosts.includes(m.host) ? gone.way : undefined;
+        if (m.t === "waits" && leaving?.hosts.includes(m.host) && !onTarget(m.host)) leaving.waits = m.value !== "";
+        if (m.t === "acted") {
+          if (leaving && !onTarget(m.host) && leaving.hosts.includes(m.host)) {
+            // A click on nothing leads nowhere.
+            if (m.pressed) leaving.didAt = Date.now();
+            leaving.movedAt = Date.now();
+          } else if (onTarget(m.host)) {
+            // After the provider's window the site goes on by itself. Whoever has to press or type
+            // something there signs in another way.
+            if (leaving?.closedAt !== undefined) leaving = undefined;
+            if ((m.asks || startsSignIn(m.page ?? "")) && observation.identity && !identitySure) delete observation.identity;
+          }
+        }
+        // Which buttons led through the provider's pages, for the app that asked, and never one that agrees.
+        const way = late ?? leaving;
+        if (m.t === "step" && way && way.hosts.includes(m.host) && !onTarget(m.host) && way.steps.length < 8) {
+          const flow = flows.get(page);
+          const at = { host: m.host, path: m.page ?? "/", page: m.text ?? "" };
+          const step: SeenStep | null = !flow
+            ? null
+            : m.account
+              ? { ...at, flow, kind: "account" }
+              : isRepeatable(m.value)
+                ? { ...at, flow, kind: "press", label: m.value, ...(m.id ? { id: m.id } : {}) }
+                : null;
+          if (step) way.steps.push({ ...step, at: Date.now() });
+          if (step && late && observation.identity?.steps) observation.identity.steps.push(step);
+        }
+        if (m.t === "click" && onTarget(m.host)) {
+          const shownAt = m.page ? startAddress(m.page) : null;
+          lastClick = {
+            at: Date.now(),
+            press: { label: m.value, ...(m.id ? { id: m.id } : {}), ...(m.to ? { to: m.to } : {}), ...(shownAt ? { page: shownAt } : {}) },
+          };
+        }
+        if (!opts.collectCredentials) return;
+        if (m.t === "text") typedName = m.value;
+        // Password fields that appear after the sign-in, as on a settings page, are something else.
+        const afterSignIn = typed.has(m.host) && formSeenAt !== undefined && Date.now() - formSeenAt > 5000;
+        if (m.t === "password" && m.value && !afterSignIn) {
+          const username = m.near || typedName;
+          typed.set(m.host, { password: m.value, host: m.host, ...(username ? { username } : {}) });
+        }
+      });
+      await cdp.send("Runtime.enable");
+      await cdp.send("Runtime.addBinding", { name: "__wrLoginEvent", executionContextName: "webrail" });
+      await cdp.send("Page.enable");
+      await cdp.send("Page.addScriptToEvaluateOnNewDocument", {
+        source: `(${watchTyping.toString()})(${opts.collectCredentials === true}, ${readQuestion.toString()}, ${JSON.stringify(PERMISSION_PLACE)})`,
+        worldName: "webrail",
+        runImmediately: true,
+      });
+    } catch {
+      // The page closed first. Learning is optional; signing in still works.
+    }
+  };
+
+  context.on("request", onRequest);
+  context.on("response", onResponse);
+  const onPage = (p: Page) => {
+    p.once("close", onWindowClosed);
+    void watchPage(p);
+  };
+  context.on("page", onPage);
+  for (const p of context.pages()) onPage(p);
+
+  return {
+    async noteLoginForm(page) {
+      let url: URL;
+      try {
+        url = new URL(page.url());
+      } catch {
+        return;
+      }
+      // What led to a field for a password or a code cannot be repeated: the person has to be there.
+      if (leaving && !onTarget(url.hostname) && leaving.hosts.includes(url.hostname)) {
+        leaving.steps = leaving.steps.filter((step) => Date.now() - step.at > 60_000);
+      }
+      // Whatever was requested so far was requested by a visitor who is not signed in.
+      candidates.clear();
+      formSeenAt = Date.now();
+      observation.formHost = url.hostname;
+      if (onTarget(url.hostname)) {
+        // People also make their account in this window. The pages for that, and the ones that ask for a
+        // code, have fields as well, but nobody can sign in there the next time.
+        const start = startAddress(page.url()) ?? lastReusable;
+        if (start && !isNoSignInStart(start) && !(await isSignUpForm(page))) {
+          const anywhere = () => true;
+          const rank = !(await findLoginField(page, "username", anywhere)) && (await findLoginField(page, "password", anywhere)) ? 1 : 2;
+          if (rank >= loginUrlRank && page.url() === url.href) {
+            observation.loginUrl = start;
+            loginUrlRank = rank;
+          }
+        }
+      }
+      const code = await page
+        .locator('input[autocomplete="one-time-code"]')
+        .count()
+        .then((n) => n > 0)
+        .catch(() => false);
+      if (code) observation.askedForCode = true;
+      const key = url.host + url.pathname;
+      if (opts.tickStaySignedIn !== false && !tickedOn.has(key)) {
+        if ((await tickStaySignedIn(page)) > 0) tickedOn.add(key);
+      }
+      await rememberBrowser(page);
+    },
+    async noteProviderPage(page) {
+      if (!URL.canParse(page.url())) return;
+      const { hostname } = new URL(page.url());
+      if (onTarget(hostname)) return;
+      const shown = await accountShownOn(page);
+      // The page can have moved on while it was read.
+      if (shown && URL.canParse(page.url()) && new URL(page.url()).hostname === hostname) accounts[hostname] = shown;
+    },
+    async noteOpenPage(page) {
+      if (/^https?:/.test(page.url())) await rememberBrowser(page);
+    },
+    observation: () => {
+      if (leaving?.closedAt !== undefined && cameThrough(leaving) && !observation.identity) noteIdentity(leaving, false);
+      return {
+      ...observation,
+      // A form on another site opens through this site's own entry address.
+      ...(observation.loginUrl ? {} : observation.identity ? { loginUrl: observation.identity.entryUrl } : givenLogin()),
+      candidates: [...candidates.values()].sort((a, b) => b.score - a.score),
+      };
+    },
+    credentials: () => {
+      const { identity } = observation;
+      const providers = identity ? [identity.host, ...identity.otherHosts] : [];
+      const own = [...typed.values()];
+      // Whoever came in through a provider did not come in with what was typed at the site before.
+      return identity ? own.find((t) => providers.includes(t.host)) : own.find((t) => onTarget(t.host));
+    },
+    dispose() {
+      context.off("request", onRequest);
+      context.off("response", onResponse);
+      context.off("page", onPage);
+      for (const s of sessions) void s.detach().catch(() => {});
+    },
+  };
+}

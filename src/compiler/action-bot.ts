@@ -11,7 +11,6 @@ import {
   classifyHtmlDocumentRendering,
   computeRobotsTimeoutMs,
   fetchPinnedPublicHttp,
-  flattenExcessDomDepth,
   isSameFirstPartySite,
   isSensitiveParamKey,
   isSensitiveSecretValue,
@@ -20,6 +19,7 @@ import {
   sanitizePublicUrlForOutput,
   type CheckRobotsResult,
 } from "../engine/public-fetch.js";
+import { flattenExcessDomDepth } from "../engine/bounded-dom.js";
 import {
   detectAccessBoundary,
   extractFormsFromCheerio,
@@ -45,6 +45,7 @@ import {
   type Blueprint,
   type FieldExtractRule,
 } from "../schema/blueprint.js";
+import { loadSiteOwnerFile, type OfficialAction, type SiteOwnerFile } from "./site-owner-file.js";
 
 export type CandidateLifecycle =
   | "discovered"
@@ -112,7 +113,20 @@ export interface StaticCandidateBlueprint {
   description: string;
   version: number;
   source: "action_bot_static";
-  inputs: Record<string, { type: string; required?: boolean; default?: string | number | boolean }>;
+  /** Set only for actions read from the site's own file. */
+  verifiedPublisher?: Blueprint["verifiedPublisher"];
+  publisherDomain?: string;
+  wellKnownUrl?: string;
+  inputs: Record<
+    string,
+    {
+      type: string;
+      required?: boolean;
+      default?: string | number | boolean;
+      example?: string | number | boolean;
+      description?: string;
+    }
+  >;
   tier1_http: {
     method: "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
     urlTemplate: string;
@@ -141,7 +155,8 @@ export interface CandidateVerificationReceipt {
 }
 
 export interface CandidateBlueprintEntry {
-  source: "platform" | "jsonld" | "html_form" | "feed" | "js_bundle";
+  /** "site_owner": published by the site itself in /.well-known/webrail.json. */
+  source: "site_owner" | "platform" | "jsonld" | "html_form" | "feed" | "js_bundle";
   confidence: number;
   lifecycle: CandidateLifecycle;
   verified: boolean;
@@ -187,6 +202,8 @@ export interface ActionBotReport {
   jsEndpoints: DiscoveredJsEndpoint[];
   candidateBlueprints: CandidateBlueprintEntry[];
   rejectedCandidates: CandidateBlueprintEntry[];
+  /** What the site publishes in /.well-known/webrail.json. Absent when there is no such file. */
+  siteOwnerFile?: { url: string; actions: number; rejected: SiteOwnerFile["rejected"]; problem?: string };
   telemetry?: ActionBotTelemetry;
 }
 
@@ -1851,6 +1868,8 @@ export function buildExecutableBlueprintFromCandidate(
       type: safeType,
       required: Boolean(def.required),
       ...(def.default !== undefined ? { default: def.default } : {}),
+      ...(def.example !== undefined ? { example: def.example } : {}),
+      ...(def.description ? { description: def.description } : {}),
     };
   }
   const t1 = rawBp.tier1_http;
@@ -1877,6 +1896,13 @@ export function buildExecutableBlueprintFromCandidate(
     version: rawBp.version ?? 1,
     updatedAt: new Date().toISOString(),
     source: rawBp.source ?? "action_bot_static",
+    ...(rawBp.verifiedPublisher
+      ? {
+          verifiedPublisher: rawBp.verifiedPublisher,
+          publisherDomain: rawBp.publisherDomain,
+          wellKnownUrl: rawBp.wellKnownUrl,
+        }
+      : {}),
     inputs: inputsMapped,
     tier1_http: {
       method: t1.method,
@@ -2019,7 +2045,7 @@ function inferHtmlTableCandidate(
   const reqSet = new Set(requiredFields);
   headers.forEach((rawHeader, idx) => {
     const colNum = idx + 1;
-    const norm = rawHeader.replace(/[^a-z0-9_]+/g, "_").replace(/^_+|_+$/g, "");
+    const norm = rawHeader.replace(/[^a-z0-9_]+/g, "_").replace(/^_+|(?<!_)_+$/g, "");
     if (!norm || norm === "title" || norm === "name") return;
     if (colNum <= firstDataCells.length) {
       if (norm === "url" || norm === "link") {
@@ -2419,6 +2445,8 @@ function buildTypedProbeParams(bp: StaticCandidateBlueprint): Record<string, str
       (typeof def.default === "string" || typeof def.default === "number" || typeof def.default === "boolean")
     ) {
       sample[k] = def.default;
+    } else if (def.example !== undefined) {
+      sample[k] = def.example;
     } else if (def.type === "number") {
       sample[k] = 10;
     } else if (def.type === "boolean") {
@@ -2463,6 +2491,12 @@ function buildProbeUrlFromCandidate(bp: StaticCandidateBlueprint): string {
     collectPlaceholders(String(v));
   }
   return buildRequestUrl(bp.tier1_http.urlTemplate, bp.tier1_http.queryParams, withPlaceholders);
+}
+
+/** Without rules for reading the answer, its type was only a guess from the address. */
+export function answerType(headers: Record<string, string>, guess: "json" | "html"): "json" | "html" {
+  const contentType = headers["content-type"] ?? "";
+  return /json/i.test(contentType) ? "json" : /html|xml/i.test(contentType) ? "html" : guess;
 }
 
 async function verifyReadCandidatesLive(
@@ -2560,6 +2594,7 @@ async function verifyReadCandidatesLive(
         tier1_http: {
           ...bp.tier1_http,
           headers: probeHeaders,
+          ...(bp.tier1_http.fields ? {} : { responseType: answerType(res.headers, bp.tier1_http.responseType) }),
         },
       };
       const contractResult = evaluateCandidateOutputContract(bpWithEffectiveHeaders, res, probeUrl, {
@@ -2588,6 +2623,7 @@ async function verifyReadCandidatesLive(
       if (verifiedT1) {
         cand.blueprint.tier1_http = {
           ...cand.blueprint.tier1_http,
+          responseType: verifiedT1.responseType === "json" ? "json" : "html",
           ...(verifiedT1.headers ? { headers: verifiedT1.headers } : {}),
           ...(verifiedT1.itemsPath ? { itemsPath: verifiedT1.itemsPath } : {}),
           ...(verifiedT1.itemSelector ? { itemSelector: verifiedT1.itemSelector } : {}),
@@ -2613,6 +2649,39 @@ async function verifyReadCandidatesLive(
   }
 }
 
+/** An official action in the form the scan checks and prints. */
+export function toCandidateBlueprint({ blueprint, describesAnswer }: OfficialAction): StaticCandidateBlueprint {
+  const t1 = blueprint.tier1_http!;
+  return {
+    id: blueprint.id,
+    domain: blueprint.domain,
+    intent: blueprint.intent,
+    actionKind: blueprint.actionKind,
+    visibility: "public",
+    description: blueprint.description,
+    version: 1,
+    source: "action_bot_static",
+    verifiedPublisher: blueprint.verifiedPublisher,
+    publisherDomain: blueprint.publisherDomain,
+    wellKnownUrl: blueprint.wellKnownUrl,
+    inputs: blueprint.inputs,
+    tier1_http: {
+      method: t1.method,
+      urlTemplate: t1.urlTemplate,
+      queryParams: t1.queryParams,
+      headers: t1.headers,
+      bodyTemplate: t1.bodyTemplate,
+      responseType: t1.responseType === "json" ? "json" : "html",
+      itemsPath: t1.itemsPath,
+      itemSelector: t1.itemSelector,
+      ...(describesAnswer ? { fields: t1.fields } : {}),
+    },
+    outputContract: describesAnswer
+      ? blueprint.outputContract
+      : { minItems: 1, requiredFields: ["title"], minFieldCoverage: 0.7 },
+  };
+}
+
 function synthesizeCandidateBlueprints(opts: {
   domain: string;
   finalOrigin: string;
@@ -2623,8 +2692,9 @@ function synthesizeCandidateBlueprints(opts: {
   feedsAndSpecs: DiscoveredFeedOrSpec[];
   jsEndpoints: DiscoveredJsEndpoint[];
   allowLocalhost: boolean;
+  officialActions: OfficialAction[];
 }): { validated: CandidateBlueprintEntry[]; rejected: CandidateBlueprintEntry[] } {
-  const { domain, finalOrigin, finalHost, platforms, forms, jsonLdActions, feedsAndSpecs, jsEndpoints, allowLocalhost } =
+  const { domain, finalOrigin, finalHost, platforms, forms, jsonLdActions, feedsAndSpecs, jsEndpoints, allowLocalhost, officialActions } =
     opts;
   const validated: CandidateBlueprintEntry[] = [];
   const rejected: CandidateBlueprintEntry[] = [];
@@ -2682,6 +2752,16 @@ function synthesizeCandidateBlueprints(opts: {
       });
     }
   };
+
+  // The site's own list comes first; what is guessed from its pages never replaces an action in it.
+  for (const official of officialActions.slice(0, 12)) {
+    const blueprint = toCandidateBlueprint(official);
+    seenIds.add(blueprint.id);
+    const check = validateCandidateBlueprint(blueprint, finalHost, { allowLocalhost });
+    const entry = { source: "site_owner" as const, confidence: 1, verified: false, blueprint };
+    if (check.ok) validated.push({ ...entry, lifecycle: "validated" });
+    else rejected.push({ ...entry, lifecycle: "validation_failed", validationError: check.reason });
+  }
 
   for (const p of platforms) {
     const adapter = PLATFORM_ADAPTER_BY_NAME.get(p.name);
@@ -3044,6 +3124,9 @@ export async function runStaticActionBot(
       };
     }
 
+    // Asked for while the scripts load, so it rarely adds waiting time.
+    const siteOwnerFilePromise = loadSiteOwnerFile(finalOrigin, { allowLocalhost, policyCheck: opts.policyCheck });
+
     const { forms } = extractFormsFromCheerio($, finalUrl);
 
     const jsonLdActions: DiscoveredJsonLdAction[] = [];
@@ -3300,6 +3383,7 @@ export async function runStaticActionBot(
       }
     }
 
+    const siteOwnerFile = await siteOwnerFilePromise;
     const { validated: candidateBlueprints, rejected: rejectedCandidates } = synthesizeCandidateBlueprints({
       domain,
       finalOrigin,
@@ -3310,7 +3394,9 @@ export async function runStaticActionBot(
       feedsAndSpecs,
       jsEndpoints: allEndpoints,
       allowLocalhost,
+      officialActions: siteOwnerFile.actions,
     });
+    const officialCount = candidateBlueprints.filter((c) => c.source === "site_owner").length;
 
     if (verifyCandidates && candidateBlueprints.length > 0) {
       await verifyReadCandidatesLive(candidateBlueprints, {
@@ -3342,6 +3428,23 @@ export async function runStaticActionBot(
       jsEndpoints: allEndpoints,
       candidateBlueprints,
       rejectedCandidates,
+      ...(siteOwnerFile.found
+        ? {
+            siteOwnerFile: {
+              url: siteOwnerFile.url,
+              actions: officialCount,
+              rejected: [
+                ...siteOwnerFile.rejected,
+                ...rejectedCandidates.flatMap((c) =>
+                  c.source === "site_owner"
+                    ? [{ intent: c.blueprint.intent, reason: c.validationError ?? "not a valid action" }]
+                    : [],
+                ),
+              ],
+              ...(siteOwnerFile.problem ? { problem: siteOwnerFile.problem } : {}),
+            },
+          }
+        : {}),
       telemetry: makeTelemetry({
         htmlFetchMs,
         scriptsDiscovered,

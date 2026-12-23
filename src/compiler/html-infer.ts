@@ -1,8 +1,10 @@
 import * as cheerio from "cheerio";
+import { loadPage } from "../engine/bounded-dom.js";
 
 type CheerioAnyNode = ReturnType<cheerio.CheerioAPI>[number];
 import {
   DEFAULT_BLOCK_INDICATORS,
+  findTemplatePlaceholders,
   isPaymentCardText,
   isPaymentPciParamKey,
   isSafeCssSelector,
@@ -25,6 +27,7 @@ import {
   extractSectionSummary,
   extractSectionUrl,
   getByPath,
+  hasUnrenderedTemplate,
   isInlineNavParagraph,
   stripTagBlocksLinear,
 } from "../engine/extractor.js";
@@ -514,17 +517,36 @@ function getRootHost(urlOrOrigin: string): string {
 const SEMANTIC_CLASS_HINT_RE =
   /(?:article|news|story|stories|post|item|card|product|offer|deal|coupon|listing|entry|result|course|program|job|event|video|clip|movie|film|show|guide|feature|service|category|promo|teaser|feed|topic|module)/i;
 
+/** Shops often cut a long name ("A Light in the ...") and keep the whole one in the link's title attribute. */
+function hasFullTitleInAttribute($: cheerio.CheerioAPI, cards: CheerioAnyNode[], selector: string): boolean {
+  let cut = 0;
+  for (const card of cards) {
+    const $title = $(card).find(selector).first();
+    const shown = $title.text().replace(/\s+/g, " ").trim();
+    const full = ($title.attr("title") ?? "").replace(/\s+/g, " ").trim();
+    const start = shown.replace(/\s*(?:\.{3}|\u2026)$/, "");
+    if (!full || !full.toLowerCase().startsWith(start.toLowerCase())) return false;
+    if (start !== shown) cut++;
+  }
+  return cut > 0;
+}
+
+/** Parts that carry a card whose text is its content, such as a quote or a review. */
+const TEXT_CARD_INTENT_RE = /quote|review|testimonial|comment|feedback/i;
+const TEXT_CARD_PROBES = ["blockquote", '[class*="text"]', '[class*="content"]', '[class*="body"]'];
+
 function inferRepeatingCardSelector(
   html: string,
   origin?: string,
+  opts: { textCards?: boolean; intent?: string } = {},
 ): CandidateHtmlRule | null {
   const boundedHtml = stripNonContentMarkupBeforeBound(html);
-  const $ = cheerio.load(boundedHtml);
+  const $ = loadPage(boundedHtml);
   // Detect pages whose primary headings are unrendered Vue/Angular/Mustache templates (`{{...}}`)
   // BEFORE stripping display:none/v-cloak containers so hidden SPA templates are accurately spotted.
   let unrenderedHeadingCount = 0;
   $("h1, h2, h3").slice(0, 25).each((_i, el) => {
-    if (/\{\{[^}]+\}\}/.test($(el).text())) unrenderedHeadingCount++;
+    if (findTemplatePlaceholders($(el).text()).length > 0) unrenderedHeadingCount++;
   });
   // Strip chrome & non-content blocks before scanning for repeating cards
   stripBoilerplateContainers($);
@@ -666,13 +688,13 @@ function inferRepeatingCardSelector(
     let bestTitleUniqueCount = 0;
     let bestTitleTexts: string[] = [];
 
-    for (const probe of titleProbes) {
+    for (const probe of opts.textCards ? TEXT_CARD_PROBES : titleProbes) {
       const texts: string[] = [];
       for (const card of sample) {
         const raw = extractReadableElementText($, $(card).find(probe).first());
         if (
-          raw.length >= 4 &&
-          raw.length <= 180 &&
+          raw.length >= (opts.textCards ? 20 : 4) &&
+          raw.length <= (opts.textCards ? 600 : 180) &&
           !BOILERPLATE_LINK_TEXT.test(raw) &&
           !PRICE_ONLY_TITLE_RE.test(raw) &&
           !METADATA_ONLY_TITLE_RE.test(raw)
@@ -748,6 +770,8 @@ function inferRepeatingCardSelector(
         }
       }
       if (validHrefCount >= Math.ceil(sample.length * 0.6)) {
+        // The only link of a quote or review often leads to its author, which is not the card's address.
+        if (opts.textCards && nonAuthorHrefCount < Math.ceil(sample.length * 0.5)) continue;
         if (up !== "a[href]" || nonAuthorHrefCount >= Math.ceil(sample.length * 0.5) || !urlSel) {
           urlSel = up;
           if (nonAuthorHrefCount >= Math.ceil(sample.length * 0.5)) break;
@@ -755,7 +779,7 @@ function inferRepeatingCardSelector(
       }
     }
     // Enclosing anchor support: <a href="/article/..."><div class="card"><h3>Title</h3></div></a>
-    if (!urlSel) {
+    if (!urlSel && !opts.textCards) {
       let wrappingHits = 0;
       for (const card of sample) {
         const href = extractSectionUrl($, $(card));
@@ -893,7 +917,7 @@ function inferRepeatingCardSelector(
     }
 
     // Fallback: deterministic card-remainder `@section_summary` for cards using <div>/<ul>/<span> descriptions
-    if (!summarySel) {
+    if (!summarySel && !opts.textCards) {
       let remainderHits = 0;
       const seenRemNorm = new Set<string>();
       for (let i = 0; i < sample.length; i++) {
@@ -973,7 +997,12 @@ function inferRepeatingCardSelector(
     }
 
     const fields: Record<string, FieldExtractRule> = {
-      title: { selector: bestTitleSel, transform: "trim", regexGroup: 1 },
+      title: {
+        selector: bestTitleSel,
+        ...(hasFullTitleInAttribute($, sample, bestTitleSel) ? { attr: "title" } : {}),
+        transform: "trim",
+        regexGroup: 1,
+      },
     };
     if (urlSel) {
       fields.url =
@@ -1003,7 +1032,7 @@ function inferRepeatingCardSelector(
     }
 
     // Quality & anti-noise scoring: prefer rich main-content cards over FAQs, testimonials, app promos, form labels, and tag/nav lists
-    const hasTemplatePlaceholder = bestTitleTexts.some((t) => /\{\{[^}]+\}\}/.test(t));
+    const hasTemplatePlaceholder = bestTitleTexts.some((t) => findTemplatePlaceholders(t).length > 0);
     if (hasTemplatePlaceholder) continue;
     const colonLabelCount = bestTitleTexts.filter((t) => /:\s*$/.test(t) && t.length <= 36).length;
     if (colonLabelCount >= Math.ceil(bestTitleTexts.length * 0.5)) continue;
@@ -1150,7 +1179,8 @@ function inferRepeatingCardSelector(
     }
     if (looksFaq) continue;
     if (looksAppDownloadPromo) score -= 140;
-    if (looksTestimonial) score -= 180;
+    // On most pages these are decoration; not when they are what was asked for.
+    if (looksTestimonial && !TEXT_CARD_INTENT_RE.test(opts.intent ?? "")) score -= 180;
     if (looksUnsummarizedCarousel) score -= 25;
     if (looksThinTagList) score -= 200;
     if (looksGenericLayoutContainer) score -= 35;
@@ -1212,7 +1242,7 @@ function inferSemanticSectionsRule(
   summary: string;
 } | null {
   const stripped = stripNonContentMarkupBeforeBound(html);
-  const $clean = cheerio.load(stripped);
+  const $clean = loadPage(stripped);
   // Count unrendered Vue/Mustache template headings BEFORE stripping display:none / v-show containers
   // so hidden unhydrated templates escalate cleanly to local browser fallback.
   let templateHeadingCount = 0;
@@ -1224,7 +1254,7 @@ function inferSemanticSectionsRule(
   stripBoilerplateContainers($clean);
   const visibleBodyText = $clean("body").text().replace(/\s+/g, " ").trim();
   const hasRootMount =
-    /<script\b[^>]*id=["']__NEXT_DATA__["']/i.test(html) ||
+    /\sid=["']__NEXT_DATA__["']/i.test(html) ||
     $clean("#root, #app, #__next, [data-reactroot], app-root").length > 0;
   const loadingPlaceholders = (visibleBodyText.match(/loading(?:\.{2,3}|…)/gi) ?? []).length;
   // Never short-circuit client-side JS SPA shells, unhydrated "Loading..." apps, or unrendered Vue/Mustache
@@ -1292,7 +1322,7 @@ function inferSemanticSectionsRule(
         continue;
       }
       const txt = extractReadableElementText($clean, $node);
-      if (/\{\{[^}]+\}\}|\$\{[^}]+\}/.test(txt)) {
+      if (hasUnrenderedTemplate(txt)) {
         templateCount++;
         continue;
       }
@@ -1461,7 +1491,7 @@ function inferSemanticSectionsRule(
   // E2: Single-object Schema.org JSON-LD (WebPage, Organization, SoftwareApplication, Article, Product)
   // Require BOTH a real title AND a substantive description (>=20 chars) so bare `{"title":"Site","url":"..."}`
   // stubs never short-circuit richer local browser extraction.
-  const $raw = cheerio.load(html.length > 1_800_000 ? html.slice(0, 1_800_000) : html);
+  const $raw = loadPage(html.length > 1_800_000 ? html.slice(0, 1_800_000) : html);
   const ldScripts = $raw('script[type="application/ld+json"]');
   for (let i = 0; i < ldScripts.length; i++) {
     const raw = $raw(ldScripts[i]).html()?.trim();
@@ -1667,7 +1697,7 @@ export function inferPageOverviewRule(
   ) {
     return null;
   }
-  const $ = cheerio.load(bounded);
+  const $ = loadPage(bounded);
   const titleText = $("title").first().text().replace(/\s+/g, " ").trim() || $("h1").first().text().replace(/\s+/g, " ").trim();
   if (!titleText || titleText.length < 2 || titleText.length > 180 || OVERVIEW_BAD_TITLE_RE.test(titleText)) {
     return null;
@@ -1854,7 +1884,7 @@ interface CandidateKvRule {
 function inferKeyValueTableRule(html: string): CandidateKvRule | null {
   const boundedHtml =
     html.length > MAX_INFER_HTML_CHARS ? html.slice(0, MAX_INFER_HTML_CHARS) : html;
-  const $ = cheerio.load(boundedHtml);
+  const $ = loadPage(boundedHtml);
   $("script, style, noscript, svg, template").remove();
 
   const pairs: Array<{ rawLabel: string; normLabel: string; val: string }> = [];
@@ -1865,7 +1895,7 @@ function inferKeyValueTableRule(html: string): CandidateKvRule | null {
       .replace(/\u00a0/g, " ")
       .replace(/\s+/g, " ")
       .trim()
-      .replace(/:+$/, "")
+      .replace(/(?<!:):+$/, "")
       .trim();
     if (!cleanLabel || cleanLabel.length < 2 || cleanLabel.length > 56) return;
     if (KV_BOILERPLATE_LABEL_RE.test(cleanLabel) || KV_DYNAMIC_DATE_LABEL_RE.test(cleanLabel)) {
@@ -2027,7 +2057,7 @@ export function inferHtmlBlueprintFromPages(
       primary.html.length > 1_800_000
         ? primary.html.slice(0, 1_800_000)
         : primary.html;
-    const $ = cheerio.load(boundedPrimaryHtml);
+    const $ = loadPage(boundedPrimaryHtml);
 
     // Check 2-URL / 2-Form Diff against another visited HTML page on the same pathname & method
     const sibling = pages.find(
@@ -2117,7 +2147,7 @@ export function inferHtmlBlueprintFromPages(
           continue;
         }
         if (isSensitiveParamKey(k) || isSensitiveSecretValue(v)) {
-          const safeParam = k.replace(/[^a-zA-Z0-9_]+/g, "_").replace(/^_+|_+$/g, "") || "token";
+          const safeParam = k.replace(/[^a-zA-Z0-9_]+/g, "_").replace(/^_+|(?<!_)_+$/g, "") || "token";
           queryParams[k] = `{{${safeParam}}}`;
           inputs[safeParam] = { type: "string", required: true };
         } else if (
@@ -2133,7 +2163,7 @@ export function inferHtmlBlueprintFromPages(
           } else {
             let pName = !inputs.query
               ? "query"
-              : k.replace(/[^a-zA-Z0-9_]+/g, "_").replace(/^_+|_+$/g, "") || "param";
+              : k.replace(/[^a-zA-Z0-9_]+/g, "_").replace(/^_+|(?<!_)_+$/g, "") || "param";
             if (inputs[pName]) {
               let n = 2;
               while (inputs[`${pName}_${n}`]) n++;
@@ -2431,7 +2461,9 @@ export function inferHtmlBlueprintFromPages(
     }
 
     // Tier C: Pure SSR HTML repeating card selector auto-inference
-    const cardRule = inferRepeatingCardSelector(primary.html, primary.url);
+    const cardRule =
+      inferRepeatingCardSelector(primary.html, primary.url, { intent: opts.intent }) ??
+      inferRepeatingCardSelector(primary.html, primary.url, { intent: opts.intent, textCards: true });
     // If Tier C only found a sparse <=3-card strip, a bare zero-summary category/tab slider,
     // or a bare generic `main li` link list (no summary, no price), check whether Tier E1
     // semantic headings provide a strictly richer >=4-section outline with summaries.

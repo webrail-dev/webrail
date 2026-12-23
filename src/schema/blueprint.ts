@@ -11,18 +11,134 @@ export const FORBIDDEN_HEADERS = new Set([
   "x-xsrf-token",
 ]);
 
+interface RegexUnit {
+  /** One-character matchers this unit can consume. */
+  chars: RegExp[];
+  /** True when a match may skip this unit. */
+  optional: boolean;
+}
+
+const REGEX_TOKEN_RE =
+  /\\(?:u[0-9a-fA-F]{4}|x[0-9a-fA-F]{2}|c[A-Za-z]|[^])|\[(?:\\[^]|[^\]\\])*\]|\(\?(?:[:=!]|<[A-Za-z_$][\w$]*>)|\{\d+(?:,\d*)?\}|[^]/g;
+
+// ASCII plus one representative of each non-ASCII class that `\s`, `.`, `\W` and negated sets distinguish.
+const REGEX_SAMPLE_CHARS = [
+  ...Array.from({ length: 128 }, (_, i) => String.fromCharCode(i)),
+  "\u00a0", "\u00e9", "\u2028", "\u3000", "\u65e5", "\ufeff",
+];
+
+const MAX_REGEX_BRANCHES = 256;
+/** Backtracking steps one match may spend: tens of milliseconds for the slowest accepted pattern. */
+const REGEX_STEP_BUDGET = 2 ** 23;
+
+/**
+ * Worst-case cost of a pattern, or null when it can exceed quadratic time.
+ *
+ * Two unbounded repeats are cubic when both can claim the same run of text (`\w+a\w+b`), so a second
+ * one is allowed only if it cannot consume what the first does, if something mandatory between them
+ * cannot, or if nothing after it can fail. `linear` means every unbounded repeat also follows a
+ * mandatory character it cannot consume, so no two start positions rescan the same run.
+ */
+function analyzeRegexCost(pattern: string): { linear: boolean; branches: number } | null {
+  const alphabet = [...new Set([...REGEX_SAMPLE_CHARS, ...pattern.split("")])];
+  const disjoint = (a: RegexUnit, b: RegexUnit) =>
+    !alphabet.some((ch) => a.chars.some((re) => re.test(ch)) && b.chars.some((re) => re.test(ch)));
+
+  const units: RegexUnit[] = [];
+  const repeats: Array<{ unit: RegexUnit; separated: boolean; shielded: boolean }> = [];
+  const groups = [{ from: 0, alternatives: 1, lookahead: false }];
+  const skipFrom = (index: number) => {
+    for (const unit of units.slice(index)) unit.optional = true;
+  };
+  let target = 0;
+  let quantified = false;
+  let anchored = false;
+  let hasLookahead = false;
+  let lastAssertion = -1;
+  let branches = 1;
+
+  for (const [token] of pattern.matchAll(REGEX_TOKEN_RE)) {
+    const bounds = /^\{(\d+)(,?)(\d*)\}$/.exec(token);
+    if (bounds || token === "*" || token === "+" || token === "?") {
+      if (token === "?" && quantified) continue; // lazy modifier
+      quantified = true;
+      const low = bounds ? Number(bounds[1]) : token === "+" ? 1 : 0;
+      const high = bounds ? (bounds[3] ? Number(bounds[3]) : bounds[2] ? Infinity : low) : token === "?" ? 1 : Infinity;
+      if (low === 0) skipFrom(target);
+      if (high !== Infinity) {
+        branches *= high - low + 1;
+        continue;
+      }
+      const unit = { chars: units.slice(target).flatMap((u) => u.chars), optional: low === 0 };
+      units.splice(target, units.length, unit);
+      const prev = repeats.at(-1)?.unit;
+      const before = units.slice(0, target);
+      repeats.push({
+        unit,
+        separated:
+          !prev ||
+          disjoint(prev, unit) ||
+          before.slice(before.indexOf(prev) + 1).some((u) => !u.optional && disjoint(prev, u)),
+        shielded: anchored || before.some((u) => !u.optional && disjoint(u, unit)),
+      });
+      continue;
+    }
+    quantified = false;
+    const group = groups[groups.length - 1]!;
+    if (token.startsWith("(")) {
+      const lookahead = token === "(?=" || token === "(?!";
+      if (lookahead) hasLookahead = true;
+      groups.push({ from: units.length, alternatives: 1, lookahead });
+    } else if (token === ")") {
+      if (groups.length === 1) return null;
+      groups.pop();
+      if (group.alternatives > 1 || group.lookahead) skipFrom(group.from);
+      branches *= group.alternatives;
+      target = group.from;
+    } else if (token === "|") {
+      // Units of one alternative are never on the path of the next.
+      group.alternatives++;
+      skipFrom(group.from);
+      if (groups.length === 1) anchored = false;
+    } else if (token === "^") {
+      if (units.length === 0 && groups.length === 1 && group.alternatives === 1) anchored = true;
+      lastAssertion = units.length;
+    } else if (token === "$" || token === "\\b" || token === "\\B") {
+      lastAssertion = units.length;
+    } else {
+      target = units.length;
+      // Numeric and property escapes are not decoded here, so treat them as able to match anything.
+      const opaque = /\\[uxcpPk0-9]/.test(token);
+      units.push({ chars: [opaque ? /[^]/ : new RegExp(`^(?:${token})$`)], optional: false });
+    }
+  }
+  branches *= groups[0]!.alternatives;
+  if (branches > MAX_REGEX_BRANCHES || (hasLookahead && repeats.length > 1)) return null;
+
+  const last = repeats.at(-1);
+  const lastIdx = last ? units.indexOf(last.unit) : -1;
+  const cannotFail = (r: (typeof repeats)[number]) =>
+    r === last && lastAssertion <= lastIdx && units.slice(lastIdx + 1).every((u) => u.optional);
+  if (!repeats.every((r) => r.separated || cannotFail(r))) return null;
+  return {
+    linear: repeats.length === 0 || (!hasLookahead && repeats.every((r) => r.shielded || cannotFail(r))),
+    branches,
+  };
+}
+
 /**
  * Static ReDoS safety guard for untrusted declarative blueprint regexes:
- * Rejects patterns >120 chars, nested quantifiers (`(a+)+`), polynomial adjacent/repeated
- * unbounded quantifiers (`^a*a*a*...$`, `^.*.*.*=$`, max 2 unbounded quantifiers total),
- * alternations under quantifiers (`(a|aa)+`), backreferences (`\1`), lookbehinds, and huge `{m,n}`.
+ * Rejects patterns >120 chars, nested quantifiers (`(a+)+`), adjacent quantifiers (`a+b*`),
+ * a second unbounded quantifier that can overlap the first (`\w+a\w+b`), alternations or optionals
+ * under quantifiers (`(a|aa)+`, `(a?a)+`), backreferences (`\1`), lookbehinds, and huge `{m,n}`.
+ * An accepted pattern is at most quadratic, so run it through `matchSafeRegex` to bound the input.
  */
 export function isSafeRegex(pattern: string): boolean {
   if (typeof pattern !== "string" || pattern.length === 0 || pattern.length > 120) {
     return false;
   }
   // Reject backreferences and lookbehinds
-  if (/\\[1-9]|\(\?<[=!]/.test(pattern)) return false;
+  if (/\\[1-9k]|\(\?<[=!]/.test(pattern)) return false;
   // Reject huge explicit repetition bounds like {25} or {1,100}
   const braceMatches = pattern.matchAll(/\{(\d+)(?:,(\d*))?\}/g);
   for (const m of braceMatches) {
@@ -83,7 +199,13 @@ export function isSafeRegex(pattern: string): boolean {
       if (prev !== "(" && prev !== "*" && prev !== "+" && prev !== "}") {
         optionalCount++;
         if (optionalCount > 3) return false; // Blocks a?a?a?...aaa exponential backtracking
+        // `(a?a)+` splits a run as many ways as `(a+)+` does
+        if (groupHasQuantifier.length > 0) groupHasQuantifier[groupHasQuantifier.length - 1] = true;
       }
+      continue;
+    }
+    if (ch === "|") {
+      if (groupHasQuantifier.length > 0) groupHasQuantifier[groupHasQuantifier.length - 1] = true;
       continue;
     }
     if (ch === "+" || ch === "*" || ch === "{") {
@@ -110,7 +232,39 @@ export function isSafeRegex(pattern: string): boolean {
   } catch {
     return false;
   }
-  return true;
+  return analyzeRegexCost(pattern) !== null;
+}
+
+/**
+ * Matches an untrusted pattern against a prefix of `text`. Linear patterns see up to `maxLen` characters;
+ * quadratic ones (`\w+!`) see fewer, so a hostile page cannot stall the process.
+ */
+export function matchSafeRegex(
+  pattern: string,
+  text: string,
+  maxLen = 65_536,
+): RegExpMatchArray | null {
+  const cost = isSafeRegex(pattern) ? analyzeRegexCost(pattern) : null;
+  if (!cost) throw new Error("Rejected unsafe blueprint regex pattern (ReDoS guard)");
+  const steps = REGEX_STEP_BUDGET / cost.branches;
+  const cap = Math.floor(cost.linear ? steps : Math.sqrt(2 * steps));
+  return text.slice(0, Math.min(maxLen, cap)).match(new RegExp(pattern));
+}
+
+/**
+ * Linear form of `text.match(/\{\{[^}]+\}\}/g)`: that regex rescans to the next brace from every `{{`.
+ */
+export function findTemplatePlaceholders(text: string): string[] {
+  const found: string[] = [];
+  let from = 0;
+  for (let end = text.indexOf("}"); end !== -1; end = text.indexOf("}", from)) {
+    const run = text.slice(from, end);
+    const open = run.indexOf("{{");
+    const closed = open !== -1 && open + 2 < run.length && text[end + 1] === "}";
+    if (closed) found.push(`${run.slice(open)}}}`);
+    from = end + (closed ? 2 : 1);
+  }
+  return found;
 }
 
 /**
@@ -242,7 +396,30 @@ export const PaginationSchema = z.object({
   startValue: z.number().int().min(0).default(1),
   pageSize: z.number().int().min(1).max(100).default(10),
   maxPages: z.number().int().min(1).max(10).default(3),
+  /** The first request names its position too, because the page it was learned from did. */
+  explicitStart: z.boolean().optional(),
 });
+
+/**
+ * For lists that say themselves where the next page is. Kept apart from `pagination`, so that a client
+ * that does not know it still runs the action and gets the first page.
+ */
+export const NextPageSchema = z
+  .discriminatedUnion("from", [
+    z.object({
+      from: z.literal("json_cursor"),
+      path: z.string().min(1).max(200),
+      /** Placeholder in `queryParams` that takes the cursor; empty on the first page. */
+      param: z.string().regex(/^[a-zA-Z0-9_]{1,64}$/),
+    }),
+    z.object({ from: z.literal("json_url"), path: z.string().min(1).max(200) }),
+    z.object({ from: z.literal("link_header") }),
+    z.object({
+      from: z.literal("html_link"),
+      selector: z.string().min(1).max(200).refine(isSafeCssSelector, "Unsafe or overly complex CSS selector rejected"),
+    }),
+  ])
+  .and(z.object({ maxPages: z.number().int().min(1).max(10).default(10) }));
 
 export const VaultBindingSchema = z.object({
   /** Symbolic reference into the user's local encrypted credential vault, e.g. "portal.session" */
@@ -287,6 +464,7 @@ export const Tier1HttpSchema = z.object({
   filenameTemplate: z.string().min(1).max(200).optional(),
   preFlight: z.array(PreFlightStepSchema).max(5).optional(),
   pagination: PaginationSchema.optional(),
+  nextPage: NextPageSchema.optional(),
   vaultBindings: z.array(VaultBindingSchema).max(8).optional(),
   postActionVerify: PostActionVerifySchema.optional(),
   checkoutHandoffUrlTemplate: z.string().max(2048).optional(),
@@ -534,6 +712,12 @@ export const BlueprintSchema = z.object({
   version: z.number().int().min(1).default(1),
   updatedAt: z.string(),
   source: z.enum(["seed", "learned", "healed", "action_bot_static"]).default("seed"),
+  /**
+   * Set by the registry on user contributions that were published by automatic checks:
+   * "community" = one contributor, "confirmed" = several independent contributors.
+   * Absent on curated and maintainer-approved actions.
+   */
+  catalogTrust: z.enum(["community", "confirmed"]).optional(),
   inputs: z.record(z.string(), InputParamSchema).default({}),
   tier1_http: Tier1HttpSchema.optional(),
   tier2_dom: Tier2DomSchema.optional(),
@@ -546,6 +730,7 @@ export type FieldExtractRule = z.infer<typeof FieldExtractRuleSchema>;
 export type PreFlightExtract = z.infer<typeof PreFlightExtractSchema>;
 export type PreFlightStep = z.infer<typeof PreFlightStepSchema>;
 export type PaginationConfig = z.infer<typeof PaginationSchema>;
+export type NextPage = z.infer<typeof NextPageSchema>;
 export type VaultBinding = z.infer<typeof VaultBindingSchema>;
 export type PostActionVerify = z.infer<typeof PostActionVerifySchema>;
 export type VerifiedPublisher = z.infer<typeof VerifiedPublisherSchema>;
@@ -654,7 +839,10 @@ export function isPaymentCardText(raw: string): boolean {
 }
 
 export function detectPlaintextSecretOrCard(raw: unknown): string | null {
-  const rawText = typeof raw === "string" ? raw : JSON.stringify(raw ?? {});
+  // The digits after the point of a measured time, such as 12.4111111111111111, are not a card number.
+  const rounded = (_key: string, value: unknown) =>
+    typeof value === "number" && !Number.isInteger(value) ? Math.round(value * 100) / 100 : value;
+  const rawText = typeof raw === "string" ? raw : JSON.stringify(raw ?? {}, rounded);
   const text = rawText.normalize("NFKC").replace(/[\u200B-\u200F\u202A-\u202E\u2060\uFEFF\u00AD]/g, "");
   for (const pat of PLAINTEXT_SECRET_PATTERNS) {
     if (pat.regex.test(text)) {
@@ -770,7 +958,8 @@ export function isPaymentPciParamKey(rawKey: string): boolean {
     .trim()
     .replace(/([a-z0-9])([A-Z])/g, "$1_$2")
     .replace(/[^a-zA-Z0-9_.-]+/g, "_")
-    .replace(/^_+|_+$/g, "")
+    // `(?<!_)` keeps a long inner run of underscores from being rescanned at every position
+    .replace(/^_+|(?<!_)_+$/g, "")
     .toLowerCase();
   if (!normalized) return false;
   return PAYMENT_PCI_KEY_TOKEN_RE.test(normalized);
@@ -783,7 +972,7 @@ export const SENSITIVE_PATH_PREFIX_RE =
   /^(?:token|tokens|session|sessions|auth|oauth|secret|secrets|ticket|tickets|key|keys|jwt|verify|reset|invite|code|callback|cvv|cvc|csc|card|pan|iban|ssn)$/i;
 
 const KNOWN_SECRET_VALUE_RE =
-  /(?:\bsk_(?:live|test)_[a-zA-Z0-9]{10,}|\bsk-(?:ant|proj)-[a-zA-Z0-9_-]{12,}|\bgh[pousr]_[a-zA-Z0-9]{16,}|\bAKIA[0-9A-Z]{16}\b|\bwr_(?:live|test)_[a-zA-Z0-9_-]{12,}|\bwrs_[a-zA-Z0-9_-]{16,}|\bxox[baprs]-[a-zA-Z0-9-]{10,}|\bBearer\s+[a-zA-Z0-9._-]{16,}|\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,})/i;
+  /(?:\bsk_(?:live|test)_[a-zA-Z0-9]{10,}|\bsk-(?:ant|proj)-[a-zA-Z0-9_-]{12,}|\bgh[pousr]_[a-zA-Z0-9]{16,}|\bAKIA[0-9A-Z]{16}\b|\bwr_(?:live|test)_[a-zA-Z0-9_-]{12,}|\bwrs_[a-zA-Z0-9_-]{16,}|\bxox[baprs]-[a-zA-Z0-9-]{10,}|\bBearer\s+[a-zA-Z0-9._-]{16,}|\beyJ[A-Za-z0-9_-]{8,2048}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,})/i;
 
 const BENIGN_CODE_PARAM_KEYS = new Set([
   "country_code",
@@ -823,7 +1012,7 @@ export function isSensitiveParamKey(rawKey: string): boolean {
     .trim()
     .replace(/([a-z0-9])([A-Z])/g, "$1_$2")
     .replace(/[^a-zA-Z0-9_.-]+/g, "_")
-    .replace(/^_+|_+$/g, "")
+    .replace(/^_+|(?<!_)_+$/g, "")
     .toLowerCase();
   if (!normalized) return false;
   if (BENIGN_CODE_PARAM_KEYS.has(normalized)) return false;
@@ -867,7 +1056,7 @@ function toSafeTemplateParamName(rawKey: string, fallback = "auth_token"): strin
   const clean = rawKey
     .trim()
     .replace(/[^a-zA-Z0-9_]+/g, "_")
-    .replace(/^_+|_+$/g, "")
+    .replace(/^_+|(?<!_)_+$/g, "")
     .slice(0, 48);
   return clean || fallback;
 }
@@ -1100,7 +1289,7 @@ function scrubBodyCredentials(
     }
     // Raw text body fallback: redact key=value / key:value sensitive and PCI patterns
     const redacted = body.replace(
-      /(\b[a-zA-Z_][a-zA-Z0-9_.\[\]-]*\s*[:=]\s*["']?)([^"'\s&,;{}[\]]+)/g,
+      /(\b[a-zA-Z_][a-zA-Z0-9_.\[\]-]{0,127}\s*[:=]\s*["']?)([^"'\s&,;{}[\]]+)/g,
       (full, prefix: string, val: string) => {
         const keyName = prefix.replace(/\s*[:=]\s*["']?$/, "").trim();
         if (isPaymentPciParamKey(keyName) || isPaymentCardText(val)) {
@@ -1601,7 +1790,7 @@ export function scrubBlueprintPaymentPci(bp: Blueprint): Blueprint {
     typeof v === "string" && /^\{\{[^}]+\}\}$/.test(v.trim());
   const containsTemplatePlaceholder = (node: unknown, depth = 0): boolean => {
     if (depth > 20 || node === null || node === undefined) return false;
-    if (typeof node === "string") return /\{\{[^}]+\}\}/.test(node);
+    if (typeof node === "string") return findTemplatePlaceholders(node).length > 0;
     if (Array.isArray(node)) {
       return node.some((el) => containsTemplatePlaceholder(el, depth + 1));
     }
@@ -1614,8 +1803,8 @@ export function scrubBlueprintPaymentPci(bp: Blueprint): Blueprint {
   };
 
   const extractPlaceholdersOnly = (raw: string): { cleaned: string; changed: boolean } | null => {
-    const matches = raw.match(/\{\{[^}]+\}\}/g);
-    if (!matches || matches.length === 0) return null;
+    const matches = findTemplatePlaceholders(raw);
+    if (matches.length === 0) return null;
     const cleaned = matches.join("");
     return { cleaned, changed: cleaned !== raw.trim() };
   };
@@ -2348,7 +2537,7 @@ export function scrubBlueprintPaymentPci(bp: Blueprint): Blueprint {
     }
     const bodyCleaned = stripPciFromBody(dec);
     if (bodyCleaned !== dec) {
-      if (bodyCleaned && /\{\{[^}]+\}\}/.test(bodyCleaned)) {
+      if (bodyCleaned && findTemplatePlaceholders(bodyCleaned).length > 0) {
         return {
           keep: true,
           value: rawStr !== dec && rawStr.includes("%")
@@ -2361,7 +2550,7 @@ export function scrubBlueprintPaymentPci(bp: Blueprint): Blueprint {
     if (/^https?:\/\//i.test(dec) || dec.includes("#") || dec.includes("/")) {
       const urlCleaned = stripPciFromUrl(dec);
       if (urlCleaned !== dec) {
-        if (urlCleaned && /\{\{[^}]+\}\}/.test(urlCleaned)) {
+        if (urlCleaned && findTemplatePlaceholders(urlCleaned).length > 0) {
           return { keep: true, value: urlCleaned };
         }
         return { keep: false };
@@ -2670,6 +2859,18 @@ export function buildSanitizedProofSampleItems(
   return items;
 }
 
+const PAGING_PARAM_RE =
+  /^(?:resources\[limit\]|limit|size|count|rows|num|start|offset|max|max_?results|per[-_]?page|page[-_]?size|hits_?per_?page)$/i;
+const LANGUAGE_PARAM_RE = /^(?:language|hl)$/i;
+
+/** Fixed request settings that say nothing about the person: a page size or a language code. */
+function isPlainRequestSetting(key: string, value: string): boolean {
+  return (
+    (PAGING_PARAM_RE.test(key) && /^\d{1,4}$/.test(value)) ||
+    (LANGUAGE_PARAM_RE.test(key) && /^[a-z]{2}(?:-[a-z]{2})?$/i.test(value))
+  );
+}
+
 function scrubQueryParamsMap(
   qp?: Record<string, string>,
 ): Record<string, string> | undefined {
@@ -2677,7 +2878,11 @@ function scrubQueryParamsMap(
   const out: Record<string, string> = {};
   for (const [k, v] of Object.entries(qp)) {
     if (isSensitiveParamKey(k)) continue;
-    if (v.includes("{{") || SAFE_PUBLIC_QUERY_PARAM_KEYS.has(k.toLowerCase())) {
+    if (
+      v.includes("{{") ||
+      SAFE_PUBLIC_QUERY_PARAM_KEYS.has(k.toLowerCase()) ||
+      isPlainRequestSetting(k, v)
+    ) {
       out[k] = v;
     }
   }
@@ -2703,7 +2908,11 @@ function scrubUrlTemplateQueryParams(urlTemplate: string): string {
       }
     })();
     if (isSensitiveParamKey(decodedKey)) continue;
-    if (v.includes("{{") || SAFE_PUBLIC_QUERY_PARAM_KEYS.has(decodedKey.toLowerCase())) {
+    if (
+      v.includes("{{") ||
+      SAFE_PUBLIC_QUERY_PARAM_KEYS.has(decodedKey.toLowerCase()) ||
+      isPlainRequestSetting(decodedKey, v)
+    ) {
       kept.push(part);
     }
   }

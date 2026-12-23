@@ -87,7 +87,7 @@ export {
   type PublicReplayExportSuccess,
   type PublicReplayExportFailure,
   type PublicReplayExportResult,
-} from "./viral/report-card.js";
+} from "./share/report-card.js";
 export * from "./config/local-stats.js";
 export {
   getWatchInBrowserPreference,

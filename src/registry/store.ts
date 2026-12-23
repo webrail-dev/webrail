@@ -16,10 +16,12 @@ import {
 export interface BlueprintRegistryScope {
   registryOrigin?: string;
   orgId?: string;
+  /** Hides user contributions that no maintainer has approved (used where runs share one server process). */
+  reviewedOnly?: boolean;
 }
 
 export class BlueprintRegistry {
-  private readonly dir: string;
+  readonly dir: string;
   private readonly cache = new Map<string, Blueprint>();
   private scope?: BlueprintRegistryScope;
 
@@ -35,6 +37,7 @@ export class BlueprintRegistry {
   }
 
   private matchesScope(bp: Blueprint, requestedOrgId?: string): boolean {
+    if (this.scope?.reviewedOnly && bp.catalogTrust) return false;
     if (bp.visibility !== "private") return true;
     const effectiveOrg = requestedOrgId ?? this.scope?.orgId;
     if (effectiveOrg) {
@@ -123,11 +126,9 @@ export class BlueprintRegistry {
       this.matchesScope(bp, filter?.orgId),
     );
     if (!filter) return all;
+    const domain = filter.domain && normalizeDomain(filter.domain);
     return all.filter((bp) => {
-      if (
-        filter.domain &&
-        !normalizeDomain(bp.domain).includes(normalizeDomain(filter.domain))
-      ) {
+      if (domain && !normalizeDomain(bp.domain).includes(domain)) {
         return false;
       }
       if (filter.intent && !bp.intent.includes(filter.intent)) {
@@ -246,6 +247,11 @@ export class BlueprintRegistry {
       fs.renameSync(tmp, fp);
       return clean;
     });
+  }
+
+  /** Drops an action from memory only; the file on disk stays. */
+  forget(domain: string, intent: string): void {
+    this.cache.delete(`${normalizeDomain(domain)}/${intent}`);
   }
 
   delete(domain: string, intent: string, opts?: { orgId?: string }): boolean {
@@ -405,5 +411,5 @@ export function normalizeDomain(input: string): string {
     .toLowerCase()
     .replace(/^https?:\/\//, "")
     .replace(/^www\./, "")
-    .split("/")[0];
+    .split("/", 1)[0]!;
 }

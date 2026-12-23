@@ -1,6 +1,6 @@
 # Connecting `webrail` MCP to Claude Code, Cursor, or Codex
 
-`webrail` exposes **7 lean native MCP tools** (plus an 11-tool `@playwright/mcp` drop-in via `npx -y webrail playwright-mcp`):
+`webrail` exposes **7 lean native MCP tools** (plus an 13-tool `@playwright/mcp` drop-in via `npx -y webrail playwright-mcp`):
 - `webrail_discover`: inspect or search catalog actions across 1,070 sites
 - `webrail_run`: execute an action (`mode: "direct" | "browser" | "healed"`, 0 execution AI tokens, `dryRun` & `idempotencyKey` write guardrails)
 - `webrail_fanout`: query up to 50 stores or company job boards in parallel in one call
@@ -18,7 +18,7 @@ npx -y webrail init
 Or connect directly to Claude Code or Codex:
 
 ```bash
-# Claude Code (7 native tools, or pass `playwright-mcp` for the 11-tool drop-in)
+# Claude Code (7 native tools, or pass `playwright-mcp` for the 13-tool drop-in)
 claude mcp add webrail -- npx -y webrail mcp
 
 # OpenAI Codex CLI

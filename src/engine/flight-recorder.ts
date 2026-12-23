@@ -57,6 +57,7 @@ export type FrontDoorKind =
   | "studio_inspect"
   | "studio_ap402"
   | "studio_run"
+  | "sidecar"
   | "sdk";
 
 export interface FlightTracePromoteMetadata {
@@ -82,6 +83,11 @@ export interface FlightTraceRecord {
   domain: string;
   intent: string;
   isInternal?: boolean;
+  /**
+   * Whether cookies, a saved login, a vault secret or a private browser were involved. Only an
+   * explicit `false` counts as anonymous; a missing value means the caller did not say.
+   */
+  authenticated?: boolean;
   /** 8-hex SHA-256 fingerprint of the originating project directory. */
   projectRootHash?: string;
   blueprintId?: string;
@@ -229,6 +235,7 @@ export interface RecordFlightTraceInput {
   mode: FlightTraceRecord["mode"];
   domain: string;
   intent: string;
+  authenticated?: boolean;
   projectRootHash?: string;
   blueprintId?: string;
   blueprintVersion?: number;
@@ -714,6 +721,7 @@ export function computeFlightTraceSha256(
     domain: trace.domain,
     intent: trace.intent,
     ...(trace.isInternal !== undefined ? { isInternal: trace.isInternal } : {}),
+    ...(trace.authenticated !== undefined ? { authenticated: trace.authenticated } : {}),
     ...(trace.projectRootHash !== undefined ? { projectRootHash: trace.projectRootHash } : {}),
     ...(trace.blueprintId !== undefined ? { blueprintId: trace.blueprintId } : {}),
     ...(trace.blueprintVersion !== undefined ? { blueprintVersion: trace.blueprintVersion } : {}),
@@ -1034,6 +1042,7 @@ export function buildScrubbedFlightTrace(input: RecordFlightTraceInput): FlightT
     domain: cleanDomain,
     intent: safeSlicePrefix(input.intent || "unknown", 80),
     ...(isInternalDomain(cleanDomain) ? { isInternal: true } : {}),
+    ...(input.authenticated !== undefined ? { authenticated: input.authenticated } : {}),
     ...(input.projectRootHash && /^[a-f0-9]{8}$/.test(input.projectRootHash)
       ? { projectRootHash: input.projectRootHash }
       : {}),
@@ -1306,6 +1315,15 @@ function readTraceFileSafe(dir: string, cleanId: string, rootDir?: string): Flig
   }
 }
 
+/** Traces hold page content and parameters, so a project folder must not commit them by accident. */
+function keepTracesOutOfGit(dir: string): void {
+  try {
+    fs.writeFileSync(path.join(dir, ".gitignore"), "*\n", { encoding: "utf-8", flag: "wx" });
+  } catch {
+    // already there, or the folder is read-only
+  }
+}
+
 /**
  * Persists an already-built `FlightTraceRecord` (always unconditionally re-scrubbing
  * and bounding to <= 32 KB serialized pretty-printed bytes to guarantee safety).
@@ -1325,6 +1343,7 @@ export function saveFlightTrace(
 
   const rootDir = resolveTraceContainmentRoot(dir, opts);
   ensurePrivateDir(dir, rootDir);
+  if (rootDir) keepTracesOutOfGit(dir);
   const fp = path.join(dir, `${bounded.traceId}.json`);
   const indexPath = path.join(dir, "index.json");
   withExclusiveFileLock(indexPath, () => {

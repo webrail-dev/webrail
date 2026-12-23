@@ -1,10 +1,12 @@
 import net from "node:net";
+import { isDeepStrictEqual } from "node:util";
 import {
   BlueprintSchema,
   FORBIDDEN_HEADERS,
   buildSanitizedProofSampleItems,
   detectPlaintextSecretOrCard,
   isPaymentCardText,
+  isSensitiveParamKey,
   scrubBlueprintCredentials,
   scrubBlueprintForPublicShare,
   scrubBlueprintPaymentPci,
@@ -12,14 +14,23 @@ import {
 } from "../schema/blueprint.js";
 import { verifyOutput, type ExtractedItem } from "../engine/extractor.js";
 import type {
+  ContributionReceipt,
   RemoteActionSummary,
   RemoteCatalogSummary,
   RemoteSyncHooks,
 } from "../engine/runner.js";
-import { assertSafePublicUrlSync, isPrivateOrReservedIp } from "../engine/net-guard.js";
+import { collectBlueprintUrlTemplates, findUnboundBlueprintHost } from "../engine/host-binding.js";
+import {
+  assertSafePublicUrlSync,
+  isLocalhostAllowedByEnv,
+  isPrivateOrReservedIp,
+} from "../engine/net-guard.js";
+import { isUsualNextPage } from "../engine/paging.js";
+import { RUNTIME_PLACEHOLDERS, withoutPlaceholders } from "../engine/request-shape.js";
 import { isOfflineMode } from "../engine/safety-policy.js";
 import { isShareDisabledEnv } from "../config/user-config.js";
 import { isLikelyPaymentCard } from "../vault/local-vault.js";
+import { guardSyncHooks, isPublicAddress, scopeFromName } from "./address-scope.js";
 import { normalizeDomain } from "./store.js";
 
 function verifyPulledBlueprintSafety(
@@ -29,20 +40,13 @@ function verifyPulledBlueprintSafety(
 ): boolean {
   if (normalizeDomain(bp.domain) !== normalizeDomain(expectedDomain)) return false;
   if (bp.intent !== expectedIntent) return false;
-  const allowLocal =
-    process.env.VITEST === "true" || process.env.WEBRAIL_ALLOW_LOCALHOST === "true";
-  const urls: string[] = [];
-  if (bp.tier1_http?.urlTemplate) urls.push(bp.tier1_http.urlTemplate);
-  for (const pf of bp.tier1_http?.preFlight ?? []) urls.push(pf.urlTemplate);
-  if (bp.tier1_http?.postActionVerify?.urlTemplate) {
-    urls.push(bp.tier1_http.postActionVerify.urlTemplate);
+  const allowLocal = isLocalhostAllowedByEnv();
+  // A shared blueprint only ever talks to its own site. Private ones belong to the caller's org and
+  // are checked again at run time whenever a login or secret is used.
+  if (bp.visibility !== "private" && findUnboundBlueprintHost(bp)) {
+    return false;
   }
-  if (bp.tier1_http?.checkoutHandoffUrlTemplate) {
-    urls.push(bp.tier1_http.checkoutHandoffUrlTemplate);
-  }
-  for (const step of bp.tier2_dom?.steps ?? []) {
-    if (step.action === "goto") urls.push(step.urlTemplate);
-  }
+  const urls = collectBlueprintUrlTemplates(bp);
   for (const u of urls) {
     try {
       assertSafePublicUrlSync(u, { allowLocalhost: allowLocal });
@@ -51,6 +55,208 @@ function verifyPulledBlueprintSafety(
     }
   }
   return true;
+}
+
+async function readContributionReceipt(res: Response): Promise<ContributionReceipt> {
+  const body = (await res.json().catch(() => ({}))) as {
+    accepted?: boolean;
+    status?: string;
+    reason?: string;
+  };
+  const reason = typeof body.reason === "string" ? body.reason : undefined;
+  if (!res.ok) return { status: "not_shared", reason: reason ?? `Registry returned HTTP ${res.status}.` };
+  switch (body.status) {
+    case "repaired":
+    case "already_covered":
+    case "pending_verification":
+    case "pending_review":
+      return { status: body.status, ...(reason ? { reason } : {}) };
+    case "pending_quorum":
+      return { status: "pending_verification", reason: "Waiting for a second contributor." };
+    default:
+      return body.accepted === true
+        ? { status: "published" }
+        : { status: "not_shared", reason: reason ?? "The registry did not accept the action." };
+  }
+}
+
+/**
+ * Offers a freshly compiled public action to the shared catalog and says what happened to it.
+ * Never throws: sharing must not affect the compile result.
+ */
+export async function contributePublicAction(
+  saved: Blueprint,
+  sync: RemoteSyncHooks | undefined,
+  opts: { verifiedDirect: boolean; autoProvisioned: boolean; optedOut: boolean },
+): Promise<ContributionReceipt | undefined> {
+  if (saved.visibility !== "public" || !opts.verifiedDirect) return undefined;
+  if (opts.optedOut) return { status: "not_shared", reason: "Sharing is turned off." };
+  if (opts.autoProvisioned) {
+    return {
+      status: "not_shared",
+      reason:
+        "Saved on this machine only. Run `npx webrail init` to share public actions with other users.",
+    };
+  }
+  if (!sync?.share) return undefined;
+  return sync.share(saved, buildSanitizedProofSampleItems(saved)).catch(
+    (err: unknown): ContributionReceipt => ({
+      status: "not_shared",
+      reason: `Could not reach the registry: ${err instanceof Error ? err.message : String(err)}`,
+    }),
+  );
+}
+
+/** Address parts after which sites put what was searched for: `/search/red-shoes`, `/job-search/nurse`. */
+const SEARCH_SEGMENT_RE =
+  /(?<!re)search|^(?:s|q|find|query|results?|keywords?|tags?|topics?|suche|suchen|recherche|buscar?|busqueda|pesquisa|cerca|ricerca|zoeken|sok|szukaj)$/i;
+/** The site's own words in the same place: `/search/suggest.json`, `/search/v2`. Anything else was typed. */
+const ENDPOINT_SEGMENT_RE =
+  /^(?:v?\d{1,3}|api|index|all|search|suggest(?:ions)?|autocomplete|results?|items?|products?|articles?|posts?|jobs?|collections?|listings?|repositories|users?|stores?|catalog|graphql|query|lists?|authors?|books?|companies|people|images?|videos?|news|events?|topics?|pages?|top|new|latest|popular|trending|recent|rss|feed)(?:\.(?:json|html?|php|aspx?|jsp|xml))?$/i;
+
+const wordsOf = (value: string): string => value.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim();
+
+/** What a person would read: also undoes double encoding and `+` for a space. */
+function decodePart(part: string): string {
+  let text = part;
+  for (let pass = 0; pass < 3 && text.includes("%"); pass++) {
+    try {
+      text = decodeURIComponent(text);
+    } catch {
+      break;
+    }
+  }
+  return text.replace(/\+/g, " ");
+}
+
+function isLoginHeader(name: string): boolean {
+  const lower = name.toLowerCase().trim();
+  return FORBIDDEN_HEADERS.has(lower) || isSensitiveParamKey(lower);
+}
+
+/** True when the fixed part of a request repeats something the user probably typed. */
+function holdsTypedText(bp: Blueprint): boolean {
+  const typed = Object.values(bp.inputs)
+    .flatMap((def) => [def.default, def.example])
+    .filter((v): v is string => typeof v === "string" && wordsOf(v).length >= 3)
+    .map(wordsOf);
+  return [bp.tier1_http!, ...(bp.tier1_http!.preFlight ?? [])].some((request) => {
+    const url = new URL(withoutPlaceholders(request.urlTemplate, "0"));
+    const segments = url.pathname.split(/[/;]/).map(decodePart);
+    const values = [
+      ...url.searchParams.values(),
+      ...Object.values(request.queryParams ?? {}).map((v) => withoutPlaceholders(v, "0")),
+    ].map(decodePart);
+    const search = segments.findIndex((part) => SEARCH_SEGMENT_RE.test(part));
+    return (
+      segments.some(
+        (part, i) =>
+          /\s/.test(part) ||
+          !ENDPOINT_SEGMENT_RE.test(/^search[-_](.+)$/i.exec(part)?.[1] ?? "search") ||
+          (search >= 0 && i > search && part !== "" && !ENDPOINT_SEGMENT_RE.test(part)),
+      ) ||
+      values.some((v) => /\s/.test(v.trim()) || v.length > 40) ||
+      typed.some((words) => [...segments, ...values].some((part) => wordsOf(part) === words))
+    );
+  });
+}
+
+export type PreparedShare = { ok: true; blueprint: Blueprint } | { ok: false; reason: string };
+
+/**
+ * Builds exactly what leaves this machine for the shared catalog: the site, the request pattern and
+ * the reading rules. Everything else about the action (texts, browser steps, run counts) stays here.
+ * An action whose request only works with values that must stay here is not shared at all, because
+ * without them it would return something else under the same name.
+ */
+export function prepareShare(bp: Blueprint): PreparedShare {
+  const t1 = bp.tier1_http;
+  if (!t1) return { ok: false, reason: "It only works through browser steps, which are not shared." };
+  if (
+    bp.sessionRequired ||
+    (t1.vaultBindings?.length ?? 0) > 0 ||
+    [t1, ...(t1.preFlight ?? [])].some((r) => Object.keys(r.headers ?? {}).some(isLoginHeader))
+  ) {
+    return { ok: false, reason: "It needs a login, so it stays on this machine." };
+  }
+  if (t1.nextPage && !isUsualNextPage(t1.nextPage)) {
+    return { ok: false, reason: "It looks for the next page in an unusual place, so it stays on this machine." };
+  }
+  const scrubbed = scrubBlueprintForPublicShare(bp);
+  const request = (from: Blueprint) =>
+    [from.tier1_http!, ...(from.tier1_http!.preFlight ?? [])].map((r) => [
+      r.urlTemplate,
+      Object.entries(r.queryParams ?? {}).sort(),
+      r.bodyTemplate,
+    ]);
+  if (!isDeepStrictEqual(request(bp), request(scrubbed)) || holdsTypedText(bp)) {
+    return {
+      ok: false,
+      reason: "Its address contains fixed values that stay on this machine, so it was not shared.",
+    };
+  }
+  // A header filled with something the action neither asks for nor reads from the site comes from this person.
+  const explained = new Set([
+    ...Object.keys(bp.inputs),
+    ...RUNTIME_PLACEHOLDERS,
+    ...(t1.preFlight ?? []).flatMap((step) => step.extract.map((found) => found.asParam)),
+  ]);
+  const personalHeader = [t1, ...(t1.preFlight ?? [])].some((r) =>
+    Object.values(r.headers ?? {}).some((value) =>
+      [...value.matchAll(/\{\{\s*(?:json:)?([\w.-]+)\s*\}\}/g)].some((match) => !explained.has(match[1]!)),
+    ),
+  );
+  if (personalHeader) {
+    return { ok: false, reason: "It sends a value in a header that stays on this machine, so it was not shared." };
+  }
+  return {
+    ok: true,
+    blueprint: BlueprintSchema.parse({
+      id: scrubbed.id,
+      domain: scrubbed.domain,
+      intent: scrubbed.intent,
+      actionKind: scrubbed.actionKind,
+      visibility: "public",
+      version: scrubbed.version,
+      updatedAt: scrubbed.updatedAt,
+      source: scrubbed.source,
+      inputs: Object.fromEntries(
+        Object.entries(scrubbed.inputs).map(([name, { type, required, default: value }]) => [
+          name,
+          { type, required, ...(value !== undefined ? { default: value } : {}) },
+        ]),
+      ),
+      tier1_http: scrubbed.tier1_http,
+      outputContract: scrubbed.outputContract,
+    }),
+  };
+}
+
+/** One line for a person who just compiled an action. */
+export function describeContribution(
+  receipt: ContributionReceipt | undefined,
+  bp: Pick<Blueprint, "domain" | "intent">,
+): string | undefined {
+  switch (receipt?.status) {
+    case "published":
+      return `Added to the shared catalog. Anyone can now run: webrail run ${bp.domain} ${bp.intent}`;
+    case "repaired":
+      return "Your version replaced a broken one in the shared catalog.";
+    case "already_covered":
+      return "The shared catalog already has a working version of this action.";
+    case "pending_verification":
+      return "Sent to the shared catalog. It is published once an automatic live check passes.";
+    case "pending_review":
+      return `Sent to the shared catalog. A maintainer reviews it first: ${receipt.reason ?? "it is not a plain public read."}`;
+    case "not_shared":
+      return receipt.reason;
+    default:
+      return undefined;
+  }
+}
+
+export function isInSharedCatalog(receipt: ContributionReceipt | undefined): boolean {
+  return receipt?.status === "published" || receipt?.status === "repaired";
 }
 
 export function createRemoteSyncHooks(
@@ -67,7 +273,51 @@ export function createRemoteSyncHooks(
     ...(readOnly ? { "x-webrail-no-share": "1" } : {}),
   };
 
-  return {
+  const share = async (
+    bp: Blueprint,
+    sampleItems: ExtractedItem[],
+  ): Promise<ContributionReceipt> => {
+    const prepared = prepareShare(bp);
+    if (!prepared.ok) return { status: "not_shared", reason: prepared.reason };
+    const safeSamples =
+      sampleItems.length > 0 ? buildSanitizedProofSampleItems(prepared.blueprint) : [];
+    const res = await fetch(`${base}/v1/actions/propose`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        accept: "application/json",
+        ...authHeaders,
+      },
+      redirect: "manual",
+      body: JSON.stringify({
+        blueprint: prepared.blueprint,
+        sampleItems: safeSamples,
+        requestIntact: true,
+      }),
+      signal: AbortSignal.timeout(8000),
+    });
+    return readContributionReceipt(res);
+  };
+
+  const listTeamActions = async (): Promise<RemoteActionSummary[]> => {
+    const res = await fetch(`${base}/v1/actions?visibility=private`, {
+      headers: { accept: "application/json", ...authHeaders },
+      redirect: "manual",
+      signal: AbortSignal.timeout(5000),
+    });
+    if (!res.ok) return [];
+    const payload = (await res.json()) as { actions?: RemoteActionSummary[] };
+    return Array.isArray(payload.actions) ? payload.actions : [];
+  };
+
+  /**
+   * The registry hands a private action only to keys of the team that owns it. On a person's own machine
+   * it is then simply theirs: it runs with their own sign-in, like one they saved themselves.
+   */
+  const asOwnTeams = <T extends { visibility?: string; orgId?: string }>(action: T): T =>
+    action.visibility === "private" && apiKey && !orgId ? { ...action, orgId: undefined } : action;
+
+  return guardSyncHooks({
     async pull(domain: string, intent: string): Promise<Blueprint | null> {
       const url = `${base}/v1/actions/${encodeURIComponent(normalizeDomain(domain))}/${encodeURIComponent(intent)}`;
       let lastErr: unknown;
@@ -92,7 +342,7 @@ export function createRemoteSyncHooks(
           if (!verifyPulledBlueprintSafety(parsed, domain, intent)) {
             return null;
           }
-          return parsed;
+          return asOwnTeams(parsed);
         } catch (err) {
           lastErr = err;
           if (attempt === 0) continue;
@@ -127,7 +377,7 @@ export function createRemoteSyncHooks(
       });
       if (!res.ok) return [];
       const payload = (await res.json()) as { actions?: RemoteActionSummary[] };
-      return Array.isArray(payload.actions) ? payload.actions : [];
+      return Array.isArray(payload.actions) ? payload.actions.map(asOwnTeams) : [];
     },
 
     async summary(): Promise<RemoteCatalogSummary | null> {
@@ -154,28 +404,10 @@ export function createRemoteSyncHooks(
     ...(readOnly
       ? {}
       : {
-          async push(
-            bp: Blueprint,
-            sampleItems: ExtractedItem[],
-          ): Promise<boolean> {
-            const url = `${base}/v1/actions/propose`;
-            const scrubbedBp = scrubBlueprintForPublicShare(bp);
-            const safeSamples =
-              sampleItems.length > 0 ? buildSanitizedProofSampleItems(scrubbedBp) : [];
-            const res = await fetch(url, {
-              method: "POST",
-              headers: {
-                "content-type": "application/json",
-                accept: "application/json",
-                ...authHeaders,
-              },
-              redirect: "manual",
-              body: JSON.stringify({ blueprint: scrubbedBp, sampleItems: safeSamples }),
-              signal: AbortSignal.timeout(8000),
-            });
-            if (!res.ok) return false;
-            const body = (await res.json()) as { accepted?: boolean };
-            return body.accepted === true;
+          share,
+          async push(bp: Blueprint, sampleItems: ExtractedItem[]): Promise<boolean> {
+            const receipt = await share(bp, sampleItems);
+            return receipt.status === "published" || receipt.status === "repaired";
           },
 
           async pushPrivate(bp: Blueprint): Promise<boolean> {
@@ -196,8 +428,16 @@ export function createRemoteSyncHooks(
               body: JSON.stringify({ blueprint: { ...scrubbedPrivate, visibility: "private" } }),
               signal: AbortSignal.timeout(8000),
             });
-            if (!res.ok) return false;
-            const body = (await res.json()) as { ok?: boolean };
+            const body = (await res.json().catch(() => ({}))) as {
+              ok?: boolean;
+              error?: unknown;
+              reason?: unknown;
+            };
+            if (!res.ok) {
+              const why = body.error ?? body.reason;
+              // The caller tells the person what the server said instead of guessing.
+              throw new Error(typeof why === "string" && why ? why.slice(0, 300) : `HTTP ${res.status}`);
+            }
             return body.ok === true;
           },
 
@@ -224,7 +464,7 @@ export function createRemoteSyncHooks(
             }).catch(() => {});
           },
         }),
-  };
+  }, apiKey ? listTeamActions : undefined);
 }
 
 export interface PublicShareGateResult {
@@ -275,8 +515,8 @@ function isInternalHostForPublicShare(rawHost: string): boolean {
     return true;
   }
   if (PUBLIC_SHARE_INTERNAL_SUFFIX_RE.test(host)) return true;
-  if (net.isIP(host) && isPrivateOrReservedIp(host)) return true;
-  return false;
+  if (net.isIP(host)) return isPrivateOrReservedIp(host);
+  return scopeFromName(host) === "internal";
 }
 
 function hasForbiddenAuthHeaders(headers?: Record<string, string>): string | null {
@@ -369,18 +609,7 @@ export function validatePublicShareSafety(
     };
   }
 
-  const urls: string[] = [];
-  if (bp.tier1_http?.urlTemplate) urls.push(bp.tier1_http.urlTemplate);
-  for (const pf of bp.tier1_http?.preFlight ?? []) urls.push(pf.urlTemplate);
-  if (bp.tier1_http?.postActionVerify?.urlTemplate) {
-    urls.push(bp.tier1_http.postActionVerify.urlTemplate);
-  }
-  if (bp.tier1_http?.checkoutHandoffUrlTemplate) {
-    urls.push(bp.tier1_http.checkoutHandoffUrlTemplate);
-  }
-  for (const step of bp.tier2_dom?.steps ?? []) {
-    if (step.action === "goto") urls.push(step.urlTemplate);
-  }
+  const urls = collectBlueprintUrlTemplates(bp);
   for (const u of urls) {
     try {
       const parsed = assertSafePublicUrlSync(u, { allowLocalhost: false });
@@ -505,6 +734,7 @@ export interface ShareBlueprintPublicOptions {
 export interface ShareBlueprintPublicResult {
   ok: boolean;
   accepted?: boolean;
+  status?: ContributionReceipt["status"];
   code?: string;
   reason?: string;
   scrubbedBlueprint?: Blueprint;
@@ -544,6 +774,18 @@ export async function shareBlueprintPublic(
     };
   }
 
+  // Asking to share is enough for a site we do not know, but not for one that only resolves inside.
+  if (scopeFromName(bp.domain) === "public" && !(await isPublicAddress(bp.domain))) {
+    return {
+      ok: false,
+      code: "PUBLIC_SHARE_BLOCKED_INTERNAL_HOST",
+      reason: `${bp.domain} is not reachable as a public site, so it was not shared.`,
+    };
+  }
+
+  const prepared = prepareShare(bp);
+  if (!prepared.ok) return { ok: false, code: "PUBLIC_SHARE_REJECTED", reason: prepared.reason };
+
   const registryUrl = (opts?.registryUrl ?? process.env.WEBRAIL_REGISTRY_URL ?? "").trim();
   if (!registryUrl) {
     return {
@@ -570,8 +812,9 @@ export async function shareBlueprintPublic(
       headers,
       redirect: "manual",
       body: JSON.stringify({
-        blueprint: gate.scrubbedBlueprint,
+        blueprint: prepared.blueprint,
         sampleItems: gate.proofSamples,
+        requestIntact: true,
       }),
       signal: AbortSignal.timeout(10_000),
     });
@@ -584,11 +827,15 @@ export async function shareBlueprintPublic(
         proofSamples: gate.proofSamples,
       };
     }
-    const body = (await res.json()) as { accepted?: boolean; reason?: string };
+    const receipt = await readContributionReceipt(res);
+    const accepted = isInSharedCatalog(receipt);
     return {
-      ok: body.accepted === true,
-      accepted: body.accepted === true,
-      ...(body.accepted === true ? {} : { code: "PUBLIC_SHARE_REJECTED", reason: body.reason }),
+      // Received and waiting for a check is a successful upload, just not public yet.
+      ok: receipt.status !== "not_shared",
+      accepted,
+      status: receipt.status,
+      ...(receipt.status === "not_shared" ? { code: "PUBLIC_SHARE_REJECTED" } : {}),
+      ...(receipt.reason ? { reason: receipt.reason } : {}),
       scrubbedBlueprint: gate.scrubbedBlueprint,
       proofSamples: gate.proofSamples,
     };

@@ -12,7 +12,7 @@
  *       automatic key provisioning is run by CLI/MCP commands.
  */
 import { chromium } from "playwright";
-import { accelerate } from "../src/index.js";
+import { accelerate } from "webrail";
 
 async function main() {
   const browser = await chromium.launch({ headless: true });
@@ -31,7 +31,7 @@ async function main() {
   });
 
   // 2) Unseen (uncataloged) public site -> automatic first-run HTTPS discovery on Run #1 (0 browser)
-  const unseen = await fast.run("example.org", "frontpage_stories", {}, { limit: 3 });
+  const unseen = await fast.run("books.toscrape.com", "list_books", {}, { limit: 3 });
   console.log("Unseen site Run #1:", unseen.mode, unseen.latencyMs + "ms", unseen.items[0]?.title);
 
   // 3) Passthrough fallback + interactive browser elements snapshot for JS SPAs

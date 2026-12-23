@@ -1,5 +1,5 @@
 /**
- * Studio v1.2.0 workbench UI.
+ * Studio workbench UI.
  * Layout: sticky identity bar with workspace tabs, one centered column, soft grey trays holding
  * white panels. Every workspace leads with a side-by-side comparison: the usual browser path on
  * the left, webrail on the right, then one strip with the speed-up and what the run saved.
@@ -8,6 +8,8 @@
  * - Only http: and https: URLs allowed in href attributes via window.safeHttpUrl.
  * - Zero external image loading in the Inspector (image URL + alt text are shown as text only).
  */
+import { VERSION } from "../version.js";
+
 export const STUDIO_HTML: string = `<!doctype html>
 <html lang="en">
 <head>
@@ -1229,6 +1231,26 @@ export const STUDIO_HTML: string = `<!doctype html>
 
     .run-note.is-error { color: var(--err); }
 
+    /* A repair: one line per thing that changed, before on the left, after on the right */
+    .repair-row {
+      display: grid;
+      grid-template-columns: 132px minmax(0, 1fr) minmax(0, 1fr);
+      gap: 4px 20px;
+      padding: 10px 20px 11px;
+      border-top: 1px solid var(--line);
+    }
+
+    .repair-row > :first-child { color: var(--muted); }
+    .repair-row.is-head { color: var(--muted); font-size: 13px; }
+    .repair-row.is-head > :last-child { color: var(--accent); }
+    .repair-code { font: 400 13px/20px var(--mono); overflow-wrap: anywhere; }
+    .repair-count { font-weight: 600; }
+    .repair-item { display: flex; justify-content: space-between; gap: 12px; color: var(--ink-2); font-size: 13px; }
+    @media (max-width: 720px) {
+      .repair-row { grid-template-columns: minmax(0, 1fr); }
+      .repair-row > :last-child { color: var(--accent); }
+    }
+
     .item-card .row-aside { font-size: 15px; }
 
     .trace-row {
@@ -1485,10 +1507,10 @@ export const STUDIO_HTML: string = `<!doctype html>
     .tag.is-warn { background: #fffaeb; color: var(--warn); }
     .tag.is-accent { background: var(--accent-soft); color: var(--accent); }
 
-    .lockin-bar .prow { min-height: 42px; padding: 7px 16px; gap: 12px; }
-    .lockin-left { display: flex; align-items: center; gap: 10px; min-width: 0; flex: 1; flex-wrap: nowrap; overflow: hidden; }
-    .lockin-left .row-sub { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-    .lockin-actions { display: flex; align-items: center; gap: 6px; flex: none; }
+    .save-bar .prow { min-height: 42px; padding: 7px 16px; gap: 12px; }
+    .save-bar-text { display: flex; align-items: center; gap: 10px; min-width: 0; flex: 1; flex-wrap: nowrap; overflow: hidden; }
+    .save-bar-text .row-sub { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .save-bar-actions { display: flex; align-items: center; gap: 6px; flex: none; }
     .btn.is-ci-active {
       background: #ecfdf3;
       color: var(--ok);
@@ -1703,8 +1725,8 @@ export const STUDIO_HTML: string = `<!doctype html>
     .tool-sdk-wrap { margin: 10px -20px -14px; border-top: 1px solid var(--line); background: var(--chrome); }
     .tool-sdk-wrap .promote-sdk { border-top: 0; }
 
-    /* ---------- Viral Share Modal (Clerk craft, 100% local) ---------- */
-    .viral-backdrop {
+    /* ---------- Dialog to share a report, all of it local ---------- */
+    .share-view-backdrop {
       position: fixed;
       inset: 0;
       z-index: 90;
@@ -1715,7 +1737,7 @@ export const STUDIO_HTML: string = `<!doctype html>
       backdrop-filter: blur(2px);
     }
 
-    .viral-dialog {
+    .share-view-dialog {
       width: 100%;
       max-width: 820px;
       max-height: calc(100vh - 40px);
@@ -1727,7 +1749,7 @@ export const STUDIO_HTML: string = `<!doctype html>
       overflow: hidden;
     }
 
-    .viral-head {
+    .share-view-head {
       display: flex;
       align-items: center;
       justify-content: space-between;
@@ -1738,14 +1760,14 @@ export const STUDIO_HTML: string = `<!doctype html>
       flex: none;
     }
 
-    .viral-head-left {
+    .share-view-head-left {
       display: flex;
       align-items: center;
       gap: 10px;
       min-width: 0;
     }
 
-    .viral-title {
+    .share-view-title {
       font: 600 16px/22px var(--sans);
       letter-spacing: -0.01em;
       color: var(--ink);
@@ -1754,7 +1776,7 @@ export const STUDIO_HTML: string = `<!doctype html>
       text-overflow: ellipsis;
     }
 
-    .viral-body {
+    .share-view-body {
       padding: 16px 20px 18px;
       overflow-y: auto;
       display: flex;
@@ -1762,14 +1784,14 @@ export const STUDIO_HTML: string = `<!doctype html>
       gap: 12px;
     }
 
-    .viral-canvas-wrap {
+    .share-view-canvas-wrap {
       padding: 6px;
       border-radius: 12px;
       background: var(--tray);
       box-shadow: inset 0 0 0 1px var(--line);
     }
 
-    .viral-canvas {
+    .share-view-canvas {
       display: block;
       width: 100%;
       height: auto;
@@ -1777,7 +1799,7 @@ export const STUDIO_HTML: string = `<!doctype html>
       background: #ffffff;
     }
 
-    .viral-proof-strip {
+    .share-view-proof-strip {
       display: flex;
       align-items: center;
       justify-content: space-between;
@@ -1792,21 +1814,21 @@ export const STUDIO_HTML: string = `<!doctype html>
       box-shadow: inset 0 0 0 1px #bbf7d0;
     }
 
-    .viral-actions {
+    .share-view-actions {
       display: flex;
       align-items: center;
       flex-wrap: wrap;
       gap: 8px;
     }
 
-    .viral-actions-note {
+    .share-view-actions-note {
       margin-left: auto;
       color: var(--faint);
       font-size: 12px;
       white-space: nowrap;
     }
 
-    .viral-owner-bar {
+    .share-view-owner-bar {
       display: flex;
       align-items: center;
       justify-content: space-between;
@@ -1820,7 +1842,7 @@ export const STUDIO_HTML: string = `<!doctype html>
       color: var(--ink-2);
     }
 
-    .viral-owner-bar code {
+    .share-view-owner-bar code {
       font-size: 12px;
       padding: 1px 5px;
       border-radius: 4px;
@@ -1828,14 +1850,14 @@ export const STUDIO_HTML: string = `<!doctype html>
       color: var(--ink);
     }
 
-    .viral-details {
+    .share-view-details {
       border-radius: 10px;
       background: var(--tray);
       box-shadow: inset 0 0 0 1px var(--line);
       overflow: hidden;
     }
 
-    .viral-details summary {
+    .share-view-details summary {
       cursor: pointer;
       list-style: none;
       display: flex;
@@ -1847,21 +1869,21 @@ export const STUDIO_HTML: string = `<!doctype html>
       user-select: none;
     }
 
-    .viral-details summary::-webkit-details-marker { display: none; }
-    .viral-details summary:hover { color: var(--ink); }
+    .share-view-details summary::-webkit-details-marker { display: none; }
+    .share-view-details summary:hover { color: var(--ink); }
 
-    .viral-details-body {
+    .share-view-details-body {
       border-top: 1px solid var(--line);
       background: var(--bg);
     }
 
-    .viral-details-body .code-body {
+    .share-view-details-body .code-body {
       max-height: 220px;
       font-size: 12px;
       line-height: 18px;
     }
 
-    .viral-checklist {
+    .share-view-checklist {
       display: flex;
       flex-direction: column;
       gap: 6px;
@@ -1877,6 +1899,33 @@ export const STUDIO_HTML: string = `<!doctype html>
       background: var(--chrome);
       font-size: 12.5px;
       color: var(--muted);
+    }
+
+    /* ---------- Home ---------- */
+    #homePanel .versus { margin-bottom: 20px; }
+    #homePanel .vs-hero { padding: 16px 20px 12px; }
+    #homePanel .vs-big { font-size: 48px; line-height: 54px; }
+    #homePanel .stats { margin-bottom: 20px; }
+    .home-need .prow { min-height: 52px; padding: 11px 20px; }
+    .home-need .row-aside { display: flex; align-items: center; gap: 6px; font-weight: 400; }
+    .home-need code { font-size: 12.5px; color: var(--ink-2); }
+    .home-site { display: flex; align-items: center; gap: 12px; min-width: 0; }
+    .home-site .tile { width: 32px; height: 32px; font-size: 13px; }
+    .home-site > div { min-width: 0; }
+    .home-sites .tbl td { vertical-align: middle; padding: 11px 16px; white-space: nowrap; }
+    .home-sites .tbl td:first-child { white-space: normal; padding-left: 20px; }
+    .home-sites .tbl th { padding-left: 16px; padding-right: 16px; }
+    .home-sites .tbl th:first-child { padding-left: 20px; }
+    .home-sites tr.is-new td { animation: home-row 1.1s ease-out; }
+    @keyframes home-row { from { background: var(--accent-soft); } to { background: transparent; } }
+    .home-fix { color: var(--accent); }
+    @media (max-width: 720px) {
+      #homePanel .page-sub { white-space: normal; }
+      .home-need .prow { flex-direction: column; align-items: stretch; gap: 4px; }
+      .home-need .row-aside { justify-content: space-between; min-width: 0; }
+      .home-need code { overflow: hidden; text-overflow: ellipsis; }
+      .home-sites .tbl th:nth-child(n + 3), .home-sites .tbl td:nth-child(n + 3) { display: none; }
+      .home-sites .tbl td:first-child { padding-right: 8px; }
     }
 
     @media (prefers-reduced-motion: reduce) {
@@ -1916,7 +1965,7 @@ export const STUDIO_HTML: string = `<!doctype html>
         <span id="originChip" class="tag">localhost</span>
       </div>
       <div class="bar-right">
-        <span class="version">v1.2.0</span>
+        <span class="version">v${VERSION}</span>
         <button id="watchToggleBtn" class="watch-toggle" type="button" role="switch" aria-checked="false" aria-pressed="false" title="Show a visible browser window whenever a run needs one. Applies to Studio, the CLI and MCP.">
           <span>Watch in browser</span>
           <span class="switch" aria-hidden="true"></span>
@@ -1924,6 +1973,7 @@ export const STUDIO_HTML: string = `<!doctype html>
       </div>
     </div>
     <nav class="mode-tabs" role="tablist" aria-label="Workspace">
+      <button type="button" class="mode-tab" role="tab" aria-selected="false" data-studio-mode="home"><span class="tab-label" data-label="Home">Home</span></button>
       <button type="button" class="mode-tab active" role="tab" aria-selected="true" data-studio-mode="inspector"><span class="tab-label" data-label="Live Inspector">Live Inspector</span></button>
       <button type="button" class="mode-tab" role="tab" aria-selected="false" data-studio-mode="ap402"><span class="tab-label" data-label="Form AP-402">Form AP-402</span></button>
       <button type="button" class="mode-tab" role="tab" aria-selected="false" data-studio-mode="catalog"><span class="tab-label" data-label="Catalog &amp; Race">Catalog &amp; Race</span></button>
@@ -1945,6 +1995,29 @@ export const STUDIO_HTML: string = `<!doctype html>
     </aside>
 
     <section class="stage">
+      <div id="sessionNotice" class="notice" role="alert" hidden>
+        <svg class="ui-icon notice-icon" width="18" height="18" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 2.2L14.3 13.2H1.7L8 2.2Z"/><path d="M8 6.6V9.4M8 11.2H8.01"/></svg>
+        <div>
+          <div class="notice-head"><span class="notice-title">Open Studio from its launch link</span></div>
+          <p class="notice-msg">This page is read-only because it was not opened from the link for the current launch.</p>
+          <p class="notice-hint">Open the full link that webrail studio printed in the terminal.</p>
+        </div>
+      </div>
+      <!-- HOME: what this person has built up -->
+      <div id="homePanel" class="view" hidden>
+        <div class="page-head">
+          <span class="tile" aria-hidden="true">W</span>
+          <div class="page-head-text">
+            <h1 class="page-title">Your sites</h1>
+            <div id="homeSub" class="page-sub">Saved on this machine. Checked by themselves while your agent is open.</div>
+          </div>
+          <div class="page-head-actions">
+            <button id="homeCheckBtn" type="button" class="btn btn-primary">Check all now</button>
+          </div>
+        </div>
+        <div id="homeBody"></div>
+      </div>
+
       <!-- MODE 1: Live Inspector -->
       <div id="inspectorPanel" class="view">
         <form id="inspectForm" class="ask">
@@ -2111,14 +2184,14 @@ export const STUDIO_HTML: string = `<!doctype html>
               </div>
             </section>
 
-            <div id="inspectLockinBar" class="tray is-bare vs-wide lockin-bar" hidden>
+            <div id="inspectSaveBar" class="tray is-bare vs-wide save-bar" hidden>
               <div class="panel">
                 <div class="prow">
-                  <div class="lockin-left">
+                  <div class="save-bar-text">
                     <button id="inspectTraceBtn" type="button" class="tag mono trace-pill" title="Replay this trace with 0 network calls"></button>
-                    <span id="inspectLockinHint" class="row-sub"></span>
+                    <span id="inspectSaveHint" class="row-sub"></span>
                   </div>
-                  <div class="lockin-actions">
+                  <div class="save-bar-actions">
                     <button id="inspectShareCardBtn" type="button" class="btn btn-sm">Share card</button>
                     <button id="inspectPinBtn" type="button" class="btn btn-sm">Pin to project</button>
                     <button id="inspectAddCiBtn" type="button" class="btn btn-sm">Add 0ms CI</button>
@@ -2566,16 +2639,16 @@ export const STUDIO_HTML: string = `<!doctype html>
       </div>
     </section>
   </main>
-  <div id="viralModal" class="viral-backdrop" role="dialog" aria-modal="true" aria-labelledby="viralModalTitle" hidden>
-    <div class="viral-dialog">
-      <header class="viral-head">
-        <div class="viral-head-left">
-          <h2 id="viralModalTitle" class="viral-title">Share</h2>
-          <span id="viralModalBadge" class="tag" hidden></span>
+  <div id="shareViewModal" class="share-view-backdrop" role="dialog" aria-modal="true" aria-labelledby="shareViewModalTitle" hidden>
+    <div class="share-view-dialog">
+      <header class="share-view-head">
+        <div class="share-view-head-left">
+          <h2 id="shareViewModalTitle" class="share-view-title">Share</h2>
+          <span id="shareViewModalBadge" class="tag" hidden></span>
         </div>
-        <button id="viralModalCloseBtn" type="button" class="icon-btn" aria-label="Close dialog" title="Close"></button>
+        <button id="shareViewModalCloseBtn" type="button" class="icon-btn" aria-label="Close dialog" title="Close"></button>
       </header>
-      <div id="viralModalBody" class="viral-body"></div>
+      <div id="shareViewModalBody" class="share-view-body"></div>
     </div>
   </div>
   <script>
@@ -2636,6 +2709,17 @@ export const STUDIO_HTML: string = `<!doctype html>
       }
     }
     window.safeHttpUrl = safeHttpUrl;
+
+    /* Actions need the cookie set by the launch link. Without it, say so once above the workspace. */
+    function setSessionLocked(locked) {
+      byId('sessionNotice').hidden = !locked;
+    }
+    const plainFetch = window.fetch.bind(window);
+    window.fetch = async (...args) => {
+      const res = await plainFetch(...args);
+      if (res.status === 401) setSessionLocked(true);
+      return res;
+    };
 
     /* Keeps server supplied messages in the same plain vocabulary as the rest of the UI. */
     function publicText(value) {
@@ -3290,10 +3374,14 @@ export const STUDIO_HTML: string = `<!doctype html>
       ap402.hidden = mode !== 'ap402';
       catalog.hidden = !showCatalog;
       if (project) project.hidden = mode !== 'project';
+      byId('homePanel').hidden = mode !== 'home';
       window.scrollTo(0, 0);
 
       if (mode === 'ap402') {
         loadAp402State();
+      }
+      if (mode === 'home') {
+        loadHome(false);
       }
       if (mode === 'project') {
         loadProjectWorkspace();
@@ -3331,6 +3419,7 @@ export const STUDIO_HTML: string = `<!doctype html>
         const res = await fetch('/api/perception');
         if (!res.ok) return;
         const data = await res.json();
+        setSessionLocked(data.unlocked === false);
         if (reqGen === prefGeneration) {
           applyWatchToggleUi(data.watchInBrowser);
         }
@@ -4151,7 +4240,7 @@ export const STUDIO_HTML: string = `<!doctype html>
       byId('vsRawFoot').hidden = true;
       byId('vsVerdict').hidden = true;
       byId('vsRaceBars').hidden = true;
-      byId('inspectLockinBar').hidden = true;
+      byId('inspectSaveBar').hidden = true;
       byId('inspectPromoteCard').hidden = true;
       const raceBtn = byId('raceBrowserBtn');
       raceBtn.disabled = true;
@@ -4249,19 +4338,19 @@ export const STUDIO_HTML: string = `<!doctype html>
       }
 
       /* Project action bar: 1-click Pin to project, Add 0ms CI, and 0-network Trace Replay */
-      const lockinBar = byId('inspectLockinBar');
+      const saveBar = byId('inspectSaveBar');
       const promoteCard = byId('inspectPromoteCard');
       const traceBtn = byId('inspectTraceBtn');
       const tracePersisted = data.persisted !== false && data.tracePersisted !== false;
       promoteCard.hidden = true;
       if (data.traceId && tracePersisted) {
-        lockinBar.hidden = false;
+        saveBar.hidden = false;
         traceBtn.hidden = false;
         traceBtn.disabled = false;
         traceBtn.textContent = 'Trace ' + String(data.traceId).slice(0, 14) + '... · Replay';
         traceBtn.dataset.traceId = String(data.traceId);
         const alreadyPinned = Boolean(data.promote && data.promote.alreadyPinned);
-        byId('inspectLockinHint').textContent = alreadyPinned
+        byId('inspectSaveHint').textContent = alreadyPinned
           ? 'Pinned in webrail.lock'
           : '0-network replay ready';
         const pinBtn = byId('inspectPinBtn');
@@ -4290,7 +4379,7 @@ export const STUDIO_HTML: string = `<!doctype html>
         traceBtn.hidden = true;
         traceBtn.disabled = true;
         traceBtn.dataset.traceId = '';
-        lockinBar.hidden = true;
+        saveBar.hidden = true;
       }
     }
 
@@ -4338,7 +4427,7 @@ export const STUDIO_HTML: string = `<!doctype html>
         const out = await readJsonSafe(res);
         if (promoteSeq !== activePromoteSeq || inspectSeq !== activeInspectSeq) return;
         if (!res.ok || !out.ok) {
-          byId('inspectLockinHint').textContent = publicText(out.error || ('Promote failed (' + res.status + ')'));
+          byId('inspectSaveHint').textContent = publicText(out.error || ('Promote failed (' + res.status + ')'));
           pinBtn.textContent = 'Pin to project';
           renderInspectorCiButton(projectCiActive);
           return;
@@ -4348,7 +4437,7 @@ export const STUDIO_HTML: string = `<!doctype html>
         }
         pinBtn.textContent = 'Pinned';
         renderInspectorCiButton(projectCiActive);
-        byId('inspectLockinHint').textContent = 'Pinned to webrail.lock + .webrail/generated.d.ts';
+        byId('inspectSaveHint').textContent = 'Pinned to webrail.lock + .webrail/generated.d.ts';
         const card = byId('inspectPromoteCard');
         card.hidden = false;
         byId('inspectPromoteSlug').textContent = String(out.slug || '');
@@ -4368,7 +4457,7 @@ export const STUDIO_HTML: string = `<!doctype html>
         byId('inspectPromoteSdk').textContent = lastPromotedSdk;
       } catch (err) {
         if (promoteSeq !== activePromoteSeq || inspectSeq !== activeInspectSeq) return;
-        byId('inspectLockinHint').textContent = String(err && err.message ? err.message : 'Promote request failed');
+        byId('inspectSaveHint').textContent = String(err && err.message ? err.message : 'Promote request failed');
         pinBtn.textContent = 'Pin to project';
         renderInspectorCiButton(projectCiActive);
       } finally {
@@ -5168,6 +5257,52 @@ export const STUDIO_HTML: string = `<!doctype html>
       panel.appendChild(note);
     }
 
+    /* What a repair changed: address, places on the page, and the rows before and after */
+    function appendRepair(repair) {
+      const panel = byId('healBox').querySelector('.panel');
+      if (!panel || !repair || !repair.change) return;
+      const change = repair.change;
+      const addRow = (label, before, after, isHead) => {
+        const row = el('div', 'repair-row' + (isHead ? ' is-head' : ''));
+        [label, before, after].forEach((cell) => {
+          row.appendChild(cell instanceof Node ? cell : el('div', '', String(cell)));
+        });
+        panel.appendChild(row);
+      };
+      const code = (text) => el('div', 'repair-code', text || 'not there');
+      const rowsCell = (items, note) => {
+        const cell = el('div', '');
+        const list = Array.isArray(items) ? items : [];
+        cell.appendChild(el('div', 'repair-count', note || plural(list.length, 'row')));
+        list.slice(0, 3).forEach((item) => {
+          const line = el('div', 'repair-item');
+          line.appendChild(el('span', '', item.title || 'Untitled'));
+          if (item.price !== undefined && item.price !== null) line.appendChild(el('span', '', fmtUsd(item.price)));
+          cell.appendChild(line);
+        });
+        return cell;
+      };
+      addRow('', 'Before the repair', 'After the repair', true);
+      if (change.address) {
+        /* The site itself is the same on both sides, so only what follows it is worth reading */
+        const from = String(change.address.from || '');
+        const to = String(change.address.to || '');
+        const site = (from.match(/https?:[/][/][^/]+/) || [''])[0];
+        const isSameSite = site && to.indexOf(site) !== -1;
+        const shorten = (text) => (isSameSite ? text.replace(site, '') : text);
+        addRow('Address', code(shorten(from)), code(shorten(to)));
+      }
+      if (change.list) addRow('Rows found at', code(change.list.from), code(change.list.to));
+      (change.fields || []).forEach((field) => addRow('Field ' + field.name, code(field.from), code(field.to)));
+      const before = Array.isArray(repair.itemsBefore) ? repair.itemsBefore : [];
+      const broken = Array.isArray(repair.itemsBroken) ? repair.itemsBroken.length : 0;
+      addRow(
+        'Result',
+        rowsCell(before, before.length > 0 ? plural(before.length, 'row') + ', then ' + broken + ' after the change' : 'No usable rows'),
+        rowsCell(repair.itemsAfter),
+      );
+    }
+
     /* ---------- Race lanes: local Chromium on the left, webrail on the right ---------- */
     const RACE_SCALE_MS = 4000;
     let raceTick = null;
@@ -5363,6 +5498,12 @@ export const STUDIO_HTML: string = `<!doctype html>
           showSavedThisRun(data.savings);
         }
         renderItems(data.items, fmtMs(data.latencyMs) + ' · ' + (data.fromCache ? 'cache' : data.mode) + ' · 0 LLM tokens');
+        if (data.repair) {
+          showRunNote('The site changed, and the action was repaired', [
+            data.repair.whatChanged + '. Saved as v' + data.repair.toVersion + '.',
+          ], false);
+          appendRepair(data.repair);
+        }
         showCatalogRawJson(data);
         refreshTraces();
         loadPerception();
@@ -5486,9 +5627,9 @@ export const STUDIO_HTML: string = `<!doctype html>
       const btn = byId('healBtn');
       btn.disabled = true; btn.textContent = 'Healing...';
       showRunNote('Self-heal demo', [
-        'Break the saved selector for amazon.com/search_products',
-        'Run again, detect the failure, re-compile',
-        'Call once more with a new query',
+        'Save an action that lists the invoices of the built-in supplier portal',
+        'Give the portal a new address and a new design',
+        'Run again, notice the failure, read the page again and repair the action',
       ], false);
       try {
         const res = await fetch('/api/demo-heal', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
@@ -5514,11 +5655,13 @@ export const STUDIO_HTML: string = `<!doctype html>
         }
         const postItems = Array.isArray(data.postHealRun.items) ? data.postHealRun.items : [];
         showRunNote('Self-heal demo: healed', [
-          'Selector for amazon.com/search_products broken on purpose',
-          'Failure detected, re-compiled as v' + data.healRun.version + ' in ' + fmtNum(data.healRun.latencyMs) + ' ms',
+          'The built-in supplier portal moved and got a new design',
+          'Failure noticed and repaired as v' + data.healRun.version + ' in ' + fmtNum(data.healRun.latencyMs) + ' ms' +
+            (data.repair ? ', because the saved action found ' + data.repair.itemsBroken.length + ' of ' + plural(data.repair.itemsBefore.length, 'row') : ''),
           'Next call: ' + data.postHealRun.mode + ', ' + fmtNum(data.postHealRun.latencyMs) + ' ms, 0 LLM tokens, ' + plural(postItems.length, 'item'),
         ], false);
-        renderItems(postItems, 'amazon.com/search_products');
+        appendRepair(data.repair);
+        renderItems(postItems, 'Built-in supplier portal');
         showCatalogRawJson(data.postHealRun);
         refreshTraces();
         loadPerception();
@@ -6643,14 +6786,7 @@ export const STUDIO_HTML: string = `<!doctype html>
         return { grade: 'D', score: 45, tone: 'err', label: 'Client-side app', hasWellKnownManifest: false };
       }
       const ab = (data && data.actionBot) || null;
-      const hasWellKnownManifest = Boolean(
-        (Array.isArray(ps.links) && ps.links.some(
-          (l) => l && typeof l.url === 'string' && l.url.toLowerCase().indexOf('/.well-known/webrail.json') !== -1,
-        )) ||
-        (ab && Array.isArray(ab.feedsAndSpecs) && ab.feedsAndSpecs.some(
-          (spec) => spec && typeof spec.url === 'string' && spec.url.toLowerCase().indexOf('/.well-known/webrail.json') !== -1,
-        )),
-      );
+      const hasWellKnownManifest = Boolean(data && data.agentGrade && data.agentGrade.hasWellKnownManifest);
       let pts = 55;
       const ms = Number((data && data.httpLatencyMs) || 0);
       if (ms <= 150) pts += 25;
@@ -6850,7 +6986,7 @@ export const STUDIO_HTML: string = `<!doctype html>
 
       drawCanvasBackdrop(ctx, W, H);
 
-      // Main white Clerk card
+      // Main white card
       ctx.save();
       ctx.shadowColor = 'rgba(19, 19, 22, 0.07)';
       ctx.shadowBlur = 28;
@@ -7588,8 +7724,8 @@ export const STUDIO_HTML: string = `<!doctype html>
       const base = origLabel || btn.dataset.origLabel || btn.textContent;
       btn.dataset.origLabel = base;
       btn.textContent = nextLabel;
-      clearTimeout(btn._viralTimer);
-      btn._viralTimer = setTimeout(() => { btn.textContent = base; }, 1600);
+      clearTimeout(btn._shareViewTimer);
+      btn._shareViewTimer = setTimeout(() => { btn.textContent = base; }, 1600);
     }
 
     function downloadBlob(blob, filename) {
@@ -7643,11 +7779,11 @@ export const STUDIO_HTML: string = `<!doctype html>
       flashBtnLabel(btn, 'Saved PNG');
     }
 
-    function openViralModal(title, badgeText, badgeCls) {
-      const modal = byId('viralModal');
-      const titleEl = byId('viralModalTitle');
-      const badgeEl = byId('viralModalBadge');
-      const bodyEl = byId('viralModalBody');
+    function openShareViewModal(title, badgeText, badgeCls) {
+      const modal = byId('shareViewModal');
+      const titleEl = byId('shareViewModalTitle');
+      const badgeEl = byId('shareViewModalBadge');
+      const bodyEl = byId('shareViewModalBody');
       titleEl.textContent = title;
       if (badgeText) {
         badgeEl.hidden = false;
@@ -7662,21 +7798,21 @@ export const STUDIO_HTML: string = `<!doctype html>
       return bodyEl;
     }
 
-    function closeViralModal() {
-      const modal = byId('viralModal');
+    function closeShareViewModal() {
+      const modal = byId('shareViewModal');
       if (modal) modal.hidden = true;
     }
 
-    const viralCloseBtn = byId('viralModalCloseBtn');
-    if (viralCloseBtn) {
-      viralCloseBtn.appendChild(makeSvgIcon('cross', 14));
-      viralCloseBtn.addEventListener('click', closeViralModal);
+    const shareViewCloseBtn = byId('shareViewModalCloseBtn');
+    if (shareViewCloseBtn) {
+      shareViewCloseBtn.appendChild(makeSvgIcon('cross', 14));
+      shareViewCloseBtn.addEventListener('click', closeShareViewModal);
     }
-    byId('viralModal').addEventListener('click', (e) => {
-      if (e.target === byId('viralModal')) closeViralModal();
+    byId('shareViewModal').addEventListener('click', (e) => {
+      if (e.target === byId('shareViewModal')) closeShareViewModal();
     });
     document.addEventListener('keydown', (e) => {
-      if (e.key === 'Escape' && !byId('viralModal').hidden) closeViralModal();
+      if (e.key === 'Escape' && !byId('shareViewModal').hidden) closeShareViewModal();
     });
 
     function openInspectShareModal() {
@@ -7733,12 +7869,12 @@ export const STUDIO_HTML: string = `<!doctype html>
       const shareUrl = 'https://webrail.dev/?check=' + encodeURIComponent(domain) + '#agent-tax';
       const badgeToneCls = grade.tone === 'ok' ? 'is-ok' : grade.tone === 'warn' ? 'is-warn' : grade.tone === 'err' ? 'is-crit' : 'is-accent';
 
-      const body = openViralModal('Agent Cost Report Card', 'Grade ' + grade.grade, badgeToneCls);
+      const body = openShareViewModal('Agent Cost Report Card', 'Grade ' + grade.grade, badgeToneCls);
 
-      const canvasWrap = el('div', 'viral-canvas-wrap');
+      const canvasWrap = el('div', 'share-view-canvas-wrap');
       const canvas = document.createElement('canvas');
-      canvas.id = 'viralCardCanvas';
-      canvas.className = 'viral-canvas';
+      canvas.id = 'shareViewCardCanvas';
+      canvas.className = 'share-view-canvas';
       canvasWrap.appendChild(canvas);
       body.appendChild(canvasWrap);
 
@@ -7782,19 +7918,19 @@ export const STUDIO_HTML: string = `<!doctype html>
             'Run it locally: ' + cliCmd
           );
 
-      const actions = el('div', 'viral-actions');
+      const actions = el('div', 'share-view-actions');
       const copyPngBtn = el('button', 'btn btn-primary btn-sm', 'Copy PNG');
-      copyPngBtn.id = 'viralCopyPngBtn';
+      copyPngBtn.id = 'shareViewCopyPngBtn';
       copyPngBtn.type = 'button';
       copyPngBtn.onclick = () => copyCanvasPng(canvas, filename, copyPngBtn);
 
       const dlPngBtn = el('button', 'btn btn-sm', 'Download PNG');
-      dlPngBtn.id = 'viralDownloadPngBtn';
+      dlPngBtn.id = 'shareViewDownloadPngBtn';
       dlPngBtn.type = 'button';
       dlPngBtn.onclick = () => downloadCanvasPng(canvas, filename, dlPngBtn);
 
       const copyLinkBtn = el('button', 'btn btn-sm', 'Copy share link');
-      copyLinkBtn.id = 'viralCopyLinkBtn';
+      copyLinkBtn.id = 'shareViewCopyLinkBtn';
       copyLinkBtn.type = 'button';
       copyLinkBtn.onclick = () => {
         copyText(shareUrl, null);
@@ -7802,7 +7938,7 @@ export const STUDIO_HTML: string = `<!doctype html>
       };
 
       const copyPostBtn = el('button', 'btn btn-sm', 'Copy X post');
-      copyPostBtn.id = 'viralCopyPostBtn';
+      copyPostBtn.id = 'shareViewCopyPostBtn';
       copyPostBtn.type = 'button';
       copyPostBtn.onclick = () => {
         copyText(xPost, null);
@@ -7813,21 +7949,13 @@ export const STUDIO_HTML: string = `<!doctype html>
       actions.appendChild(dlPngBtn);
       actions.appendChild(copyLinkBtn);
       actions.appendChild(copyPostBtn);
-      actions.appendChild(el('span', 'viral-actions-note', '100% local · 0 bytes uploaded'));
+      actions.appendChild(el('span', 'share-view-actions-note', '100% local · 0 bytes uploaded'));
       body.appendChild(actions);
 
       const manifestCandidates = ab && Array.isArray(ab.candidates) ? ab.candidates : [];
       const manifestJson = buildWellKnownManifest(domain, cleanTargetUrl, manifestCandidates);
-      const hasManifest = Boolean(
-        grade.hasWellKnownManifest ||
-        (Array.isArray(ps.links) && ps.links.some(
-          (l) => l && typeof l.url === 'string' && l.url.toLowerCase().indexOf('/.well-known/webrail.json') !== -1,
-        )) ||
-        (ab && Array.isArray(ab.feedsAndSpecs) && ab.feedsAndSpecs.some(
-          (spec) => spec && typeof spec.url === 'string' && spec.url.toLowerCase().indexOf('/.well-known/webrail.json') !== -1,
-        )),
-      );
-      const ownerBar = el('div', 'viral-owner-bar');
+      const hasManifest = Boolean(grade.hasWellKnownManifest);
+      const ownerBar = el('div', 'share-view-owner-bar');
       const ownerText = el('span', '');
       if (hasManifest) {
         ownerText.appendChild(el('code', '', '/.well-known/webrail.json'));
@@ -7842,7 +7970,7 @@ export const STUDIO_HTML: string = `<!doctype html>
         ownerText.appendChild(document.createTextNode(' to boost agent-readiness (+15 pts).'));
       }
       const copyManifestBtn = el('button', 'btn btn-sm', 'Copy manifest');
-      copyManifestBtn.id = 'viralCopyManifestBtn';
+      copyManifestBtn.id = 'shareViewCopyManifestBtn';
       copyManifestBtn.type = 'button';
       copyManifestBtn.onclick = () => {
         copyText(manifestJson, null);
@@ -7872,12 +8000,12 @@ export const STUDIO_HTML: string = `<!doctype html>
         : (totalCalls > 0 ? Math.round(Number(imp.totalLatencyMs || 0) / totalCalls) : 0);
       const dateLabel = new Date().toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' });
 
-      const body = openViralModal('Local Savings Receipt', '0 bytes uploaded', 'is-ok');
+      const body = openShareViewModal('Local Savings Receipt', '0 bytes uploaded', 'is-ok');
 
-      const canvasWrap = el('div', 'viral-canvas-wrap');
+      const canvasWrap = el('div', 'share-view-canvas-wrap');
       const canvas = document.createElement('canvas');
-      canvas.id = 'viralCardCanvas';
-      canvas.className = 'viral-canvas';
+      canvas.id = 'shareViewCardCanvas';
+      canvas.className = 'share-view-canvas';
       canvasWrap.appendChild(canvas);
       body.appendChild(canvasWrap);
 
@@ -7908,19 +8036,19 @@ export const STUDIO_HTML: string = `<!doctype html>
             'Try it in 1 line: npx -y webrail read https://en.wikipedia.org/wiki/HTTP'
           );
 
-      const actions = el('div', 'viral-actions');
+      const actions = el('div', 'share-view-actions');
       const copyPngBtn = el('button', 'btn btn-primary btn-sm', 'Copy PNG');
-      copyPngBtn.id = 'viralCopyPngBtn';
+      copyPngBtn.id = 'shareViewCopyPngBtn';
       copyPngBtn.type = 'button';
       copyPngBtn.onclick = () => copyCanvasPng(canvas, 'webrail-savings-receipt.png', copyPngBtn);
 
       const dlPngBtn = el('button', 'btn btn-sm', 'Download PNG');
-      dlPngBtn.id = 'viralDownloadPngBtn';
+      dlPngBtn.id = 'shareViewDownloadPngBtn';
       dlPngBtn.type = 'button';
       dlPngBtn.onclick = () => downloadCanvasPng(canvas, 'webrail-savings-receipt.png', dlPngBtn);
 
       const copyPostBtn = el('button', 'btn btn-sm', 'Copy X post');
-      copyPostBtn.id = 'viralCopyPostBtn';
+      copyPostBtn.id = 'shareViewCopyPostBtn';
       copyPostBtn.type = 'button';
       copyPostBtn.onclick = () => {
         copyText(xPost, null);
@@ -7930,7 +8058,7 @@ export const STUDIO_HTML: string = `<!doctype html>
       actions.appendChild(copyPngBtn);
       actions.appendChild(dlPngBtn);
       actions.appendChild(copyPostBtn);
-      actions.appendChild(el('span', 'viral-actions-note', 'Generated locally in browser'));
+      actions.appendChild(el('span', 'share-view-actions-note', 'Generated locally in browser'));
       body.appendChild(actions);
     }
 
@@ -7965,18 +8093,18 @@ export const STUDIO_HTML: string = `<!doctype html>
         const grade = exported.grade || { grade: 'A', tone: 'ok' };
         const gradeTone = grade.tone || gradeToneForLetter(grade.grade);
         const badgeToneCls = gradeTone === 'ok' ? 'is-ok' : gradeTone === 'warn' ? 'is-warn' : gradeTone === 'err' ? 'is-crit' : 'is-accent';
-        const body = openViralModal('Share Public Replay', 'Grade ' + grade.grade, badgeToneCls);
+        const body = openShareViewModal('Share Public Replay', 'Grade ' + grade.grade, badgeToneCls);
 
         // Concise outer verification strip (does not repeat the Canvas green bar verbatim)
-        const proofStrip = el('div', 'viral-proof-strip');
+        const proofStrip = el('div', 'share-view-proof-strip');
         proofStrip.appendChild(makeState('ok', 'Privacy checks verified locally · 0 bytes uploaded'));
         body.appendChild(proofStrip);
 
         // Primary visual centerpiece: Visual Replay Card Canvas
-        const canvasWrap = el('div', 'viral-canvas-wrap');
+        const canvasWrap = el('div', 'share-view-canvas-wrap');
         const canvas = document.createElement('canvas');
-        canvas.id = 'viralCardCanvas';
-        canvas.className = 'viral-canvas';
+        canvas.id = 'shareViewCardCanvas';
+        canvas.className = 'share-view-canvas';
         canvasWrap.appendChild(canvas);
         body.appendChild(canvasWrap);
         renderReplayCardCanvas(canvas, exported);
@@ -8002,19 +8130,19 @@ export const STUDIO_HTML: string = `<!doctype html>
           'in ' + fmtMs(wrMs) + ' with 0 MB browser RAM and $0.00 LLM cost.\\n' +
           'Reproduce locally: ' + cliCmd;
 
-        const actions = el('div', 'viral-actions');
+        const actions = el('div', 'share-view-actions');
         const copyPngBtn = el('button', 'btn btn-primary btn-sm', 'Copy PNG card');
-        copyPngBtn.id = 'viralCopyPngBtn';
+        copyPngBtn.id = 'shareViewCopyPngBtn';
         copyPngBtn.type = 'button';
         copyPngBtn.onclick = () => copyCanvasPng(canvas, pngName, copyPngBtn);
 
         const dlPngBtn = el('button', 'btn btn-sm', 'Download PNG');
-        dlPngBtn.id = 'viralDownloadPngBtn';
+        dlPngBtn.id = 'shareViewDownloadPngBtn';
         dlPngBtn.type = 'button';
         dlPngBtn.onclick = () => downloadCanvasPng(canvas, pngName, dlPngBtn);
 
         const copyLinkBtn = el('button', 'btn btn-sm', 'Copy share link');
-        copyLinkBtn.id = 'viralCopyLinkBtn';
+        copyLinkBtn.id = 'shareViewCopyLinkBtn';
         copyLinkBtn.type = 'button';
         copyLinkBtn.onclick = () => {
           copyText(shareUrl, null);
@@ -8022,7 +8150,7 @@ export const STUDIO_HTML: string = `<!doctype html>
         };
 
         const copyPostBtn = el('button', 'btn btn-sm', 'Copy X post');
-        copyPostBtn.id = 'viralCopyPostBtn';
+        copyPostBtn.id = 'shareViewCopyPostBtn';
         copyPostBtn.type = 'button';
         copyPostBtn.onclick = () => {
           copyText(xPost, null);
@@ -8030,7 +8158,7 @@ export const STUDIO_HTML: string = `<!doctype html>
         };
 
         const dlHtmlBtn = el('button', 'btn btn-sm', 'Download interactive report');
-        dlHtmlBtn.id = 'viralDownloadReplayHtmlBtn';
+        dlHtmlBtn.id = 'shareViewDownloadReplayHtmlBtn';
         dlHtmlBtn.type = 'button';
         dlHtmlBtn.onclick = () => {
           downloadBlob(new Blob([String(exported.html || '')], { type: 'text/html;charset=utf-8' }), htmlName);
@@ -8046,8 +8174,8 @@ export const STUDIO_HTML: string = `<!doctype html>
 
         // Collapsed <details> toggle for power users inspecting scrubbed replay JSON
         const details = document.createElement('details');
-        details.id = 'viralReplayBytesDetails';
-        details.className = 'viral-details';
+        details.id = 'shareViewReplayBytesDetails';
+        details.className = 'share-view-details';
         const summary = document.createElement('summary');
         const sumLeft = el('span', 'state');
         sumLeft.appendChild(makeSvgIcon('caret', 12));
@@ -8056,8 +8184,8 @@ export const STUDIO_HTML: string = `<!doctype html>
         summary.appendChild(el('span', 'tag', 'Privacy checks verified'));
         details.appendChild(summary);
 
-        const detBody = el('div', 'viral-details-body');
-        const checklist = el('div', 'viral-checklist');
+        const detBody = el('div', 'share-view-details-body');
+        const checklist = el('div', 'share-view-checklist');
         [
           'Public read-only trace (no writes, no private portals)',
           '0 cookies · 0 auth tokens · 0 secrets · 0 payment data',
@@ -8066,7 +8194,7 @@ export const STUDIO_HTML: string = `<!doctype html>
         detBody.appendChild(checklist);
 
         const pre = el('pre', 'code-body is-wrap', JSON.stringify(exported.scrubbedTrace || {}, null, 2));
-        pre.id = 'viralReplayJsonPreview';
+        pre.id = 'shareViewReplayJsonPreview';
         detBody.appendChild(pre);
         details.appendChild(detBody);
         body.appendChild(details);
@@ -8085,6 +8213,241 @@ export const STUDIO_HTML: string = `<!doctype html>
       }
     }
 
+    /* ---------- Home ---------- */
+    let homeData = null;
+    let homeChecking = false;
+    const HOME_STATES = {
+      ok: ['ok', 'Works'],
+      fixed: ['ok', 'Repaired'],
+      sign_in: ['warn', 'Sign in'],
+      changed: ['warn', 'Page changed'],
+      unreachable: ['idle', 'No answer'],
+      not_checked: ['idle', 'Checked in use'],
+    };
+
+    function fmtSpan(ms) {
+      const minutes = Number(ms || 0) / 60000;
+      if (minutes < 1) return fmtSecs(ms);
+      if (minutes < 90) return (Math.round(minutes * 10) / 10) + ' min';
+      return (Math.round(minutes / 6) / 10) + ' hours';
+    }
+
+    function makeHomeSide(isNew, title, tag, big, small, unit, share) {
+      const side = makeTray(title, '');
+      side.tray.classList.add('vs-side', isNew ? 'vs-new' : 'vs-old');
+      side.head.firstChild.appendChild(document.createTextNode(' '));
+      side.head.firstChild.appendChild(el('span', 'tag', tag));
+      const hero = el('div', 'vs-hero');
+      const value = el('div', 'vs-big', big);
+      value.appendChild(el('small', '', small));
+      hero.appendChild(value);
+      hero.appendChild(el('div', 'vs-unit', unit));
+      const meter = el('div', 'vs-meter');
+      const track = el('div', 'bar-track');
+      const fill = el('div', 'bar-fill' + (isNew ? ' is-fast' : ''));
+      fill.style.width = Math.max(1, Math.min(100, share)) + '%';
+      track.appendChild(fill);
+      meter.appendChild(track);
+      side.panel.appendChild(hero);
+      side.panel.appendChild(meter);
+      return side.tray;
+    }
+
+    function makeHomeStat(label, value, sub, accent) {
+      const stat = el('div', 'stat');
+      stat.appendChild(el('div', 'stat-label', label));
+      stat.appendChild(el('div', 'stat-value' + (accent ? ' is-accent' : ''), value));
+      stat.appendChild(el('div', 'stat-sub', sub));
+      return stat;
+    }
+
+    function fillHomeRow(row, site, fresh) {
+      row.textContent = '';
+      row.className = fresh ? 'is-new' : '';
+      const first = el('td');
+      const wrap = el('div', 'home-site');
+      wrap.appendChild(el('span', 'tile', tileLetter(site.domain)));
+      const text = el('div');
+      text.appendChild(el('div', 'row-title', site.domain));
+      text.appendChild(el('div', 'row-sub', site.intent.replace(/_/g, ' ') + (site.private ? ' (private)' : '')));
+      wrap.appendChild(text);
+      first.appendChild(wrap);
+      row.appendChild(first);
+      const stateCell = el('td');
+      const known = site.record ? HOME_STATES[site.record.state] : null;
+      stateCell.appendChild(known ? makeState(known[0], known[1]) : makeState('idle', 'Saved'));
+      if (site.record && site.record.fixedAt) {
+        stateCell.appendChild(el('div', 'cell-sub home-fix', 'Repaired ' + fmtRelTime(site.record.fixedAt)));
+      }
+      row.appendChild(stateCell);
+      row.appendChild(el('td', 'is-muted', site.runs === 0 ? 'Not yet' : plural(site.runs, 'time')));
+      row.appendChild(el('td', 'is-muted', site.record ? fmtRelTime(site.record.checkedAt) : 'Not yet'));
+      const go = el('td', 't-right');
+      const open = el('button', 'btn btn-sm', 'Run');
+      open.type = 'button';
+      open.onclick = () => {
+        const action = actions.find((a) => a.id === site.id);
+        if (action) selectAction(action, true);
+      };
+      go.appendChild(open);
+      row.appendChild(go);
+    }
+
+    function makeHomeList(title, rows, empty) {
+      const box = makeTray(title, '');
+      if (rows.length === 0) box.panel.appendChild(el('div', 'empty-line', empty));
+      rows.forEach(([name, note, kind]) => {
+        const row = el('div', 'prow');
+        const main = el('div', 'prow-main');
+        main.appendChild(el('div', 'row-title', name));
+        if (note) main.appendChild(el('div', 'row-sub', note));
+        row.appendChild(main);
+        if (kind) row.appendChild(kind);
+        box.panel.appendChild(row);
+      });
+      return box.tray;
+    }
+
+    function renderHome(data) {
+      homeData = data;
+      const body = byId('homeBody');
+      body.textContent = '';
+      const sites = data.sites || [];
+      byId('homeCheckBtn').hidden = sites.length === 0;
+      if (sites.length === 0) {
+        const tile = makeEmptyTile('Nothing saved yet. Every page your agent uses through webrail is kept here, checked and repaired.');
+        const start = el('button', 'btn', 'Try a page');
+        start.type = 'button';
+        start.onclick = () => setStudioMode('inspector');
+        tile.appendChild(start);
+        body.appendChild(tile);
+        return;
+      }
+
+      if (data.tasks > 0) {
+        const usual = data.savedMs + data.spentMs;
+        const versus = el('div', 'versus');
+        versus.appendChild(makeHomeSide(false, 'An agent in a browser', 'estimate', fmtUsd(data.savedUsd), 'and ' + fmtSpan(usual), 'what your ' + plural(data.tasks, 'task') + ' would have taken', 100));
+        versus.appendChild(makeHomeSide(true, 'webrail', 'measured', '$0.00', 'and ' + fmtSpan(data.spentMs), 'the same ' + plural(data.tasks, 'task') + ', no AI needed to repeat them', (data.spentMs / usual) * 100));
+        body.appendChild(versus);
+      }
+
+      const repairs = sites.reduce((n, s) => n + ((s.record && s.record.repairs) || 0), 0);
+      const lastFix = sites.filter((s) => s.record && s.record.fixedAt).sort((a, b) => (a.record.fixedAt < b.record.fixedAt ? 1 : -1))[0];
+      const strip = el('section', 'tray is-bare stats is-3');
+      const stripPanel = el('div', 'panel');
+      stripPanel.appendChild(makeHomeStat('Sites saved', fmtNum(sites.length), data.signIns.length ? plural(data.signIns.length, 'sign-in') + ' kept' : 'on this machine'));
+      stripPanel.appendChild(makeHomeStat('Repaired for you', fmtNum(repairs), lastFix ? lastFix.domain + ', ' + fmtRelTime(lastFix.record.fixedAt) : 'no page has changed yet', repairs > 0));
+      const week = data.week || { tasks: 0, savedUsd: 0 };
+      stripPanel.appendChild(makeHomeStat('This week', plural(week.tasks, 'task'), fmtUsdFine(week.savedUsd) + ' saved, estimate'));
+      strip.appendChild(stripPanel);
+      body.appendChild(strip);
+
+      if (data.needsYou.length > 0) {
+        const need = makeTray('Needs you', '');
+        need.tray.classList.add('home-need');
+        data.needsYou.forEach((n) => {
+          const row = el('div', 'prow');
+          const main = el('div', 'prow-main');
+          main.appendChild(el('span', 'row-title', n.what));
+          main.appendChild(el('span', 'row-sub', ' ' + n.why));
+          const aside = el('div', 'row-aside');
+          aside.appendChild(el('code', '', n.command));
+          aside.appendChild(makeCopyButton(n.command, 'Copy command'));
+          row.appendChild(main);
+          row.appendChild(aside);
+          need.panel.appendChild(row);
+        });
+        body.appendChild(need.tray);
+      }
+
+      const grid = el('div', 'project-grid');
+      const table = makeTray('Sites', '');
+      table.tray.classList.add('home-sites');
+      const wrap = el('div', 'table-wrap');
+      const tbl = el('table', 'tbl');
+      const head = el('tr');
+      ['Site', 'Status', 'Used', 'Checked', ''].forEach((t) => head.appendChild(el('th', '', t)));
+      const thead = el('thead');
+      thead.appendChild(head);
+      tbl.appendChild(thead);
+      const tbody = el('tbody');
+      sites.forEach((site) => {
+        const row = el('tr');
+        row.dataset.site = site.id;
+        fillHomeRow(row, site, false);
+        tbody.appendChild(row);
+      });
+      tbl.appendChild(tbody);
+      wrap.appendChild(tbl);
+      table.panel.appendChild(wrap);
+      grid.appendChild(table.tray);
+
+      const rail = el('div', 'stack');
+      rail.appendChild(makeHomeList('Signed in', data.signIns.map((s) => {
+        const live = s.status === 'active' || s.status === 'expiring';
+        return [s.domain, s.profile === 'default' ? '' : s.profile, makeState(live ? 'ok' : 'warn', live ? 'Signed in' : 'Signed out')];
+      }), 'No sign-ins saved. Run npx webrail login with a site address.'));
+      rail.appendChild(makeHomeList('Knows your sites', data.agents.map((name) => [name, 'just ask', makeState('ok', 'Connected')]), 'No agent connected yet. Run npx webrail init.'));
+      if (data.project) {
+        rail.appendChild(makeHomeList('In this project', [[data.project.name, data.project.saved ? 'everyone who pulls it has them' : 'pin a run to share it through the repository', el('span', 'row-aside is-muted', plural(data.project.saved, 'site') + ' saved')]], ''));
+      }
+      grid.appendChild(rail);
+      body.appendChild(grid);
+    }
+
+    async function loadHome(openFirst) {
+      try {
+        const res = await fetch('/api/home');
+        const data = await res.json();
+        if (!data.ok) return;
+        renderHome(data);
+        if (openFirst && data.sites.some((s) => s.runs > 0) && activeStudioMode === 'inspector') setStudioMode('home');
+      } catch {
+        /* the other tabs still work */
+      }
+    }
+
+    async function checkHome() {
+      if (homeChecking || !homeData) return;
+      homeChecking = true;
+      const btn = byId('homeCheckBtn');
+      btn.disabled = true;
+      let failure = '';
+      const sites = homeData.sites.slice();
+      for (let i = 0; i < sites.length; i += 1) {
+        btn.textContent = 'Checking ' + (i + 1) + ' of ' + sites.length;
+        const row = document.querySelector('#homeBody tr[data-site="' + CSS.escape(sites[i].id) + '"]');
+        if (row) {
+          row.cells[1].textContent = '';
+          const busy = el('span', 'state');
+          busy.appendChild(el('span', 'spinner'));
+          busy.appendChild(el('span', '', 'Checking'));
+          row.cells[1].appendChild(busy);
+        }
+        try {
+          const res = await fetch('/api/home/check', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ domain: sites[i].domain, intent: sites[i].intent }),
+          });
+          const data = await res.json();
+          if (!data.ok) failure = data.error || 'The check did not run.';
+          if (row) fillHomeRow(row, Object.assign({}, sites[i], data.site || {}), Boolean(data.site));
+        } catch {
+          failure = 'Studio stopped answering.';
+        }
+        if (failure) break;
+      }
+      homeChecking = false;
+      btn.disabled = false;
+      btn.textContent = 'Check all now';
+      if (failure) byId('homeSub').textContent = failure;
+      else await loadHome(false);
+    }
+
+    byId('homeCheckBtn').addEventListener('click', checkHome);
+
     byId('inspectShareCardBtn').addEventListener('click', openInspectShareModal);
     byId('projectShareReceiptBtn').addEventListener('click', openReceiptShareModal);
     byId('replayShareBtn').addEventListener('click', openReplayShareModal);
@@ -8098,6 +8461,7 @@ export const STUDIO_HTML: string = `<!doctype html>
     loadCatalog();
     loadPerception();
     refreshTraces();
+    loadHome(true);
   </script>
 </body>
 </html>`;

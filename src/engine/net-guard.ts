@@ -1,5 +1,20 @@
+import type http from "node:http";
 import dns from "node:dns/promises";
 import net from "node:net";
+
+/**
+ * Loopback access for this repository's own test suite (set in vitest.config.ts). Deliberately not
+ * tied to the generic VITEST variable: people run this package inside their own Vitest suites, and
+ * that must not switch off a network check.
+ */
+export function isLoopbackTestMode(): boolean {
+  return process.env.WEBRAIL_TEST_LOOPBACK === "true";
+}
+
+/** Whether loopback targets are allowed when a caller passes no explicit setting. */
+export function isLocalhostAllowedByEnv(): boolean {
+  return isLoopbackTestMode() || process.env.WEBRAIL_ALLOW_LOCALHOST === "true";
+}
 
 /**
  * Shared SSRF / Egress Network Guard used across Direct HTTP execution,
@@ -140,7 +155,7 @@ export function assertSafePublicUrlSync(
   }
   const host = urlObj.hostname.toLowerCase().replace(/^\[|\]$/g, "");
   const allowLocal =
-    opts?.allowLocalhost ?? (process.env.VITEST === "true");
+    opts?.allowLocalhost ?? isLoopbackTestMode();
 
   // ALWAYS block cloud metadata and internal/link-local hostnames, even when allowLocalhost=true
   if (isAlwaysBlockedHost(host)) {
@@ -161,6 +176,31 @@ export function assertSafePublicUrlSync(
   }
 
   return urlObj;
+}
+
+/**
+ * External pages are only read over TLS, so a plain `http://` address on the default port is moved
+ * to `https://`. One on a custom port has no TLS address to try and is left to `assertTlsOrLoopback`.
+ */
+export function requireTlsForPublicUrl(rawUrl: string): string {
+  let url: URL;
+  try {
+    url = new URL(rawUrl);
+  } catch {
+    return rawUrl;
+  }
+  if (url.protocol !== "http:" || url.port || isLoopbackHost(url.hostname)) return rawUrl;
+  url.protocol = "https:";
+  return url.toString();
+}
+
+/** Refuses to connect over plain `http://` to anything but this machine. */
+export function assertTlsOrLoopback(target: VerifiedPublicUrl): void {
+  if (target.url.protocol !== "http:") return;
+  if (target.resolvedIps.every((ip) => isLoopbackHost(ip.address) || ip.address.startsWith("127."))) return;
+  throw new Error(
+    `INSECURE_HTTP_BLOCKED: ${target.url.origin} uses plain http. Only https:// pages are supported.`,
+  );
 }
 
 export interface VerifiedPublicUrl {
@@ -213,7 +253,7 @@ export async function assertSafePublicUrlWithIps(
   const urlObj = assertSafePublicUrlSync(rawUrl, opts);
   const host = urlObj.hostname.toLowerCase().replace(/^\[|\]$/g, "");
   const allowLocal =
-    opts?.allowLocalhost ?? (process.env.VITEST === "true");
+    opts?.allowLocalhost ?? isLoopbackTestMode();
 
   if (net.isIP(host)) {
     const family = net.isIPv6(host) ? 6 : 4;
@@ -265,4 +305,24 @@ export async function assertSafePublicUrl(
 ): Promise<URL> {
   const { url } = await assertSafePublicUrlWithIps(rawUrl, opts);
   return url;
+}
+
+/**
+ * Connects to the addresses that were checked, whatever the name resolves to by now.
+ *
+ * Kept apart from the request on purpose: an open connection holds on to this function, and everything that a
+ * function made inside the request can see, such as the answer, would stay in memory with it.
+ */
+export function pinnedLookup(
+  checked: ReadonlyArray<{ address: string; family: number }>,
+): NonNullable<http.RequestOptions["lookup"]> {
+  const addresses = checked.map(({ address, family }) => ({ address, family }));
+  return (_hostname, options, callback) => {
+    if (typeof options === "object" && options?.all) {
+      (callback as unknown as (err: null, all: typeof addresses) => void)(null, addresses);
+    } else {
+      const [first] = addresses;
+      (callback as (err: null, address: string, family: number) => void)(null, first!.address, first!.family);
+    }
+  };
 }

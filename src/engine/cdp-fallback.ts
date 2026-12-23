@@ -3,14 +3,26 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { chromium, type Browser, type BrowserContext, type CDPSession, type Page } from "playwright";
-import { assertSafePublicUrl } from "./net-guard.js";
+import { getEgressProxy, introduceProxy, startEgressProxy, type EgressProxy } from "./egress-proxy.js";
+import {
+  assertSafePublicUrl,
+  assertSafePublicUrlSync,
+  assertSafePublicUrlWithIps,
+  assertTlsOrLoopback,
+  requireTlsForPublicUrl,
+} from "./net-guard.js";
 import { redactUrlForLog } from "./handoff-store.js";
+import {
+  isLikelyReadOnlySearchPost,
+  isReplaySafeHttpRequest,
+  isStateChangingGetUrl,
+} from "./safety-policy.js";
+import { stripInvisibleText } from "./text-sanitize.js";
 import {
   createPolicyUrlChecker,
   evaluatePolicy,
   getLoadedPolicyFromChecker,
-  loadPolicy,
-  resolvePolicyPath,
+  loadActivePolicy,
   type LoadedPolicy,
 } from "../policy/policy-engine.js";
 import {
@@ -34,6 +46,17 @@ export interface CompactAxNode {
   isSensitiveField?: boolean;
 }
 
+/** Hosts whose iframes hold card fields. Their contents are never read or operated. */
+export const PAYMENT_IFRAME_HOST_RE =
+  /(?:stripe\.com|paypal\.com|braintreegateway\.com|adyen\.com|square(?:up)?\.com|square\.site|klarna\.com|shop\.app|pay\.google\.com|apple\.com\/apple-pay|toss\.im|tosspayments\.com|iamport\.kr|inicis\.com|kakaopay\.com|checkout\.com|worldpay\.com|cybersource\.com|authorize\.net)/i;
+
+export interface CompactAxFrame {
+  url: string;
+  /** Text at the top of the frame, or why its contents are not listed. */
+  text?: string;
+  nodes: CompactAxNode[];
+}
+
 export interface CompactAxSnapshot {
   url: string;
   title: string;
@@ -42,6 +65,8 @@ export interface CompactAxSnapshot {
   nodes: CompactAxNode[];
   /** Short visible main-area text snippet (~280 chars) so agents see confirmation/status banners without screenshots. */
   visibleTextSnippet?: string;
+  /** Visible iframes, when requested with `includeFrames`. Their refs continue the page's numbering. */
+  frames?: CompactAxFrame[];
   compactText: string;
 }
 
@@ -67,6 +92,8 @@ export interface PersistentProfileConnection {
 const PROFILE_CHANNEL_FILE = ".webrail-channel";
 const PROFILE_LOCK_FILE = ".webrail-profile.lock";
 const PROFILE_MARKER_FILE = ".webrail-profile-marker";
+const PROFILE_USER_AGENT_FILE = ".webrail-user-agent";
+const PROFILE_OWNER_FILE = ".webrail-session-profile";
 type SupportedBrowserChannel = "chromium" | "chrome" | "msedge";
 
 function isPidAlive(pid: number): boolean {
@@ -167,6 +194,51 @@ export function getDefaultChromeProfileDir(): string {
 }
 
 /**
+ * Browser profile of one session profile. Each named profile has its own, so two accounts on the same
+ * site never share cookies.
+ */
+export function chromeProfileDirFor(sessionProfile = "default"): string {
+  const base = getDefaultChromeProfileDir();
+  return sessionProfile === "default" ? base : `${base}@${sessionProfile}`;
+}
+
+/**
+ * Session profile a browser profile belongs to. Version 1.4.0 kept every account in one folder, so a
+ * folder without an owner may hold someone else's sign-in and is not used in the background.
+ */
+export function chromeProfileOwner(profileDir: string): string | null {
+  try {
+    return fs.readFileSync(path.join(profileDir, PROFILE_OWNER_FILE), "utf-8").trim() || null;
+  } catch {
+    return null;
+  }
+}
+
+export function setChromeProfileOwner(sessionProfile = "default"): void {
+  const dir = chromeProfileDirFor(sessionProfile);
+  if (fs.existsSync(dir)) {
+    fs.writeFileSync(path.join(dir, PROFILE_OWNER_FILE), `${sessionProfile}\n`, { encoding: "utf-8", mode: 0o600 });
+  }
+}
+
+/** Browser profiles that exist on this machine, the default one included. */
+export function listChromeProfileDirs(): string[] {
+  const base = getDefaultChromeProfileDir();
+  let names: string[] = [];
+  try {
+    names = fs.readdirSync(path.dirname(base));
+  } catch {
+    return [];
+  }
+  return names
+    .filter((n) => {
+      const suffix = n.startsWith(path.basename(base)) ? n.slice(path.basename(base).length) : null;
+      return suffix === "" || (suffix !== null && /^@[a-zA-Z0-9_-]{1,48}$/.test(suffix));
+    })
+    .map((n) => path.join(path.dirname(base), n));
+}
+
+/**
  * Returns true ONLY when the user has explicitly signed in via `webrail login` on this machine
  * (creating `~/.webrail/chrome-profile` with real browser profile data) and ephemeral mode is not forced.
  * On fresh backend servers, CI runners, and Docker containers, this is always `false`.
@@ -233,6 +305,19 @@ export function wipeSavedChromeProfile(profileDir?: string): { wiped: boolean; p
   }
 }
 
+async function rememberUserAgent(page: Page, file: string): Promise<void> {
+  try {
+    const cdp = await page.context().newCDPSession(page);
+    const { userAgent } = (await cdp.send("Browser.getVersion")) as { userAgent: string };
+    await cdp.detach().catch(() => {});
+    const plain = userAgent.replace("HeadlessChrome/", "Chrome/");
+    const known = fs.existsSync(file) ? fs.readFileSync(file, "utf-8").trim() : "";
+    if (plain && plain !== known) fs.writeFileSync(file, `${plain}\n`, { encoding: "utf-8", mode: 0o600 });
+  } catch {
+    // The browser still works; only its name differs without a window.
+  }
+}
+
 /**
  * Launches a Chromium persistent context backed by `~/.webrail/chrome-profile` (owner-only 0700).
  * Always uses the SAME full browser binary (`channel: "chromium"`, falling back to `"chrome"` / `"msedge"`,
@@ -284,6 +369,17 @@ export async function launchPersistentProfilePage(opts: {
   const inContainer = fs.existsSync("/.dockerenv");
   const disableSandbox = inContainer || process.env.WEBRAIL_CHROMIUM_NO_SANDBOX === "true";
   const args = ["--disable-blink-features=AutomationControlled"];
+  // A sign-in made in a visible window is reused without one. The site must keep seeing the same
+  // browser, or it treats the session as moved to another device and ends it.
+  const userAgentFile = path.join(profileDir, PROFILE_USER_AGENT_FILE);
+  if (opts.headless ?? true) {
+    try {
+      const saved = fs.readFileSync(userAgentFile, "utf-8").trim();
+      if (/^Mozilla\/[\x20-\x7e]{10,400}$/.test(saved)) args.push(`--user-agent=${saved}`);
+    } catch {
+      // not known yet
+    }
+  }
   if (disableSandbox) {
     args.push("--no-sandbox");
   }
@@ -291,7 +387,6 @@ export async function launchPersistentProfilePage(opts: {
     headless: opts.headless ?? true,
     chromiumSandbox: !disableSandbox,
     viewport: { width: 1280, height: 860 },
-    args,
   };
 
   // Pin the browser channel so headed `webrail login` and headless reuse always launch the exact same binary
@@ -314,13 +409,18 @@ export async function launchPersistentProfilePage(opts: {
   let usedChannel: SupportedBrowserChannel | null = null;
   let lastErr: unknown = null;
   let page: Page;
+  let egress: EgressProxy | null = null;
   try {
+    egress = await startEgressProxy();
     for (const channel of candidateChannels) {
       try {
         context = await chromium.launchPersistentContext(profileDir, {
           ...baseLaunchOpts,
+          args: [...args, ...(egress?.args ?? [])],
+          ...(egress ? { proxy: egress.proxy } : {}),
           channel,
         });
+        egress?.bindTo(context);
         usedChannel = channel;
         break;
       } catch (chErr) {
@@ -352,10 +452,13 @@ export async function launchPersistentProfilePage(opts: {
       }
     }
     page = context.pages()[0] ?? (await context.newPage());
+    if (egress) await introduceProxy(page, egress);
+    if (isOwnedDir) await rememberUserAgent(page, userAgentFile);
   } catch (err) {
     if (context) {
       await context.close().catch(() => {});
     }
+    egress?.close();
     releaseLock();
     throw err;
   }
@@ -714,6 +817,9 @@ async function resolveCdpPageTargetId(page: Page): Promise<string | null> {
   }
 }
 
+const CDP_CONNECT_FAILED_MESSAGE =
+  "CDP_CONNECT_FAILED: Could not attach to Chrome at the given local address. Start Chrome with --remote-debugging-port=<port> and pass that same port.";
+
 export async function connectToLocalCdp(
   rawCdpUrl: string,
   opts: ConnectLocalCdpOptions = {},
@@ -724,33 +830,25 @@ export async function connectToLocalCdp(
 
   const parsed = new URL(safeUrl);
   const cdpScopeKey = parsed.origin.toLowerCase();
-  if (parsed.protocol === "http:") {
-    const versionUrl = new URL("/json/version", parsed.origin).toString();
-    const res = await fetch(versionUrl, {
-      method: "GET",
-      redirect: "manual",
-      signal: AbortSignal.timeout(Math.min(timeoutMs, 5000)),
-    });
-    if (res.status >= 300 && res.status < 400) {
-      throw new Error(`CDP_URL_UNSAFE: HTTP redirect from ${versionUrl} is blocked`);
+  // Every failure below reads the same. Telling "nothing listens there" apart from "something else
+  // answered" would let a caller use this as a probe of local ports and read what they reply.
+  let browser: Browser;
+  try {
+    if (parsed.protocol === "http:") {
+      const res = await fetch(new URL("/json/version", parsed.origin), {
+        method: "GET",
+        redirect: "error",
+        signal: AbortSignal.timeout(Math.min(timeoutMs, 5000)),
+      });
+      if (!res.ok) throw new Error("unexpected status");
+      const meta = (await res.json()) as { webSocketDebuggerUrl?: unknown };
+      connectEndpoint = assertSafeLocalCdpUrl(String(meta.webSocketDebuggerUrl ?? ""));
+      if (!connectEndpoint.startsWith("ws://")) throw new Error("unexpected protocol");
     }
-    if (!res.ok) {
-      throw new Error(`CDP_CONNECT_FAILED: ${versionUrl} returned HTTP ${res.status}`);
-    }
-    const meta = (await res.json()) as { webSocketDebuggerUrl?: unknown };
-    if (typeof meta.webSocketDebuggerUrl !== "string" || !meta.webSocketDebuggerUrl.trim()) {
-      throw new Error(`CDP_CONNECT_FAILED: ${versionUrl} missing webSocketDebuggerUrl`);
-    }
-    const safeWsUrl = assertSafeLocalCdpUrl(meta.webSocketDebuggerUrl);
-    if (!safeWsUrl.startsWith("ws://")) {
-      throw new Error(`CDP_URL_UNSAFE: webSocketDebuggerUrl must use local ws:// protocol`);
-    }
-    connectEndpoint = safeWsUrl;
+    browser = await chromium.connectOverCDP(connectEndpoint, { timeout: timeoutMs });
+  } catch {
+    throw new Error(CDP_CONNECT_FAILED_MESSAGE);
   }
-
-  const browser = await chromium.connectOverCDP(connectEndpoint, {
-    timeout: timeoutMs,
-  });
   let context: BrowserContext;
   let page: Page;
   let createdPage = false;
@@ -828,217 +926,317 @@ export async function connectToLocalCdp(
   return { browser, context, page, cdpUrl: safeUrl, createdPage, release };
 }
 
+/** One line, without characters a person would not see but a model would read. */
+function cleanAxText(text: string): string {
+  return stripInvisibleText(text).replace(/\s+/g, " ").trim();
+}
+
+/**
+ * A page chooses its aria-labels freely, so when one disagrees with the text drawn on the control
+ * both are shown. Otherwise "Delete my account" could be announced to the agent as "Cancel".
+ */
+function describeAxName(name: string, visibleText: string): string {
+  if (!visibleText || name.toLowerCase() === visibleText.toLowerCase()) return name || visibleText;
+  return name ? `${name} (visible text: "${visibleText}")` : visibleText;
+}
+
+const MAX_SNAPSHOT_FRAMES = 6;
+
+/** Runs inside the page: lists visible controls and headings, and stamps each with its ref. */
+function collectAxNodes({
+  limit,
+  firstRef,
+  textChars,
+}: {
+  limit: number;
+  firstRef: number;
+  textChars: number;
+}) {
+  // Clear stale webrail ref markers before stamping fresh [e1]..[eN] refs
+  document.querySelectorAll("[data-wr-ref]").forEach((node) => {
+    node.removeAttribute("data-wr-ref");
+  });
+
+  const selector = [
+    "h1",
+    "h2",
+    "h3",
+    "a[href]",
+    "button",
+    "input",
+    "select",
+    "textarea",
+    "[role='button']",
+    "[role='link']",
+    "[role='textbox']",
+    "[role='searchbox']",
+    "[role='combobox']",
+    "[role='checkbox']",
+    "[role='radio']",
+    "[role='switch']",
+    "[role='tab']",
+    "[role='menuitem']",
+    "[role='option']",
+  ].join(",");
+
+  const SENSITIVE_FIELD_RE =
+    /(?:cc-number|cc-csc|cc-exp|cc[_-]?num|card[-_ ]?num|credit[-_ ]?card|debit[-_ ]?card|cardholder|cvv|cvc|(?:^|[^a-z])csc(?:$|[^a-z])|card[_-]?csc|verification[_-]?value|security[-_ ]?code|\bpan\b|expir(?:ation|y)|password|passwd|passcode|otp|totp|ssn|token|api[-_ ]?key|secret|cookie|session|auth|bearer|카드\s*번호|보안\s*코드|유효\s*기간|카드\s*비밀번호|カード番号|セキュリティコード|卡号|安全码)/i;
+
+  const results: Array<{
+    ref: string;
+    role: string;
+    name: string;
+    visibleText?: string;
+    href?: string;
+    inputType?: string;
+    valuePreview?: string;
+    disabled?: boolean;
+    isSensitiveField?: boolean;
+  }> = [];
+  const seen = new Set<string>();
+  const els = document.querySelectorAll(selector);
+
+  for (let i = 0; i < els.length && results.length < limit; i++) {
+    const el = els[i] as HTMLElement;
+    const style = window.getComputedStyle(el);
+    if (
+      style.display === "none" ||
+      style.visibility === "hidden" ||
+      parseFloat(style.opacity || "1") === 0
+    ) {
+      continue;
+    }
+    const rect = el.getBoundingClientRect();
+    if (rect.width < 2 || rect.height < 2) continue;
+
+    const tag = el.tagName.toLowerCase();
+    const explicitRole = el.getAttribute("role");
+    let role = explicitRole || tag;
+    let inputType: string | undefined;
+    if (!explicitRole) {
+      if (tag === "a") role = "link";
+      else if (tag === "input") {
+        const t = (el.getAttribute("type") || "text").trim().toLowerCase();
+        if (t === "hidden") continue;
+        inputType = t;
+        if (t === "submit" || t === "button" || t === "reset" || t === "image") role = "button";
+        else if (t === "search") role = "searchbox";
+        else if (t === "checkbox") role = "checkbox";
+        else if (t === "radio") role = "radio";
+        else role = "textbox";
+      } else if (tag === "textarea") role = "textbox";
+      else if (tag === "select") role = "combobox";
+      else if (/^h[1-3]$/.test(tag)) role = "heading";
+    } else if (tag === "input") {
+      inputType = (el.getAttribute("type") || "text").trim().toLowerCase();
+    }
+
+    const elId = el.getAttribute("id");
+    let labelText = "";
+    if (elId) {
+      const lbl = document.querySelector(`label[for="${CSS.escape(elId)}"]`);
+      if (lbl) labelText = (lbl.textContent || "").replace(/\s+/g, " ").trim();
+    }
+    const ariaLabel = el.getAttribute("aria-label") || "";
+    const placeholder = el.getAttribute("placeholder") || "";
+    const inner = (el.innerText || el.textContent || "").replace(/\s+/g, " ").trim();
+    const inputValueLabel =
+      tag === "input" &&
+      (inputType === "submit" ||
+        inputType === "button" ||
+        inputType === "reset" ||
+        inputType === "image")
+        ? (el.getAttribute("value") || el.getAttribute("alt") || "").replace(/\s+/g, " ").trim()
+        : "";
+    const name = (
+      ariaLabel ||
+      labelText ||
+      inner ||
+      inputValueLabel ||
+      placeholder ||
+      el.getAttribute("title") ||
+      el.getAttribute("name") ||
+      ""
+    )
+      .replace(/\s+/g, " ")
+      .trim()
+      .slice(0, 100);
+    if (!name && role !== "textbox" && role !== "searchbox" && role !== "combobox") continue;
+
+    const fieldMeta = [
+      el.getAttribute("autocomplete") || "",
+      el.getAttribute("name") || "",
+      elId || "",
+      labelText,
+      placeholder,
+      ariaLabel,
+    ].join(" ");
+    const isSensitiveField =
+      inputType === "password" || SENSITIVE_FIELD_RE.test(fieldMeta) ? true : undefined;
+
+    let valuePreview: string | undefined;
+    if (tag === "input" || tag === "textarea" || tag === "select") {
+      if (inputType === "checkbox" || inputType === "radio") {
+        valuePreview = (el as HTMLInputElement).checked ? "checked" : "unchecked";
+      } else if (!isSensitiveField) {
+        const rawVal = ((el as HTMLInputElement).value || "").replace(/\s+/g, " ").trim();
+        if (rawVal) valuePreview = rawVal.slice(0, 48);
+      }
+    }
+
+    const href =
+      tag === "a" ? (el as HTMLAnchorElement).href || undefined : undefined;
+    const disabled =
+      (el as HTMLButtonElement).disabled === true ||
+      el.getAttribute("aria-disabled") === "true"
+        ? true
+        : undefined;
+
+    // Avoid deduping distinct interactive buttons/inputs so every clickable control gets a ref
+    const isInteractive = role !== "heading";
+    if (!isInteractive) {
+      const dedupeKey = `${role}|${name}`;
+      if (seen.has(dedupeKey)) continue;
+      seen.add(dedupeKey);
+    }
+
+    // Text a person sees on the control, kept when aria-label overrides it. Form fields are left
+    // out: their inner text is an option list or typed content, not a label.
+    const isFormField =
+      tag === "select" ||
+      tag === "textarea" ||
+      (tag === "input" && !inputValueLabel) ||
+      role === "textbox" ||
+      role === "searchbox" ||
+      role === "combobox";
+    const visibleText =
+      isInteractive && ariaLabel && !isFormField ? (inner || inputValueLabel).slice(0, 100) : "";
+
+    const ref = `e${firstRef + results.length}`;
+    el.setAttribute("data-wr-ref", ref);
+
+    results.push({
+      ref,
+      role,
+      name: name || `[${inputType ?? role}]`,
+      ...(visibleText ? { visibleText } : {}),
+      ...(href ? { href } : {}),
+      ...(inputType ? { inputType } : {}),
+      ...(valuePreview ? { valuePreview } : {}),
+      ...(disabled ? { disabled } : {}),
+      ...(isSensitiveField ? { isSensitiveField } : {}),
+    });
+  }
+
+  const mainRoot =
+    (document.querySelector("main, [role='main'], [role='status'], [role='alert']") as HTMLElement | null) ||
+    document.body;
+  const visibleTextSnippet = ((mainRoot?.innerText || "").replace(/\s+/g, " ").trim()).slice(0, textChars);
+
+  return { nodes: results, visibleTextSnippet };
+}
+
+function cleanAxNode({ visibleText, ...n }: CompactAxNode & { visibleText?: string }): CompactAxNode {
+  const value = n.valuePreview ? cleanAxText(n.valuePreview) : undefined;
+  const role = cleanAxText(n.role).slice(0, 40) || "element";
+  return {
+    ...n,
+    role,
+    name: describeAxName(cleanAxText(n.name), cleanAxText(visibleText ?? "")) || `[${role}]`,
+    ...(n.inputType ? { inputType: cleanAxText(n.inputType).slice(0, 40) } : {}),
+    ...(n.href ? { href: scrubUrlForAxSnapshot(n.href) } : {}),
+    valuePreview: value && isSensitiveSecretValue(value) ? undefined : value,
+  };
+}
+
+function formatAxNode(n: CompactAxNode): string {
+  const extra = n.href ? ` (${n.href})` : n.inputType ? ` [${n.inputType}]` : "";
+  const val = n.valuePreview ? ` = "${n.valuePreview}"` : "";
+  return `[${n.ref}] ${n.role}: ${n.name}${extra}${val}${n.disabled ? " [disabled]" : ""}`;
+}
+
+async function captureAxFrames(page: Page, limit: number, firstRef: number): Promise<CompactAxFrame[]> {
+  // Refs left over from an earlier snapshot would point at the wrong control.
+  await Promise.race([
+    Promise.allSettled(
+      page
+        .frames()
+        .slice(1)
+        .map((f) =>
+          f.evaluate(() =>
+            document.querySelectorAll("[data-wr-ref]").forEach((el) => el.removeAttribute("data-wr-ref")),
+          ),
+        ),
+    ),
+    new Promise((resolve) => setTimeout(resolve, 1_000).unref()),
+  ]);
+  const out: CompactAxFrame[] = [];
+  let used = 0;
+  for (const frame of page.frames()) {
+    if (frame === page.mainFrame() || out.length >= MAX_SNAPSHOT_FRAMES) continue;
+    if (!/^(?:https?:|about:srcdoc)/i.test(frame.url())) continue;
+    const box = await frame
+      .frameElement()
+      .then((el) => el.boundingBox())
+      .catch(() => null);
+    if (!box || box.width < 20 || box.height < 20) continue;
+    const url = scrubUrlForAxSnapshot(frame.url());
+    if (PAYMENT_IFRAME_HOST_RE.test(frame.url())) {
+      out.push({ url, text: "Payment form. Card fields must be completed by a person.", nodes: [] });
+      continue;
+    }
+    if (used >= limit) break;
+    // A frame that never finishes loading must not hold up the snapshot.
+    const data = await Promise.race([
+      frame.evaluate(collectAxNodes, { limit: limit - used, firstRef: firstRef + used, textChars: 1_500 }).catch(() => null),
+      new Promise<null>((resolve) => setTimeout(() => resolve(null), 2_000).unref()),
+    ]);
+    if (!data) continue;
+    used += data.nodes.length;
+    if (data.nodes.length === 0 && !data.visibleTextSnippet) continue;
+    out.push({
+      url,
+      ...(data.visibleTextSnippet ? { text: cleanAxText(data.visibleTextSnippet) } : {}),
+      nodes: data.nodes.map(cleanAxNode),
+    });
+  }
+  return out;
+}
+
 /**
  * Extracts an ultra-compact interactive & semantic Accessibility-Tree snapshot from a live Page.
  * Produces ~500-2,000 tokens (instead of 50k-100k raw DOM HTML) with stable `[e1]..[eN]` refs.
  */
 export async function captureCompactAxTree(
   page: Page,
-  opts: { maxNodes?: number } = {},
+  opts: { maxNodes?: number; includeFrames?: boolean } = {},
 ): Promise<CompactAxSnapshot> {
   const maxNodes = Math.max(10, Math.min(opts.maxNodes ?? 80, 200));
   const rawUrl = page.url();
   const url = scrubUrlForAxSnapshot(rawUrl);
-  const title = await page.title().catch(() => "");
+  const title = cleanAxText(await page.title().catch(() => ""));
 
   const rawData = await page
-    .evaluate((limit: number) => {
-      // Clear stale webrail ref markers before stamping fresh [e1]..[eN] refs
-      document.querySelectorAll("[data-wr-ref]").forEach((node) => {
-        node.removeAttribute("data-wr-ref");
-      });
-
-      const selector = [
-        "h1",
-        "h2",
-        "h3",
-        "a[href]",
-        "button",
-        "input",
-        "select",
-        "textarea",
-        "[role='button']",
-        "[role='link']",
-        "[role='textbox']",
-        "[role='searchbox']",
-        "[role='combobox']",
-        "[role='checkbox']",
-        "[role='radio']",
-        "[role='switch']",
-        "[role='tab']",
-        "[role='menuitem']",
-        "[role='option']",
-      ].join(",");
-
-      const SENSITIVE_FIELD_RE =
-        /(?:cc-number|cc-csc|cc-exp|cc[_-]?num|card[-_ ]?num|credit[-_ ]?card|debit[-_ ]?card|cardholder|cvv|cvc|(?:^|[^a-z])csc(?:$|[^a-z])|card[_-]?csc|verification[_-]?value|security[-_ ]?code|\bpan\b|expir(?:ation|y)|password|passwd|passcode|otp|totp|ssn|token|api[-_ ]?key|secret|cookie|session|auth|bearer|카드\s*번호|보안\s*코드|유효\s*기간|카드\s*비밀번호|カード番号|セキュリティコード|卡号|安全码)/i;
-
-      const results: Array<{
-        ref: string;
-        role: string;
-        name: string;
-        href?: string;
-        inputType?: string;
-        valuePreview?: string;
-        disabled?: boolean;
-        isSensitiveField?: boolean;
-      }> = [];
-      const seen = new Set<string>();
-      const els = document.querySelectorAll(selector);
-
-      for (let i = 0; i < els.length && results.length < limit; i++) {
-        const el = els[i] as HTMLElement;
-        const style = window.getComputedStyle(el);
-        if (
-          style.display === "none" ||
-          style.visibility === "hidden" ||
-          parseFloat(style.opacity || "1") === 0
-        ) {
-          continue;
-        }
-        const rect = el.getBoundingClientRect();
-        if (rect.width < 2 || rect.height < 2) continue;
-
-        const tag = el.tagName.toLowerCase();
-        const explicitRole = el.getAttribute("role");
-        let role = explicitRole || tag;
-        let inputType: string | undefined;
-        if (!explicitRole) {
-          if (tag === "a") role = "link";
-          else if (tag === "input") {
-            const t = (el.getAttribute("type") || "text").trim().toLowerCase();
-            if (t === "hidden") continue;
-            inputType = t;
-            if (t === "submit" || t === "button" || t === "reset" || t === "image") role = "button";
-            else if (t === "search") role = "searchbox";
-            else if (t === "checkbox") role = "checkbox";
-            else if (t === "radio") role = "radio";
-            else role = "textbox";
-          } else if (tag === "textarea") role = "textbox";
-          else if (tag === "select") role = "combobox";
-          else if (/^h[1-3]$/.test(tag)) role = "heading";
-        } else if (tag === "input") {
-          inputType = (el.getAttribute("type") || "text").trim().toLowerCase();
-        }
-
-        const elId = el.getAttribute("id");
-        let labelText = "";
-        if (elId) {
-          const lbl = document.querySelector(`label[for="${CSS.escape(elId)}"]`);
-          if (lbl) labelText = (lbl.textContent || "").replace(/\s+/g, " ").trim();
-        }
-        const ariaLabel = el.getAttribute("aria-label") || "";
-        const placeholder = el.getAttribute("placeholder") || "";
-        const inner = (el.innerText || el.textContent || "").replace(/\s+/g, " ").trim();
-        const inputValueLabel =
-          tag === "input" &&
-          (inputType === "submit" ||
-            inputType === "button" ||
-            inputType === "reset" ||
-            inputType === "image")
-            ? (el.getAttribute("value") || el.getAttribute("alt") || "").replace(/\s+/g, " ").trim()
-            : "";
-        const name = (
-          ariaLabel ||
-          labelText ||
-          inner ||
-          inputValueLabel ||
-          placeholder ||
-          el.getAttribute("title") ||
-          el.getAttribute("name") ||
-          ""
-        )
-          .replace(/\s+/g, " ")
-          .trim()
-          .slice(0, 100);
-        if (!name && role !== "textbox" && role !== "searchbox" && role !== "combobox") continue;
-
-        const fieldMeta = [
-          el.getAttribute("autocomplete") || "",
-          el.getAttribute("name") || "",
-          elId || "",
-          labelText,
-          placeholder,
-          ariaLabel,
-        ].join(" ");
-        const isSensitiveField =
-          inputType === "password" || SENSITIVE_FIELD_RE.test(fieldMeta) ? true : undefined;
-
-        let valuePreview: string | undefined;
-        if (tag === "input" || tag === "textarea" || tag === "select") {
-          if (inputType === "checkbox" || inputType === "radio") {
-            valuePreview = (el as HTMLInputElement).checked ? "checked" : "unchecked";
-          } else if (!isSensitiveField) {
-            const rawVal = ((el as HTMLInputElement).value || "").replace(/\s+/g, " ").trim();
-            if (rawVal) valuePreview = rawVal.slice(0, 48);
-          }
-        }
-
-        const href =
-          tag === "a" ? (el as HTMLAnchorElement).href || undefined : undefined;
-        const disabled =
-          (el as HTMLButtonElement).disabled === true ||
-          el.getAttribute("aria-disabled") === "true"
-            ? true
-            : undefined;
-
-        // Avoid deduping distinct interactive buttons/inputs so every clickable control gets a ref
-        const isInteractive = role !== "heading";
-        if (!isInteractive) {
-          const dedupeKey = `${role}|${name}`;
-          if (seen.has(dedupeKey)) continue;
-          seen.add(dedupeKey);
-        }
-
-        const ref = `e${results.length + 1}`;
-        el.setAttribute("data-wr-ref", ref);
-
-        results.push({
-          ref,
-          role,
-          name: name || `[${inputType ?? role}]`,
-          ...(href ? { href } : {}),
-          ...(inputType ? { inputType } : {}),
-          ...(valuePreview ? { valuePreview } : {}),
-          ...(disabled ? { disabled } : {}),
-          ...(isSensitiveField ? { isSensitiveField } : {}),
-        });
-      }
-
-      const mainRoot =
-        (document.querySelector("main, [role='main'], [role='status'], [role='alert']") as HTMLElement | null) ||
-        document.body;
-      const visibleTextSnippet = ((mainRoot?.innerText || "").replace(/\s+/g, " ").trim()).slice(0, 280);
-
-      return { nodes: results, visibleTextSnippet };
-    }, maxNodes)
+    .evaluate(collectAxNodes, { limit: maxNodes, firstRef: 1, textChars: 280 })
     .catch(() => ({ nodes: [] as CompactAxNode[], visibleTextSnippet: "" }));
 
-  const nodes: CompactAxNode[] = rawData.nodes.map((n) => {
-    const redactedValue =
-      n.valuePreview && isSensitiveSecretValue(n.valuePreview) ? undefined : n.valuePreview;
-    return {
-      ...n,
-      ...(n.href ? { href: scrubUrlForAxSnapshot(n.href) } : {}),
-      valuePreview: redactedValue,
-    };
-  });
-  const visibleTextSnippet = rawData.visibleTextSnippet || undefined;
+  const nodes: CompactAxNode[] = rawData.nodes.map(cleanAxNode);
+  const visibleTextSnippet = cleanAxText(rawData.visibleTextSnippet) || undefined;
+  // Refs are numbered up to 999, and a long page still leaves room for the controls in its frames.
+  const frames = opts.includeFrames
+    ? await captureAxFrames(page, Math.max(30, maxNodes - nodes.length), nodes.length + 1)
+    : [];
 
   const lines = [
     `# ${title || url}`,
     `url: ${url}`,
     ...(visibleTextSnippet ? [`text: ${visibleTextSnippet}`] : []),
-    ...nodes.map((n) => {
-      const extra = n.href
-        ? ` (${n.href})`
-        : n.inputType
-          ? ` [${n.inputType}]`
-          : "";
-      const val = n.valuePreview ? ` = "${n.valuePreview}"` : "";
-      const dis = n.disabled ? " [disabled]" : "";
-      return `[${n.ref}] ${n.role}: ${n.name}${extra}${val}${dis}`;
-    }),
+    ...nodes.map(formatAxNode),
+    ...frames.flatMap((f) => [
+      `iframe: ${f.url}`,
+      ...(f.text ? [`text: ${f.text}`] : []),
+      ...f.nodes.map(formatAxNode),
+    ]),
   ];
   const compactText = lines.join("\n");
   const estimatedTokens = Math.max(1, Math.ceil(compactText.length / 4));
@@ -1046,9 +1244,10 @@ export async function captureCompactAxTree(
   return {
     url,
     title,
-    nodeCount: nodes.length,
+    nodeCount: nodes.length + frames.reduce((n, f) => n + f.nodes.length, 0),
     estimatedTokens,
     nodes,
+    ...(frames.length > 0 ? { frames } : {}),
     ...(visibleTextSnippet ? { visibleTextSnippet } : {}),
     compactText,
   };
@@ -1088,6 +1287,185 @@ function safeOriginOf(rawUrl?: string): string | null {
   }
 }
 
+/** Starts every block reason that means "this recipe is labelled read but tried to write". */
+export const DOM_MUTATION_BLOCKED = "DOM_MUTATION_BLOCKED";
+
+/** Starts every block reason raised after the browser itself connected to a private address. */
+export const PRIVATE_REMOTE_ADDRESS_BLOCKED =
+  "SSRF_BLOCKED: The browser connected to a private or reserved address";
+
+export interface OutgoingBrowserRequest {
+  url: string;
+  method: string;
+  body?: string | null;
+  contentType?: string;
+  /** The request carries a body that could not be read (file uploads, blobs). */
+  hasUnreadableBody?: boolean;
+  isDocument: boolean;
+}
+
+const STATIC_FILE_SEGMENT_RE =
+  /\/[^/?#]+\.(?:pdf|png|jpe?g|gif|webp|svg|csv|tsv|xlsx?|docx?|pptx?|zip|gz|txt|ics|xml)(?=$|[?#])/i;
+
+/** `isStateChangingGetUrl` for real browser URLs: a file called `refund-policy.pdf` is not a refund. */
+export function isStateChangingBrowserGet(url: string): boolean {
+  return isStateChangingGetUrl(url.replace(STATIC_FILE_SEGMENT_RE, "/x"));
+}
+
+/** Rewrites a multipart form as `name=value&...` so its fields are classified like any other form. */
+function multipartToFormPairs(body: string): string | null {
+  const pairs: string[] = [];
+  for (const part of body.split(/\r?\n?--[^\r\n]+(?:\r?\n|$)/)) {
+    if (!part.trim()) continue;
+    const field = /^[\s\S]*?\bname="([^"]*)"([^\r\n]*)[\s\S]*?\r?\n\r?\n([\s\S]*)$/i.exec(part);
+    if (!field || /filename/i.test(field[2]!)) return null;
+    pairs.push(`${encodeURIComponent(field[1]!)}=${encodeURIComponent(field[3]!)}`);
+  }
+  return pairs.join("&");
+}
+
+/** True when a request may change state on the server, so a read recipe must not send it. */
+export function isStateChangingBrowserRequest(req: OutgoingBrowserRequest): boolean {
+  const method = req.method.toUpperCase();
+  if (method === "GET" || method === "HEAD") {
+    return req.isDocument && isStateChangingBrowserGet(req.url);
+  }
+  if (method === "OPTIONS") return false;
+  if (method !== "POST" || req.hasUnreadableBody) return true;
+  let body = req.body ?? "";
+  if (/^multipart\/form-data/i.test(req.contentType ?? "")) {
+    const pairs = multipartToFormPairs(body);
+    if (pairs === null) return true;
+    body = pairs;
+  }
+  return !(
+    isReplaySafeHttpRequest({
+      method,
+      actionKind: "read",
+      urlTemplate: req.url,
+      bodyTemplate: body,
+    }) || isLikelyReadOnlySearchPost({ url: req.url, bodyTemplate: body })
+  );
+}
+
+export function mutationBlockedReason(url: string, method: string): string {
+  let host = "the site";
+  try {
+    host = new URL(url).host;
+  } catch {
+    // keep the generic wording
+  }
+  return `${DOM_MUTATION_BLOCKED}: This action is declared as a read, but it tried to send a state-changing ${method.toUpperCase()} request to ${host}. If that is intended, declare actionKind "write".`;
+}
+
+/** The parts of a paused CDP `Fetch` request that the mutation check needs. */
+export function describePausedRequest(ev: {
+  resourceType?: string;
+  request?: {
+    url?: string;
+    method?: string;
+    postData?: string;
+    hasPostData?: boolean;
+    headers?: Record<string, string>;
+  };
+}): OutgoingBrowserRequest {
+  const headers = Object.entries(ev.request?.headers ?? {});
+  return {
+    url: ev.request?.url ?? "",
+    method: ev.request?.method ?? "GET",
+    body: ev.request?.postData,
+    contentType: headers.find(([k]) => k.toLowerCase() === "content-type")?.[1],
+    hasUnreadableBody: ev.request?.hasPostData === true && ev.request.postData === undefined,
+    isDocument: ev.resourceType === "Document",
+  };
+}
+
+export function describeRoutedRequest(
+  req: import("playwright").Request,
+): OutgoingBrowserRequest {
+  const body = req.postData();
+  const contentType = req.headers()["content-type"];
+  return {
+    url: req.url(),
+    method: req.method(),
+    body,
+    contentType,
+    hasUnreadableBody: body === null && Boolean(contentType),
+    isDocument: req.isNavigationRequest(),
+  };
+}
+
+/**
+ * For browsers webrail did not launch, which resolve names on their own: explains why a response
+ * must be discarded when it was served from a private address, or returns null when it is fine.
+ */
+export function privateRemoteAddressReason(
+  rawUrl: string,
+  remoteAddress: string | undefined,
+  remotePort: number | undefined,
+  allowLocalhost: boolean,
+): string | null {
+  if (!remoteAddress || !/^https?:\/\//i.test(rawUrl)) return null;
+  try {
+    const url = new URL(rawUrl);
+    // A direct connection always goes to the port in the URL. Another port means the browser went
+    // through a proxy the user configured, and this is that proxy's address, not the site's.
+    const urlPort = Number(url.port || (url.protocol === "https:" ? 443 : 80));
+    if (remotePort && remotePort !== urlPort) return null;
+    const bare = remoteAddress.replace(/^\[|\]$/g, "");
+    assertSafePublicUrlSync(`http://${bare.includes(":") ? `[${bare}]` : bare}/`, { allowLocalhost });
+    return null;
+  } catch {
+    return `${PRIVATE_REMOTE_ADDRESS_BLOCKED}, so the page was discarded.`;
+  }
+}
+
+interface PausedResponse {
+  requestId: string;
+  responseStatusCode?: number;
+  responseStatusText?: string;
+  responseHeaders?: Array<{ name: string; value: string }>;
+}
+
+/** Covers the main script of a worker, which Chrome reports as "Other". */
+const SCRIPT_RESOURCE_TYPES = new Set(["Script", "Other"]);
+const SCRIPT_MIME_RE = /javascript|ecmascript/i;
+
+/**
+ * Policy for pages in a browser webrail did not launch. Requests from inside a worker cannot all be
+ * intercepted, so Chrome itself is told to connect only over TLS. A hostname that is repointed at an
+ * internal server then fails the certificate check before anything is sent.
+ */
+function tlsOnlyConnectPolicy(allowLocalhost: boolean): string {
+  const local = ["localhost", "127.0.0.1"].flatMap((h) => [`http://${h}:*`, `ws://${h}:*`]);
+  return `connect-src https: wss: data: blob: filesystem:${allowLocalhost ? ` ${local.join(" ")}` : ""}`;
+}
+
+/** Runs in every frame before the page's own code. */
+function restrictBackgroundConnections(connectPolicy: string): void {
+  // Shared and service workers live outside the page, where neither the request guard nor the page's
+  // policy reaches them. Sites already cope without: Chrome on Android has no SharedWorker, and
+  // service worker registration may be refused anywhere.
+  delete (window as { SharedWorker?: unknown }).SharedWorker;
+  if (typeof ServiceWorkerContainer === "function") {
+    ServiceWorkerContainer.prototype.register = () =>
+      Promise.reject(new DOMException("Service workers are off in this tab.", "SecurityError"));
+  }
+  // Workers built from a blob inherit the policy of the page. Chrome ignores a policy header added
+  // through DevTools for documents, so it goes in as a <meta>, before the first script can run.
+  if (location.protocol !== "https:") return;
+  const observer = new MutationObserver(() => {
+    if (!document.head) return;
+    observer.disconnect();
+    const meta = document.createElement("meta");
+    meta.httpEquiv = "Content-Security-Policy";
+    meta.content = connectPolicy;
+    document.head.prepend(meta);
+    meta.remove(); // the policy stays in force
+  });
+  observer.observe(document, { childList: true, subtree: true });
+}
+
 /**
  * Installs full-surface SSRF guards on a Playwright/CDP Page using Chromium's native
  * CDP Fetch domain (zero Node.js `route.fetch()` TLS downgrade, zero proxy bypass):
@@ -1121,6 +1499,12 @@ export async function installPageSsrfGuards(
     skipPolicy?: boolean;
     /** Default actionKind for navigation policy checks ("read" | "write"). */
     actionKind?: "read" | "write";
+    /**
+     * Holds the page to its "read" label: requests that may change state on the server are aborted.
+     * `onNavigationBlock` is told only when that stopped a main-frame navigation, so a blocked
+     * analytics beacon does not fail an otherwise valid read.
+     */
+    blockStateChanges?: boolean;
   },
 ): Promise<{ dispose: () => void }> {
   const allowLocal = opts.allowLocalhost;
@@ -1128,13 +1512,11 @@ export async function installPageSsrfGuards(
   let loadedBrowserPolicy: LoadedPolicy | null = getLoadedPolicyFromChecker(opts.policyCheck);
   let effectivePolicyCheck = opts.policyCheck;
   if (!loadedBrowserPolicy && !opts.skipPolicy) {
+    // Throws when an explicitly configured policy file is missing, which has to stop the session.
     const policyCwd = opts.cwd ?? process.cwd();
-    const resolvedPol = resolvePolicyPath(policyCwd, opts.policyPath);
-    if (resolvedPol.exists) {
-      loadedBrowserPolicy = loadPolicy({ cwd: policyCwd, policyPath: opts.policyPath });
-      if (!effectivePolicyCheck) {
-        effectivePolicyCheck = createPolicyUrlChecker(loadedBrowserPolicy);
-      }
+    loadedBrowserPolicy = loadActivePolicy({ cwd: policyCwd, policyPath: opts.policyPath });
+    if (loadedBrowserPolicy && !effectivePolicyCheck) {
+      effectivePolicyCheck = createPolicyUrlChecker(loadedBrowserPolicy);
     }
   }
   const enforceBrowserPolicy = (
@@ -1195,7 +1577,23 @@ export async function installPageSsrfGuards(
       effectivePolicyCheck(reqUrl, "read");
     }
   };
+  /** Returns true when the request must be aborted because the page may only read. */
+  const isForbiddenStateChange = (
+    describe: () => OutgoingBrowserRequest,
+    isMainFrame: boolean,
+  ): boolean => {
+    if (!opts.blockStateChanges) return false;
+    const req = describe();
+    if (!isStateChangingBrowserRequest(req)) return false;
+    if (req.isDocument && isMainFrame) {
+      opts.onNavigationBlock?.(mutationBlockedReason(req.url, req.method));
+    }
+    return true;
+  };
   const context = page.context();
+  // Our own proxy already pins the address. Any other browser has to be checked after it connects.
+  const egress = getEgressProxy(context);
+  const releaseLoopback = allowLocal ? egress?.allowLoopback() : undefined;
   activeGuardedPages.add(page);
   const exemptUserPages = new Set<Page>(
     context.pages().filter((p) => p !== page && !activeGuardedPages.has(p)),
@@ -1234,6 +1632,35 @@ export async function installPageSsrfGuards(
   } | null = null;
   let disposed = false;
 
+  /** Fails closed on content that has already arrived: reports it and empties the page. */
+  const discardIfPrivate = (
+    targetPage: Page,
+    url: string,
+    remoteAddress: string | undefined,
+    remotePort: number | undefined,
+  ): void => {
+    if (disposed) return;
+    const reason = privateRemoteAddressReason(url, remoteAddress, remotePort, allowLocal);
+    if (!reason) return;
+    opts.onNavigationBlock?.(reason);
+    void targetPage.goto("about:blank").catch(() => {});
+  };
+  // Cross-site iframes run outside the page's own CDP session, so read their address here.
+  const frameResponseHandler = (res: import("playwright").Response) => {
+    let isMainFrame = false;
+    try {
+      isMainFrame = res.frame() === page.mainFrame();
+    } catch {
+      // service worker responses belong to no frame
+    }
+    if (isMainFrame && attachedPages.has(page)) return;
+    void (async () => {
+      const addr = await res.serverAddr().catch(() => null);
+      discardIfPrivate(page, res.url(), addr?.ipAddress, addr?.port);
+    })();
+  };
+  if (!egress) page.on("response", frameResponseHandler);
+
   const attachCdpFetchGuard = async (targetPage: Page): Promise<boolean> => {
     if (disposed || attachedPages.has(targetPage)) return true;
     attachedPages.add(targetPage);
@@ -1260,6 +1687,31 @@ export async function installPageSsrfGuards(
           // ignore if Target.getTargetInfo unavailable
         }
       }
+      const failRequest = (requestId: string) =>
+        cdp
+          .send("Fetch.failRequest", { requestId, errorReason: "BlockedByClient" })
+          .catch(() => {});
+      const continueWithTlsOnlyPolicy = async (ev: PausedResponse) => {
+        const headers = ev.responseHeaders ?? [];
+        const mime = headers.find((h) => h.name.toLowerCase() === "content-type")?.value ?? "";
+        const addPolicy = ev.responseStatusCode !== undefined && SCRIPT_MIME_RE.test(mime);
+        await cdp
+          .send("Fetch.continueResponse", {
+            requestId: ev.requestId,
+            ...(addPolicy
+              ? {
+                  responseCode: ev.responseStatusCode,
+                  ...(ev.responseStatusText ? { responsePhrase: ev.responseStatusText } : {}),
+                  // Policies add up: a page's own, stricter one keeps applying.
+                  responseHeaders: [
+                    ...headers,
+                    { name: "Content-Security-Policy", value: tlsOnlyConnectPolicy(allowLocal) },
+                  ],
+                }
+              : {}),
+          })
+          .catch(() => {});
+      };
       await cdp.send("Fetch.enable", {
         patterns: [{ urlPattern: "*", requestStage: "Request" }],
       });
@@ -1276,28 +1728,60 @@ export async function installPageSsrfGuards(
         if (targetPage === page && ev.resourceType === "Document") {
           recordSessionOrigin(reqUrl);
         }
+        const isMainFrame = !pageTargetId || targetPage !== page || ev.frameId === pageTargetId;
+        if (isForbiddenStateChange(() => describePausedRequest(ev), isMainFrame)) {
+          await failRequest(ev.requestId);
+          return;
+        }
+        if (ev.responseStatusCode !== undefined || ev.responseErrorReason) {
+          await continueWithTlsOnlyPolicy(ev);
+          return;
+        }
         try {
-          await assertSafePublicUrl(reqUrl, { allowLocalhost: allowLocal });
+          const verified = await assertSafePublicUrlWithIps(reqUrl, { allowLocalhost: allowLocal });
           enforceBrowserPolicy(
             reqUrl,
             ev.request?.method,
             ev.resourceType === "Document",
             ev.resourceType,
           );
-          await cdp.send("Fetch.continueRequest", { requestId: ev.requestId }).catch(() => {});
+          const secureUrl = ev.resourceType === "Document" ? requireTlsForPublicUrl(reqUrl) : reqUrl;
+          if (secureUrl !== reqUrl) {
+            // 307 keeps the method and body, and Chrome re-checks the new address like any redirect.
+            await cdp
+              .send("Fetch.fulfillRequest", {
+                requestId: ev.requestId,
+                responseCode: 307,
+                responseHeaders: [{ name: "Location", value: secureUrl }],
+              })
+              .catch(() => {});
+            return;
+          }
+          if (ev.resourceType === "Document") assertTlsOrLoopback(verified);
+          const interceptResponse =
+            !egress && /^https:/i.test(reqUrl) && SCRIPT_RESOURCE_TYPES.has(ev.resourceType);
+          await cdp
+            .send("Fetch.continueRequest", {
+              requestId: ev.requestId,
+              ...(interceptResponse ? { interceptResponse } : {}),
+            })
+            .catch(() => {});
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
           if (ev.resourceType === "Document") {
             opts.onNavigationBlock?.(msg);
           }
-          await cdp
-            .send("Fetch.failRequest", {
-              requestId: ev.requestId,
-              errorReason: "BlockedByClient",
-            })
-            .catch(() => {});
+          await failRequest(ev.requestId);
         }
       });
+      if (!egress) {
+        cdp.on("Network.responseReceived", (ev) => {
+          const { url, remoteIPAddress, remotePort } = ev.response;
+          discardIfPrivate(targetPage, url, remoteIPAddress, remotePort);
+        });
+        // Only the address is needed, so keep Chrome from buffering bodies for this session.
+        await cdp.send("Network.enable", { maxTotalBufferSize: 1, maxResourceBufferSize: 1 });
+      }
       return true;
     } catch {
       attachedPages.delete(targetPage);
@@ -1312,6 +1796,11 @@ export async function installPageSsrfGuards(
   };
   page.on("framenavigated", frameNavHandler);
 
+  if (!egress) {
+    await page
+      .addInitScript(restrictBackgroundConnections, tlsOnlyConnectPolicy(allowLocal))
+      .catch(() => {});
+  }
   const cdpAttached = await attachCdpFetchGuard(page);
 
   // When single-tab popup blocking is active (!allowSafePopups), neutralize same-process
@@ -1556,6 +2045,15 @@ export async function installPageSsrfGuards(
       if (req.isNavigationRequest()) {
         recordSessionOrigin(reqUrl);
       }
+      if (
+        isForbiddenStateChange(
+          () => describeRoutedRequest(req),
+          req.frame() === page.mainFrame(),
+        )
+      ) {
+        await route.abort("blockedbyclient").catch(() => {});
+        return;
+      }
       try {
         await assertSafePublicUrl(reqUrl, { allowLocalhost: allowLocal });
         enforceBrowserPolicy(reqUrl, req.method(), req.isNavigationRequest(), req.resourceType());
@@ -1679,6 +2177,18 @@ export async function installPageSsrfGuards(
         await route.continue().catch(() => {});
         return;
       }
+      // A service worker shared with one of the user's own tabs is left alone: its requests cannot
+      // be told apart from theirs.
+      const isSharedWithUserTab =
+        callerOrigin !== null &&
+        (exemptUserOrigins.has(callerOrigin) || exemptUserSWOrigins.has(callerOrigin));
+      if (
+        !isSharedWithUserTab &&
+        isForbiddenStateChange(() => describeRoutedRequest(req), false)
+      ) {
+        await route.abort("blockedbyclient").catch(() => {});
+        return;
+      }
       try {
         let currentUrl = reqUrl;
         let currentResp = await route.fetch({ maxRedirects: 0 });
@@ -1784,6 +2294,7 @@ export async function installPageSsrfGuards(
   }
   if (!cdpAttached && !routeAttached) {
     activeGuardedPages.delete(page);
+    releaseLoopback?.();
     if (pageTargetId && ownedTargetGuardEntry && activeGuardedTargets.get(pageTargetId) === ownedTargetGuardEntry) {
       activeGuardedTargets.delete(pageTargetId);
     }
@@ -1869,6 +2380,8 @@ export async function installPageSsrfGuards(
   return {
     dispose: () => {
       disposed = true;
+      releaseLoopback?.();
+      if (!egress) page.off("response", frameResponseHandler);
       activeGuardedPages.delete(page);
       if (
         pageTargetId &&

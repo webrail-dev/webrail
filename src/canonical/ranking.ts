@@ -102,12 +102,15 @@ const GENERIC_BUCKET_WORDS = new Set([
   "for",
 ]);
 
+const MAX_QUERY_WORDS = 50;
+
 export function tokenizeQuery(text: string): string[] {
   const raw = text
     .toLowerCase()
     .split(/[^\p{L}\p{N}]+/u)
     .filter((w) => w.length >= 2 && !STOPWORDS.has(w));
-  return Array.from(new Set(raw));
+  // Every word is compared with every item, so a pasted document must not become the query.
+  return Array.from(new Set(raw)).slice(0, MAX_QUERY_WORDS);
 }
 
 export function stemToken(tok: string): string {

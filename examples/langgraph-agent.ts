@@ -10,7 +10,7 @@
  * - Direct SDK scripts read existing local config (`npx -y webrail init` or `WEBRAIL_API_KEY` + `WEBRAIL_REGISTRY_URL`),
  *   since automatic key provisioning is run by CLI/MCP commands.
  */
-import { createWebRail } from "../src/index.js";
+import { createWebRail } from "webrail";
 
 const rail = createWebRail();
 

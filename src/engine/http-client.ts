@@ -1,10 +1,20 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import crypto from "node:crypto";
 import http from "node:http";
 import https from "node:https";
 import zlib from "node:zlib";
 import { Impit } from "impit";
 import { detectBinaryContent } from "./binary-download.js";
-import { assertSafePublicUrlWithIps, type VerifiedPublicUrl } from "./net-guard.js";
+import {
+  assertSafePublicUrlWithIps,
+  assertTlsOrLoopback,
+  isLocalhostAllowedByEnv,
+  requireTlsForPublicUrl,
+  type VerifiedPublicUrl,
+  pinnedLookup,
+} from "./net-guard.js";
+import { startEgressProxy, type EgressProxy } from "./egress-proxy.js";
+import { isPublicSuffix } from "./public-suffix.js";
 import { assertNetworkAllowed } from "./safety-policy.js";
 import {
   buildHttpCoalesceKey,
@@ -30,6 +40,11 @@ export interface HttpRequestOptions {
   /** Strictly transient in-memory cookie header for chaining a single pre-flight/write -> post-action verify step. Never persisted. */
   ephemeralCookieHeader?: string;
   /** Optional origin-scoped initial cookie jar seeded for multi-hop redirects (e.g. SSO re-jumps). Disables singleflight coalescing. */
+  /**
+   * Browser in which the person signed in, when this request carries that sign-in. The site then sees
+   * the same browser as before; under another name it may treat the session as moved and end it.
+   */
+  signedInBrowser?: { userAgent: string; locale: string };
   initialCookieJar?: TransientCookie[];
   /** Optional signed agent identity header (Webrail-Agent-Passport) for verified publisher rails. */
   passport?: AgentPassportConfig;
@@ -39,6 +54,8 @@ export interface HttpRequestOptions {
   enforcePublicHost?: boolean;
   /** Maximum response body size in bytes to defend against decompression/memory bombs (default 4MB). */
   maxResponseBytes?: number;
+  /** Return the start of an answer that is longer than the limit instead of failing. */
+  cutLongAnswer?: boolean;
   /** Optional list of header names injected from LocalBlindVault (always stripped on cross-origin redirect). */
   vaultHeaderNames?: string[];
   /** Optional list of query param names injected from LocalBlindVault (always stripped on cross-origin redirect). */
@@ -90,6 +107,12 @@ export function buildHonestUserAgent(domain: string): string {
   return `WebrailAgent/1.0 (+https://webrail.dev/site/${clean})`;
 }
 
+function acceptLanguageFor(locale = "en-US"): string {
+  const clean = /^[a-zA-Z]{2,3}(?:-[a-zA-Z0-9]{2,8})*$/.test(locale) ? locale : "en-US";
+  const base = clean.split("-")[0]!;
+  return base === clean ? clean : `${clean},${base};q=0.9`;
+}
+
 export interface TransientCookie {
   name: string;
   value: string;
@@ -122,26 +145,61 @@ export interface HttpResponse {
   coalesced?: boolean;
 }
 
-let chromeClientNoRedirect: Impit | null = null;
-let firefoxClientNoRedirect: Impit | null = null;
+const impitClients = new Map<string, Impit>();
+let impitEgress: Promise<EgressProxy | null> | null = null;
+
+const isLoopbackName = (host: string) => /^(?:localhost|.+\.localhost|127\.[\d.]+|\[::1\])$/i.test(host);
+
+function proxyUrlWithLogin({ proxy }: EgressProxy): string {
+  const url = new URL(proxy.server);
+  url.username = proxy.username;
+  url.password = proxy.password;
+  return url.toString();
+}
 
 /**
  * Always instantiate Impit with `followRedirects: false` so redirects NEVER bypass
  * hop-by-hop SSRF validation or leak sensitive headers across origins.
  */
-function getImpitClient(browser: "chrome" | "firefox"): Impit {
-  if (browser === "chrome") {
-    if (!chromeClientNoRedirect) {
-      chromeClientNoRedirect = new Impit({ browser: "chrome", followRedirects: false });
-    }
-    return chromeClientNoRedirect;
+async function getImpitClient(browser: "chrome" | "firefox", url: URL): Promise<Impit> {
+  // Impit resolves hostnames itself, so public requests go through the egress proxy, which connects
+  // only to addresses it has checked. Loopback targets are already literal and skip it.
+  impitEgress ??= startEgressProxy().catch(() => null);
+  const egress = isLoopbackName(url.hostname) ? null : await impitEgress;
+  const key = `${browser} ${egress ? "pinned" : "direct"}`;
+  let client = impitClients.get(key);
+  if (!client) {
+    client = new Impit({
+      browser,
+      followRedirects: false,
+      ...(egress ? { proxyUrl: proxyUrlWithLogin(egress) } : {}),
+    });
+    impitClients.set(key, client);
   }
-  if (!firefoxClientNoRedirect) {
-    firefoxClientNoRedirect = new Impit({ browser: "firefox", followRedirects: false });
-  }
-  return firefoxClientNoRedirect;
+  return client;
 }
 
+/**
+ * Set by a shared server around each run. Waiting for a website costs no memory, its answer does: the server
+ * says when there is room for one.
+ */
+export const answerAdmission = new AsyncLocalStorage<{ waitsForSite(): void; answerArrives(): Promise<void> }>();
+/** Answers that say they are shorter than this need no room of their own. */
+const SMALL_ANSWER_BYTES = 64 * 1024;
+
+/** Resolves when the server has room for this answer; undefined when nothing has to wait. */
+function roomForAnswer(
+  headers: Headers,
+  admission = answerAdmission.getStore(),
+): Promise<void> | undefined {
+  const announced = Number(headers.get("content-length") ?? NaN);
+  // The length of a compressed answer says little about what comes out of it.
+  const isSmall = announced < SMALL_ANSWER_BYTES && /^(?:identity)?$/i.test(headers.get("content-encoding") ?? "");
+  return isSmall ? undefined : admission?.answerArrives();
+}
+
+/** Some sites send more than the 16 KB that Node accepts by default. Browsers accept 256 KB. */
+const MAX_HEADER_BYTES = 256 * 1024;
 const DEFAULT_MAX_RESPONSE_BYTES = 4 * 1024 * 1024; // 4MB cap against decompression OOM bombs
 
 async function readResponseBodyBufferWithCap(
@@ -149,6 +207,7 @@ async function readResponseBodyBufferWithCap(
   maxBytes = DEFAULT_MAX_RESPONSE_BYTES,
   cancelOpts?: { signal?: AbortSignal; getCancelError?: () => Error },
 ): Promise<Buffer> {
+  await roomForAnswer(res.headers);
   const signal = cancelOpts?.signal;
   const makeCancelErr = () => {
     if (cancelOpts?.getCancelError) return cancelOpts.getCancelError();
@@ -395,6 +454,19 @@ export function applyCookieMutations(
   return Array.from(map.values());
 }
 
+/** `__Secure-` and `__Host-` names promise attributes that other servers rely on (RFC 6265bis 4.1.3). */
+function satisfiesCookieNamePrefix(
+  name: string,
+  c: { secure: boolean; isHttps: boolean; domain?: string; path: string },
+): boolean {
+  const lower = name.toLowerCase();
+  if (lower.startsWith("__host-")) {
+    return c.secure && c.isHttps && c.domain === undefined && c.path === "/";
+  }
+  if (lower.startsWith("__secure-")) return c.secure && c.isHttps;
+  return true;
+}
+
 export function parseTransientCookies(
   headers: Headers,
   responseUrl: string,
@@ -412,6 +484,7 @@ export function parseTransientCookies(
     return [];
   }
   const respHost = parsedUrl.hostname.toLowerCase();
+  const isHttps = parsedUrl.protocol === "https:";
   const defaultPath = computeDefaultCookiePath(parsedUrl.pathname);
   const cookies: TransientCookie[] = [];
   for (const raw of rawList) {
@@ -443,7 +516,11 @@ export function parseTransientCookies(
         cookiePath = aVal.startsWith("/") ? aVal : defaultPath;
       } else if (aKey === "domain" && aVal) {
         const cleanDom = aVal.replace(/^\.+/, "").toLowerCase();
-        if (cleanDom && (respHost === cleanDom || respHost.endsWith(`.${cleanDom}`))) {
+        if (cleanDom && isPublicSuffix(cleanDom)) {
+          // RFC 6265 5.3 step 5: a cookie for a shared suffix is kept only as a host-only cookie of
+          // that exact host, never handed to the other sites registered under it.
+          if (respHost !== cleanDom) domainRejected = true;
+        } else if (cleanDom && (respHost === cleanDom || respHost.endsWith(`.${cleanDom}`))) {
           domain = cleanDom;
         } else {
           domainRejected = true;
@@ -473,6 +550,7 @@ export function parseTransientCookies(
       }
     }
     if (domainRejected) continue;
+    if (!satisfiesCookieNamePrefix(name, { secure, isHttps, domain, path: cookiePath })) continue;
     const expires = maxAgeExpires !== undefined ? maxAgeExpires : parsedExpires;
     cookies.push({
       name,
@@ -678,6 +756,7 @@ async function executeHttpWithThrottleRetry(
 export async function executeHttp(
   opts: HttpRequestOptions,
 ): Promise<HttpResponse> {
+  answerAdmission.getStore()?.waitsForSite();
   assertNetworkAllowed(`http ${opts.method} ${opts.url}`, opts.offline);
   if (opts.timeoutMs !== undefined && (!Number.isFinite(opts.timeoutMs) || opts.timeoutMs <= 0)) {
     throw new HttpTimeoutError(Math.max(0, Number.isFinite(opts.timeoutMs) ? opts.timeoutMs : 0));
@@ -692,7 +771,7 @@ export async function executeHttp(
       opts.pinResolvedIp ?? process.env.WEBRAIL_ALLOW_UNPINNED_IMPIT !== "true";
     const impersonate = strictPin ? "none" : (opts.impersonate ?? "chrome");
     const allowLocalEnv =
-      process.env.VITEST === "true" || process.env.WEBRAIL_ALLOW_LOCALHOST === "true";
+      isLocalhostAllowedByEnv();
     const enforcePublicHost = opts.enforcePublicHost ?? !allowLocalEnv;
     const key = buildHttpCoalesceKey({
       ...opts,
@@ -741,6 +820,7 @@ async function executePinnedNativeHop(opts: {
   timeoutMs: number;
   totalTimeoutMs?: number;
   maxResponseBytes: number;
+  cutLongAnswer?: boolean;
   returnRawBytes?: boolean;
   signal: AbortSignal;
   isDeadlineTimedOut?: () => boolean;
@@ -754,6 +834,7 @@ async function executePinnedNativeHop(opts: {
     timeoutMs,
     totalTimeoutMs = timeoutMs,
     maxResponseBytes,
+    cutLongAnswer = false,
     returnRawBytes = false,
     signal,
     isDeadlineTimedOut,
@@ -788,24 +869,7 @@ async function executePinnedNativeHop(opts: {
       reqHeaders["content-length"] = String(bodyBuf.byteLength);
     }
 
-    const lookup: NonNullable<http.RequestOptions["lookup"]> = (
-      _hostname,
-      lookupOpts,
-      cb,
-    ) => {
-      if (typeof lookupOpts === "object" && lookupOpts !== null && "all" in lookupOpts && lookupOpts.all) {
-        (cb as (err: NodeJS.ErrnoException | null, addresses: Array<{ address: string; family: number }>) => void)(
-          null,
-          resolvedIps.map((ip) => ({ address: ip.address, family: ip.family })),
-        );
-      } else {
-        (cb as (err: NodeJS.ErrnoException | null, address: string, family: number) => void)(
-          null,
-          pinned.address,
-          pinned.family,
-        );
-      }
-    };
+    const lookup = pinnedLookup(resolvedIps);
 
     const reqOpts: https.RequestOptions = {
       protocol: url.protocol,
@@ -814,11 +878,13 @@ async function executePinnedNativeHop(opts: {
       path: `${url.pathname}${url.search}`,
       method,
       headers: reqHeaders,
+      maxHeaderSize: MAX_HEADER_BYTES,
       lookup,
       ...(isHttps ? { servername: url.hostname } : {}),
     };
 
     const mod = isHttps ? https : http;
+    const admission = answerAdmission.getStore();
     let settled = false;
     let activeAbortStreams: (() => void) | null = null;
     const finishErr = (err: unknown) => {
@@ -845,9 +911,15 @@ async function executePinnedNativeHop(opts: {
       // Redirect, HEAD, 204, and 304 responses do not have a response body to read or decompress.
       // RFC 9110 section 9.3.2: HEAD Content-Length describes representation size, not transmitted bytes.
       if ((status >= 300 && status < 400) || method === "HEAD" || status === 204 || status === 304) {
-        res.resume();
         settled = true;
         signal.removeEventListener("abort", onAbort);
+        // A redirect may still send a body, even an endless one. Nobody reads it, so the connection ends here.
+        if (status >= 300 && status < 400 && status !== 304) {
+          res.on("error", () => {});
+          res.destroy();
+        } else {
+          res.resume();
+        }
         resolve({
           status,
           ok: status >= 200 && status < 300,
@@ -858,7 +930,7 @@ async function executePinnedNativeHop(opts: {
       }
 
       const contentLen = Number(res.headers["content-length"] ?? "0");
-      if (Number.isFinite(contentLen) && contentLen > maxResponseBytes) {
+      if (!cutLongAnswer && Number.isFinite(contentLen) && contentLen > maxResponseBytes) {
         res.destroy();
         finishErr(new Error(`Response body exceeds ${maxResponseBytes} byte safety limit`));
         return;
@@ -893,36 +965,6 @@ async function executePinnedNativeHop(opts: {
       };
       activeAbortStreams = abortBoth;
 
-      const chunks: Buffer[] = [];
-      let total = 0;
-      stream.on("data", (chunk: Buffer | string) => {
-        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-        total += buf.byteLength;
-        if (total > maxResponseBytes) {
-          abortBoth();
-          finishErr(new Error(`Response body exceeds ${maxResponseBytes} byte safety limit`));
-          return;
-        }
-        chunks.push(buf);
-      });
-      stream.on("end", () => {
-        if (settled) return;
-        settled = true;
-        activeAbortStreams = null;
-        signal.removeEventListener("abort", onAbort);
-        const fullBuf = Buffer.concat(chunks);
-        const ct = String(res.headers["content-type"] ?? "");
-        const cd = String(res.headers["content-disposition"] ?? "");
-        const binCheck = detectBinaryContent(ct, cd, fullBuf);
-        const shouldDecodeText = !returnRawBytes || status >= 400 || !binCheck.isBinary;
-        resolve({
-          status,
-          ok: status >= 200 && status < 300,
-          headers: outHeaders,
-          bodyText: shouldDecodeText ? fullBuf.toString("utf-8") : "",
-          ...(returnRawBytes || binCheck.isBinary ? { rawBody: fullBuf } : {}),
-        });
-      });
       stream.on("error", (err) => {
         abortBoth();
         finishErr(err);
@@ -931,6 +973,57 @@ async function executePinnedNativeHop(opts: {
         abortBoth();
         finishErr(err);
       });
+
+      // Nothing is read before there is room: until then the website waits, not this server's memory.
+      const chunks: Buffer[] = [];
+      let total = 0;
+      const readAnswer = () => {
+        if (settled) return;
+        const finish = () => {
+          if (settled) return;
+          settled = true;
+          activeAbortStreams = null;
+          signal.removeEventListener("abort", onAbort);
+          const fullBuf = Buffer.concat(chunks);
+          const ct = String(res.headers["content-type"] ?? "");
+          const cd = String(res.headers["content-disposition"] ?? "");
+          const binCheck = detectBinaryContent(ct, cd, fullBuf);
+          const shouldDecodeText = !returnRawBytes || status >= 400 || !binCheck.isBinary;
+          resolve({
+            status,
+            ok: status >= 200 && status < 300,
+            headers: outHeaders,
+            bodyText: shouldDecodeText ? fullBuf.toString("utf-8") : "",
+            ...(returnRawBytes || binCheck.isBinary ? { rawBody: fullBuf } : {}),
+          });
+        };
+        stream.on("data", (chunk: Buffer | string) => {
+          if (settled) return;
+          const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+          total += buf.byteLength;
+          if (total > maxResponseBytes) {
+            if (cutLongAnswer) {
+              chunks.push(buf.subarray(0, buf.byteLength - (total - maxResponseBytes)));
+              finish();
+              abortBoth();
+              return;
+            }
+            abortBoth();
+            finishErr(new Error(`Response body exceeds ${maxResponseBytes} byte safety limit`));
+            return;
+          }
+          chunks.push(buf);
+        });
+        stream.on("end", finish);
+      };
+      const room = roomForAnswer(outHeaders, admission);
+      if (!room) readAnswer();
+      else {
+        room.then(readAnswer).catch((err: unknown) => {
+          abortBoth();
+          finishErr(err);
+        });
+      }
     });
 
     const onAbort = () => {
@@ -975,6 +1068,7 @@ async function executeHttpOnce(
   assertNetworkAllowed(`http ${opts.method} ${opts.url}`, opts.offline);
 
   const start = performance.now();
+  opts = { ...opts, url: requireTlsForPublicUrl(opts.url) };
   if (opts.timeoutMs !== undefined && (!Number.isFinite(opts.timeoutMs) || opts.timeoutMs <= 0)) {
     throw new HttpTimeoutError(Math.max(0, Number.isFinite(opts.timeoutMs) ? opts.timeoutMs : 0));
   }
@@ -988,7 +1082,7 @@ async function executeHttpOnce(
   // Enforce SSRF guard by default EVERYWHERE (CLI, MCP, server, Docker) unless explicitly
   // running loopback unit tests or opted into local dev via WEBRAIL_ALLOW_LOCALHOST=true.
   const allowLocalEnv =
-    process.env.VITEST === "true" || process.env.WEBRAIL_ALLOW_LOCALHOST === "true";
+    isLocalhostAllowedByEnv();
   const enforcePublic = opts.enforcePublicHost ?? !allowLocalEnv;
 
   const makeOuterAbortErr = (sig: AbortSignal): Error => {
@@ -1065,8 +1159,10 @@ async function executeHttpOnce(
       ...(hasExplicitAccept
         ? {}
         : { accept: "text/html,application/xhtml+xml,application/xml;q=0.9,application/json;q=0.8,*/*;q=0.7" }),
-      "accept-language": "en-US,en;q=0.9",
-      ...(impersonate === "none" ? { "user-agent": buildHonestUserAgent(domainForUa) } : {}),
+      "accept-language": acceptLanguageFor(opts.signedInBrowser?.locale),
+      ...(impersonate === "none"
+        ? { "user-agent": opts.signedInBrowser?.userAgent ?? buildHonestUserAgent(domainForUa) }
+        : {}),
       ...(opts.headers ?? {}),
       ...passportHeaders,
     };
@@ -1096,6 +1192,7 @@ async function executeHttpOnce(
     // - Preserves origin/path/secure-scoped transient Set-Cookie values across intermediate hops.
     for (let hop = 0; hop <= maxHops; hop++) {
       checkCancelled();
+      assertTlsOrLoopback(verifiedHop);
       if (hop === 0) {
         opts.onBeforeTransport?.();
       }
@@ -1133,6 +1230,7 @@ async function executeHttpOnce(
           timeoutMs: remainingMs,
           totalTimeoutMs: timeoutMs,
           maxResponseBytes,
+          cutLongAnswer: opts.cutLongAnswer,
           returnRawBytes: opts.returnRawBytes,
           signal: controller.signal,
           isDeadlineTimedOut: () => deadlineTimedOut,
@@ -1144,7 +1242,7 @@ async function executeHttpOnce(
           deadlineTimedOut = true;
           throw new HttpTimeoutError(timeoutMs);
         }
-        const client = getImpitClient(impersonate);
+        const client = await getImpitClient(impersonate, verifiedHop.url);
         let onImpitAbort: (() => void) | null = null;
         let raceResolved = false;
         try {
@@ -1211,7 +1309,7 @@ async function executeHttpOnce(
         }
         checkCancelled();
         const prevOrigin = new URL(currentUrl).origin;
-        let nextUrl = new URL(loc, currentUrl).toString();
+        let nextUrl = requireTlsForPublicUrl(new URL(loc, currentUrl).toString());
         const nextOriginPreCheck = new URL(nextUrl).origin;
         const isCrossOriginPreCheck = nextOriginPreCheck !== prevOrigin;
         const { nextMethod: preNextMethod } = resolveRedirectMethod(

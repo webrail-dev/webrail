@@ -4,7 +4,7 @@
  * Pattern A (recommended, 3 lines): attach webrail as a native MCP server (stdio or Streamable HTTP).
  * Pattern B (direct SDK): wrap canonical commerce/jobs methods as function tools.
  */
-import { createWebRail } from "../src/index.js";
+import { createWebRail } from "webrail";
 
 const rail = createWebRail();
 
@@ -65,4 +65,9 @@ export async function handleWebrailToolCall(
     Number(args.quantity ?? 1),
     { dryRun: args.dryRun !== false },
   );
+}
+
+if (import.meta.url === `file://${process.argv[1]}`) {
+  const out = await handleWebrailToolCall("commerce_search", { query: "wallet", domains: ["ridge.com"] });
+  console.log(JSON.stringify(out, null, 2));
 }

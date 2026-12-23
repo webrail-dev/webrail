@@ -12,16 +12,30 @@ import {
   type Tier2Dom,
 } from "../schema/blueprint.js";
 import { normalizeDomain } from "../registry/store.js";
-import { assertSafePublicUrl, assertSafePublicUrlSync } from "./net-guard.js";
+import {
+  assertSafePublicUrl,
+  assertSafePublicUrlSync,
+  isLocalhostAllowedByEnv,
+} from "./net-guard.js";
 import {
   captureCompactAxTree,
   connectToLocalCdp,
+  describePausedRequest,
+  describeRoutedRequest,
+  DOM_MUTATION_BLOCKED,
   installPageSsrfGuards,
+  isStateChangingBrowserGet,
+  isStateChangingBrowserRequest,
+  mutationBlockedReason,
+  PRIVATE_REMOTE_ADDRESS_BLOCKED,
+  privateRemoteAddressReason,
   launchPersistentProfilePage,
   resolveConfiguredCdpUrl,
   type CompactAxSnapshot,
+  type OutgoingBrowserRequest,
   type PersistentProfileConnection,
 } from "./cdp-fallback.js";
+import { getEgressProxy, startEgressProxy } from "./egress-proxy.js";
 import {
   assertNetworkAllowed,
   assertZeroPciDomStep,
@@ -77,24 +91,33 @@ export async function launchChromiumWithFallback(opts: {
   headless?: boolean;
   args?: string[];
 } = {}): Promise<Browser> {
+  const egress = await startEgressProxy();
   const launchOpts = {
     headless: opts.headless ?? true,
-    ...(opts.args ? { args: opts.args } : {}),
+    args: [...(opts.args ?? []), ...(egress?.args ?? [])],
+    ...(egress ? { proxy: egress.proxy } : {}),
+  };
+  const launch = async (channel?: "chrome" | "msedge"): Promise<Browser> => {
+    const browser = await chromium.launch({ ...launchOpts, ...(channel ? { channel } : {}) });
+    egress?.bindTo(browser);
+    return browser;
   };
   try {
-    return await chromium.launch(launchOpts);
+    return await launch();
   } catch (firstErr) {
     const msg = firstErr instanceof Error ? firstErr.message : String(firstErr);
     if (!/executable doesn't exist|browserType\.launch/i.test(msg)) {
+      egress?.close();
       throw firstErr;
     }
     for (const channel of ["chrome", "msedge"] as const) {
       try {
-        return await chromium.launch({ ...launchOpts, channel });
+        return await launch(channel);
       } catch {
         // try next installed system browser
       }
     }
+    egress?.close();
     throw new Error(
       "No Chromium/Chrome browser found on this machine. Install Google Chrome or run: npx playwright install chromium",
     );
@@ -248,6 +271,26 @@ export interface ExecuteTier2DomOptions {
   sessionProfile?: string;
 }
 
+/** Block reasons after which nothing read from the page may be returned as a result. */
+function isFatalPageBlock(reason: string): boolean {
+  return (
+    reason.startsWith(DOM_MUTATION_BLOCKED) || reason.startsWith(PRIVATE_REMOTE_ADDRESS_BLOCKED)
+  );
+}
+
+type UrlPolicyCheck = (url: string, actionKind: "read" | "write") => void;
+
+/**
+ * Downloads are fetched outside the page, so its request guard never sees them. Checking here
+ * covers the first URL and every redirect hop, because `policyCheck` runs on each.
+ */
+function readOnlyDownloadCheck(policyCheck: UrlPolicyCheck | undefined): UrlPolicyCheck {
+  return (url, actionKind) => {
+    if (isStateChangingBrowserGet(url)) throw new Error(mutationBlockedReason(url, "GET"));
+    policyCheck?.(url, actionKind);
+  };
+}
+
 /**
  * Shared mutation classifier across runner & DOM layers:
  * URL-only GET download steps do NOT mutate page DOM, while selector clicks/fills/selects/presses do.
@@ -391,9 +434,7 @@ async function stageDownloadFromPlaywrightPageCore(
   throwIfAborted(input.signal);
   const maxBytes = clampMaxDownloadBytes(input.maxDownloadBytes);
   const baseTimeoutMs = Math.max(1, Math.min(input.timeoutMs ?? 15_000, 60_000));
-  const allowLocalhost =
-    input.allowLocalhost ??
-    (process.env.VITEST === "true" || process.env.WEBRAIL_ALLOW_LOCALHOST === "true");
+  const allowLocalhost = input.allowLocalhost ?? isLocalhostAllowedByEnv();
   const actionKind = input.actionKind ?? "read";
   const dlOpts: BinaryDownloadOptions = {
     saveTo: input.saveTo,
@@ -981,8 +1022,7 @@ export async function executeTier2Dom(
   const start = performance.now();
   const cdpUrl = resolveConfiguredCdpUrl(opts.cdpUrl);
   const isAuthenticatedSession = Boolean(cdpUrl || opts.useProfile);
-  const allowLocal =
-    process.env.VITEST === "true" || process.env.WEBRAIL_ALLOW_LOCALHOST === "true";
+  const allowLocal = isLocalhostAllowedByEnv();
   let cdpConn: Awaited<ReturnType<typeof connectToLocalCdp>> | null = null;
   let profileConn: PersistentProfileConnection | null = null;
   let isolatedContext: BrowserContext | null = null;
@@ -1000,6 +1040,15 @@ export async function executeTier2Dom(
   let observedSessionRevision: number | undefined;
   let capturedSessionRevision: number | undefined;
   let sessionCaptured = false;
+  // A recipe is a read unless the caller established otherwise. `allowMutatingStepsInCdp` is only
+  // set once the write policy has approved the action.
+  const isReadOnlyRun =
+    opts.actionKind !== "write" &&
+    !(opts.actionKind === undefined && opts.allowMutatingStepsInCdp === true);
+  let pageBlockReason: string | null = null;
+  const throwIfPageBlocked = () => {
+    if (pageBlockReason) throw new Error(pageBlockReason);
+  };
 
   const captureIsolatedSession = async (): Promise<void> => {
     if (sessionCaptured) return;
@@ -1007,6 +1056,9 @@ export async function executeTier2Dom(
       return;
     }
     sessionCaptured = true;
+    // Without a saved session, only steps that sign in may create one.
+    const signsIn = tier2.steps.some((s) => s.action === "fill" && /pass/i.test(s.selector ?? ""));
+    if (observedSessionRevision === undefined && !signsIn) return;
     try {
       const cap = await opts.sessionManager.captureFromPlaywrightContext(
         isolatedContext,
@@ -1075,6 +1127,10 @@ export async function executeTier2Dom(
       policyPath: opts.policyPath,
       skipPolicy: opts.skipPolicy,
       actionKind: opts.actionKind,
+      blockStateChanges: isReadOnlyRun,
+      onNavigationBlock: (reason) => {
+        if (isFatalPageBlock(reason)) pageBlockReason ??= reason;
+      },
     });
 
     const hasMutatingStep = tier2.steps.some(isMutatingDomStep);
@@ -1214,6 +1270,7 @@ export async function executeTier2Dom(
 
     for (const step of tier2.steps) {
       throwIfAborted(opts.signal);
+      throwIfPageBlocked();
       switch (step.action) {
         case "goto": {
           const url = interpolateTemplate(step.urlTemplate, params, true);
@@ -1299,7 +1356,7 @@ export async function executeTier2Dom(
             timeoutMs: step.timeoutMs,
             deadlineAt: opts.deadlineAt,
             allowLocalhost: allowLocal,
-            policyCheck: opts.policyCheck,
+            policyCheck: isReadOnlyRun ? readOnlyDownloadCheck(opts.policyCheck) : opts.policyCheck,
             actionKind: opts.actionKind ?? "read",
             onBeforeTransmit: () => {
               notifyPersistSent();
@@ -1379,6 +1436,7 @@ export async function executeTier2Dom(
       }
       snapshotStatus = navState.committedStatus;
     }
+    throwIfPageBlocked();
     if (!snapshotStable) {
       throw new Error(
         "DOM_NAV_UNSTABLE: Main-frame navigation kept changing during DOM snapshot acquisition; aborting to prevent mismatched HTML/URL/status.",
@@ -1451,6 +1509,10 @@ export async function executeTier2Dom(
         ? { sessionRevision: effectiveSessionRevision }
         : {}),
     };
+  } catch (err) {
+    // The step itself only fails with a generic network error; report the reason behind it.
+    throwIfPageBlocked();
+    throw err;
   } finally {
     if (!handOffStagedToCaller && !committedAllStaged) {
       for (const s of stagedDownloads) {
@@ -2072,8 +2134,7 @@ export async function prepareInTabBrowserPlan(
   }
 
   // Pre-validate EVERY active step BEFORE touching DOM
-  const allowLocal =
-    process.env.VITEST === "true" || process.env.WEBRAIL_ALLOW_LOCALHOST === "true";
+  const allowLocal = isLocalhostAllowedByEnv();
   const renderedGotoUrls = new Map<number, string>();
   const renderedStepValues = new Map<number, string>();
   const renderedDownloadUrls = new Map<number, string>();
@@ -2193,7 +2254,7 @@ function sanitizeBrowserError(
   const raw = err instanceof Error ? err.message : String(err);
   // Preserve explicit Webrail policy error prefixes cleanly
   if (
-    /^(?:ZERO_PCI_BLOCKED|LEDGER_PERSIST_FAILED|UNSAFE_GOTO_URL|SSRF_BLOCKED|INVALID_TARGET_FRAME|DRAFT_SUBMIT_BLOCKED|DOM_TIMEOUT|WRITE_OUTCOME_UNCERTAIN|INVALID_DOWNLOAD_PATH|INVALID_DOWNLOAD_LIMIT|DOWNLOAD_TOO_LARGE|UNEXPECTED_CONTENT_TYPE|DOWNLOAD_FAILED|AUTH_REQUIRED|BOT_BLOCKED):/.test(
+    /^(?:ZERO_PCI_BLOCKED|LEDGER_PERSIST_FAILED|UNSAFE_GOTO_URL|SSRF_BLOCKED|INVALID_TARGET_FRAME|DRAFT_SUBMIT_BLOCKED|DOM_MUTATION_BLOCKED|DOM_TIMEOUT|WRITE_OUTCOME_UNCERTAIN|INVALID_DOWNLOAD_PATH|INVALID_DOWNLOAD_LIMIT|DOWNLOAD_TOO_LARGE|UNEXPECTED_CONTENT_TYPE|DOWNLOAD_FAILED|AUTH_REQUIRED|BOT_BLOCKED):/.test(
       raw,
     )
   ) {
@@ -2359,9 +2420,21 @@ async function installReversibleInTabNetworkGuard(
   page: Page,
   bpDomain: string,
   allowLocal: boolean,
+  blockStateChanges: boolean,
   onBlock: (reason: string) => void,
 ): Promise<{ dispose: () => Promise<void> }> {
   let disposed = false;
+  /** Same rule as `installPageSsrfGuards({ blockStateChanges })`. */
+  const isForbiddenStateChange = (
+    describe: () => OutgoingBrowserRequest,
+    isMainFrame: boolean,
+  ): boolean => {
+    if (!blockStateChanges) return false;
+    const req = describe();
+    if (!isStateChangingBrowserRequest(req)) return false;
+    if (req.isDocument && isMainFrame) onBlock(mutationBlockedReason(req.url, req.method));
+    return true;
+  };
   let cdp: CDPSession | null = null;
   let routeHandler: ((route: import("playwright").Route) => Promise<void>) | null = null;
 
@@ -2370,6 +2443,19 @@ async function installReversibleInTabNetworkGuard(
     const ctx = typeof page.context === "function" ? page.context() : null;
     if (ctx && typeof ctx.newCDPSession === "function") {
       cdp = await ctx.newCDPSession(page);
+      const mainFrameId = await cdp
+        .send("Target.getTargetInfo")
+        .then((info) => info?.targetInfo?.targetId)
+        .catch(() => undefined);
+      if (!getEgressProxy(ctx)) {
+        cdp.on("Network.responseReceived", (ev) => {
+          if (disposed) return;
+          const { url, remoteIPAddress, remotePort } = ev.response;
+          const reason = privateRemoteAddressReason(url, remoteIPAddress, remotePort, allowLocal);
+          if (reason) onBlock(reason);
+        });
+        await cdp.send("Network.enable", { maxTotalBufferSize: 1, maxResourceBufferSize: 1 });
+      }
       await cdp.send("Fetch.enable", {
         patterns: [{ urlPattern: "*", requestStage: "Request" }],
       });
@@ -2383,7 +2469,17 @@ async function installReversibleInTabNetworkGuard(
           await cdp?.send("Fetch.continueRequest", { requestId: ev.requestId }).catch(() => {});
           return;
         }
+        const isMainFrame = !mainFrameId || ev.frameId === mainFrameId;
         try {
+          if (isForbiddenStateChange(() => describePausedRequest(ev), isMainFrame)) {
+            await cdp
+              ?.send("Fetch.failRequest", {
+                requestId: ev.requestId,
+                errorReason: "BlockedByClient",
+              })
+              .catch(() => {});
+            return;
+          }
           if (ev.resourceType === "Document") {
             await validateGotoUrlForBlueprint(reqUrl, bpDomain, allowLocal);
           } else {
@@ -2436,6 +2532,12 @@ async function installReversibleInTabNetworkGuard(
         return;
       }
       try {
+        if (
+          isForbiddenStateChange(() => describeRoutedRequest(req), req.frame() === page.mainFrame())
+        ) {
+          await route.abort("blockedbyclient").catch(() => {});
+          return;
+        }
         if (req.isNavigationRequest()) {
           await validateGotoUrlForBlueprint(reqUrl, bpDomain, allowLocal);
         } else {
@@ -2726,12 +2828,20 @@ export async function executeInTabBrowserPlan(
       page,
       bp.domain,
       plan.allowLocal,
+      !plan.isEffectiveWrite,
       (reason) => {
-        if (!navBlockReason) navBlockReason = reason;
+        // A fatal reason replaces an earlier harmless one, such as a blocked third-party iframe.
+        if (!navBlockReason || (isFatalPageBlock(reason) && !isFatalPageBlock(navBlockReason))) {
+          navBlockReason = reason;
+        }
       },
     );
+    const throwIfPageBlocked = () => {
+      if (navBlockReason && isFatalPageBlock(navBlockReason)) throw new Error(navBlockReason);
+    };
 
     const runSingleStep = async (step: DomStep, stepIndex: number): Promise<void> => {
+      throwIfPageBlocked();
       const budget = remainingMs();
       activeStepCtx = {
         index: stepIndex,
@@ -2859,7 +2969,9 @@ export async function executeInTabBrowserPlan(
             timeoutMs: Math.min(step.timeoutMs ?? 15_000, budget),
             deadlineAt: overallDeadline,
             allowLocalhost: plan.allowLocal,
-            policyCheck: opts.policyCheck,
+            policyCheck: plan.isEffectiveWrite
+              ? opts.policyCheck
+              : readOnlyDownloadCheck(opts.policyCheck),
             actionKind: plan.isEffectiveWrite ? "write" : "read",
             checkSubmitRisk: !autoSubmit && Boolean(step.selector),
             onBeforeTransmit: () => {
@@ -3052,6 +3164,7 @@ export async function executeInTabBrowserPlan(
         finalStatus = inTabNavState.lastStatus;
         finalContentType = inTabNavState.lastContentType;
       }
+      throwIfPageBlocked();
       if (!inTabSnapshotStable) {
         if (writeDispatched && plan.isEffectiveWrite) {
           return {
@@ -3301,6 +3414,7 @@ export async function executeInTabBrowserPlan(
       }
     }
 
+    throwIfPageBlocked();
     // Commit all staged downloads atomically ONLY after all steps and outputContract checks passed!
     const committedDownloads = stagedInTabDownloads.map((s) => s.commit());
     committedInTabDownloads = true;
@@ -3342,6 +3456,8 @@ export async function executeInTabBrowserPlan(
         ? "WRITE_OUTCOME_UNCERTAIN"
         : rawMsg.includes("LEDGER_PERSIST_FAILED")
           ? "LEDGER_PERSIST_FAILED"
+          : rawMsg.startsWith(DOM_MUTATION_BLOCKED)
+            ? DOM_MUTATION_BLOCKED
           : rawMsg.includes("ZERO_PCI_BLOCKED")
             ? "ZERO_PCI_BLOCKED"
             : rawMsg.includes("UNSAFE_GOTO_URL")

@@ -77,7 +77,7 @@ export function domainToQualifiedNamespace(domain: string): string {
   const clean = normalizeDomain(domain);
   const token = clean
     .replace(/[^a-z0-9]+/g, "_")
-    .replace(/^_+|_+$/g, "");
+    .replace(/^_+|(?<!_)_+$/g, "");
   if (!token) return "site";
   return /^[0-9]/.test(token) ? `_${token}` : token;
 }

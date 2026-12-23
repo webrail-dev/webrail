@@ -16,7 +16,18 @@ export interface WriteApprovalContext {
   intent: string;
   params: ParamsMap;
   estimatedSpendUsd?: number;
+  /** The action moves money but its amount could not be determined. */
+  amountUnknown?: boolean;
   idempotencyKey?: string;
+}
+
+export interface WriteReservation {
+  /** Counts the write. Call right before the request is sent; throws if it cannot be persisted. */
+  commit: () => void;
+  /** Undoes `commit` when the request was rejected before any packet left. */
+  revert: () => void;
+  /** Frees the pending slot of a write that was never sent. No-op after `commit`. */
+  release: () => void;
 }
 
 export interface WritePolicyConfig {
@@ -694,6 +705,8 @@ export class ExecutionLedger {
     reason?: string;
     code?: string;
     releaseReservation?: () => void;
+    /** Present whenever the write is allowed. */
+    reservation?: WriteReservation;
     explicitlyApproved?: boolean;
   }> {
     // Strictly validate persisted ledger BEFORE evaluating policy: EVEN when policy & idempotencyKey are both omitted
@@ -707,7 +720,31 @@ export class ExecutionLedger {
           reason: err instanceof Error ? err.message : String(err),
         };
       }
-      return { allowed: true };
+      return { allowed: true, reservation: this.createReservation(null, ctx.estimatedSpendUsd) };
+    }
+
+    const hasSpendRule =
+      policy.maxAmountUsdPerDay !== undefined || policy.approvalThresholdUsd !== undefined;
+    if (
+      hasSpendRule &&
+      ctx.estimatedSpendUsd !== undefined &&
+      !Number.isFinite(ctx.estimatedSpendUsd)
+    ) {
+      return {
+        allowed: false,
+        code: "POLICY_INVALID_AMOUNT",
+        reason:
+          "The write amount could not be read as a number, so the spend limit cannot be checked.",
+      };
+    }
+    const amountUnknown = hasSpendRule && ctx.amountUnknown === true;
+    if (amountUnknown && !policy.onApprovalRequired) {
+      return {
+        allowed: false,
+        code: "POLICY_AMOUNT_UNKNOWN",
+        reason:
+          "This write moves money but no amount was found, so the spend limit cannot be checked. Pass estimatedSpendUsd.",
+      };
     }
 
     const day = this.todayKey();
@@ -780,41 +817,20 @@ export class ExecutionLedger {
       };
     }
 
-    let released = false;
-    const releaseReservation = () => {
-      if (released || !reservationId) return;
-      released = true;
-      const ridToRelease = reservationId;
-      this.withFileLock(
-        () => {
-          try {
-            this.reloadFromDisk(true);
-          } catch {
-            this.pendingDailyReservations.delete(ridToRelease);
-            return;
-          }
-          if (this.pendingDailyReservations.delete(ridToRelease)) {
-            this.saveToDisk();
-          }
-        },
-        false,
-        () => {
-          this.pendingDailyReservations.delete(ridToRelease);
-        },
-      );
-    };
+    const reservation = this.createReservation(reservationId, spend);
+    const releaseReservation = reservation.release;
 
     let explicitlyApproved = false;
     if (
-      policy.approvalThresholdUsd !== undefined &&
-      spend >= policy.approvalThresholdUsd
+      amountUnknown ||
+      (policy.approvalThresholdUsd !== undefined && spend >= policy.approvalThresholdUsd)
     ) {
       if (!policy.onApprovalRequired) {
         releaseReservation();
         return {
           allowed: false,
           code: "POLICY_APPROVAL_REQUIRED",
-          reason: `Write amount $${spend.toFixed(2)} requires human approval callback (threshold $${policy.approvalThresholdUsd.toFixed(2)}).`,
+          reason: `Write amount $${spend.toFixed(2)} requires human approval callback (threshold $${(policy.approvalThresholdUsd ?? 0).toFixed(2)}).`,
         };
       }
       let approved = false;
@@ -908,7 +924,78 @@ export class ExecutionLedger {
       explicitlyApproved = true;
     }
 
-    return { allowed: true, releaseReservation, explicitlyApproved };
+    return { allowed: true, releaseReservation, reservation, explicitlyApproved };
+  }
+
+  /**
+   * Turns a pending slot into a counted write. The count is taken when the request leaves, not when
+   * it succeeds: a write that times out may still have happened, so it must use up the daily cap.
+   */
+  private createReservation(
+    reservationId: string | null,
+    estimatedSpendUsd: number | undefined,
+  ): WriteReservation {
+    const spendUsd =
+      estimatedSpendUsd !== undefined && Number.isFinite(estimatedSpendUsd) ? estimatedSpendUsd : 0;
+    let committedDay: string | null = null;
+    let released = false;
+
+    const applyToDay = (day: string, direction: 1 | -1): void => {
+      const before = this.dailyWrites.get(day) ?? { count: 0, spendUsd: 0 };
+      const pending = reservationId ? this.pendingDailyReservations.get(reservationId) : undefined;
+      if (reservationId) this.pendingDailyReservations.delete(reservationId);
+      this.dailyWrites.set(day, {
+        count: Math.max(0, before.count + direction),
+        spendUsd: Math.max(0, Number((before.spendUsd + direction * spendUsd).toFixed(4))),
+      });
+      try {
+        this.saveToDisk(true);
+      } catch (err) {
+        this.dailyWrites.set(day, before);
+        if (reservationId && pending) this.pendingDailyReservations.set(reservationId, pending);
+        throw err;
+      }
+    };
+
+    return {
+      commit: () => {
+        if (committedDay) return;
+        this.withFileLock(() => {
+          this.reloadFromDisk(true);
+          const day = this.todayKey();
+          applyToDay(day, 1);
+          committedDay = day;
+        }, true);
+      },
+      revert: () => {
+        const day = committedDay;
+        if (!day) return;
+        this.withFileLock(() => {
+          this.reloadFromDisk(true);
+          applyToDay(day, -1);
+          committedDay = null;
+        }, true);
+      },
+      release: () => {
+        if (released || committedDay || !reservationId) return;
+        released = true;
+        this.withFileLock(
+          () => {
+            try {
+              this.reloadFromDisk(true);
+            } catch {
+              this.pendingDailyReservations.delete(reservationId);
+              return;
+            }
+            if (this.pendingDailyReservations.delete(reservationId)) this.saveToDisk();
+          },
+          false,
+          () => {
+            this.pendingDailyReservations.delete(reservationId);
+          },
+        );
+      },
+    };
   }
 
   recordWriteCommit(estimatedSpendUsd = 0): void {

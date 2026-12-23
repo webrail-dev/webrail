@@ -2,11 +2,18 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import * as cheerio from "cheerio";
-import type { BrowserContext } from "playwright";
+import { loadPage } from "./bounded-dom.js";
+import type { Browser, BrowserContext, Frame, Page } from "playwright";
 import { normalizeDomain } from "../registry/store.js";
-import { withExclusiveFileLock } from "../config/user-config.js";
-import { isLikelyPaymentCard, LocalBlindVault, redactSecrets } from "../vault/local-vault.js";
+import { isPidAliveForLock, withExclusiveFileLock } from "../config/user-config.js";
+import { isPublicSuffix } from "./public-suffix.js";
+import {
+  isLikelyPaymentCard,
+  LocalBlindVault,
+  redactSecrets,
+  SIGN_IN_REF_PREFIX,
+} from "../vault/local-vault.js";
+import { loadOrCreateKey, type Keychain } from "../vault/key-store.js";
 import {
   clampCookieExpiresSec,
   executeHttp,
@@ -14,9 +21,10 @@ import {
   selectTransientCookieHeader,
   type TransientCookie,
 } from "./http-client.js";
-import { assertSafePublicUrl, assertSafePublicUrlSync } from "./net-guard.js";
-import { assertNetworkAllowed, isOfflineMode } from "./safety-policy.js";
+import { assertSafePublicUrl, assertSafePublicUrlSync, isLocalhostAllowedByEnv } from "./net-guard.js";
+import { assertNetworkAllowed, isOfflineMode, isStateChangingGetUrl } from "./safety-policy.js";
 import { classifyHttpResponseFailure } from "./extractor.js";
+import { isSameFirstPartySite } from "./public-fetch.js";
 import {
   createHumanHandoff,
   loadHumanHandoff,
@@ -27,6 +35,62 @@ import { HttpTimeoutError } from "./singleflight.js";
 import { isSafeCssSelector } from "../schema/blueprint.js";
 import { generateTotp, parseTotpSecretOrUri } from "./totp.js";
 import { installPageSsrfGuards } from "./cdp-fallback.js";
+import {
+  findLoginField,
+  frameDocumentUrl,
+  loginFieldSelector,
+  acceptStaySignedIn,
+  asksForName,
+  choosePasswordWay,
+  isNoSignInStart,
+  isSignUpAddress,
+  isSignUpForm,
+  clickLabelled,
+  submitButtonState,
+  submitLoginStep,
+  tickStaySignedIn,
+  waitForLoginField,
+  type LoginFieldKind,
+} from "./login-form.js";
+import {
+  authHeadersForUrl,
+  hasLiveStoredAuth,
+  observeAuthHeaders,
+  observedAuthHeaders,
+  readWebStorage,
+  seedWebStorage,
+  type StoredAuthHeader,
+  type WebStorage,
+} from "./session-storage.js";
+import {
+  detectLoginRejection,
+  detectSignedOutJson,
+  isHtmlResponse,
+  isNonAuthCookieName,
+  visibleTextHash,
+} from "./session-evidence.js";
+import {
+  learnedIntervalMs,
+  noteAlive,
+  noteEnded,
+  noteSignedIn,
+  renewAt,
+  type SessionLifetime,
+} from "./session-lifetime.js";
+import { sealStep, type SignInStep, type WayIn } from "./provider-steps.js";
+import { startAddress, reusableUrl, scoreKeepaliveCandidate, startsSignIn, type LoginObservation } from "./login-observer.js";
+import { forgetProfileDomain } from "./profile-domains.js";
+import { isHeldBack, offersSignIn, pressSignInOffer, showsLoginForm, showsPuzzle } from "./live-login-capture.js";
+import { clearSignIn, hasSavedBrowserFor, setSignInAside, visitorIsTurnedAway, visitSignedIn, type SignedInVisit } from "./session-browser.js";
+import {
+  attachPasskeys,
+  parsePasskeys,
+  passkeyCovers,
+  pressPasskeyButton,
+  serializePasskeys,
+  type AttachedPasskeys,
+  type StoredPasskey,
+} from "./passkey.js";
 
 export type SessionHealthStatus = "active" | "expiring" | "expired" | "needs_mfa" | "empty";
 
@@ -43,6 +107,10 @@ export interface StoredSessionCookie {
   httpOnly: boolean;
   secure: boolean;
   sameSite: "Strict" | "Lax" | "None";
+  /** Session revision that last changed this cookie (used to merge concurrent rotations). */
+  rev?: number;
+  /** Epoch ms when the request that produced this value was sent. */
+  issuedAt?: number;
 }
 
 export interface PinnedDeviceFingerprint {
@@ -80,12 +148,16 @@ export interface PortalVaultRefs {
   usernameRef?: string;
   passwordRef?: string;
   totpRef?: string;
+  /** Passkey created for webrail with `webrail login <url> --add-passkey`. */
+  passkeyRef?: string;
 }
 
 export interface PortalSessionConfig {
   /** Lightweight URL to ping periodically to prevent sliding-window idle timeouts (Layer 2). */
   keepaliveUrl?: string;
   keepaliveMethod?: "GET" | "HEAD" | "POST";
+  /** Text that only a signed-in response contains; a keepalive without it counts as signed out. */
+  keepaliveExpectText?: string;
   /** Interval in ms between keepalive pings (default 600_000 = 10 min; validated in [10_000, 86_400_000]). */
   keepaliveIntervalMs?: number;
   /** Parent portal domain for SSO child re-jumps (Layer 3A, e.g. "ntreis.net" -> "realist.com"). */
@@ -108,6 +180,28 @@ export interface PortalSessionConfig {
   expiryWarnBeforeMs?: number;
   /** Pinned device fingerprint preserving "Trust this device" across browser launches (Layer 4). */
   fingerprint?: PinnedDeviceFingerprint;
+  /** Page of the app whose own code renews the session when a browser opens it. */
+  appUrl?: string;
+  /** `browser`: this site is checked by opening it in the saved browser, because direct requests cannot tell. */
+  keepaliveVia?: "http" | "browser";
+  /** The site ties its cookies to a key inside the saved browser, which then renews them. */
+  deviceBound?: boolean;
+  /** Button on the sign-in page that starts the company sign-in, e.g. "Continue with Okta". */
+  ssoButton?: string;
+  /** The button the person pressed for it, or the one that worked last after the site had changed. */
+  ssoPress?: WayIn;
+  /** Buttons the person pressed on the provider's pages, as hashes only. */
+  ssoSteps?: SignInStep[];
+  /** Exact hosts the sign-in went through. Nothing is pressed on any other. */
+  ssoHosts?: string[];
+  /** Account the person chose, by the exact host that offered it. */
+  ssoAccounts?: Record<string, string>;
+  /** This session belongs to an identity provider and is used only to renew sign-ins of other sites. */
+  ssoOnly?: boolean;
+  /** A visitor sees something else than a signed-in person when the site is opened in a browser. */
+  browserTellsSignIn?: boolean;
+  /** Settings that were learned while signing in. Learning again replaces only these. */
+  learned?: string[];
 }
 
 export interface SessionMetadata {
@@ -128,15 +222,59 @@ export interface SessionMetadata {
   pendingHandoffId?: string;
   pendingHandoffExpiresAt?: string;
   cooldownUntil?: string;
+  /** What was learned about how long the site keeps this account signed in. */
+  lifetime?: SessionLifetime;
+  /** Last attempt to sign in again before the session ended. */
+  lastRenewalTriedAt?: string;
+  /** A planned sign-in failed. No other is tried until the next real one, so an account is not locked. */
+  renewalStopped?: boolean;
+  /**
+   * Since when the site answers this session with an error while visitors get the page. It can be down
+   * for people who are signed in, or be unable to read the session. Ends with the next proper answer.
+   */
+  errorsSince?: string;
+  /** How often a new sign-in was tried because of that, and when last. */
+  errorTries?: number;
+  errorTriedAt?: string;
+  /** How often in a row the site turned down the saved password or passkey, and when it last did. */
+  rejectedSignIns?: number;
+  rejectedAt?: string;
   config: PortalSessionConfig;
 }
 
 interface EncryptedSessionPayload {
   cookies: StoredSessionCookie[];
-  extraHeaders?: Record<string, string>;
-  localStorage?: Record<string, Record<string, string>>;
+  /** localStorage and sessionStorage per origin, for apps that keep their sign-in there. */
+  webStorage?: WebStorage;
+  /** Auth headers seen on the portal's own requests, reused only for the same origin. */
+  authHeaders?: StoredAuthHeader[];
+  /** Settings as sealed by an earlier format. Read once, then saved as part of `meta`. */
+  config?: PortalSessionConfig;
   /** Persisted recovery failure timestamps (epoch ms) for cross-instance/cross-process cooldown. */
   recoveryFailures?: number[];
+  /** Deleted cookie key -> revision, so an older in-flight response cannot bring it back. */
+  deletedCookies?: Record<string, number>;
+  /** What the keepalive URL returns to an anonymous visitor, to tell a live session from a public page. */
+  keepaliveProbe?: KeepaliveProbe;
+  /** Addresses that worked while signed in and may serve to check the session. Not tried yet. */
+  keepaliveCandidates?: string[];
+  /** Key of the hashes in `ssoSteps`. Kept here because this part of the file is encrypted. */
+  stepKey?: string;
+  /** Authenticated copy of the metadata; the plaintext copy on disk is informational only. */
+  meta?: SessionMetadata;
+}
+
+interface KeepaliveProbe {
+  url: string;
+  method: string;
+  /** `gated`: anonymous visitors are turned away. `differs`: they see other content. `public`: they see the same page. */
+  kind: "gated" | "differs" | "public";
+  anonymousHash?: string;
+  /** Host and path where a visitor ended up. */
+  anonymousAt?: string;
+  /** Where a living session ended up while visitors were sent to another place. */
+  apart?: { own: string; visitor: string };
+  checkedAt: number;
 }
 
 interface StoredSessionFile {
@@ -152,6 +290,8 @@ export interface SessionManagerOptions {
   sessionsDir?: string;
   keyPath?: string;
   passphrase?: string;
+  /** Where the key is kept on a Mac. Null keeps it in the key file. Default: the login keychain. */
+  keychain?: Keychain | null;
   vault?: LocalBlindVault;
   handoffsDir?: string;
   /** Minimum permitted keepalive interval in ms (defaults to 10_000; lower allowed in unit tests). */
@@ -168,11 +308,16 @@ export interface KeepaliveResult {
   httpStatus?: number;
   rotatedCookies: number;
   recovered?: boolean;
-  recoveryMethod?: "sso_rejump" | "vault_reauth";
+  recoveryMethod?: "sso_rejump" | "browser_refresh" | "saved_browser" | "vault_reauth";
+  /** True when the session was signed in again before it ended. */
+  renewed?: boolean;
   handoff?: HumanHandoffRecord;
   webhookDelivered?: boolean;
   stopped?: boolean;
   staleSkipped?: boolean;
+  /** False when the request succeeded but the URL cannot prove that the session is still signed in. */
+  verified?: boolean;
+  warning?: string;
   latencyMs: number;
   errorCode?: string;
   error?: string;
@@ -182,7 +327,7 @@ export interface SessionRecoveryResult {
   ok: boolean;
   domain: string;
   profile: string;
-  method?: "sso_rejump" | "vault_reauth" | "human_handoff";
+  method?: "sso_rejump" | "browser_refresh" | "saved_browser" | "vault_reauth" | "human_handoff";
   rotatedCookies: number;
   needsMfa?: boolean;
   handoff?: HumanHandoffRecord;
@@ -199,6 +344,7 @@ export interface KeepaliveDaemonHandle {
   waitForIdle: () => Promise<void>;
   tickNow: (domain?: string) => Promise<KeepaliveResult[]>;
   isRunning: () => boolean;
+  /** Current interval per site. It shrinks when a site turns out to sign out sooner. */
   effectiveIntervalsMs: Record<string, number>;
 }
 
@@ -216,6 +362,18 @@ export interface SessionNetworkOptions {
   force?: boolean;
   /** Override webhook URL for Layer 4 MFA notifications. */
   webhookUrl?: string;
+  /** HTTP status that triggered recovery. A 403 is checked against the live session before signing in again. */
+  triggerStatus?: number;
+  /** Epoch ms when the rejected request was sent; a sign-in completed after it is reused as is. */
+  observedAt?: number;
+  /** Sign in again while the session still works. Never asks a person and never counts as a failure. */
+  proactive?: boolean;
+  /** Renew in the browser the person signed in with, where the provider knows them. */
+  ownBrowser?: boolean;
+  /** `createdAt` of the session this work began with. Nothing is saved once that session was deleted. */
+  sessionBorn?: string;
+  /** No one is waiting, so a request to sign in stays valid for a day and is sent only once. */
+  background?: boolean;
 }
 
 export interface StartKeepaliveOptions extends SessionNetworkOptions {
@@ -257,6 +415,8 @@ export interface ImportStorageStateResult {
   invalidCount: number;
   unmatchedCount: number;
   liveCookieCount: number;
+  /** Origins whose localStorage was imported along with the cookies. */
+  storageOriginCount: number;
 }
 
 export const MIN_KEEPALIVE_INTERVAL_SECONDS = 10;
@@ -266,10 +426,82 @@ const SAFE_PROFILE_RE = /^[a-zA-Z0-9_-]{1,48}$/;
 const DEFAULT_EXPIRY_WARN_MS = 15 * 60 * 1000; // 15 minutes
 const DEFAULT_KEEPALIVE_INTERVAL_MS = 10 * 60 * 1000; // 10 minutes
 const MAX_KEEPALIVE_INTERVAL_MS = MAX_KEEPALIVE_INTERVAL_SECONDS * 1000;
-const CIRCUIT_BREAKER_WINDOW_MS = 5 * 60 * 1000; // 5 minutes
 const CIRCUIT_BREAKER_MAX_FAILURES = 2;
+/** Pause after the 2nd, 3rd, 4th, ... consecutive failure, so a rejected password can never lock the account. */
+const CIRCUIT_BREAKER_COOLDOWNS_MS = [30, 120, 360, 1440].map((min) => min * 60_000);
+/** A failure streak ends on success, or when nothing was attempted for this long. */
+const FAILURE_STREAK_TTL_MS = 48 * 60 * 60 * 1000;
+const KEEPALIVE_PROBE_TTL_MS = 24 * 60 * 60 * 1000;
+/** A page load in a browser costs more than a request, so it is not repeated more often than this. */
+const MIN_BROWSER_KEEPALIVE_MS = 10 * 60 * 1000;
+/** Pause between attempts to sign in again before the session ends. */
+const RENEWAL_RETRY_MS = 30 * 60 * 1000;
+const MAX_KEEPALIVE_CANDIDATES = 6;
+const MAX_REJECTED_SIGN_INS = 2;
+/** Cookies that hold a sign-in, as opposed to preferences or device recognition. */
+const SESSION_COOKIE_RE =
+  /sess|auth|token|\bsid\b|(?:^|[._-])sid|jwt|login|identity|\.aspnet|phpsessid|jsessionid|access|refresh|remember/i;
+/**
+ * A visitor as the site sees one: the same browser, and past its check for robots, but not signed in.
+ * Without those cookies the answer can be that check, which says nothing about a sign-in.
+ */
+function asVisitor<T extends { cookieHeader?: string; cookieJar: Array<{ name: string; httpOnly?: boolean }>; signedInBrowser?: unknown }>(
+  sel: T,
+  /**
+   * Also with the person's settings, such as language and currency. They change a page as well, and that
+   * must not look like a sign-in. A sign-in hidden under another name stays in, which only costs a proof.
+   */
+  withSettings = false,
+) {
+  const kept = sel.cookieJar.filter((c) =>
+    withSettings ? !c.httpOnly && !isSessionCookie(c.name) && !namesUser(c.name) : isNonAuthCookieName(c.name),
+  );
+  const names = new Set(kept.map((c) => c.name));
+  const header = (sel.cookieHeader ?? "").split("; ").filter((c) => names.has(c.split("=")[0] ?? "")).join("; ");
+  return {
+    ...(header ? { ephemeralCookieHeader: header } : {}),
+    initialCookieJar: kept as T["cookieJar"],
+    signedInBrowser: sel.signedInBrowser as T["signedInBrowser"],
+  };
+}
+
+/** Where an address leads, without its parameters. */
+const placeOf = (address: string): string => {
+  const { host, pathname } = new URL(address);
+  return `${host}${pathname.replace(/\/+$/, "")}`.toLowerCase();
+};
+
+const isSessionCookie = (name: string) => SESSION_COOKIE_RE.test(name) && !/device|trust|remember|known/i.test(name);
+const namesUser = (name: string) => /(?:^|[_.-])(?:users?|uid|member|account)(?:[_.-]|$)/i.test(name) && !/device|trust|remember|known/i.test(name);
+/** A 403 this soon after a successful sign-in means missing permission, not an expired session. */
+const FORBIDDEN_AFTER_REAUTH_MS = 10 * 60 * 1000;
+const RECOVERY_LEASE_STALE_MS = 3 * 60 * 1000;
+const MAX_COOKIE_TOMBSTONES = 100;
+/** Failures no retry can fix: alert on the first one instead of waiting for a second. */
+const NON_RETRYABLE_REAUTH_CODES = new Set([
+  "VAULT_SECRET_MISSING",
+  "VAULT_HOST_BLOCKED",
+  "INVALID_TOTP_SECRET",
+  "INVALID_TOTP_PARAM",
+]);
+
+function recoveryCooldownMs(failureCount: number): number {
+  if (failureCount < CIRCUIT_BREAKER_MAX_FAILURES) return 0;
+  const idx = Math.min(
+    failureCount - CIRCUIT_BREAKER_MAX_FAILURES,
+    CIRCUIT_BREAKER_COOLDOWNS_MS.length - 1,
+  );
+  return CIRCUIT_BREAKER_COOLDOWNS_MS[idx]!;
+}
+
+function pruneFailures(failures: number[] | undefined, now: number): number[] {
+  return (failures ?? []).filter(
+    (ts) => Number.isFinite(ts) && ts <= now && now - ts <= FAILURE_STREAK_TTL_MS,
+  );
+}
 const MAX_IMPORT_STATE_BYTES = 5 * 1024 * 1024; // 5 MiB
-const DEFAULT_RECOVERY_TIMEOUT_MS = 30_000;
+/** Going back through an identity provider takes several pages in a browser. */
+const DEFAULT_RECOVERY_TIMEOUT_MS = 75_000;
 const DEFAULT_KEEPALIVE_TIMEOUT_MS = 12_000;
 const MAX_STATIC_SSO_HOPS = 16;
 
@@ -279,61 +511,6 @@ const DEFAULT_FINGERPRINT: PinnedDeviceFingerprint = {
   viewport: { width: 1280, height: 860 },
   locale: "en-US",
 };
-
-const COMMON_MULTI_LABEL_PUBLIC_SUFFIXES = new Set([
-  "co.uk",
-  "org.uk",
-  "gov.uk",
-  "ac.uk",
-  "me.uk",
-  "net.uk",
-  "com.au",
-  "net.au",
-  "org.au",
-  "edu.au",
-  "gov.au",
-  "co.jp",
-  "ne.jp",
-  "or.jp",
-  "go.jp",
-  "ac.jp",
-  "co.kr",
-  "or.kr",
-  "ne.kr",
-  "go.kr",
-  "co.nz",
-  "net.nz",
-  "org.nz",
-  "co.in",
-  "net.in",
-  "org.in",
-  "com.br",
-  "net.br",
-  "org.br",
-  "com.cn",
-  "net.cn",
-  "org.cn",
-  "com.sg",
-  "com.mx",
-  "com.tr",
-  "com.hk",
-  "com.tw",
-  "com.ar",
-  "co.za",
-  "github.io",
-  "gitlab.io",
-  "vercel.app",
-  "netlify.app",
-  "herokuapp.com",
-  "appspot.com",
-  "cloudfront.net",
-  "amazonaws.com",
-  "azurewebsites.net",
-  "pages.dev",
-  "workers.dev",
-  "onrender.com",
-  "fly.dev",
-]);
 
 // Process-wide shared recovery coordination keyed by `${resolvedSessionsDir}::${domain}::${profile}`
 // so separate SessionManager instances pointing at the same store share singleflight, wait-graph
@@ -495,14 +672,8 @@ function isIpOrLocalhost(host: string): boolean {
   return host === "localhost" || /^\d{1,3}(?:\.\d{1,3}){3}$/.test(host) || host.includes(":");
 }
 
-function isPublicSuffixDomain(domain: string): boolean {
-  const clean = domain.replace(/^\.+/, "").toLowerCase();
-  if (!clean) return true;
-  if (isIpOrLocalhost(clean)) return false;
-  const labels = clean.split(".").filter(Boolean);
-  if (labels.length < 2) return true;
-  if (labels.length === 2 && COMMON_MULTI_LABEL_PUBLIC_SUFFIXES.has(clean)) return true;
-  return false;
+function isSameSite(a: string, b: string): boolean {
+  return isSameFirstPartySite(a.replace(/^\.+/, ""), b.replace(/^\.+/, ""));
 }
 
 /**
@@ -527,13 +698,29 @@ export function cookieAppliesToPortalHost(
   if (hostOnly) {
     return cd === ph || (allowSubdomains && cd.endsWith(`.${ph}`));
   }
-  if (isPublicSuffixDomain(cd)) {
+  if (isPublicSuffix(cd)) {
     return false;
   }
   if (cd === ph) return true;
   if (ph.endsWith(`.${cd}`)) return true;
   if (allowSubdomains && cd.endsWith(`.${ph}`)) return true;
   return false;
+}
+
+/** Copy of session metadata that is safe to print: webhook URLs carry a secret in their path. */
+export function maskSessionMetadata<T extends { config: PortalSessionConfig }>(meta: T): T {
+  if (meta.config?.ssoAccounts) {
+    const hidden = Object.entries(meta.config.ssoAccounts).map(([host, mail]) => [host, /@/.test(mail) ? mail.replace(/^(.).*(?=@)/, "$1***") : `${mail.slice(0, 1)}***`]);
+    meta = { ...meta, config: { ...meta.config, ssoAccounts: Object.fromEntries(hidden) as Record<string, string> } };
+  }
+  if (!meta.config?.webhookUrl) return meta;
+  let masked = "[configured]";
+  try {
+    masked = `${new URL(meta.config.webhookUrl).origin}/[REDACTED]`;
+  } catch {
+    // keep generic marker
+  }
+  return { ...meta, config: { ...meta.config, webhookUrl: masked } };
 }
 
 function assertSafeNotSymlink(targetPath: string): void {
@@ -631,6 +818,19 @@ function cookiesEqual(a: StoredSessionCookie, b: StoredSessionCookie): boolean {
   );
 }
 
+function mergeAuthHeaders(
+  stored: StoredAuthHeader[] | undefined,
+  incoming: StoredAuthHeader[],
+): StoredAuthHeader[] {
+  const byKey = new Map<string, StoredAuthHeader>();
+  for (const h of [...(stored ?? []), ...incoming]) {
+    const key = `${h.origin}\0${h.name}`;
+    const prev = byKey.get(key);
+    if (!prev || h.capturedAt >= prev.capturedAt) byKey.set(key, h);
+  }
+  return Array.from(byKey.values());
+}
+
 function isCookieExpired(c: StoredSessionCookie, nowSec = Math.floor(Date.now() / 1000)): boolean {
   return c.expires >= 0 && c.expires <= nowSec;
 }
@@ -654,7 +854,7 @@ function hasActivePendingHandoff(
 }
 
 function computeSessionHealth(
-  cookies: StoredSessionCookie[],
+  state: Pick<EncryptedSessionPayload, "cookies" | "webStorage" | "authHeaders">,
   prevStatus: SessionHealthStatus | undefined,
   config: PortalSessionConfig,
   pendingHandoffId?: string,
@@ -667,10 +867,15 @@ function computeSessionHealth(
   pendingHandoffId?: string;
   pendingHandoffExpiresAt?: string;
 } {
+  const { cookies } = state;
+  const storedAuth = hasLiveStoredAuth(state);
   const nowMs = Date.now();
   const nowSec = Math.floor(nowMs / 1000);
   const live = cookies.filter((c) => !isCookieExpired(c, nowSec));
-  const finiteExpiries = live
+  // Load-balancer and analytics cookies say nothing about whether the user is signed in.
+  const authCookies = cookies.filter((c) => !isNonAuthCookieName(c.name));
+  const liveAuth = authCookies.filter((c) => !isCookieExpired(c, nowSec));
+  const finiteExpiries = liveAuth
     .map((c) => clampCookieExpiresSec(c.expires))
     .filter((exp) => Number.isFinite(exp) && exp > 0)
     .sort((a, b) => a - b);
@@ -696,18 +901,18 @@ function computeSessionHealth(
       pendingHandoffExpiresAt: activePendingExp,
     };
   }
-  if (cookies.length === 0) {
+  if (authCookies.length === 0 && !storedAuth.present) {
     return {
       status: "empty",
-      liveCookieCount: 0,
+      liveCookieCount: live.length,
       pendingHandoffId: activePendingId,
       pendingHandoffExpiresAt: activePendingExp,
     };
   }
-  if (live.length === 0) {
+  if (liveAuth.length === 0 && !storedAuth.live) {
     return {
       status: "expired",
-      liveCookieCount: 0,
+      liveCookieCount: live.length,
       pendingHandoffId: activePendingId,
       pendingHandoffExpiresAt: activePendingExp,
     };
@@ -817,7 +1022,7 @@ export function detectMfaChallenge(opts: {
     /<(?:!doctype\s+html|html|head|body|form|div|h1|h2|input)\b/i.test(trimmed);
 
   if (looksHtml) {
-    const $ = cheerio.load(sample);
+    const $ = loadPage(sample);
     const title = $("title").first().text().trim();
     const headings = $("h1, h2")
       .map((_, el) => $(el).text().trim())
@@ -856,7 +1061,9 @@ export function detectMfaChallenge(opts: {
     const hasCaptchaWidget =
       $(
         '.g-recaptcha, .h-captcha, .cf-turnstile, [data-sitekey], iframe[src*="recaptcha"], iframe[src*="hcaptcha"], iframe[src*="challenges.cloudflare.com"]',
-      ).length > 0;
+      )
+        // An invisible check asks nothing of a person; it is on many pages behind a sign-in too.
+        .not('[data-size="invisible"], [src*="size=invisible"], [src*="checkbox-invisible"], [src*="/bframe"]').length > 0;
 
     const hasInteractiveForm = $("form").length > 0 || $("input").length > 0;
     $("script, style, noscript, template").remove();
@@ -965,6 +1172,17 @@ function assertWithinDeadline(deadlineMs: number, stage: string): number {
   return rem;
 }
 
+
+function signInSecretRefs(domain: string, profile: string) {
+  const base = `${SIGN_IN_REF_PREFIX}${domain.replace(/[^a-z0-9.-]/g, "_")}.${profile}`;
+  return { usernameRef: `${base}.username`, passwordRef: `${base}.password`, passkeyRef: `${base}.passkey` };
+}
+
+/** A POST can change something on the portal, so a project policy judges it as a write. */
+function keepaliveActionKind(config: PortalSessionConfig): "read" | "write" {
+  return config.keepaliveMethod === "POST" ? "write" : "read";
+}
+
 function validateConfigNoPlaintextSecrets(config: PortalSessionConfig): void {
   const serialized = JSON.stringify(config);
   if (isLikelyPaymentCard(serialized)) {
@@ -1008,6 +1226,7 @@ export class SessionManager {
   readonly sessionsDir: string;
   private readonly keyPath: string;
   private readonly passphraseOverride?: string;
+  private readonly keychain?: Keychain | null;
   private readonly vault: LocalBlindVault;
   private readonly handoffsDir?: string;
   private readonly minKeepaliveIntervalMs: number;
@@ -1022,6 +1241,7 @@ export class SessionManager {
       opts.passphrase ??
       process.env.WEBRAIL_SESSION_PASSPHRASE ??
       process.env.WEBRAIL_VAULT_PASSPHRASE;
+    this.keychain = opts.keychain;
     this.vault = opts.vault ?? new LocalBlindVault();
     this.handoffsDir = opts.handoffsDir;
 
@@ -1073,11 +1293,6 @@ export class SessionManager {
     return content;
   }
 
-  /**
-   * Serializes first-run `session.key` creation across concurrent processes using a dedicated
-   * `session.key.lock` exclusive file lock so simultaneous cold starts on distinct domains
-   * never overwrite each other's encryption key.
-   */
   private ensureEncryptionKey(): string {
     if (this.passphraseOverride && this.passphraseOverride.trim().length > 0) {
       return this.passphraseOverride;
@@ -1086,25 +1301,15 @@ export class SessionManager {
     fs.mkdirSync(keyDir, { recursive: true, mode: 0o700 });
     assertSafeNotSymlink(keyDir);
 
-    const existingFast = this.readExistingKeyFile();
-    if (existingFast) {
-      return existingFast;
-    }
-
     assertSafeNotSymlink(`${this.keyPath}.lock`);
-    return withExclusiveFileLock(
-      this.keyPath,
-      () => {
-        const rechecked = this.readExistingKeyFile();
-        if (rechecked) {
-          return rechecked;
-        }
-        const generated = crypto.randomBytes(32).toString("hex");
-        writeAtomicSecureFile(this.keyPath, generated + "\n");
-        return generated;
-      },
-      { timeoutMs: 5000 },
-    );
+    return loadOrCreateKey({
+      name: "sessions",
+      keyPath: this.keyPath,
+      keychain: this.keychain,
+      readFile: () => this.readExistingKeyFile(),
+      writeFile: (content) => writeAtomicSecureFile(this.keyPath, content),
+      hasData: () => fs.readdirSync(this.sessionsDir).some((file) => file.endsWith(".enc.json")),
+    });
   }
 
   private deriveKey(saltHex: string): Buffer {
@@ -1140,7 +1345,8 @@ export class SessionManager {
     const iv = crypto.randomBytes(12);
     const cipher = crypto.createCipheriv("aes-256-gcm", key, iv);
     cipher.setAAD(this.buildAad(metadata.domain, metadata.profile));
-    const plaintext = Buffer.from(JSON.stringify(payload), "utf-8");
+    const { config: _earlierFormat, ...current } = payload;
+    const plaintext = Buffer.from(JSON.stringify({ ...current, meta: metadata }), "utf-8");
     const ciphertext = Buffer.concat([cipher.update(plaintext), cipher.final()]);
     const tag = cipher.getAuthTag();
     return {
@@ -1149,7 +1355,9 @@ export class SessionManager {
       ivHex: iv.toString("hex"),
       tagHex: tag.toString("hex"),
       ciphertextHex: ciphertext.toString("hex"),
-      metadata,
+      // The plaintext copy is only a label for humans. Webhook and login URLs stay encrypted, and
+      // every read uses the authenticated copy, so editing this file cannot redirect a login.
+      metadata: { ...metadata, config: {} },
     };
   }
 
@@ -1203,10 +1411,20 @@ export class SessionManager {
     const raw = fs.readFileSync(fp, "utf-8");
     const parsed = JSON.parse(raw) as StoredSessionFile;
     if (!parsed || parsed.version !== 1 || !parsed.metadata) return null;
+    parsed.metadata = this.authenticatedMetadata(parsed, domain, profile);
     if (typeof parsed.metadata.revision !== "number" || !Number.isFinite(parsed.metadata.revision)) {
       parsed.metadata = { ...parsed.metadata, revision: 1 };
     }
     return parsed;
+  }
+
+  /**
+   * Metadata from inside the ciphertext, so editing the file cannot redirect a login. Files saved by
+   * an earlier version sealed only the settings, or nothing; they are upgraded on the next save.
+   */
+  private authenticatedMetadata(file: StoredSessionFile, domain: string, profile: string): SessionMetadata {
+    const payload = this.decryptPayload(file, normalizePortalDomain(domain), sanitizeProfileName(profile));
+    return payload.meta ?? { ...file.metadata, config: payload.config ?? file.metadata.config ?? {} };
   }
 
   private withSessionLock<T>(domain: string, profile: string, fn: () => T): T {
@@ -1231,13 +1449,15 @@ export class SessionManager {
       try {
         const lst = fs.lstatSync(fp);
         if (lst.isSymbolicLink() || !lst.isFile()) continue;
-        const parsed = JSON.parse(fs.readFileSync(fp, "utf-8")) as StoredSessionFile;
-        if (!parsed || parsed.version !== 1 || !parsed.metadata) continue;
-        const expectedPath = this.sessionFilePath(parsed.metadata.domain, parsed.metadata.profile);
+        const onDisk = JSON.parse(fs.readFileSync(fp, "utf-8")) as StoredSessionFile;
+        if (!onDisk || onDisk.version !== 1 || !onDisk.metadata) continue;
+        const expectedPath = this.sessionFilePath(onDisk.metadata.domain, onDisk.metadata.profile);
         if (path.resolve(fp) !== expectedPath) continue;
-        const payload = this.decryptPayload(parsed, parsed.metadata.domain, parsed.metadata.profile);
+        const { domain: fileDomain, profile: fileProfile } = onDisk.metadata;
+        const payload = this.decryptPayload(onDisk, fileDomain, fileProfile);
+        const parsed = { ...onDisk, metadata: this.authenticatedMetadata(onDisk, fileDomain, fileProfile) };
         const health = computeSessionHealth(
-          payload.cookies,
+          payload,
           parsed.metadata.status,
           parsed.metadata.config,
           parsed.metadata.pendingHandoffId,
@@ -1271,7 +1491,7 @@ export class SessionManager {
     if (!file) return null;
     const payload = this.decryptPayload(file, cleanDomain, cleanProfile);
     const health = computeSessionHealth(
-      payload.cookies,
+      payload,
       file.metadata.status,
       file.metadata.config,
       file.metadata.pendingHandoffId,
@@ -1301,12 +1521,69 @@ export class SessionManager {
   }
 
   /**
+   * Picks the saved session to use for a host: its own, or the same-site session whose sign-in also
+   * covers it (a login to app.example.com also signs in files.example.com). Returns null when none does.
+   */
+  resolveSessionDomain(domain: string, profile = "default"): string | null {
+    const cleanDomain = normalizePortalDomain(domain);
+    const cleanProfile = sanitizeProfileName(profile);
+    const own = this.getStatus(cleanDomain, cleanProfile);
+    if (own && !own.config.ssoOnly && (own.cookieCount > 0 || own.status === "active" || own.config.reauthUrl || own.config.ssoParentDomain)) {
+      return cleanDomain;
+    }
+    if (!fs.existsSync(this.sessionsDir)) return null;
+    const suffix = `__${cleanProfile}.enc.json`;
+    let best: { domain: string; score: number } | null = null;
+    for (const name of fs.readdirSync(this.sessionsDir)) {
+      if (!name.endsWith(suffix)) continue;
+      const candidate = name.slice(0, -suffix.length);
+      if (!isSameSite(candidate, cleanDomain)) continue;
+      try {
+        if (this.getStatus(candidate, cleanProfile)?.config.ssoOnly) continue;
+        const sel = this.selectCookiesForUrl(candidate, `https://${cleanDomain}/`, cleanProfile);
+        const cookies = sel.cookieJar.filter(
+          (c) =>
+            !isNonAuthCookieName(c.name) &&
+            cookieAppliesToPortalHost(c.domain ?? c.host, !c.domain, cleanDomain, {
+              includeSubdomains: false,
+            }),
+        ).length;
+        const score = cookies * 2 + Object.keys(sel.authHeaders).length * 2 + (cleanDomain.endsWith(`.${candidate}`) ? 1 : 0);
+        if (score >= 2 && (!best || score > best.score)) best = { domain: candidate, score };
+      } catch {
+        // unreadable session file
+      }
+    }
+    return best?.domain ?? (own && !own.config.ssoOnly ? cleanDomain : null);
+  }
+
+  /** Forgets failures kept in memory for this process. For tests that skip ahead in time. */
+  static forgetRecentFailures(): void {
+    SHARED_FAILURE_HISTORY.clear();
+  }
+
+  /** Deletes every saved portal session (all domains and profiles). Returns how many were removed. */
+  deleteAll(): number {
+    if (!fs.existsSync(this.sessionsDir)) return 0;
+    assertSafeNotSymlink(this.sessionsDir);
+    let removed = 0;
+    for (const name of fs.readdirSync(this.sessionsDir)) {
+      const m = /^(.+)__([a-zA-Z0-9_-]{1,48})\.enc\.json$/.exec(name);
+      // Deleting by file name also removes sessions that can no longer be decrypted.
+      if (m && this.delete(m[1]!, m[2]!)) removed++;
+    }
+    return removed;
+  }
+
+  /**
    * Saves or updates a portal's session survival configuration (keepalive, SSO parent, Vault+TOTP reauth, webhook).
    */
   configure(
     domain: string,
     configPatch: PortalSessionConfig,
     profile = "default",
+    /** Change only this session; throws SESSION_DELETED when it is gone. */
+    sessionBorn?: string,
   ): SessionMetadata {
     const cleanDomain = normalizePortalDomain(domain);
     const cleanProfile = sanitizeProfileName(profile);
@@ -1326,7 +1603,7 @@ export class SessionManager {
       }
     }
     const allowLocal =
-      process.env.VITEST === "true" || process.env.WEBRAIL_ALLOW_LOCALHOST === "true";
+      isLocalhostAllowedByEnv();
     for (const urlField of [
       configPatch.keepaliveUrl,
       configPatch.ssoRefreshUrl,
@@ -1341,6 +1618,9 @@ export class SessionManager {
 
     return this.withSessionLock(cleanDomain, cleanProfile, () => {
       const existing = this.readRawFile(cleanDomain, cleanProfile);
+      if (sessionBorn !== undefined && existing?.metadata.createdAt !== sessionBorn) {
+        throw new Error(`SESSION_DELETED: ${cleanDomain} was signed out meanwhile, so nothing was saved.`);
+      }
       const payload: EncryptedSessionPayload = existing
         ? this.decryptPayload(existing, cleanDomain, cleanProfile)
         : { cookies: [] };
@@ -1377,7 +1657,7 @@ export class SessionManager {
         );
       }
       const health = computeSessionHealth(
-        payload.cookies,
+        payload,
         existing?.metadata.status,
         mergedConfig,
         existing?.metadata.pendingHandoffId,
@@ -1401,6 +1681,11 @@ export class SessionManager {
         pendingHandoffId: health.pendingHandoffId,
         pendingHandoffExpiresAt: health.pendingHandoffExpiresAt,
         cooldownUntil: existing?.metadata.cooldownUntil,
+        lifetime: existing?.metadata.lifetime,
+        lastRenewalTriedAt: existing?.metadata.lastRenewalTriedAt,
+        renewalStopped: existing?.metadata.renewalStopped,
+        rejectedSignIns: existing?.metadata.rejectedSignIns,
+        rejectedAt: existing?.metadata.rejectedAt,
         config: mergedConfig,
       };
       const encrypted = this.encryptPayload(payload, metadata, existing?.saltHex);
@@ -1427,6 +1712,9 @@ export class SessionManager {
       keepalive?: boolean;
       clearPendingHandoff?: boolean;
       expectedRevision?: number;
+      observedAt?: number;
+      webStorage?: WebStorage;
+      authHeaders?: StoredAuthHeader[];
       allowCreate?: true;
       reconcileDeletions?: boolean;
       reconcileScopeDomains?: string[];
@@ -1445,7 +1733,11 @@ export class SessionManager {
       keepalive?: boolean;
       clearPendingHandoff?: boolean;
       expectedRevision?: number;
+      observedAt?: number;
+      webStorage?: WebStorage;
+      authHeaders?: StoredAuthHeader[];
       allowCreate: false;
+      sessionBorn?: string;
       reconcileDeletions?: boolean;
       reconcileScopeDomains?: string[];
       reconcileIncludeSubdomains?: boolean;
@@ -1463,7 +1755,11 @@ export class SessionManager {
       keepalive?: boolean;
       clearPendingHandoff?: boolean;
       expectedRevision?: number;
+      observedAt?: number;
+      webStorage?: WebStorage;
+      authHeaders?: StoredAuthHeader[];
       allowCreate?: boolean;
+      sessionBorn?: string;
       reconcileDeletions?: boolean;
       reconcileScopeDomains?: string[];
       reconcileIncludeSubdomains?: boolean;
@@ -1474,7 +1770,8 @@ export class SessionManager {
     const cleanProfile = sanitizeProfileName(opts.profile);
     return this.withSessionLock(cleanDomain, cleanProfile, () => {
       const existing = this.readRawFile(cleanDomain, cleanProfile);
-      if (!existing && opts.allowCreate === false) {
+      const replaced = opts.sessionBorn !== undefined && existing?.metadata.createdAt !== opts.sessionBorn;
+      if (replaced || (!existing && opts.allowCreate === false)) {
         return {
           metadata: null,
           insertedCount: 0,
@@ -1495,40 +1792,28 @@ export class SessionManager {
       const nowIso = new Date().toISOString();
       const existingRevision = existing?.metadata.revision ?? 0;
 
-      if (
-        existing &&
-        opts.expectedRevision !== undefined &&
-        existingRevision > opts.expectedRevision
-      ) {
-        const existingHealth = computeSessionHealth(
-          payload.cookies,
-          existing.metadata.status,
-          existing.metadata.config,
-          existing.metadata.pendingHandoffId,
-          existing.metadata.pendingHandoffExpiresAt,
+      // Another request may have written since this one read the session. Merge cookie by cookie:
+      // keep a stored value only when it came from a request sent after this one.
+      const observedRev = opts.expectedRevision;
+      const isStale =
+        Boolean(existing) && observedRev !== undefined && existingRevision > observedRev;
+      const storedByKey = new Map(payload.cookies.map((c) => [cookieKey(c), c] as const));
+      const tombstones: Record<string, number> = { ...(payload.deletedCookies ?? {}) };
+      const storedIsNewer = (key: string): boolean => {
+        if (!isStale) return false;
+        const stored = storedByKey.get(key);
+        if (!stored) return (tombstones[key] ?? 0) > observedRev!;
+        if ((stored.rev ?? 0) <= observedRev!) return false;
+        return !(
+          opts.observedAt !== undefined &&
+          stored.issuedAt !== undefined &&
+          // In the same millisecond the stored value wins: it was saved after this request began.
+          opts.observedAt > stored.issuedAt
         );
-        return {
-          metadata: {
-            ...existing.metadata,
-            revision: existingRevision,
-            status: existingHealth.status,
-            cookieCount: payload.cookies.length,
-            liveCookieCount: existingHealth.liveCookieCount,
-            earliestExpiryAt: existingHealth.earliestExpiryAt,
-            latestExpiryAt: existingHealth.latestExpiryAt,
-            pendingHandoffId: existingHealth.pendingHandoffId,
-            pendingHandoffExpiresAt: existingHealth.pendingHandoffExpiresAt,
-          },
-          insertedCount: 0,
-          updatedCount: 0,
-          deletedCount: 0,
-          changedCount: 0,
-          liveCookieCount: existingHealth.liveCookieCount,
-          receivedLiveCount: 0,
-          revision: existingRevision,
-          staleSkipped: true,
-        };
-      }
+      };
+      const issuedAt = opts.observedAt ?? Date.now();
+      const nextRevision = existingRevision + 1;
+      let conflictCount = 0;
 
       const map = new Map<string, StoredSessionCookie>();
       if (!opts.replaceAll) {
@@ -1563,28 +1848,43 @@ export class SessionManager {
         };
         if (!normalizedCookie.name || !normalizedCookie.domain) continue;
         const key = cookieKey(normalizedCookie);
+        const prev = map.get(key);
         if (isCookieExpired(normalizedCookie, nowSec)) {
-          if (map.delete(key)) deletedCount++;
+          if (prev && storedIsNewer(key)) {
+            conflictCount++;
+            continue;
+          }
+          if (map.delete(key)) {
+            deletedCount++;
+            tombstones[key] = nextRevision;
+          }
           continue;
         }
         receivedLiveCount++;
         seenIncomingLiveKeys.add(key);
-        const prev = map.get(key);
+        if (prev && cookiesEqual(prev, normalizedCookie)) continue;
+        if (storedIsNewer(key)) {
+          conflictCount++;
+          continue;
+        }
         if (!prev) {
           insertedCount++;
-        } else if (!cookiesEqual(prev, normalizedCookie)) {
+        } else {
           updatedCount++;
         }
-        map.set(key, normalizedCookie);
+        delete tombstones[key];
+        map.set(key, { ...normalizedCookie, rev: nextRevision, issuedAt });
       }
 
       // M8: Deletion reconciliation for authoritative browser snapshots
       if (opts.reconcileDeletions) {
         if (opts.baselineCookieKeys && opts.baselineCookieKeys.length > 0) {
           for (const baseKey of opts.baselineCookieKeys) {
-            if (!seenIncomingLiveKeys.has(baseKey) && map.delete(baseKey)) {
-              deletedCount++;
-            }
+            if (seenIncomingLiveKeys.has(baseKey) || !map.has(baseKey)) continue;
+            if (storedIsNewer(baseKey)) continue;
+            map.delete(baseKey);
+            tombstones[baseKey] = nextRevision;
+            deletedCount++;
           }
         } else {
           const scopeDomains =
@@ -1598,11 +1898,49 @@ export class SessionManager {
                 includeSubdomains: opts.reconcileIncludeSubdomains,
               }),
             );
-            if (inScope && map.delete(k)) {
+            if (inScope && !storedIsNewer(k) && map.delete(k)) {
+              tombstones[k] = nextRevision;
               deletedCount++;
             }
           }
         }
+      }
+
+      if (
+        existing &&
+        isStale &&
+        insertedCount + updatedCount + deletedCount === 0 &&
+        !opts.authHeaders?.length &&
+        (conflictCount > 0 || receivedLiveCount === 0)
+      ) {
+        const existingHealth = computeSessionHealth(
+          payload,
+          existing.metadata.status,
+          existing.metadata.config,
+          existing.metadata.pendingHandoffId,
+          existing.metadata.pendingHandoffExpiresAt,
+        );
+        return {
+          metadata: {
+            ...existing.metadata,
+            revision: existingRevision,
+            status: existingHealth.status,
+            cookieCount: payload.cookies.length,
+            liveCookieCount: existingHealth.liveCookieCount,
+            earliestExpiryAt: existingHealth.earliestExpiryAt,
+            latestExpiryAt: existingHealth.latestExpiryAt,
+            pendingHandoffId: existingHealth.pendingHandoffId,
+            pendingHandoffExpiresAt: existingHealth.pendingHandoffExpiresAt,
+          },
+          insertedCount: 0,
+          updatedCount: 0,
+          deletedCount: 0,
+          changedCount: 0,
+          liveCookieCount: existingHealth.liveCookieCount,
+          receivedLiveCount: 0,
+          revision: existingRevision,
+          staleSkipped: true,
+        };
       }
 
       const nextCookies = Array.from(map.values());
@@ -1611,7 +1949,18 @@ export class SessionManager {
       const nextPayload: EncryptedSessionPayload = {
         ...payload,
         cookies: nextCookies,
+        deletedCookies: Object.fromEntries(
+          Object.entries(tombstones)
+            .sort((a, b) => b[1] - a[1])
+            .slice(0, MAX_COOKIE_TOMBSTONES),
+        ),
         ...(isVerifiedTransition ? { recoveryFailures: [] } : {}),
+        ...(opts.webStorage && !isStale
+          ? { webStorage: { ...(payload.webStorage ?? {}), ...opts.webStorage } }
+          : {}),
+        ...(opts.authHeaders?.length
+          ? { authHeaders: mergeAuthHeaders(payload.authHeaders, opts.authHeaders) }
+          : {}),
       };
       const config: PortalSessionConfig = existing?.metadata.config ?? {
         fingerprint: DEFAULT_FINGERPRINT,
@@ -1623,13 +1972,12 @@ export class SessionManager {
         : existing?.metadata.pendingHandoffExpiresAt;
 
       const health = computeSessionHealth(
-        nextCookies,
+        nextPayload,
         prevStatus,
         config,
         pendingId,
         pendingExp,
       );
-      const nextRevision = existingRevision + 1;
       const metadata: SessionMetadata = {
         domain: cleanDomain,
         profile: cleanProfile,
@@ -1647,6 +1995,17 @@ export class SessionManager {
         pendingHandoffId: health.pendingHandoffId,
         pendingHandoffExpiresAt: health.pendingHandoffExpiresAt,
         cooldownUntil: isVerifiedTransition ? undefined : existing?.metadata.cooldownUntil,
+        lifetime:
+          opts.reauthed || (isVerifiedTransition && !existing)
+            ? noteSignedIn(existing?.metadata.lifetime)
+            : isVerifiedTransition && opts.keepalive
+              ? noteAlive(existing?.metadata.lifetime)
+              : existing?.metadata.lifetime,
+        lastRenewalTriedAt: existing?.metadata.lastRenewalTriedAt,
+        renewalStopped: opts.reauthed ? undefined : existing?.metadata.renewalStopped,
+        ...(opts.reauthed
+          ? {}
+          : { rejectedSignIns: existing?.metadata.rejectedSignIns, rejectedAt: existing?.metadata.rejectedAt }),
         config,
       };
 
@@ -1684,6 +2043,8 @@ export class SessionManager {
     profile = "default",
     opts: {
       reauthed?: boolean;
+      /** A person has just signed in. */
+      signedIn?: boolean;
       keepalive?: boolean;
       expectedRevision?: number;
     } = {},
@@ -1700,7 +2061,7 @@ export class SessionManager {
       }
       const nowIso = new Date().toISOString();
       const health = computeSessionHealth(
-        payload.cookies,
+        payload,
         undefined,
         existing.metadata.config,
         undefined,
@@ -1722,6 +2083,19 @@ export class SessionManager {
         pendingHandoffId: undefined,
         pendingHandoffExpiresAt: undefined,
         cooldownUntil: undefined,
+        errorsSince: undefined,
+        errorTries: undefined,
+        errorTriedAt: undefined,
+        lifetime:
+          opts.reauthed || opts.signedIn
+            ? noteSignedIn(existing.metadata.lifetime)
+            : opts.keepalive
+              ? noteAlive(existing.metadata.lifetime)
+              : // An action can work without signing in, so its success says nothing about the session.
+                existing.metadata.lifetime,
+        ...(opts.reauthed || opts.signedIn
+          ? { renewalStopped: undefined, rejectedSignIns: undefined, rejectedAt: undefined }
+          : {}),
       };
       const nextPayload: EncryptedSessionPayload = {
         ...payload,
@@ -1752,7 +2126,10 @@ export class SessionManager {
       reauthed?: boolean;
       keepalive?: boolean;
       expectedRevision?: number;
+      /** Epoch ms when the request that returned these cookies was sent. */
+      observedAt?: number;
       allowCreate?: boolean;
+      sessionBorn?: string;
     } = {},
   ): IngestTransientCookiesResult {
     const cleanDomain = normalizePortalDomain(domain);
@@ -1819,10 +2196,15 @@ export class SessionManager {
       keepalive: opts.keepalive,
       clearPendingHandoff: isVerified || Boolean(opts.reauthed),
       expectedRevision: opts.expectedRevision,
+      observedAt: opts.observedAt,
     };
     const res =
-      opts.allowCreate === false
-        ? this.upsertCookies(cleanDomain, converted, { ...commonOpts, allowCreate: false })
+      opts.allowCreate === false || opts.sessionBorn !== undefined
+        ? this.upsertCookies(cleanDomain, converted, {
+            ...commonOpts,
+            allowCreate: false,
+            ...(opts.sessionBorn !== undefined ? { sessionBorn: opts.sessionBorn } : {}),
+          })
         : this.upsertCookies(cleanDomain, converted, { ...commonOpts, allowCreate: true });
     return {
       ...res,
@@ -1839,9 +2221,15 @@ export class SessionManager {
     domain: string,
     targetUrl: string,
     profile = "default",
+    /** `sso`: read a sign-in that is kept only to renew other sites. Never set it for an agent's request. */
+    use: "site" | "sso" = "site",
   ): {
     cookieHeader?: string;
     cookieJar: TransientCookie[];
+    /** Auth headers this session holds for the target origin. Strip them on cross-origin redirects. */
+    authHeaders: Record<string, string>;
+    /** Browser the person signed in with; set only when this request carries that sign-in. */
+    signedInBrowser?: { userAgent: string; locale: string };
     redactionValues: string[];
     revision: number;
     sessionExisted: boolean;
@@ -1849,8 +2237,14 @@ export class SessionManager {
     const cleanDomain = normalizePortalDomain(domain);
     const cleanProfile = sanitizeProfileName(profile);
     const file = this.readRawFile(cleanDomain, cleanProfile);
-    if (!file) {
-      return { cookieJar: [], redactionValues: [], revision: 0, sessionExisted: false };
+    if (!file || (file.metadata.config.ssoOnly && use !== "sso")) {
+      return {
+        cookieJar: [],
+        authHeaders: {},
+        redactionValues: [],
+        revision: 0,
+        sessionExisted: false,
+      };
     }
 
     let parsedUrl: URL;
@@ -1859,6 +2253,7 @@ export class SessionManager {
     } catch {
       return {
         cookieJar: [],
+        authHeaders: {},
         redactionValues: [],
         revision: file.metadata.revision ?? 1,
         sessionExisted: true,
@@ -1901,13 +2296,30 @@ export class SessionManager {
       (a, b) => (b.cookie.path || "/").length - (a.cookie.path || "/").length || a.order - b.order,
     );
 
+    const authHeaders = authHeadersForUrl(targetUrl, payload, {
+      hasAuthCookie: selectedEntries.some((e) => !isNonAuthCookieName(e.cookie.name)),
+      sameSite: isSameSite,
+    });
+    for (const value of Object.values(authHeaders)) {
+      redactions.add(value);
+      redactions.add(value.replace(/^\s*\w+\s+/, ""));
+    }
+
+    const fp = file.metadata.config.fingerprint;
+    const usesSignIn =
+      Object.keys(authHeaders).length > 0 || selectedEntries.some((e) => !isNonAuthCookieName(e.cookie.name));
     return {
+      authHeaders,
+      ...(fp && usesSignIn && file.metadata.config.learned?.includes("fingerprint")
+        ? { signedInBrowser: { userAgent: fp.userAgent, locale: fp.locale } }
+        : {}),
       cookieHeader:
         selectedEntries.length > 0
           ? selectedEntries.map((e) => `${e.cookie.name}=${e.cookie.value}`).join("; ")
           : undefined,
       cookieJar: jar,
-      redactionValues: Array.from(redactions),
+      // A cookie can hold the name of the site itself. Hiding that makes a message unreadable.
+      redactionValues: Array.from(redactions).filter((v) => v.length >= 8 || !cleanDomain.includes(v.toLowerCase())),
       revision: file.metadata.revision ?? 1,
       sessionExisted: true,
     };
@@ -1920,7 +2332,7 @@ export class SessionManager {
    * (`verify` defaults to `false`).
    */
   async captureFromPlaywrightContext(
-    context: Pick<BrowserContext, "cookies">,
+    context: Pick<BrowserContext, "cookies"> & Partial<Pick<BrowserContext, "pages">>,
     domain: string,
     opts: {
       profile?: string;
@@ -1931,12 +2343,15 @@ export class SessionManager {
       reconcileDeletions?: boolean;
       baselineCookieKeys?: string[];
       expectedRevision?: number;
+      sessionBorn?: string;
     } = {},
   ): Promise<{
     metadata: SessionMetadata;
     capturedCount: number;
     deletedCount: number;
     liveCookieCount: number;
+    /** False when only analytics or load balancer cookies were found, so nobody has signed in yet. */
+    signedIn: boolean;
   }> {
     const cleanDomain = normalizePortalDomain(domain);
     const cleanProfile = sanitizeProfileName(opts.profile);
@@ -1954,10 +2369,14 @@ export class SessionManager {
       const rawDom = c.domain.trim();
       const hostOnly = !rawDom.startsWith(".");
       const cDom = rawDom.replace(/^\.+/, "").toLowerCase();
-      const ok = allowedDomains.some((d) =>
-        cookieAppliesToPortalHost(cDom, hostOnly, d, {
-          includeSubdomains: opts.includeSubdomains,
-        }),
+      // Sibling hosts of the same site (files.example.com next to app.example.com) belong to the
+      // same sign-in. Each cookie is still only ever sent to the hosts it was issued for.
+      const ok = allowedDomains.some(
+        (d) =>
+          cookieAppliesToPortalHost(cDom, hostOnly, d, {
+            includeSubdomains: opts.includeSubdomains,
+          }) ||
+          (opts.includeSubdomains !== false && isSameSite(cDom, d) && !isPublicSuffix(cDom)),
       );
       if (!ok) continue;
       const exp =
@@ -1977,23 +2396,40 @@ export class SessionManager {
         sameSite: c.sameSite === "Strict" || c.sameSite === "None" ? c.sameSite : "Lax",
       });
     }
-    const shouldVerify = Boolean(opts.verify && matched.length > 0);
-    const res = this.upsertCookies(cleanDomain, matched, {
+    const accepts = (host: string) => allowedDomains.some((d) => isSameSite(host, d));
+    const webStorage =
+      typeof context.pages === "function"
+        ? await readWebStorage(context.pages(), accepts).catch(() => ({}) as WebStorage)
+        : {};
+    const authHeaders = observedAuthHeaders(context).filter((h) => accepts(new URL(h.origin).hostname));
+    const holdsSignIn =
+      matched.some((c) => !isNonAuthCookieName(c.name)) ||
+      hasLiveStoredAuth({ webStorage, authHeaders }).live;
+    const shouldVerify = Boolean(opts.verify && holdsSignIn);
+    const saved = {
+      ...(Object.keys(webStorage).length > 0 ? { webStorage } : {}),
+      ...(authHeaders.length > 0 ? { authHeaders } : {}),
       profile: cleanProfile,
       verified: shouldVerify,
-      reauthed: Boolean(opts.reauthed && matched.length > 0),
+      reauthed: Boolean(opts.reauthed && holdsSignIn),
       clearPendingHandoff: shouldVerify,
       reconcileDeletions: opts.reconcileDeletions !== false,
       reconcileScopeDomains: allowedDomains,
       reconcileIncludeSubdomains: opts.includeSubdomains,
       baselineCookieKeys: opts.baselineCookieKeys,
       expectedRevision: opts.expectedRevision,
-    });
+    };
+    const res =
+      opts.sessionBorn === undefined
+        ? this.upsertCookies(cleanDomain, matched, saved)
+        : this.upsertCookies(cleanDomain, matched, { ...saved, allowCreate: false, sessionBorn: opts.sessionBorn });
+    if (!res.metadata) throw new Error(`SESSION_DELETED: ${cleanDomain} was signed out meanwhile, so nothing was saved.`);
     return {
       metadata: res.metadata,
       capturedCount: matched.length,
       deletedCount: res.deletedCount,
       liveCookieCount: res.liveCookieCount,
+      signedIn: holdsSignIn,
     };
   }
 
@@ -2001,17 +2437,35 @@ export class SessionManager {
    * Layer 1 Playwright Bridge: injects live unexpired encrypted cookies into a Playwright `BrowserContext`.
    */
   async injectIntoPlaywrightContext(
-    context: Pick<BrowserContext, "addCookies">,
+    context: Pick<BrowserContext, "addCookies"> &
+      Partial<Pick<BrowserContext, "addInitScript" | "pages" | "on">>,
     domain: string,
     profile = "default",
+    opts: {
+      /** Read a sign-in that is kept only to renew other sites. Never set it for an agent's request. */
+      use?: "site" | "sso";
+      /** Which stored cookies to load (default: all that are live). */
+      include?: (cookie: StoredSessionCookie) => boolean;
+    } = {},
   ): Promise<{ injectedCount: number; injectedCookieKeys: string[]; revision: number }> {
     const cleanDomain = normalizePortalDomain(domain);
     const cleanProfile = sanitizeProfileName(profile);
     const file = this.readRawFile(cleanDomain, cleanProfile);
-    if (!file) return { injectedCount: 0, injectedCookieKeys: [], revision: 0 };
+    if (!file || (file.metadata.config.ssoOnly && opts.use !== "sso")) {
+      return { injectedCount: 0, injectedCookieKeys: [], revision: 0 };
+    }
     const payload = this.decryptPayload(file, cleanDomain, cleanProfile);
     const nowSec = Math.floor(Date.now() / 1000);
-    const live = payload.cookies.filter((c) => !isCookieExpired(c, nowSec));
+    const live = payload.cookies.filter(
+      (c) => !isCookieExpired(c, nowSec) && (opts.include?.(c) ?? true),
+    );
+    if (typeof context.on === "function") observeAuthHeaders(context as Pick<BrowserContext, "on">);
+    if (payload.webStorage && typeof context.addInitScript === "function") {
+      await seedWebStorage(
+        context as Pick<BrowserContext, "addInitScript">,
+        payload.webStorage,
+      ).catch(() => 0);
+    }
     if (live.length === 0) {
       return { injectedCount: 0, injectedCookieKeys: [], revision: file.metadata.revision ?? 1 };
     }
@@ -2110,7 +2564,10 @@ export class SessionManager {
         invalidCount++;
         continue;
       }
-      if (!cookieAppliesToPortalHost(cDom, hostOnly, cleanDomain)) {
+      if (
+        !cookieAppliesToPortalHost(cDom, hostOnly, cleanDomain) &&
+        (!isSameSite(cDom, cleanDomain) || isPublicSuffix(cDom))
+      ) {
         unmatchedCount++;
         continue;
       }
@@ -2136,8 +2593,30 @@ export class SessionManager {
       });
     }
 
-    const shouldVerify = acceptedCount > 0 && opts.verify !== false;
+    const webStorage: WebStorage = {};
+    const rawOrigins = (raw as { origins?: unknown }).origins;
+    for (const entry of Array.isArray(rawOrigins) ? rawOrigins.slice(0, 50) : []) {
+      const o = entry as { origin?: unknown; localStorage?: unknown } | null;
+      if (!o || typeof o.origin !== "string" || !Array.isArray(o.localStorage)) continue;
+      let origin: URL;
+      try {
+        origin = new URL(o.origin);
+      } catch {
+        continue;
+      }
+      if (!isSameSite(origin.hostname, cleanDomain)) continue;
+      const local: Record<string, string> = {};
+      for (const kv of o.localStorage as Array<{ name?: unknown; value?: unknown } | null>) {
+        if (kv && typeof kv.name === "string" && typeof kv.value === "string") local[kv.name] = kv.value;
+      }
+      if (Object.keys(local).length > 0) webStorage[origin.origin] = { local };
+    }
+
+    const holdsSignIn =
+      matched.some((c) => !isNonAuthCookieName(c.name)) || hasLiveStoredAuth({ webStorage }).live;
+    const shouldVerify = holdsSignIn && opts.verify !== false;
     const res = this.upsertCookies(cleanDomain, matched, {
+      ...(Object.keys(webStorage).length > 0 ? { webStorage } : {}),
       profile: cleanProfile,
       verified: shouldVerify,
       clearPendingHandoff: shouldVerify,
@@ -2150,6 +2629,7 @@ export class SessionManager {
       invalidCount,
       unmatchedCount,
       liveCookieCount: res.liveCookieCount,
+      storageOriginCount: Object.keys(webStorage).length,
     };
   }
 
@@ -2234,6 +2714,7 @@ export class SessionManager {
         updatedAt: nowIso,
         ...(extra.lastKeepaliveAt ? { lastKeepaliveAt: extra.lastKeepaliveAt } : {}),
         ...(extra.lastVerifiedAt ? { lastVerifiedAt: extra.lastVerifiedAt } : {}),
+        ...(status === "expired" ? { lifetime: noteEnded(existing.metadata.lifetime) } : {}),
         pendingHandoffId: nextPendingId,
         pendingHandoffExpiresAt: nextPendingExp,
       };
@@ -2251,7 +2732,414 @@ export class SessionManager {
    * Uses revision guards to avoid overwriting newer cookies or resurrecting deleted sessions,
    * respects typed `bot_blocked` vs `auth_required` responses, and propagates one absolute deadline.
    */
-  async keepaliveOnce(
+  async keepaliveOnce(domain: string, opts: SessionNetworkOptions = {}): Promise<KeepaliveResult> {
+    const expiryBefore = opts.autoRecover === false ? undefined : this.signInCookieExpiry(domain, opts.profile);
+    const res = await this.checkKeepalive(domain, opts);
+    if (!res.ok || res.recovered || opts.autoRecover === false) return res;
+    // An expiry that has just moved forward is extended by every visit, so it is not an end to plan for.
+    const expiry = this.signInCookieExpiry(res.domain, res.profile);
+    const fixedExpiry = expiry !== undefined && expiry === expiryBefore ? expiry : undefined;
+    const renewed = await this.renewBeforeEnd(res.domain, res.profile, fixedExpiry, opts);
+    return renewed ? { ...res, renewed: true, rotatedCookies: res.rotatedCookies + renewed.rotatedCookies } : res;
+  }
+
+  /** When the last sign-in cookie with an expiry runs out, in epoch ms. */
+  private signInCookieExpiry(domain: string, profile?: string): number | undefined {
+    try {
+      const cleanDomain = normalizePortalDomain(domain);
+      const cleanProfile = sanitizeProfileName(profile);
+      const file = this.readRawFile(cleanDomain, cleanProfile);
+      if (!file) return undefined;
+      const nowSec = Date.now() / 1000;
+      // With several sign-in cookies the short one is usually renewed from the long one.
+      const expiries = this.decryptPayload(file, cleanDomain, cleanProfile)
+        .cookies.filter((c) => c.httpOnly && c.expires > nowSec && SESSION_COOKIE_RE.test(c.name))
+        .map((c) => c.expires * 1000);
+      return expiries.length > 0 ? Math.max(...expiries) : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  /** Signs in again while the session still works, when the site is known to end it soon. */
+  private async renewBeforeEnd(
+    cleanDomain: string,
+    cleanProfile: string,
+    cookieExpiresAt: number | undefined,
+    opts: SessionNetworkOptions,
+  ): Promise<SessionRecoveryResult | null> {
+    const meta = this.getStatus(cleanDomain, cleanProfile);
+    // The browser renews a device-bound cookie on demand, every few minutes; there is nothing to plan.
+    // Without a request that shows whether a session is alive, a renewal could not be checked.
+    if (!meta || meta.config.deviceBound || meta.renewalStopped || !meta.config.keepaliveUrl) return null;
+    const { lifetime, lastRenewalTriedAt, config } = meta;
+    const due = renewAt(lifetime, cookieExpiresAt);
+    if (due === undefined || Date.now() < due) return null;
+    const age = lifetime?.signedInAt !== undefined ? Date.now() - lifetime.signedInAt : RENEWAL_RETRY_MS;
+    const pause = Math.min(RENEWAL_RETRY_MS, Math.max(this.minKeepaliveIntervalMs, age / 20));
+    if (lastRenewalTriedAt && Date.now() - Date.parse(lastRenewalTriedAt) < pause) return null;
+    this.patchMetadata(cleanDomain, cleanProfile, (m) => ({ ...m, lastRenewalTriedAt: new Date().toISOString() }));
+    const res = await this.renewApart(cleanDomain, cleanProfile, config, opts);
+    if (res.ok) return res;
+    if (config.vaultRefs?.passwordRef || config.vaultRefs?.passkeyRef) {
+      this.noteRejectedSignIn(cleanDomain, cleanProfile, res);
+      this.patchMetadata(cleanDomain, cleanProfile, (m) => ({ ...m, renewalStopped: true }));
+    }
+    return null;
+  }
+
+  /**
+   * Makes the new sign-in in a copy that is thrown away, and takes it over only once the site has
+   * confirmed it. The session in use is never touched by an attempt that does not work out.
+   */
+  private async renewApart(
+    cleanDomain: string,
+    cleanProfile: string,
+    config: PortalSessionConfig,
+    opts: SessionNetworkOptions,
+  ): Promise<SessionRecoveryResult> {
+    const deadlineMs = opts.deadlineMs ?? Date.now() + DEFAULT_RECOVERY_TIMEOUT_MS;
+    const release = await this.acquireRecoveryLease(cleanDomain, cleanProfile, deadlineMs);
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "webrail-renewal-"));
+    try {
+      const copy = new SessionManager({
+        sessionsDir: path.join(dir, "sessions"),
+        handoffsDir: path.join(dir, "handoffs"),
+        passphrase: crypto.randomBytes(32).toString("hex"),
+        vault: this.vault,
+        minKeepaliveIntervalMs: this.minKeepaliveIntervalMs,
+      });
+      const parent = config.ssoParentDomain
+        ? {
+            domain: normalizePortalDomain(config.ssoParentDomain),
+            profile: sanitizeProfileName(config.ssoParentProfile ?? cleanProfile),
+          }
+        : null;
+      const born = this.copySessionTo(copy, cleanDomain, cleanProfile);
+      const parentBorn = parent ? this.copySessionTo(copy, parent.domain, parent.profile) : undefined;
+      const trial = { ...opts, profile: cleanProfile, proactive: true, observedAt: Date.now(), deadlineMs };
+      const res = await copy.recoverSession(cleanDomain, trial);
+      if (!res.ok) return res;
+      const allowLocal = opts.allowLocalhost ?? isLocalhostAllowedByEnv();
+      const alive = await copy.probeSessionAlive(cleanDomain, cleanProfile, config, trial, allowLocal);
+      if (alive !== true) {
+        return { ...res, ok: false, errorCode: "RENEWAL_NOT_CONFIRMED", error: `${cleanDomain} did not confirm the new sign-in.` };
+      }
+      if (!copy.copySessionTo(this, cleanDomain, cleanProfile, born)) {
+        return { ...res, ok: false, errorCode: "SESSION_DELETED", error: `${cleanDomain} was signed out meanwhile.` };
+      }
+      if (parent && parentBorn) copy.copySessionTo(this, parent.domain, parent.profile, parentBorn);
+      this.markVerified(cleanDomain, cleanProfile, { reauthed: true });
+      return res;
+    } finally {
+      release();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  /**
+   * Puts the cookies, tokens and settings of a session into another store, replacing what it has.
+   * Returns the time the session was created, or undefined when nothing was written.
+   */
+  private copySessionTo(
+    target: SessionManager,
+    cleanDomain: string,
+    cleanProfile: string,
+    /** Replace only this session of the target. */
+    sessionBorn?: string,
+  ): string | undefined {
+    const file = this.readRawFile(cleanDomain, cleanProfile);
+    if (!file) return undefined;
+    const payload = this.decryptPayload(file, cleanDomain, cleanProfile);
+    return target.withSessionLock(cleanDomain, cleanProfile, () => {
+      const existing = target.readRawFile(cleanDomain, cleanProfile);
+      if (sessionBorn !== undefined && existing?.metadata.createdAt !== sessionBorn) return undefined;
+      const metadata: SessionMetadata = {
+        ...(existing?.metadata ?? file.metadata),
+        revision: Math.max(existing?.metadata.revision ?? 0, file.metadata.revision ?? 0) + 1,
+      };
+      const before = existing ? target.decryptPayload(existing, cleanDomain, cleanProfile) : payload;
+      const next = {
+        ...before,
+        cookies: payload.cookies.map((c) => ({ ...c, rev: metadata.revision })),
+        webStorage: payload.webStorage,
+        authHeaders: payload.authHeaders,
+        deletedCookies: payload.deletedCookies,
+      };
+      writeAtomicSecureFile(
+        target.sessionFilePath(cleanDomain, cleanProfile),
+        JSON.stringify(target.encryptPayload(next, metadata, existing?.saltHex), null, 2) + "\n",
+      );
+      return metadata.createdAt;
+    });
+  }
+
+  /** Checks a session by opening the site in the saved browser. Returns null when that is not possible. */
+  /** The page a visitor with the person's settings gets; without an answer, the one of any visitor. */
+  private async hashWithSettings(
+    cleanDomain: string,
+    cleanProfile: string,
+    url: string,
+    method: "GET" | "POST" | "HEAD",
+    otherwise: string,
+    opts: SessionNetworkOptions & { deadlineMs: number },
+    allowLocal: boolean,
+  ): Promise<string> {
+    const visitor = asVisitor(this.selectCookiesForUrl(cleanDomain, url, cleanProfile), true);
+    if (!visitor.ephemeralCookieHeader || method !== "GET") return visibleTextHash(otherwise);
+    const resp = await executeHttp({
+      method,
+      url,
+      impersonate: "none",
+      cutLongAnswer: true,
+      timeoutMs: Math.min(assertWithinDeadline(opts.deadlineMs, "visitor check"), 10_000),
+      ...visitor,
+      enforcePublicHost: !allowLocal,
+      offline: isOfflineMode(opts.offline),
+      coalesce: false,
+      policyCheck: opts.policyCheck,
+      actionKind: "read",
+    }).catch(() => null);
+    return visibleTextHash(resp && resp.status >= 200 && resp.status < 300 ? resp.body : otherwise);
+  }
+
+  /** True when the request is answered instead of refused for its number. */
+  private async visitorGetsThrough(
+    cleanDomain: string,
+    cleanProfile: string,
+    url: string,
+    opts: SessionNetworkOptions & { deadlineMs: number },
+    allowLocal: boolean,
+    signedIn = false,
+  ): Promise<boolean> {
+    try {
+      const sel = this.selectCookiesForUrl(cleanDomain, url, cleanProfile);
+      const resp = await executeHttp({
+        method: "GET",
+        url,
+        impersonate: "none",
+        cutLongAnswer: true,
+        retryOnThrottle: false,
+        timeoutMs: Math.min(assertWithinDeadline(opts.deadlineMs, "visitor check"), 10_000),
+        ...(signedIn
+          ? { ephemeralCookieHeader: sel.cookieHeader, initialCookieJar: sel.cookieJar, signedInBrowser: sel.signedInBrowser }
+          : asVisitor(sel)),
+        enforcePublicHost: !allowLocal,
+        offline: isOfflineMode(opts.offline),
+        coalesce: false,
+        policyCheck: opts.policyCheck,
+        actionKind: "read",
+      });
+      return resp.status !== 429 && resp.status < 500;
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * Tries a new sign-in once an error has lasted, quietly: the session in use stays when it does not
+   * work out, nobody is asked, and no failure is counted. The saved password waits longer than a
+   * provider, and later tries are a day apart. Only an error of more than a day is brought to the person.
+   */
+  private async afterLastingError(
+    cleanDomain: string,
+    cleanProfile: string,
+    config: PortalSessionConfig,
+    opts: SessionNetworkOptions,
+    allowLocal: boolean,
+  ): Promise<Omit<KeepaliveResult, "domain" | "profile" | "latencyMs"> | null> {
+    const meta = this.getStatus(cleanDomain, cleanProfile);
+    if (!meta) return null;
+    const now = Date.now();
+    if (!meta.errorsSince) {
+      this.patchMetadata(cleanDomain, cleanProfile, (m) => ({ ...m, errorsSince: new Date(now).toISOString() }));
+      return null;
+    }
+    const lasted = now - Date.parse(meta.errorsSince);
+    const tries = meta.errorTries ?? 0;
+    const since = meta.errorTriedAt ? now - Date.parse(meta.errorTriedAt) : Infinity;
+    const due = tries === 0 ? lasted >= 10 * 60_000 : tries === 1 ? lasted >= 60 * 60_000 : since >= 24 * 60 * 60_000;
+    if (!due) return null;
+    this.patchMetadata(cleanDomain, cleanProfile, (m) => ({ ...m, errorTries: tries + 1, errorTriedAt: new Date(now).toISOString() }));
+    const deadlineMs = now + DEFAULT_RECOVERY_TIMEOUT_MS;
+    const quiet = { ...opts, profile: cleanProfile, proactive: true, ownBrowser: true, sessionBorn: meta.createdAt, deadlineMs, _visited: new Set<string>() };
+    /** The person signed out while this was going on. Nothing may bring the session back then. */
+    const signedOut = () => this.getStatus(cleanDomain, cleanProfile)?.createdAt !== meta.createdAt;
+    const gone = { ok: false, status: "empty" as const, rotatedCookies: 0, errorCode: "SESSION_DELETED", error: `${cleanDomain} was signed out meanwhile.` };
+    const release = await this.acquireRecoveryLease(cleanDomain, cleanProfile, deadlineMs);
+    let res: SessionRecoveryResult | null = null;
+    try {
+      if (config.ssoParentDomain && config.ssoRefreshUrl) res = await this.trySsoRejump(cleanDomain, cleanProfile, config, quiet, allowLocal);
+      if (!res?.ok && !signedOut() && lasted >= 60 * 60_000 && config.reauthUrl && (config.vaultRefs?.passwordRef || config.vaultRefs?.passkeyRef)) {
+        res = await this.tryVaultReauth(cleanDomain, cleanProfile, config, quiet, allowLocal);
+      }
+    } finally {
+      release();
+    }
+    if (signedOut()) return gone;
+    if (res?.ok) {
+      const { method } = res;
+      return {
+        ok: true,
+        status: this.getStatus(cleanDomain, cleanProfile)?.status ?? "active",
+        rotatedCookies: res.rotatedCookies,
+        verified: true,
+        recovered: true,
+        ...(method && method !== "human_handoff" ? { recoveryMethod: method } : {}),
+      };
+    }
+    if (tries < 2) return null;
+    const asked = await this.triggerMfaHandoff(cleanDomain, {
+      profile: cleanProfile,
+      url: config.reauthUrl ?? config.appUrl ?? `https://${cleanDomain}/`,
+      reason: `${cleanDomain} has answered this session with errors for more than a day while visitors get the page, and a new sign-in did not help.`,
+      webhookUrl: opts.webhookUrl ?? config.webhookUrl,
+      webhookFormat: config.webhookFormat,
+      allowLocalhost: allowLocal,
+      offline: isOfflineMode(opts.offline),
+      policyCheck: opts.policyCheck,
+      reuseExisting: true,
+    });
+    return { ok: false, status: "needs_mfa", rotatedCookies: 0, errorCode: asked.errorCode, error: asked.error, ...(asked.handoff ? { handoff: asked.handoff } : {}) };
+  }
+
+  /**
+   * The request that was learned for checks says nothing after all, so from now on the person's own
+   * page is opened. Its login form is proof that a session has ended. That it opens is proof of a live
+   * one only where a visitor is turned away.
+   */
+  private async checkByPage(
+    cleanDomain: string,
+    cleanProfile: string,
+    config: PortalSessionConfig,
+    opts: SessionNetworkOptions & { deadlineMs: number },
+    allowLocal: boolean,
+  ): Promise<KeepaliveResult | null> {
+    const { appUrl } = config;
+    if (!appUrl || !hasSavedBrowserFor(cleanDomain, cleanProfile)) return null;
+    const tells =
+      config.browserTellsSignIn ??
+      (await visitorIsTurnedAway({
+        domain: cleanDomain,
+        url: appUrl,
+        deadlineMs: Math.min(opts.deadlineMs, Date.now() + 15_000),
+        allowLocalhost: allowLocal,
+        policyCheck: opts.policyCheck,
+      }));
+    const meta = this.configure(
+      cleanDomain,
+      { browserTellsSignIn: tells, keepaliveUrl: appUrl, keepaliveVia: "browser" },
+      cleanProfile,
+    );
+    return this.keepaliveInBrowser(cleanDomain, cleanProfile, meta.config, opts, allowLocal);
+  }
+
+  private async keepaliveInBrowser(
+    cleanDomain: string,
+    cleanProfile: string,
+    config: PortalSessionConfig,
+    opts: SessionNetworkOptions,
+    allowLocal: boolean,
+  ): Promise<KeepaliveResult | null> {
+    if (!hasSavedBrowserFor(cleanDomain, cleanProfile)) return null;
+    const deadlineMs = opts.deadlineMs ?? Date.now() + DEFAULT_RECOVERY_TIMEOUT_MS;
+    const visit = await this.visitSite(cleanDomain, cleanProfile, config, { ...opts, deadlineMs }, allowLocal, "saved");
+    if (!visit) return null;
+    const base = { domain: cleanDomain, profile: cleanProfile, rotatedCookies: visit.capturedCount, latencyMs: 0 };
+    if (visit.signedInAgain && visit.signedIn !== false) {
+      const meta = this.markVerified(cleanDomain, cleanProfile, { reauthed: true });
+      return { ...base, ok: true, status: meta?.status ?? "active", verified: true, recovered: true, recoveryMethod: "sso_rejump" };
+    }
+    if (visit.refused) {
+      const status = this.getStatus(cleanDomain, cleanProfile)?.status ?? "active";
+      // Some sites answer with an error to a session they cannot read. Being down for everybody who is
+      // signed in looks the same, so this is a suspicion and no end of the session.
+      const page = config.appUrl ?? config.keepaliveUrl ?? `https://${cleanDomain}/`;
+      const suspicious =
+        (visit.status ?? 0) >= 500 &&
+        (await this.visitorGetsThrough(cleanDomain, cleanProfile, page, { ...opts, deadlineMs: Date.now() + 10_000 }, allowLocal));
+      if (suspicious) {
+        const back = opts.autoRecover === false ? null : await this.afterLastingError(cleanDomain, cleanProfile, config, opts, allowLocal);
+        if (back) return { ...base, ...back };
+        return {
+          ...base,
+          ok: false,
+          status,
+          errorCode: "SITE_ERROR",
+          error: `${cleanDomain} answers this session with HTTP ${visit.status} while visitors get the page. The site may be down, so nothing was changed. If it lasts, a new sign-in is tried.`,
+        };
+      }
+      return {
+        ...base,
+        ok: false,
+        status,
+        errorCode: "BOT_BLOCKED",
+        error: `${cleanDomain} did not let the background browser in, so this check cannot tell whether the session is still signed in. Nothing was changed; the next check tries again.`,
+      };
+    }
+    if (this.getStatus(cleanDomain, cleanProfile)?.errorsSince) {
+      this.patchMetadata(cleanDomain, cleanProfile, (m) => ({ ...m, errorsSince: undefined, errorTries: undefined, errorTriedAt: undefined }));
+    }
+    if (visit.signedIn === null && !config.browserTellsSignIn) {
+      return {
+        ...base,
+        ok: true,
+        status: this.getStatus(cleanDomain, cleanProfile)?.status ?? "active",
+        verified: false,
+        warning: `${cleanDomain} shows visitors the same page, so opening it cannot confirm that the session is still signed in. Set --keepalive-url to a page or request that only signed-in users can open.`,
+      };
+    }
+    if (visit.signedIn !== false) {
+      const meta = this.markVerified(cleanDomain, cleanProfile, { keepalive: true });
+      return { ...base, ok: true, status: meta?.status ?? "active", verified: true };
+    }
+    // Now it is known that this page turns away whoever is not signed in.
+    if (config.browserTellsSignIn === false) this.configure(cleanDomain, { browserTellsSignIn: true }, cleanProfile);
+    this.markStatus(cleanDomain, cleanProfile, "expired", { preserveActiveNeedsMfa: true });
+    if (opts.autoRecover === false) {
+      return {
+        ...base,
+        ok: false,
+        status: "expired",
+        errorCode: "AUTH_REQUIRED",
+        error: `${cleanDomain} shows its login page.`,
+      };
+    }
+    const rec = await this.recoverSession(cleanDomain, { ...opts, profile: cleanProfile, deadlineMs });
+    return {
+      ...base,
+      ok: rec.ok,
+      status: this.getStatus(cleanDomain, cleanProfile)?.status ?? "expired",
+      rotatedCookies: rec.rotatedCookies,
+      recovered: rec.ok,
+      ...(rec.method && rec.method !== "human_handoff" ? { recoveryMethod: rec.method } : {}),
+      ...(rec.handoff ? { handoff: rec.handoff } : {}),
+      ...(rec.ok ? {} : { errorCode: rec.errorCode ?? "AUTH_REQUIRED", error: rec.error }),
+    };
+  }
+
+  /**
+   * Takes the next check of a session, so that of several processes only one sends it. Returns false
+   * when `stillDue` no longer holds for the stored state.
+   */
+  claimKeepalive(domain: string, profile: string, stillDue: (meta: SessionMetadata) => boolean): boolean {
+    let claimed = false;
+    this.patchMetadata(normalizePortalDomain(domain), sanitizeProfileName(profile), (m) => {
+      if (!stillDue(m)) return m;
+      claimed = true;
+      return { ...m, lastKeepaliveAt: new Date().toISOString() };
+    });
+    return claimed;
+  }
+
+  /** How often this session should be checked, from what is known about the site. */
+  keepaliveIntervalFor(meta: SessionMetadata): number {
+    const base = meta.config.keepaliveIntervalMs ?? DEFAULT_KEEPALIVE_INTERVAL_MS;
+    const learned = learnedIntervalMs(meta.lifetime, base, this.minKeepaliveIntervalMs);
+    return meta.config.keepaliveVia === "browser" ? Math.max(learned, MIN_BROWSER_KEEPALIVE_MS) : learned;
+  }
+
+  private async checkKeepalive(
     domain: string,
     opts: SessionNetworkOptions = {},
   ): Promise<KeepaliveResult> {
@@ -2296,31 +3184,40 @@ export class SessionManager {
       const offline = isOfflineMode(opts.offline);
       const allowLocal =
         opts.allowLocalhost ??
-        (process.env.VITEST === "true" || process.env.WEBRAIL_ALLOW_LOCALHOST === "true");
+        isLocalhostAllowedByEnv();
 
       assertNetworkAllowed(`session keepalive ${cleanDomain}`, offline);
+      if (status.config.keepaliveVia === "browser") {
+        const visited = await this.keepaliveInBrowser(cleanDomain, cleanProfile, status.config, opts, allowLocal);
+        if (visited) return { ...visited, latencyMs: Math.round(performance.now() - start) };
+      }
       assertSafePublicUrlSync(keepaliveUrl, { allowLocalhost: allowLocal });
-      opts.policyCheck?.(keepaliveUrl, "read");
+      const actionKind = keepaliveActionKind(status.config);
+      opts.policyCheck?.(keepaliveUrl, actionKind);
       await assertSafePublicUrl(keepaliveUrl, { allowLocalhost: allowLocal });
 
       const sel = this.selectCookiesForUrl(cleanDomain, keepaliveUrl, cleanProfile);
       const observedRevision = sel.revision;
+      const observedAt = Date.now();
       redactionValues = sel.redactionValues;
-      const method = status.config.keepaliveMethod ?? "GET";
       const pingBudget = assertWithinDeadline(deadlineMs, "keepalive HTTP ping");
 
       const resp = await executeHttp({
-        method,
+        method: status.config.keepaliveMethod ?? "GET",
         url: keepaliveUrl,
         impersonate: "none",
+        cutLongAnswer: true,
         timeoutMs: pingBudget,
+        headers: sel.authHeaders,
+        vaultHeaderNames: Object.keys(sel.authHeaders),
         ephemeralCookieHeader: sel.cookieHeader,
         initialCookieJar: sel.cookieJar,
+        signedInBrowser: sel.signedInBrowser,
         enforcePublicHost: !allowLocal,
         offline,
         coalesce: false,
         policyCheck: opts.policyCheck,
-        actionKind: "read",
+        actionKind,
       });
 
       const ct = resp.headers["content-type"] ?? "text/html";
@@ -2336,10 +3233,98 @@ export class SessionManager {
         failure?.kind === "bot_blocked" ||
         failure?.kind === "rate_limited" ||
         failure?.kind === "geo_restricted";
+      const succeeded = !failure && resp.status >= 200 && resp.status < 400;
+      const signedIn = succeeded
+        ? await this.judgeKeepaliveResponse(
+            cleanDomain,
+            cleanProfile,
+            status.config,
+            resp,
+            { ...opts, deadlineMs },
+            allowLocal,
+          )
+        : null;
       const isAuthExpired =
-        !isBotOrRateBlocked && (failure?.kind === "auth_required" || resp.status === 401);
+        !isBotOrRateBlocked &&
+        (failure?.kind === "auth_required" || resp.status === 401 || signedIn === false);
+      // Some sites answer 400 or 404 to a request with a session they no longer know.
+      const unclear =
+        !isBotOrRateBlocked && !isAuthExpired && resp.status >= 400 && resp.status < 500 && resp.status !== 403;
+      // A site can also answer "too many requests" to a session it no longer takes: because it lets only
+      // people who are signed in send such requests, or when a visitor gets the page at the same moment.
+      // Then the limit is not what stands in the way. The same goes for an error of the server.
+      const onlyThisSession =
+        (failure?.kind === "rate_limited" || (resp.status >= 500 && failure?.kind !== "bot_blocked")) &&
+        status.config.keepaliveVia !== "browser" &&
+        hasSavedBrowserFor(cleanDomain, cleanProfile) &&
+        (/(?:suspect|looks? like|appears?|seems?)[^.<]{0,60}\b(?:automated|robot|bot|script)|unusual traffic/i.test(resp.body.slice(0, 60_000)) ||
+          await this.visitorGetsThrough(cleanDomain, cleanProfile, keepaliveUrl, { ...opts, deadlineMs }, allowLocal));
+      if ((unclear || onlyThisSession) && status.config.keepaliveVia !== "browser") {
+        const visited = await this.keepaliveInBrowser(cleanDomain, cleanProfile, status.config, opts, allowLocal);
+        if (visited && visited.verified !== false && visited.errorCode !== "BOT_BLOCKED") {
+          return { ...visited, latencyMs: Math.round(performance.now() - start) };
+        }
+        if (onlyThisSession && visited?.ok) {
+          // The visit can have renewed the session. The same request passes again then.
+          const again = await this.visitorGetsThrough(cleanDomain, cleanProfile, keepaliveUrl, { ...opts, deadlineMs: Date.now() + 10_000 }, allowLocal, true);
+          if (again) {
+            const meta = this.markVerified(cleanDomain, cleanProfile, { keepalive: true });
+            return { ...visited, status: meta?.status ?? "active", verified: true, recovered: true, latencyMs: Math.round(performance.now() - start) };
+          }
+        }
+      }
+      if (failure?.kind === "bot_blocked" && status.config.keepaliveVia !== "browser") {
+        const visited = await this.keepaliveInBrowser(cleanDomain, cleanProfile, status.config, opts, allowLocal);
+        if (visited?.ok) {
+          this.patchMetadata(cleanDomain, cleanProfile, (m) => ({
+            ...m,
+            config: { ...m.config, keepaliveVia: "browser" },
+          }));
+          return { ...visited, latencyMs: Math.round(performance.now() - start) };
+        }
+      }
 
-      if (!isAuthExpired && !failure && resp.status >= 200 && resp.status < 400) {
+      if (succeeded && signedIn === null && status.config.learned?.includes("keepaliveUrl") && status.config.keepaliveVia !== "browser") {
+        // A quick request had a short time. Opening the page, and signing in again, get their own.
+        const visited = await this.checkByPage(
+          cleanDomain,
+          cleanProfile,
+          status.config,
+          { ...opts, deadlineMs: opts.deadlineMs ?? Date.now() + DEFAULT_RECOVERY_TIMEOUT_MS },
+          allowLocal,
+        );
+        if (visited) return { ...visited, latencyMs: Math.round(performance.now() - start) };
+      }
+      // The request still slides the idle timeout, but a page everyone can open proves nothing.
+      if (succeeded && signedIn === null) {
+        const ingested = this.ingestTransientCookies(cleanDomain, resp.ephemeralCookies, {
+          profile: cleanProfile,
+          keepalive: true,
+          expectedRevision: observedRevision,
+          observedAt,
+          allowCreate: false,
+        });
+        const current = this.getStatus(cleanDomain, cleanProfile);
+        return {
+          ok: Boolean(current),
+          domain: cleanDomain,
+          profile: cleanProfile,
+          status: current?.status ?? "empty",
+          httpStatus: resp.status,
+          rotatedCookies: ingested.rotatedCount,
+          verified: false,
+          warning: `${redactUrlForLog(keepaliveUrl)} shows signed-out visitors the same page, so it cannot confirm that the session is still signed in. Use a URL that returns 401 when signed out, or set --keepalive-expect "<text only signed-in users see>".`,
+          latencyMs: Math.round(performance.now() - start),
+          ...(current
+            ? {}
+            : {
+                errorCode: "SESSION_DELETED",
+                error: `Session for ${cleanDomain} was deleted while keepalive was in flight.`,
+              }),
+        };
+      }
+
+      if (succeeded && !isAuthExpired) {
         const hasCookies = Boolean(resp.ephemeralCookies && resp.ephemeralCookies.length > 0);
         if (hasCookies) {
           const ingested = this.ingestTransientCookies(cleanDomain, resp.ephemeralCookies, {
@@ -2347,6 +3332,7 @@ export class SessionManager {
             verify: true,
             keepalive: true,
             expectedRevision: observedRevision,
+            observedAt,
             allowCreate: false,
           });
           if (ingested.staleSkipped) {
@@ -2390,6 +3376,7 @@ export class SessionManager {
             status: refreshed?.status ?? "active",
             httpStatus: resp.status,
             rotatedCookies: ingested.rotatedCount,
+            verified: true,
             latencyMs: Math.round(performance.now() - start),
           };
         }
@@ -2420,6 +3407,7 @@ export class SessionManager {
           status: verified.status,
           httpStatus: resp.status,
           rotatedCookies: 0,
+          verified: true,
           staleSkipped: verified.revision > observedRevision + 1 ? true : undefined,
           latencyMs: Math.round(performance.now() - start),
         };
@@ -2467,7 +3455,11 @@ export class SessionManager {
           const rec = await this.recoverSession(cleanDomain, {
             ...opts,
             profile: cleanProfile,
-            deadlineMs,
+            // Signing in takes longer than a ping, so give it its own budget unless one was set.
+            deadlineMs:
+              opts.deadlineMs ??
+              (opts.timeoutMs !== undefined ? deadlineMs : Date.now() + DEFAULT_RECOVERY_TIMEOUT_MS),
+            observedAt,
           });
           if (rec.ok) {
             return {
@@ -2479,7 +3471,10 @@ export class SessionManager {
               rotatedCookies: rec.rotatedCookies,
               recovered: true,
               recoveryMethod:
-                rec.method === "sso_rejump" || rec.method === "vault_reauth"
+                rec.method === "sso_rejump" ||
+                rec.method === "browser_refresh" ||
+                rec.method === "saved_browser" ||
+                rec.method === "vault_reauth"
                   ? rec.method
                   : undefined,
               latencyMs: Math.round(performance.now() - start),
@@ -2583,7 +3578,7 @@ export class SessionManager {
             .map((m) => m.domain);
 
     let running = true;
-    const timers: ReturnType<typeof setInterval>[] = [];
+    const timers = new Map<string, ReturnType<typeof setTimeout>>();
     const inFlight = new Map<string, Promise<KeepaliveResult>>();
     const effectiveIntervalsMs: Record<string, number> = {};
 
@@ -2643,34 +3638,38 @@ export class SessionManager {
       return tickPromise;
     };
 
-    for (const d of targetDomains) {
-      let configuredInterval: number | undefined;
+    const intervalFor = (d: string): number => {
+      let meta: SessionMetadata | null = null;
       try {
-        configuredInterval = this.getStatus(d, cleanProfile)?.config.keepaliveIntervalMs;
+        meta = this.getStatus(d, cleanProfile);
       } catch {
-        configuredInterval = undefined;
+        // unreadable session: keep the default pace, the tick reports the problem
       }
-      const rawInterval =
-        opts.intervalMs ?? configuredInterval ?? DEFAULT_KEEPALIVE_INTERVAL_MS;
-      const effectiveMs = validateKeepaliveIntervalMs(rawInterval, {
+      const wanted =
+        opts.intervalMs ?? (meta ? this.keepaliveIntervalFor(meta) : DEFAULT_KEEPALIVE_INTERVAL_MS);
+      return validateKeepaliveIntervalMs(wanted, {
         minMs: this.minKeepaliveIntervalMs,
         maxMs: MAX_KEEPALIVE_INTERVAL_MS,
       });
-      effectiveIntervalsMs[d] = effectiveMs;
-      const timer = setInterval(() => {
+    };
+    // The interval is asked for again after every check, because a check can teach a shorter one.
+    const schedule = (d: string) => {
+      effectiveIntervalsMs[d] = intervalFor(d);
+      const timer = setTimeout(() => {
         if (!running) return;
-        void runDomainTick(d);
-      }, effectiveMs);
-      if (opts.unref !== false && typeof timer.unref === "function") {
-        timer.unref();
-      }
-      timers.push(timer);
-    }
+        void runDomainTick(d).finally(() => {
+          if (running) schedule(d);
+        });
+      }, effectiveIntervalsMs[d]);
+      if (opts.unref !== false && typeof timer.unref === "function") timer.unref();
+      timers.set(d, timer);
+    };
+    for (const d of targetDomains) schedule(d);
 
     const stop = () => {
       running = false;
-      for (const t of timers) clearInterval(t);
-      timers.length = 0;
+      for (const t of timers.values()) clearTimeout(t);
+      timers.clear();
     };
 
     const waitForIdle = async () => {
@@ -2704,17 +3703,16 @@ export class SessionManager {
   private loadRecentFailures(cleanDomain: string, cleanProfile: string): number[] {
     const now = Date.now();
     const sKey = this.scopeKey(cleanDomain, cleanProfile);
-    const memRecent = (SHARED_FAILURE_HISTORY.get(sKey) ?? []).filter(
-      (ts) => Number.isFinite(ts) && now - ts <= CIRCUIT_BREAKER_WINDOW_MS,
-    );
+    const memRecent = pruneFailures(SHARED_FAILURE_HISTORY.get(sKey), now);
     let diskRecent: number[] = [];
     try {
       const file = this.readRawFile(cleanDomain, cleanProfile);
       if (file) {
         const payload = this.decryptPayload(file, cleanDomain, cleanProfile);
-        diskRecent = (payload.recoveryFailures ?? []).filter(
-          (ts) => Number.isFinite(ts) && now - ts <= CIRCUIT_BREAKER_WINDOW_MS,
-        );
+        // Disk is authoritative: another process may have signed in and cleared the streak.
+        diskRecent = pruneFailures(payload.recoveryFailures, now);
+        SHARED_FAILURE_HISTORY.set(sKey, diskRecent);
+        return diskRecent;
       }
     } catch {
       // ignore read errors when checking cooldown
@@ -2729,16 +3727,21 @@ export class SessionManager {
   }
 
   private checkCircuitBreaker(cleanDomain: string, cleanProfile: string): boolean {
-    const recent = this.loadRecentFailures(cleanDomain, cleanProfile);
-    return recent.length >= CIRCUIT_BREAKER_MAX_FAILURES;
+    return this.cooldownUntilMs(cleanDomain, cleanProfile) > Date.now();
   }
 
-  private recordRecoveryFailure(cleanDomain: string, cleanProfile: string): void {
+  /** Epoch ms until which automatic sign-in is paused (0 when it is allowed). */
+  private cooldownUntilMs(cleanDomain: string, cleanProfile: string): number {
+    const failures = this.loadRecentFailures(cleanDomain, cleanProfile);
+    const pause = recoveryCooldownMs(failures.length);
+    return pause > 0 ? failures[failures.length - 1]! + pause : 0;
+  }
+
+  /** Records one failed recovery and returns the length of the current failure streak. */
+  private recordRecoveryFailure(cleanDomain: string, cleanProfile: string): number {
     const now = Date.now();
     const sKey = this.scopeKey(cleanDomain, cleanProfile);
-    const recent = (SHARED_FAILURE_HISTORY.get(sKey) ?? []).filter(
-      (ts) => Number.isFinite(ts) && now - ts <= CIRCUIT_BREAKER_WINDOW_MS,
-    );
+    const recent = pruneFailures(SHARED_FAILURE_HISTORY.get(sKey), now);
     recent.push(now);
     SHARED_FAILURE_HISTORY.set(sKey, recent);
 
@@ -2749,17 +3752,13 @@ export class SessionManager {
         const payload = this.decryptPayload(existing, cleanDomain, cleanProfile);
         const merged = Array.from(
           new Set([
-            ...(payload.recoveryFailures ?? []).filter(
-              (ts) => Number.isFinite(ts) && now - ts <= CIRCUIT_BREAKER_WINDOW_MS,
-            ),
+            ...pruneFailures(payload.recoveryFailures, now),
             now,
           ]),
         ).sort((a, b) => a - b);
         SHARED_FAILURE_HISTORY.set(sKey, merged);
-        const cooldownUntil =
-          merged.length >= CIRCUIT_BREAKER_MAX_FAILURES
-            ? new Date(merged[merged.length - 1]! + CIRCUIT_BREAKER_WINDOW_MS).toISOString()
-            : existing.metadata.cooldownUntil;
+        const pauseMs = recoveryCooldownMs(merged.length);
+        const cooldownUntil = pauseMs > 0 ? new Date(now + pauseMs).toISOString() : undefined;
         const nextMeta: SessionMetadata = {
           ...existing.metadata,
           revision: (existing.metadata.revision ?? 0) + 1,
@@ -2778,6 +3777,125 @@ export class SessionManager {
       });
     } catch {
       // keep in-memory circuit breaker even if session file does not exist yet
+    }
+    return (SHARED_FAILURE_HISTORY.get(sKey) ?? recent).length;
+  }
+
+  /**
+   * Automatic sign-in stopped working: alert a person once the streak pauses it, or at once when
+   * retrying cannot help. The session stays `expired`; only the hand-off and webhook are added.
+   */
+  private async alertOnReauthFailure(
+    cleanDomain: string,
+    cleanProfile: string,
+    config: PortalSessionConfig,
+    failed: SessionRecoveryResult,
+    failureCount: number,
+    opts: SessionNetworkOptions & { deadlineMs: number },
+    allowLocal: boolean,
+  ): Promise<SessionRecoveryResult> {
+    if (failed.needsMfa) return failed;
+    if (
+      failureCount < CIRCUIT_BREAKER_MAX_FAILURES &&
+      !NON_RETRYABLE_REAUTH_CODES.has(failed.errorCode ?? "")
+    ) {
+      return failed;
+    }
+    // One alert per hand-off: later retries stay quiet until that hand-off expires unanswered.
+    const pending = this.getStatus(cleanDomain, cleanProfile);
+    if (pending && hasActivePendingHandoff(pending.pendingHandoffId, pending.pendingHandoffExpiresAt)) {
+      const handoff = await loadHumanHandoff(pending.pendingHandoffId!, {
+        allowLocalhost: allowLocal,
+        dir: this.handoffsDir,
+      }).catch(() => null);
+      if (handoff && !handoff.resolvedAt) {
+        const resumeCommand = this.formatResumeCommand(cleanDomain, cleanProfile, handoff);
+        return {
+          ...failed,
+          handoff,
+          resumeCommand,
+          error: `${failed.error ?? failed.errorCode} Sign in manually with: ${resumeCommand}`,
+        };
+      }
+    }
+    const alert = await this.triggerMfaHandoff(cleanDomain, {
+      profile: cleanProfile,
+      url: config.reauthUrl ?? config.keepaliveUrl ?? `https://${cleanDomain}`,
+      reason: `Automatic sign-in to ${cleanDomain} failed ${failureCount} time${failureCount === 1 ? "" : "s"} in a row and is paused (${failed.error ?? failed.errorCode ?? "unknown error"}).`,
+      webhookUrl: opts.webhookUrl ?? config.webhookUrl,
+      webhookFormat: config.webhookFormat,
+      allowLocalhost: allowLocal,
+      offline: isOfflineMode(opts.offline),
+      policyCheck: opts.policyCheck,
+      // The sign-in attempt may have used up the budget; the alert must still go out.
+      deadlineMs: Math.max(opts.deadlineMs, Date.now() + 8000),
+      statusOnHandoff: "expired",
+      // Nobody may be watching an unattended job, so the link has to outlast the night.
+      handoffTtlMs: 24 * 60 * 60 * 1000,
+    });
+    return {
+      ...failed,
+      handoff: alert.handoff,
+      resumeCommand: alert.resumeCommand,
+      webhookDelivered: alert.webhookDelivered,
+      error: `${failed.error ?? failed.errorCode} Sign in manually with: ${alert.resumeCommand}`,
+    };
+  }
+
+  /**
+   * Cross-process lease so only one process signs in to a portal at a time. Others wait, then reuse
+   * the session it saved instead of posting the same one-time code again.
+   */
+  private async acquireRecoveryLease(
+    cleanDomain: string,
+    cleanProfile: string,
+    deadlineMs: number,
+  ): Promise<() => void> {
+    fs.mkdirSync(this.sessionsDir, { recursive: true, mode: 0o700 });
+    assertSafeNotSymlink(this.sessionsDir);
+    const leasePath = `${this.sessionFilePath(cleanDomain, cleanProfile)}.recovery`;
+    assertSafeNotSymlink(leasePath);
+    const token = `${process.pid}:${crypto.randomBytes(8).toString("hex")}`;
+    for (;;) {
+      try {
+        fs.writeFileSync(leasePath, token, { flag: "wx", mode: 0o600 });
+        return () => {
+          try {
+            if (fs.readFileSync(leasePath, "utf-8") === token) fs.unlinkSync(leasePath);
+          } catch {
+            // already released
+          }
+        };
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException)?.code !== "EEXIST") throw err;
+      }
+      try {
+        const st = fs.statSync(leasePath);
+        const ownerPid = Number(fs.readFileSync(leasePath, "utf-8").split(":")[0]);
+        const ageMs = Date.now() - st.mtimeMs;
+        const ownerGone = ownerPid > 0 ? !isPidAliveForLock(ownerPid) : ageMs > 2000;
+        if (ownerGone || ageMs > RECOVERY_LEASE_STALE_MS) {
+          if (fs.statSync(leasePath).ino === st.ino) fs.unlinkSync(leasePath);
+          continue;
+        }
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException)?.code === "ENOENT") continue;
+        throw err;
+      }
+      assertWithinDeadline(deadlineMs, "another process finished signing in");
+      await new Promise((r) => setTimeout(r, 60 + Math.floor(Math.random() * 60)));
+    }
+  }
+
+  /** True when the session was signed in again after `sinceMs`, so a new login would be redundant. */
+  private wasReauthedSince(cleanDomain: string, cleanProfile: string, sinceMs: number): boolean {
+    try {
+      const meta = this.getStatus(cleanDomain, cleanProfile);
+      if (!meta?.lastReauthAt) return false;
+      const live = meta.status === "active" || meta.status === "expiring";
+      return live && Date.parse(meta.lastReauthAt) > sinceMs;
+    } catch {
+      return false;
     }
   }
 
@@ -2894,7 +4012,9 @@ export class SessionManager {
         };
       }
 
-      const existingFlight = SHARED_IN_FLIGHT_RECOVERIES.get(sKey);
+      // A planned renewal gives up where a real recovery asks for help, so the two never share a result.
+      const flightKey = opts.proactive ? `${sKey}::renewal` : sKey;
+      const existingFlight = SHARED_IN_FLIGHT_RECOVERIES.get(flightKey);
       if (existingFlight) {
         if (opts._waiterKey) {
           addWaitEdge(opts._waiterKey, sKey);
@@ -2911,12 +4031,30 @@ export class SessionManager {
       nextVisited.add(sKey);
       const deadlineMs = resolveDeadlineMs(opts, DEFAULT_RECOVERY_TIMEOUT_MS);
 
-      const task = this.recoverSessionInternal(cleanDomain, cleanProfile, {
-        ...opts,
-        deadlineMs,
-        _visited: nextVisited,
-      });
-      SHARED_IN_FLIGHT_RECOVERIES.set(sKey, task);
+      const failedAt = opts.observedAt ?? Date.now();
+      const task = (async (): Promise<SessionRecoveryResult> => {
+        const release = await this.acquireRecoveryLease(cleanDomain, cleanProfile, deadlineMs);
+        try {
+          if (!opts.force && this.wasReauthedSince(cleanDomain, cleanProfile, failedAt)) {
+            return {
+              ok: true,
+              domain: cleanDomain,
+              profile: cleanProfile,
+              method: "vault_reauth",
+              rotatedCookies: 0,
+              latencyMs: Math.round(performance.now() - start),
+            };
+          }
+          return await this.recoverSessionInternal(cleanDomain, cleanProfile, {
+            ...opts,
+            deadlineMs,
+            _visited: nextVisited,
+          });
+        } finally {
+          release();
+        }
+      })();
+      SHARED_IN_FLIGHT_RECOVERIES.set(flightKey, task);
       if (opts._waiterKey) {
         addWaitEdge(opts._waiterKey, sKey);
       }
@@ -2926,8 +4064,8 @@ export class SessionManager {
         if (opts._waiterKey) {
           removeWaitEdge(opts._waiterKey, sKey);
         }
-        if (SHARED_IN_FLIGHT_RECOVERIES.get(sKey) === task) {
-          SHARED_IN_FLIGHT_RECOVERIES.delete(sKey);
+        if (SHARED_IN_FLIGHT_RECOVERIES.get(flightKey) === task) {
+          SHARED_IN_FLIGHT_RECOVERIES.delete(flightKey);
         }
       }
     } catch (err) {
@@ -2990,14 +4128,26 @@ export class SessionManager {
     const offline = isOfflineMode(opts.offline);
     const allowLocal =
       opts.allowLocalhost ??
-      (process.env.VITEST === "true" || process.env.WEBRAIL_ALLOW_LOCALHOST === "true");
+      isLocalhostAllowedByEnv();
 
     try {
       const meta = this.getStatus(cleanDomain, cleanProfile);
       const config = meta?.config ?? {};
-
+      opts = { ...opts, sessionBorn: meta?.createdAt };
+      const signedOutMeanwhile = (): SessionRecoveryResult | null =>
+        meta && this.getStatus(cleanDomain, cleanProfile)?.createdAt !== meta.createdAt
+          ? {
+              ok: false,
+              domain: cleanDomain,
+              profile: cleanProfile,
+              rotatedCookies: 0,
+              latencyMs: Math.round(performance.now() - start),
+              errorCode: "SESSION_DELETED",
+              error: `${cleanDomain} was signed out meanwhile.`,
+            }
+          : null;
       // M27: If an unresolved unexpired MFA handoff already exists (and not forced), reuse it cleanly
-      if (!opts.force) {
+      if (!opts.force && !opts.proactive) {
         const reusable = await this.loadReusablePendingHandoff(meta, allowLocal);
         if (reusable) {
           const resumeCommand = this.formatResumeCommand(cleanDomain, cleanProfile, reusable);
@@ -3019,14 +4169,19 @@ export class SessionManager {
       }
 
       if (!opts.force && this.checkCircuitBreaker(cleanDomain, cleanProfile)) {
+        const until = new Date(this.cooldownUntilMs(cleanDomain, cleanProfile)).toISOString();
+        const resumeCommand = meta?.pendingHandoffId
+          ? `npx webrail resume ${meta.pendingHandoffId}${cleanProfile !== "default" ? ` --profile ${cleanProfile}` : ""}`
+          : this.formatResumeCommand(cleanDomain, cleanProfile);
         return {
           ok: false,
           domain: cleanDomain,
           profile: cleanProfile,
           rotatedCookies: 0,
+          resumeCommand,
           latencyMs: Math.round(performance.now() - start),
           errorCode: "SESSION_RECOVERY_COOLDOWN",
-          error: `SESSION_RECOVERY_COOLDOWN: Paused automatic re-auth for ${cleanDomain} after ${CIRCUIT_BREAKER_MAX_FAILURES} consecutive failures to prevent account lockout. Retry later or pass force: true.`,
+          error: `SESSION_RECOVERY_COOLDOWN: Automatic sign-in to ${cleanDomain} is paused until ${until} after repeated failures, so the account is not locked. Sign in manually with: ${resumeCommand}`,
         };
       }
 
@@ -3046,6 +4201,30 @@ export class SessionManager {
 
       assertWithinDeadline(opts.deadlineMs, "session recovery");
 
+      // A 403 often means "signed in, but not allowed". Signing in again would not help and would
+      // repeat on every run, so check the live session first.
+      if (opts.triggerStatus === 403 && !opts.force && meta) {
+        const alive = await this.probeSessionAlive(cleanDomain, cleanProfile, config, opts, allowLocal);
+        const justSignedIn =
+          meta.lastReauthAt !== undefined &&
+          Date.now() - Date.parse(meta.lastReauthAt) < FORBIDDEN_AFTER_REAUTH_MS;
+        if (alive === true || (alive === null && justSignedIn)) {
+          return {
+            ok: false,
+            domain: cleanDomain,
+            profile: cleanProfile,
+            rotatedCookies: 0,
+            latencyMs: Math.round(performance.now() - start),
+            errorCode: "PERMISSION_DENIED",
+            error: `HTTP 403 from ${cleanDomain}, but the session is still signed in. This account does not have access to the requested page.`,
+          };
+        }
+      }
+
+      if (!opts.proactive && !opts.force && meta) {
+        this.patchMetadata(cleanDomain, cleanProfile, (m) => ({ ...m, lifetime: noteEnded(m.lifetime) }));
+      }
+
       // Layer 3A: Parent-to-Child SSO Re-Jump
       let lastSsoFailure: SessionRecoveryResult | null = null;
       if (config.ssoParentDomain && config.ssoRefreshUrl) {
@@ -3058,24 +4237,56 @@ export class SessionManager {
           };
         }
         if (
-          ssoRes.errorCode === "SSO_CYCLE_DETECTED" ||
+          opts.proactive !== true &&
+          (ssoRes.errorCode === "SSO_CYCLE_DETECTED" ||
           ssoRes.errorCode === "SESSION_RECOVERY_TIMEOUT" ||
           ssoRes.errorCode === "BOT_BLOCKED" ||
-          ssoRes.needsMfa
+          ssoRes.needsMfa)
         ) {
+          let outcome = ssoRes;
           if (ssoRes.errorCode !== "BOT_BLOCKED") {
-            this.recordRecoveryFailure(cleanDomain, cleanProfile);
+            const count = this.recordRecoveryFailure(cleanDomain, cleanProfile);
+            if (ssoRes.errorCode === "SESSION_RECOVERY_TIMEOUT") {
+              outcome = await this.alertOnReauthFailure(
+                cleanDomain,
+                cleanProfile,
+                config,
+                ssoRes,
+                count,
+                opts,
+                allowLocal,
+              );
+            }
           }
-          return { ...ssoRes, latencyMs: Math.round(performance.now() - start) };
+          return { ...outcome, latencyMs: Math.round(performance.now() - start) };
         }
         lastSsoFailure = ssoRes;
       }
 
+      // Single-page apps refresh short-lived tokens with their own script: let the page do it once.
+      // Then try the browser the person signed in with, which also holds what cannot be copied.
+      // Neither makes a new sign-in, so a planned renewal goes straight to the steps that do.
+      const refreshed = opts.proactive
+        ? null
+        : (config.deviceBound
+            ? null
+            : await this.tryBrowserRefresh(cleanDomain, cleanProfile, config, opts, allowLocal)) ??
+          // Without a saved session the person has signed out here, and the browser must not undo that.
+          (meta ? await this.trySavedBrowser(cleanDomain, cleanProfile, config, opts, allowLocal) : null);
+      const goneAfterRefresh = refreshed ? null : signedOutMeanwhile();
+      if (goneAfterRefresh) return goneAfterRefresh;
+      if (refreshed) {
+        this.clearRecoveryFailures(cleanDomain, cleanProfile);
+        return { ...refreshed, latencyMs: Math.round(performance.now() - start) };
+      }
+
       // Layer 3B: LocalBlindVault + RFC 6238 TOTP Auto-Reauth
+      const rejected = !opts.force && meta !== null && this.savedSignInRejected(meta);
       if (
+        !rejected &&
         config.reauthUrl &&
         config.vaultRefs &&
-        (config.vaultRefs.usernameRef || config.vaultRefs.passwordRef)
+        (config.vaultRefs.usernameRef || config.vaultRefs.passwordRef || config.vaultRefs.passkeyRef)
       ) {
         const reauthRes = await this.tryVaultReauth(
           cleanDomain,
@@ -3091,11 +4302,58 @@ export class SessionManager {
             latencyMs: Math.round(performance.now() - start),
           };
         }
-        this.recordRecoveryFailure(cleanDomain, cleanProfile);
+        const gone = signedOutMeanwhile();
+        if (gone) return gone;
+        if (opts.proactive) return { ...reauthRes, latencyMs: Math.round(performance.now() - start) };
+        this.noteRejectedSignIn(cleanDomain, cleanProfile, reauthRes);
+        const failureCount = this.recordRecoveryFailure(cleanDomain, cleanProfile);
+        const alerted = await this.alertOnReauthFailure(
+          cleanDomain,
+          cleanProfile,
+          config,
+          reauthRes,
+          reauthRes.errorCode === "NO_PASSWORD_ASKED" ? MAX_REJECTED_SIGN_INS : failureCount,
+          opts,
+          allowLocal,
+        );
         return {
-          ...reauthRes,
+          ...alerted,
           latencyMs: Math.round(performance.now() - start),
         };
+      }
+
+      if (opts.proactive) {
+        return {
+          ok: false,
+          domain: cleanDomain,
+          profile: cleanProfile,
+          rotatedCookies: 0,
+          latencyMs: Math.round(performance.now() - start),
+          errorCode: "RENEWAL_NOT_AVAILABLE",
+          error: `Nothing is set up that could sign in to ${cleanDomain} again without a person.`,
+        };
+      }
+
+      if (rejected) {
+        // The person is told once, by the same alert as for the last rejection.
+        const outcome = await this.alertOnReauthFailure(
+          cleanDomain,
+          cleanProfile,
+          config,
+          {
+            ok: false,
+            domain: cleanDomain,
+            profile: cleanProfile,
+            rotatedCookies: 0,
+            latencyMs: 0,
+            errorCode: "SAVED_SIGN_IN_REJECTED",
+            error: `${cleanDomain} did not accept the saved sign-in, so it is not sent again. Sign in once, or save the new password with: npx webrail login https://${cleanDomain} --save-password`,
+          },
+          MAX_REJECTED_SIGN_INS,
+          opts,
+          allowLocal,
+        );
+        return { ...outcome, latencyMs: Math.round(performance.now() - start) };
       }
 
       // Layer 4: No automated recovery succeeded -> create reusable human handoff + optional webhook!
@@ -3103,8 +4361,11 @@ export class SessionManager {
       const handoffUrl = config.reauthUrl ?? config.keepaliveUrl ?? `https://${cleanDomain}`;
       const reason = lastSsoFailure?.error
         ? lastSsoFailure.error
-        : `Session expired for ${cleanDomain} and no automated re-auth credentials or SSO parent are configured.`;
+        : !meta
+          ? `No saved session for ${cleanDomain} (profile: ${cleanProfile}). Sign in once so it can be reused.`
+          : `Session expired for ${cleanDomain} and no automated re-auth credentials or SSO parent are configured.`;
       return await this.triggerMfaHandoff(cleanDomain, {
+        proactive: opts.proactive,
         profile: cleanProfile,
         url: handoffUrl,
         reason,
@@ -3116,6 +4377,7 @@ export class SessionManager {
         deadlineMs: opts.deadlineMs,
         startedAt: start,
         reuseExisting: true,
+        ...(opts.background ? { handoffTtlMs: 24 * 60 * 60 * 1000 } : {}),
       });
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -3136,6 +4398,224 @@ export class SessionManager {
     }
   }
 
+  /**
+   * Asks the portal whether the stored session is signed in. `null` means it could not be told
+   * (no keepalive URL, a public page, or an unrelated server problem).
+   */
+  private async probeSessionAlive(
+    cleanDomain: string,
+    cleanProfile: string,
+    config: PortalSessionConfig,
+    opts: SessionNetworkOptions & { deadlineMs: number },
+    allowLocal: boolean,
+  ): Promise<boolean | null> {
+    const url = config.keepaliveUrl;
+    if (!url) return null;
+    try {
+      assertSafePublicUrlSync(url, { allowLocalhost: allowLocal });
+      const actionKind = keepaliveActionKind(config);
+      opts.policyCheck?.(url, actionKind);
+      await assertSafePublicUrl(url, { allowLocalhost: allowLocal });
+      const sel = this.selectCookiesForUrl(cleanDomain, url, cleanProfile);
+      const sentAt = Date.now();
+      const resp = await executeHttp({
+        method: config.keepaliveMethod ?? "GET",
+        url,
+        impersonate: "none",
+        cutLongAnswer: true,
+        timeoutMs: Math.min(assertWithinDeadline(opts.deadlineMs, "session check"), 10_000),
+        headers: sel.authHeaders,
+        vaultHeaderNames: Object.keys(sel.authHeaders),
+        ephemeralCookieHeader: sel.cookieHeader,
+        initialCookieJar: sel.cookieJar,
+        signedInBrowser: sel.signedInBrowser,
+        enforcePublicHost: !allowLocal,
+        offline: isOfflineMode(opts.offline),
+        coalesce: false,
+        policyCheck: opts.policyCheck,
+        actionKind,
+      });
+      this.ingestTransientCookies(cleanDomain, resp.ephemeralCookies, {
+        profile: cleanProfile,
+        expectedRevision: sel.revision,
+        observedAt: sentAt,
+        allowCreate: false,
+      });
+      return await this.judgeKeepaliveResponse(cleanDomain, cleanProfile, config, resp, opts, allowLocal);
+    } catch {
+      return null;
+    }
+  }
+
+  /** Reads one keepalive response: signed in, signed out, or not provable from this URL. */
+  private async judgeKeepaliveResponse(
+    cleanDomain: string,
+    cleanProfile: string,
+    config: PortalSessionConfig,
+    resp: { status: number; body: string; headers: Record<string, string>; finalUrl?: string },
+    opts: SessionNetworkOptions & { deadlineMs: number },
+    allowLocal: boolean,
+  ): Promise<boolean | null> {
+    const url = config.keepaliveUrl!;
+    const contentType = resp.headers["content-type"] ?? "";
+    const failure = classifyHttpResponseFailure({
+      status: resp.status,
+      body: resp.body,
+      finalUrl: resp.finalUrl ?? url,
+      contentType: contentType || "text/html",
+      checkLoginAndGeo: true,
+    });
+    if (failure?.kind === "auth_required" || resp.status === 401) return false;
+    if (failure || resp.status < 200 || resp.status >= 400) return null;
+    if (detectSignedOutJson(resp.body, contentType)) return false;
+    if (config.keepaliveExpectText && (config.keepaliveMethod ?? "GET") !== "HEAD") {
+      return resp.body.includes(config.keepaliveExpectText);
+    }
+    /**
+     * Visitors are turned away here. A session that ends up at their sign-in page has ended as well.
+     * Any other place proves nothing by itself: some sites send everybody on, for example to a page in
+     * their language. Then only a page that says something else than to visitors belongs to somebody
+     * signed in, and one that says the same can still be filled by its scripts. Unless a living session
+     * was not sent there before, while visitors were.
+     */
+    const pastTheGate = async (probe: KeepaliveProbe): Promise<boolean | null> => {
+      const at = placeOf(resp.finalUrl ?? url);
+      if (at === placeOf(url)) {
+        const { anonymousAt: place, apart } = probe;
+        if (place !== undefined && place !== at && (apart?.own !== at || apart.visitor !== place)) {
+          this.saveKeepaliveProbe(cleanDomain, cleanProfile, { ...probe, apart: { own: at, visitor: place } });
+        }
+        return true;
+      }
+      const visitor = probe.anonymousAt !== undefined ? probe : await this.loadKeepaliveProbe(cleanDomain, cleanProfile, config, opts, allowLocal, "", true);
+      if (visitor?.anonymousAt === undefined) return null;
+      if (visitor.anonymousAt === at) {
+        const seen = visibleTextHash(resp.body);
+        // The site told a living session from visitors by this very place.
+        if (startsSignIn(resp.finalUrl ?? url) || (probe.apart?.visitor === at && probe.apart.own !== at)) return false;
+        if (seen === visitor.anonymousHash) return null;
+        const now = await this.loadKeepaliveProbe(cleanDomain, cleanProfile, config, opts, allowLocal, "", true);
+        return now?.anonymousAt === at && now.anonymousHash === visitor.anonymousHash && now.anonymousHash !== seen ? true : null;
+      }
+      // An address that webrail chose did not send anybody elsewhere who was signed in.
+      return config.learned?.includes("keepaliveUrl") ? null : true;
+    };
+    const method = config.keepaliveMethod ?? "GET";
+    const comparable = method === "HEAD" ? /html/i.test(contentType) : isHtmlResponse(resp.body, contentType);
+    if (method === "POST") return true;
+    if (!comparable) {
+      // Data of an address the person named is believed. One that webrail chose has to be closed to
+      // visitors; data that visitors get as well proves nothing, also when it is not the same.
+      if (method !== "GET" || !config.learned?.includes("keepaliveUrl")) return true;
+      const closed = await this.loadKeepaliveProbe(cleanDomain, cleanProfile, config, opts, allowLocal, visibleTextHash(resp.body));
+      return closed?.kind === "gated" ? pastTheGate(closed) : null;
+    }
+
+    // An HTML page that anyone can open answers 200 whether or not the user is signed in.
+    const hash = visibleTextHash(resp.body);
+    const probe = await this.loadKeepaliveProbe(cleanDomain, cleanProfile, config, opts, allowLocal, hash);
+    if (!probe) return null;
+    if (probe.kind === "gated") return pastTheGate(probe);
+    if (probe.kind === "public") return null;
+    if (probe.anonymousHash === hash) return false;
+    // A page that changes by itself differs from what a visitor saw before, whoever looks at it. Only a
+    // page that visitors still see as before, and this session does not, belongs to somebody signed in.
+    const now = await this.loadKeepaliveProbe(cleanDomain, cleanProfile, config, opts, allowLocal, hash, true);
+    if (!now) return null;
+    if (now.kind === "gated") return pastTheGate(now);
+    if (now.anonymousHash === hash) return false;
+    return now.anonymousHash === probe.anonymousHash ? true : null;
+  }
+
+  private async loadKeepaliveProbe(
+    cleanDomain: string,
+    cleanProfile: string,
+    config: PortalSessionConfig,
+    opts: SessionNetworkOptions & { deadlineMs: number },
+    allowLocal: boolean,
+    currentHash: string,
+    /** Ask again, also when the last answer is not old. */
+    again = false,
+  ): Promise<KeepaliveProbe | null> {
+    const url = config.keepaliveUrl!;
+    const method = config.keepaliveMethod ?? "GET";
+    const file = this.readRawFile(cleanDomain, cleanProfile);
+    if (!file) return null;
+    const saved = this.decryptPayload(file, cleanDomain, cleanProfile).keepaliveProbe;
+    const fresh =
+      saved &&
+      saved.url === url &&
+      saved.method === method &&
+      Date.now() - saved.checkedAt < KEEPALIVE_PROBE_TTL_MS;
+    if (fresh && !again) return saved;
+
+    let probe: KeepaliveProbe;
+    try {
+      const anon = await executeHttp({
+        method,
+        url,
+        impersonate: "none",
+        cutLongAnswer: true,
+        timeoutMs: Math.min(assertWithinDeadline(opts.deadlineMs, "anonymous keepalive check"), 10_000),
+        ...asVisitor(this.selectCookiesForUrl(cleanDomain, url, cleanProfile)),
+        enforcePublicHost: !allowLocal,
+        offline: isOfflineMode(opts.offline),
+        coalesce: false,
+        policyCheck: opts.policyCheck,
+        actionKind: keepaliveActionKind(config),
+      });
+      const failure = classifyHttpResponseFailure({
+        status: anon.status,
+        body: anon.body,
+        finalUrl: anon.finalUrl ?? url,
+        contentType: anon.headers["content-type"] ?? "text/html",
+        checkLoginAndGeo: true,
+      });
+      if (failure && failure.kind !== "auth_required") return saved ?? null;
+      const refused =
+        failure?.kind === "auth_required" ||
+        anon.status >= 400 ||
+        detectSignedOutJson(anon.body, anon.headers["content-type"] ?? "") !== null;
+      const turnedAway = refused || (anon.finalUrl !== undefined && new URL(anon.finalUrl).pathname !== new URL(url).pathname);
+      const anonymousHash = refused ? visibleTextHash(anon.body) : await this.hashWithSettings(cleanDomain, cleanProfile, url, method, anon.body, opts, allowLocal);
+      const knownToDiffer = saved?.url === url && saved.kind === "differs";
+      probe = {
+        url,
+        method,
+        kind: turnedAway
+          ? "gated"
+          : method !== "HEAD" && (anonymousHash !== currentHash || knownToDiffer)
+            ? "differs"
+            : "public",
+        anonymousHash,
+        anonymousAt: placeOf(anon.finalUrl ?? url),
+        ...(saved?.url === url && saved.method === method && saved.apart ? { apart: saved.apart } : {}),
+        checkedAt: Date.now(),
+      };
+    } catch {
+      return saved ?? null;
+    }
+    this.saveKeepaliveProbe(cleanDomain, cleanProfile, probe);
+    return probe;
+  }
+
+  private saveKeepaliveProbe(cleanDomain: string, cleanProfile: string, probe: KeepaliveProbe): void {
+    this.withSessionLock(cleanDomain, cleanProfile, () => {
+      const existing = this.readRawFile(cleanDomain, cleanProfile);
+      if (!existing) return;
+      const payload = this.decryptPayload(existing, cleanDomain, cleanProfile);
+      const encrypted = this.encryptPayload(
+        { ...payload, keepaliveProbe: probe },
+        existing.metadata,
+        existing.saltHex,
+      );
+      writeAtomicSecureFile(
+        this.sessionFilePath(cleanDomain, cleanProfile),
+        JSON.stringify(encrypted, null, 2) + "\n",
+      );
+    });
+  }
+
   private async trySsoRejump(
     childDomain: string,
     childProfile: string,
@@ -3153,6 +4633,8 @@ export class SessionManager {
       ok: boolean;
       rotatedCookies: number;
       parentExpired?: boolean;
+      /** The answer was a page, so its script or form may still finish the sign-in in a browser. */
+      gotPage?: boolean;
       needsMfa?: boolean;
       botBlocked?: boolean;
       timedOut?: boolean;
@@ -3170,9 +4652,13 @@ export class SessionManager {
         opts.policyCheck?.(ssoUrl, "read");
         await assertSafePublicUrl(ssoUrl, { allowLocalhost: allowLocal });
 
-        const parentSel = this.selectCookiesForUrl(parentDomain, ssoUrl, parentProfile);
+        const parentSel = this.selectCookiesForUrl(parentDomain, ssoUrl, parentProfile, "sso");
         const childSel = this.selectCookiesForUrl(childDomain, `https://${childDomain}/`, childProfile);
-        const mergedJar = [...parentSel.cookieJar, ...childSel.cookieJar];
+        // While the old sign-in still works the site would just keep it, so a renewal leaves it out.
+        const childJar = opts.proactive
+          ? childSel.cookieJar.filter((c) => !SESSION_COOKIE_RE.test(c.name))
+          : childSel.cookieJar;
+        const mergedJar = [...parentSel.cookieJar, ...childJar];
         redactions = [...parentSel.redactionValues, ...childSel.redactionValues];
 
         const resp = await executeHttp({
@@ -3183,6 +4669,9 @@ export class SessionManager {
           maxRedirects: 8,
           ephemeralCookieHeader: parentSel.cookieHeader,
           initialCookieJar: mergedJar,
+          ...(config.learned?.includes("fingerprint") && config.fingerprint
+            ? { signedInBrowser: config.fingerprint }
+            : {}),
           enforcePublicHost: !allowLocal,
           offline: isOfflineMode(opts.offline),
           coalesce: false,
@@ -3217,6 +4706,7 @@ export class SessionManager {
           contentType: ct,
           checkLoginAndGeo: true,
         });
+        const gotPage = resp.status >= 200 && resp.status < 300 && isHtmlResponse(resp.body, ct);
 
         if (failure?.kind === "bot_blocked") {
           return {
@@ -3242,6 +4732,7 @@ export class SessionManager {
             ok: false,
             rotatedCookies: 0,
             parentExpired: true,
+            gotPage,
             finalUrl,
             errorCode: "AUTH_REQUIRED",
             error: failure?.reason ?? `SSO jump rejected with HTTP ${resp.status}`,
@@ -3253,6 +4744,8 @@ export class SessionManager {
           return {
             ok: false,
             rotatedCookies: 0,
+            // The site has moved its sign-in page. Its other pages still lead to the new one.
+            gotPage: resp.status === 404 || resp.status === 410,
             finalUrl,
             errorCode: "SSO_REJUMP_FAILED",
             error: failure?.reason ?? `SSO re-jump failed with HTTP ${resp.status}.`,
@@ -3261,12 +4754,14 @@ export class SessionManager {
 
         // Ingest cookie mutations WITHOUT verifying yet so deletion-only responses never verify
         const ingested = this.ingestTransientCookies(childDomain, resp.ephemeralCookies, {
+          ...(opts.sessionBorn !== undefined ? { sessionBorn: opts.sessionBorn } : {}),
           profile: childProfile,
           verify: false,
           reauthed: false,
         });
         // Also capture any rotated parent cookies without falsely verifying empty/deleted state
         const parentIngested = this.ingestTransientCookies(parentDomain, resp.ephemeralCookies, {
+          allowCreate: false,
           profile: parentProfile,
           verify: false,
         });
@@ -3274,7 +4769,37 @@ export class SessionManager {
           this.markVerified(parentDomain, parentProfile);
         }
 
-        if (ingested.receivedLiveCount > 0 && ingested.liveCookieCount > 0) {
+        // A provider that asks which account to use answers 200 as well, and the site has set its
+        // visitor cookies on the way there. Only an answer of the site itself can be a sign-in.
+        if (!isSameSite(new URL(finalUrl).hostname, childDomain)) {
+          return {
+            ok: false,
+            rotatedCookies: 0,
+            parentExpired: false,
+            gotPage,
+            finalUrl,
+            errorCode: "SSO_REJUMP_FAILED",
+            error: `The sign-in at ${new URL(finalUrl).hostname} needs another step before ${childDomain} opens.`,
+          };
+        }
+        const alive =
+          ingested.receivedLiveCount > 0
+            ? await this.probeSessionAlive(childDomain, childProfile, config, opts, allowLocal)
+            : null;
+        const onlyBrowserTells = config.keepaliveVia === "browser" || (alive === null && config.browserTellsSignIn);
+        if (alive !== false && ingested.receivedLiveCount > 0 && onlyBrowserTells) {
+          // Direct requests cannot tell here, and a browser can. New cookies alone are no sign-in.
+          return {
+            ok: false,
+            rotatedCookies: 0,
+            gotPage: true,
+            finalUrl,
+            errorCode: "SSO_REJUMP_FAILED",
+            error: `SSO re-jump to ${childDomain} could not be confirmed.`,
+          };
+        }
+        const signedOut = alive === false;
+        if (ingested.receivedLiveCount > 0 && ingested.liveCookieCount > 0 && !signedOut) {
           this.markVerified(childDomain, childProfile, { reauthed: true });
           return {
             ok: true,
@@ -3287,6 +4812,7 @@ export class SessionManager {
           ok: false,
           rotatedCookies: 0,
           parentExpired: ingested.deletedCount === 0,
+          gotPage: gotPage && ingested.deletedCount === 0,
           finalUrl,
           errorCode: "SSO_REJUMP_FAILED",
           error:
@@ -3324,6 +4850,7 @@ export class SessionManager {
       }
       if (outcome.needsMfa) {
         return this.triggerMfaHandoff(childDomain, {
+          proactive: opts.proactive,
           profile: childProfile,
           url: outcome.finalUrl ?? ssoUrl,
           reason: outcome.mfaReason ?? `MFA required during SSO re-jump for ${childDomain}.`,
@@ -3347,9 +4874,102 @@ export class SessionManager {
       };
     };
 
-    const first = await attemptJump();
-    if (first.ok || first.needsMfa || first.botBlocked || first.timedOut) {
+    /**
+     * Where the sign-in can start, best first. A page to sign up is where a new customer began; the
+     * site's own sign-in page, or the app that sends a signed-out person there, comes before it.
+     */
+    const signInPages = (): string[] => {
+      const { origin } = new URL(ssoUrl);
+      // An address that leads straight to the provider is the short way. A page with a button comes second.
+      const known = config.ssoButton ? [config.ssoPress?.page, ssoUrl] : [ssoUrl, config.ssoPress?.page];
+      const pages = [...known, config.reauthUrl, `${origin}/login`, config.appUrl, `${origin}/`].filter((u): u is string => Boolean(u));
+      // Earlier versions could learn an address that signs out.
+      const own = pages.filter((u) => isSameSite(new URL(u).hostname, childDomain) && !isStateChangingGetUrl(u));
+      // An address made for a pop-up does not lead on to the app when it is opened by itself.
+      const late = (u: string) => isSignUpAddress(u) || /pop-?up/i.test(new URL(u).pathname);
+      return [...new Set([...own.filter((u) => !late(u)), ...own.filter(late)])].slice(0, 6);
+    };
+    let accountUnknown = false;
+    let stuckAt: string | undefined;
+    /** The site did not let the browser in. That can pass, so the person is asked only when it lasts. */
+    let refused = false;
+
+    // Many identity providers finish the sign-in with a script or a form that only a browser runs.
+    const jumpInBrowser = async (): Promise<SessionRecoveryResult | null> => {
+      const [start, ...all] = signInPages();
+      // A quiet try is one try: the page that worked before, and one more.
+      const others = opts.ownBrowser ? all.slice(0, 1) : all;
+      const presses = new Map<string, number>();
+      const taken = new Set<number>();
+      // The browser the person signed in with comes first: the provider knows it.
+      for (const browser of opts.proactive ? [opts.ownBrowser ? ("saved" as const) : ("isolated" as const)] : (["saved", "isolated"] as const)) {
+        const before = this.signInFingerprint(childDomain, childProfile);
+        const visit = await this.visitSite(childDomain, childProfile, config, opts, allowLocal, browser, start, others.length > 0 ? others : [start!], presses, taken);
+        if (visit?.accountUnknown) accountUnknown = true;
+        if (visit?.stuckAt) stuckAt = visit.stuckAt;
+        // A new browser is known to the provider even less.
+        if (stuckAt && browser === "saved") break;
+        refused = visit?.refused === true;
+        if (!visit || visit.signedIn === false || visit.capturedCount === 0) continue;
+        // Where only a browser can tell, the visit has just told, and a direct request would say no.
+        const alive =
+          config.keepaliveVia === "browser"
+            ? null
+            : await this.probeSessionAlive(childDomain, childProfile, config, opts, allowLocal);
+        if (alive === false) continue;
+        const changed = this.signInFingerprint(childDomain, childProfile) !== before;
+        if (alive === null && !(changed && (visit.viaProvider || config.browserTellsSignIn))) continue;
+        this.markVerified(childDomain, childProfile, { reauthed: true });
+        this.rememberWay(childDomain, childProfile, config, visit.way);
+        return {
+          ok: true,
+          domain: childDomain,
+          profile: childProfile,
+          method: "sso_rejump",
+          rotatedCookies: visit.capturedCount,
+          latencyMs: 0,
+        };
+      }
+      if (taken.size > 0) {
+        // They did not lead back. Pressing them at every check could ask somebody for something each time.
+        this.configure(childDomain, { ssoSteps: config.ssoSteps?.map((step, n) => (taken.has(n) ? { ...step, off: true } : step)) }, childProfile);
+      }
+      return null;
+    };
+
+    const first: SsoJumpOutcome = config.ssoButton || (isStateChangingGetUrl(ssoUrl) && config.learned?.includes("ssoRefreshUrl"))
+      ? { ok: false, rotatedCookies: 0, parentExpired: true, gotPage: true, errorCode: "SSO_REJUMP_FAILED" }
+      : await attemptJump();
+    // A direct request sees a provider's page as a check of the person when a browser would pass it.
+    const passable = first.needsMfa && hasSavedBrowserFor(childDomain, childProfile);
+    if (first.ok || (first.needsMfa && !passable) || first.botBlocked || first.timedOut) {
       return finalizeJumpOutcome(first);
+    }
+    if (this.hasSession(parentDomain, parentProfile)) {
+      const jumped = first.gotPage || passable || config.reauthUrl ? await jumpInBrowser() : null;
+      if (jumped) return jumped;
+      if (refused && (opts.proactive || this.recordRecoveryFailure(childDomain, childProfile) < 2)) {
+        return finalizeJumpOutcome({
+          ...first,
+          needsMfa: false,
+          errorCode: "BOT_BLOCKED",
+          error: `${childDomain} did not let the background browser in, so the sign-in through ${parentDomain} could not finish. The next check tries again.`,
+        });
+      }
+      if (accountUnknown) {
+        return finalizeJumpOutcome({
+          ...first,
+          needsMfa: false,
+          errorCode: "SSO_ACCOUNT_UNKNOWN",
+          error: `${parentDomain} offers several accounts, and it is not known which one you use for ${childDomain}. Sign in once with \`webrail login ${config.reauthUrl ?? `https://${childDomain}/`}\`; webrail remembers the account you pick.`,
+        });
+      }
+      if (stuckAt && !first.needsMfa) {
+        first.error = `The sign-in at ${stuckAt} waits for you: for a password, a code, your agreement, or a page webrail has not seen yet. Sign in once; which buttons you press there is remembered for the next time.`;
+      }
+      // The provider ended its own sign-in too. This site's saved credentials or a person can renew
+      // both at once; a sign-in at the provider alone would not bring this site back.
+      if (this.getStatus(parentDomain, parentProfile)?.config.ssoOnly) return finalizeJumpOutcome(first);
     }
 
     // Parent session itself may have expired: check static & dynamic cycles BEFORE awaiting parent recovery!
@@ -3399,8 +5019,8 @@ export class SessionManager {
       }
       if (parentRec.ok) {
         // M16: Classify the second jump through the exact same handler so MFA/bot/error details are preserved!
-        const second = await attemptJump();
-        return finalizeJumpOutcome(second);
+        const second = config.ssoButton ? first : await attemptJump();
+        return (second.ok || second.needsMfa || !second.gotPage ? null : await jumpInBrowser()) ?? finalizeJumpOutcome(second);
       }
       if (parentRec.needsMfa) {
         return {
@@ -3427,6 +5047,7 @@ export class SessionManager {
     const res = this.vault.resolveBindings(
       [{ vaultRef: ref, header: "x-webrail-internal" }],
       targetUrl,
+      { forSignIn: true },
     );
     if (res.blockedHostRefs.length > 0) {
       throw new Error(
@@ -3443,6 +5064,32 @@ export class SessionManager {
       throw new Error(`VAULT_SECRET_MISSING: Vault secret "${ref}" is empty.`);
     }
     return val;
+  }
+
+  /**
+   * Confirms that the page about to receive a credential is an approved destination. A redirect or
+   * a script can move the browser after the login URL was checked, so this runs right before every
+   * fill, against the address of the document that holds the field.
+   */
+  private assertCredentialDestination(ref: string, liveUrl: string, reauthUrl: string): void {
+    const host = new URL(liveUrl).hostname;
+    const expected = new URL(reauthUrl).hostname;
+    const allowedHosts = this.vault.getAllowedHosts(ref);
+    let approved = allowedHosts.length > 0 || isSameSite(host, expected);
+    if (approved) {
+      try {
+        // Applies the secret's own host allowlist and the HTTPS requirement.
+        this.resolveVaultSecretForUrl(ref, liveUrl);
+      } catch (err) {
+        if (!(err instanceof Error) || !err.message.startsWith("VAULT_HOST_BLOCKED")) throw err;
+        approved = false;
+      }
+    }
+    if (approved) return;
+    const hosts = [...new Set([...(allowedHosts.length > 0 ? allowedHosts : [expected]), host])].join(",");
+    throw new Error(
+      `VAULT_HOST_BLOCKED: The sign-in page is on ${host}, where "${ref}" may not be used. If that is your identity provider, save the secret again with it allowed: \`npx webrail vault set ${ref} --host ${hosts}\`.`,
+    );
   }
 
   /**
@@ -3488,15 +5135,20 @@ export class SessionManager {
       opts.policyCheck?.(reauthUrl, "write");
       await assertSafePublicUrl(reauthUrl, { allowLocalhost: allowLocal });
 
-      const username = refs.usernameRef
-        ? this.resolveVaultSecretForUrl(refs.usernameRef, reauthUrl)
-        : undefined;
-      const password = refs.passwordRef
-        ? this.resolveVaultSecretForUrl(refs.passwordRef, reauthUrl)
-        : undefined;
-      const totpSecret = refs.totpRef
-        ? this.resolveVaultSecretForUrl(refs.totpRef, reauthUrl)
-        : undefined;
+      // A browser sign-in can end on another site. There every field is checked against the live address
+      // before it is filled, so here the secret is only read, for a host it is allowed on.
+      const read = (ref: string): string => {
+        const home = mode === "browser_form" ? this.vault.getAllowedHosts(ref)[0] : undefined;
+        try {
+          return this.resolveVaultSecretForUrl(ref, reauthUrl);
+        } catch (err) {
+          if (!home || !String(err).includes("VAULT_HOST_BLOCKED")) throw err;
+          return this.resolveVaultSecretForUrl(ref, /^https?:\/\//.test(home) ? home : `https://${home.replace(/^\*\./, "")}/`);
+        }
+      };
+      const username = refs.usernameRef ? read(refs.usernameRef) : undefined;
+      const password = refs.passwordRef ? read(refs.passwordRef) : undefined;
+      const totpSecret = refs.totpRef ? read(refs.totpRef) : undefined;
 
       for (const s of [username, password, totpSecret]) {
         if (s && s.length >= 3) redactions.push(s);
@@ -3507,12 +5159,15 @@ export class SessionManager {
         parseTotpSecretOrUri(totpSecret);
       }
 
-      if (mode === "browser_form") {
+      const passkeys = refs.passkeyRef
+        ? parsePasskeys(this.resolveVaultSecretForUrl(refs.passkeyRef, reauthUrl))
+        : [];
+      if (mode === "browser_form" || passkeys.length > 0) {
         return await this.tryBrowserFormReauth(
           cleanDomain,
           cleanProfile,
           config,
-          { username, password, totpSecret },
+          { username, password, totpSecret, passkeys },
           redactions,
           opts,
           allowLocal,
@@ -3552,7 +5207,7 @@ export class SessionManager {
           };
         }
         preLoginJar = preResp.ephemeralCookies ?? [];
-        const $ = cheerio.load(preResp.body);
+        const $ = loadPage(preResp.body);
         const el = $(fields.csrfSelector).first();
         if (el.length === 0) {
           return {
@@ -3632,6 +5287,7 @@ export class SessionManager {
       });
       if (mfa.detected) {
         return await this.triggerMfaHandoff(cleanDomain, {
+          proactive: opts.proactive,
           profile: cleanProfile,
           url: finalUrl,
           reason: `Portal ${cleanDomain} requested human MFA/verification after login (${mfa.reason}).`,
@@ -3668,14 +5324,36 @@ export class SessionManager {
         };
       }
 
+      const rejection = detectLoginRejection({
+        body: bodySample,
+        contentType: ct,
+        loginUrl: reauthUrl,
+        finalUrl,
+      });
+      if (rejection) {
+        return {
+          ok: false,
+          domain: cleanDomain,
+          profile: cleanProfile,
+          rotatedCookies: 0,
+          latencyMs: 0,
+          errorCode: "REAUTH_REJECTED",
+          error: `${cleanDomain} rejected the saved credentials (HTTP ${postResp.status}, ${rejection}).`,
+        };
+      }
+      const setsAuthCookie = (postResp.ephemeralCookies ?? []).some(
+        (c) => !isNonAuthCookieName(c.name),
+      );
+
       // H7: Persist cookie mutations first WITHOUT marking verified, then confirm live cookies exist
       const ingested = this.ingestTransientCookies(cleanDomain, postResp.ephemeralCookies, {
+        ...(opts.sessionBorn !== undefined ? { sessionBorn: opts.sessionBorn } : {}),
         profile: cleanProfile,
         verify: false,
         reauthed: false,
       });
 
-      if (ingested.receivedLiveCount === 0 || ingested.liveCookieCount === 0) {
+      if (!setsAuthCookie || ingested.receivedLiveCount === 0 || ingested.liveCookieCount === 0) {
         return {
           ok: false,
           domain: cleanDomain,
@@ -3687,6 +5365,21 @@ export class SessionManager {
             ingested.deletedCount > 0
               ? `Auto-reauth to ${cleanDomain} deleted session cookies without returning a live session.`
               : `Auto-reauth to ${cleanDomain} succeeded (HTTP ${postResp.status}) but returned no live session cookies.`,
+        };
+      }
+
+      // The login endpoint answered OK; the portal itself has the last word.
+      if (
+        (await this.probeSessionAlive(cleanDomain, cleanProfile, config, opts, allowLocal)) === false
+      ) {
+        return {
+          ok: false,
+          domain: cleanDomain,
+          profile: cleanProfile,
+          rotatedCookies: 0,
+          latencyMs: 0,
+          errorCode: "REAUTH_REJECTED",
+          error: `Login to ${cleanDomain} returned HTTP ${postResp.status}, but ${redactUrlForLog(config.keepaliveUrl!)} still reports that the session is signed out.`,
         };
       }
 
@@ -3718,11 +5411,697 @@ export class SessionManager {
     }
   }
 
+  /**
+   * Remembers an address that worked while signed in, for a session that has none to check itself
+   * with. It is tried on the next check, not now.
+   */
+  offerKeepaliveUrl(domain: string, url: string, profile = "default"): void {
+    const cleanDomain = normalizePortalDomain(domain);
+    const cleanProfile = sanitizeProfileName(profile);
+    const candidate = scoreKeepaliveCandidate({
+      url,
+      resourceType: "fetch",
+      contentType: "application/json",
+      targetHost: cleanDomain,
+    });
+    if (!candidate) return;
+    const file = this.readRawFile(cleanDomain, cleanProfile);
+    if (!file || file.metadata.config.keepaliveUrl) return;
+    const known = this.decryptPayload(file, cleanDomain, cleanProfile).keepaliveCandidates ?? [];
+    if (known.includes(candidate.url) || known.length >= MAX_KEEPALIVE_CANDIDATES) return;
+    this.patchMetadata(cleanDomain, cleanProfile, (m, payload) => {
+      payload.keepaliveCandidates = [...known, candidate.url];
+      return m;
+    });
+  }
+
+  /**
+   * Finds an address that answers a signed-in visitor and turns an anonymous one away, so that it can
+   * tell whether the session is alive. Only reads are sent. Returns the address that was chosen.
+   */
+  async learnKeepaliveUrl(
+    domain: string,
+    opts: SessionNetworkOptions & { candidates?: string[] } = {},
+  ): Promise<string | null> {
+    const cleanDomain = normalizePortalDomain(domain);
+    const cleanProfile = sanitizeProfileName(opts.profile);
+    const file = this.readRawFile(cleanDomain, cleanProfile);
+    if (!file) return null;
+    const { config } = file.metadata;
+    if (config.keepaliveUrl && !config.learned?.includes("keepaliveUrl")) return config.keepaliveUrl;
+    const allowLocal = opts.allowLocalhost ?? isLocalhostAllowedByEnv();
+    const stored = this.decryptPayload(file, cleanDomain, cleanProfile).keepaliveCandidates ?? [];
+    const candidates = [...new Set([...(opts.candidates ?? []), ...stored])].slice(0, MAX_KEEPALIVE_CANDIDATES);
+    const deadlineMs = resolveDeadlineMs(opts, DEFAULT_RECOVERY_TIMEOUT_MS);
+    let chosen: string | null = null;
+    let fallback: string | null = null;
+    for (const url of candidates) {
+      if (chosen || deadlineMs - Date.now() < 500) break;
+      try {
+        assertSafePublicUrlSync(url, { allowLocalhost: allowLocal });
+        opts.policyCheck?.(url, "read");
+        const ask = async (signedIn: boolean) => {
+          const own = this.selectCookiesForUrl(cleanDomain, url, cleanProfile);
+          const sel = signedIn ? own : null;
+          const sentAt = Date.now();
+          const resp = await executeHttp({
+            method: "GET",
+            url,
+            impersonate: "none",
+            cutLongAnswer: true,
+            timeoutMs: Math.min(assertWithinDeadline(deadlineMs, "keepalive check"), 8000),
+            ...(sel
+              ? {
+                  headers: sel.authHeaders,
+                  vaultHeaderNames: Object.keys(sel.authHeaders),
+                  ephemeralCookieHeader: sel.cookieHeader,
+                  initialCookieJar: sel.cookieJar,
+                  signedInBrowser: sel.signedInBrowser,
+                }
+              : asVisitor(own)),
+            enforcePublicHost: !allowLocal,
+            offline: isOfflineMode(opts.offline),
+            coalesce: false,
+            policyCheck: opts.policyCheck,
+            actionKind: "read",
+          });
+          if (sel) {
+            this.ingestTransientCookies(cleanDomain, resp.ephemeralCookies, {
+              profile: cleanProfile,
+              expectedRevision: sel.revision,
+              observedAt: sentAt,
+              allowCreate: false,
+            });
+          }
+          const contentType = resp.headers["content-type"] ?? "";
+          const failure = classifyHttpResponseFailure({
+            status: resp.status,
+            body: resp.body,
+            finalUrl: resp.finalUrl ?? url,
+            contentType: contentType || "text/html",
+            checkLoginAndGeo: true,
+          });
+          const moved = resp.finalUrl !== undefined && new URL(resp.finalUrl).pathname !== new URL(url).pathname;
+          // A check for robots, or a limit, turns everybody away.
+          const held = failure !== null && failure !== undefined && failure.kind !== "auth_required" && /blocked|limited|restricted/.test(failure.kind);
+          const turnedAway =
+            !held &&
+            (failure?.kind === "auth_required" ||
+              resp.status === 401 ||
+              resp.status === 403 ||
+              moved ||
+              detectSignedOutJson(resp.body, contentType) !== null);
+          const usable = !failure && resp.status >= 200 && resp.status < 300;
+          return { turnedAway, usable, html: isHtmlResponse(resp.body, contentType), hash: visibleTextHash(resp.body) };
+        };
+        const signedIn = await ask(true);
+        if (signedIn.turnedAway || !signedIn.usable) continue;
+        const anonymous = await ask(false);
+        if (anonymous.turnedAway) chosen = url;
+        else if (!fallback && anonymous.usable && signedIn.html && anonymous.hash !== signedIn.hash) {
+          // A page that changes on every visit would always look different from the anonymous one, and so
+          // does one that only follows the person's language.
+          const sameSettings = await this.hashWithSettings(cleanDomain, cleanProfile, url, "GET", "", { ...opts, deadlineMs }, allowLocal);
+          if (sameSettings !== signedIn.hash && (await ask(false)).hash === anonymous.hash) fallback = url;
+        }
+      } catch {
+        // blocked by policy, unreachable, or out of time: try the next one
+      }
+    }
+    chosen ??= fallback;
+    this.patchMetadata(cleanDomain, cleanProfile, (m, payload) => {
+      delete payload.keepaliveCandidates;
+      if (!chosen) return m;
+      return {
+        ...m,
+        config: {
+          ...m.config,
+          keepaliveUrl: chosen,
+          keepaliveVia: "http",
+          learned: [...new Set([...(m.config.learned ?? []), "keepaliveUrl"])],
+        },
+      };
+    });
+    return chosen;
+  }
+
+  /**
+   * Learns the same things as a sign-in does, for a session that was saved without them, by opening
+   * the site once in a browser. Returns the updated session, or null when the site was not signed in.
+   */
+  async learnByVisiting(
+    domain: string,
+    opts: SessionNetworkOptions & { url?: string } = {},
+  ): Promise<SessionMetadata | null> {
+    const cleanDomain = normalizePortalDomain(domain);
+    const cleanProfile = sanitizeProfileName(opts.profile);
+    const meta = this.getStatus(cleanDomain, cleanProfile);
+    if (!meta) return null;
+    assertNetworkAllowed(`learning from ${cleanDomain}`, isOfflineMode(opts.offline));
+    const allowLocal = opts.allowLocalhost ?? isLocalhostAllowedByEnv();
+    const deadlineMs = resolveDeadlineMs(opts, DEFAULT_RECOVERY_TIMEOUT_MS);
+    const url = opts.url ?? meta.config.appUrl ?? `https://${cleanDomain}/`;
+    await assertSafePublicUrl(url, { allowLocalhost: allowLocal });
+    for (const browser of ["saved", "isolated"] as const) {
+      const visit = await visitSignedIn(this, {
+        domain: cleanDomain,
+        profile: cleanProfile,
+        url,
+        browser,
+        config: meta.config,
+        deadlineMs,
+        allowLocalhost: allowLocal,
+        policyCheck: opts.policyCheck,
+        observe: true,
+      });
+      if (!visit) continue;
+      if (visit.signedIn === false || !visit.seen) return null;
+      if (this.getStatus(cleanDomain, cleanProfile)?.createdAt !== meta.createdAt) return null;
+      return this.learnFromLogin(cleanDomain, visit.seen, { ...opts, deadlineMs: undefined, timeoutMs: undefined });
+    }
+    return null;
+  }
+
+  /**
+   * Keeps what one sign-in showed about a site, so the session can look after itself. Settings a
+   * person made are never replaced.
+   */
+  async learnFromLogin(
+    domain: string,
+    seen: LoginObservation,
+    opts: SessionNetworkOptions = {},
+  ): Promise<SessionMetadata | null> {
+    const cleanDomain = normalizePortalDomain(domain);
+    const cleanProfile = sanitizeProfileName(opts.profile);
+    const before = this.getStatus(cleanDomain, cleanProfile);
+    if (!before) return null;
+    const born = before.createdAt;
+    const learned = new Set(before.config.learned ?? []);
+    const patch: PortalSessionConfig = {};
+    const learn = <K extends keyof PortalSessionConfig>(key: K, value: PortalSessionConfig[K] | undefined) => {
+      if (value === undefined || (before.config[key] !== undefined && !learned.has(key))) return;
+      patch[key] = value;
+      learned.add(key);
+    };
+    // This page is opened again in the background, so an address that does something is not kept.
+    const reopen = seen.landingUrl ? reusableUrl(seen.landingUrl) : null;
+    const landing = reopen && !isStateChangingGetUrl(reopen) && !startsSignIn(reopen) ? reopen : null;
+    learn("appUrl", landing ?? undefined);
+    learn("reauthUrl", seen.loginUrl);
+    if (patch.reauthUrl) learn("reauthMode", "browser_form");
+    if (seen.identity && !isSameSite(seen.identity.host, cleanDomain)) {
+      learn("ssoParentDomain", seen.identity.host);
+      learn("ssoRefreshUrl", seen.identity.entryUrl);
+      if (patch.ssoParentDomain) learn("ssoButton", seen.identity.button);
+      learn("ssoPress", seen.identity.press);
+      const stepKey = crypto.randomBytes(32).toString("hex");
+      learn("ssoSteps", (seen.identity.steps ?? []).map((step) => sealStep(step, stepKey)));
+      this.patchMetadata(cleanDomain, cleanProfile, (m, payload) => {
+        payload.stepKey = stepKey;
+        return m;
+      });
+      learn("ssoHosts", [seen.identity.host, ...seen.identity.otherHosts]);
+      learn("ssoAccounts", seen.identity.accounts);
+    }
+    if (seen.deviceBound) learn("deviceBound", true);
+    if (seen.fingerprint) learned.add("fingerprint");
+    this.configure(
+      cleanDomain,
+      {
+        ...patch,
+        // The default identity is a stand-in; the browser the person used is the real one.
+        ...(seen.fingerprint ? { fingerprint: seen.fingerprint } : {}),
+        // Signing in to a site on purpose makes it an ordinary session, whatever it was before.
+        ssoOnly: false,
+        learned: [...learned],
+      },
+      cleanProfile,
+      born,
+    );
+    const url = await this.learnKeepaliveUrl(cleanDomain, {
+      ...opts,
+      profile: cleanProfile,
+      candidates: [...seen.candidates.map((c) => c.url), ...(landing ? [landing] : [])],
+    });
+    const replaceable =
+      !before.config.keepaliveUrl || (learned.has("keepaliveUrl") && before.config.keepaliveVia === "browser");
+    if (!url && replaceable && landing && hasSavedBrowserFor(cleanDomain, cleanProfile)) {
+      // No request tells, for example in an app that only posts. The page itself still does.
+      learned.add("keepaliveUrl");
+      this.configure(
+        cleanDomain,
+        { keepaliveUrl: landing, keepaliveVia: "browser", learned: [...learned] },
+        cleanProfile,
+        born,
+      );
+    }
+    if (!url && landing) {
+      const allowLocal = opts.allowLocalhost ?? isLocalhostAllowedByEnv();
+      const tells = await visitorIsTurnedAway({
+        domain: cleanDomain,
+        url: landing,
+        deadlineMs: Date.now() + 15_000,
+        allowLocalhost: allowLocal,
+        policyCheck: opts.policyCheck,
+      });
+      this.configure(cleanDomain, { browserTellsSignIn: tells }, cleanProfile, born);
+    }
+    return this.getStatus(cleanDomain, cleanProfile);
+  }
+
+  /**
+   * Keeps the sign-in at an identity provider, so that the sites behind it can be renewed. Agents
+   * cannot use it to open the provider itself, unless the person also signed in there on purpose.
+   */
+  async captureIdentitySession(
+    context: BrowserContext,
+    host: string,
+    opts: { profile?: string; otherHosts?: string[]; onlyForSso?: boolean } = {},
+  ): Promise<void> {
+    const cleanDomain = normalizePortalDomain(host);
+    const cleanProfile = sanitizeProfileName(opts.profile);
+    const existed = this.getStatus(cleanDomain, cleanProfile);
+    await this.captureFromPlaywrightContext(context, cleanDomain, {
+      profile: cleanProfile,
+      extraDomains: opts.otherHosts,
+      verify: true,
+      reconcileDeletions: false,
+    });
+    if (!existed || opts.onlyForSso) this.keepOnlyForSso(cleanDomain, cleanProfile);
+  }
+
+  /** Marks a sign-in as one that only renews other sites, which agents cannot use to open the provider. */
+  keepOnlyForSso(domain: string, profile = "default"): void {
+    if (this.hasSession(domain, profile)) this.configure(domain, { ssoOnly: true, learned: ["ssoOnly"] }, profile);
+  }
+
+  /** Saves what a person typed to sign in, usable only on this site and where it was typed. */
+  saveSignInSecrets(
+    domain: string,
+    typed: { username?: string; password: string; host: string },
+    profile = "default",
+  ): SessionMetadata {
+    const cleanDomain = normalizePortalDomain(domain);
+    const cleanProfile = sanitizeProfileName(profile);
+    // A password typed at an identity provider belongs there. The site has a form of its own that must
+    // never get it.
+    const allowedHosts = isSameSite(typed.host, cleanDomain)
+      ? [...new Set([cleanDomain, typed.host])]
+      : [typed.host];
+    const refs = signInSecretRefs(cleanDomain, cleanProfile);
+    if (typed.username) this.vault.set(refs.usernameRef, typed.username, { allowedHosts });
+    this.vault.set(refs.passwordRef, typed.password, { allowedHosts });
+    const config = this.getStatus(cleanDomain, cleanProfile)?.config;
+    return this.configure(
+      cleanDomain,
+      {
+        reauthMode: "browser_form",
+        reauthUrl: config?.reauthUrl ?? `https://${cleanDomain}/`,
+        // Only assumed, so what a later sign-in shows may replace it.
+        ...(config?.reauthUrl ? {} : { learned: [...new Set([...(config?.learned ?? []), "reauthUrl"])] }),
+        vaultRefs: {
+          ...(typed.username ? { usernameRef: refs.usernameRef } : {}),
+          passwordRef: refs.passwordRef,
+        },
+      },
+      cleanProfile,
+    );
+  }
+
+  /** Saves passkeys that a person created for webrail in their account settings on this site. */
+  saveSignInPasskeys(domain: string, keys: StoredPasskey[], profile = "default"): SessionMetadata {
+    const cleanDomain = normalizePortalDomain(domain);
+    const cleanProfile = sanitizeProfileName(profile);
+    const ref = signInSecretRefs(cleanDomain, cleanProfile).passkeyRef;
+    this.savePasskeys(ref, keys, [cleanDomain]);
+    const config = this.getStatus(cleanDomain, cleanProfile)?.config;
+    return this.configure(
+      cleanDomain,
+      {
+        ...(config?.reauthMode ? {} : { reauthMode: "browser_form" }),
+        reauthUrl: config?.reauthUrl ?? `https://${cleanDomain}/`,
+        vaultRefs: { passkeyRef: ref },
+      },
+      cleanProfile,
+    );
+  }
+
+  /** Passkeys already saved for this site, so that a new one is added and not swapped in. */
+  loadSignInPasskeys(domain: string, profile = "default"): StoredPasskey[] {
+    const ref = signInSecretRefs(normalizePortalDomain(domain), sanitizeProfileName(profile)).passkeyRef;
+    const raw = this.vault.get(ref);
+    return raw ? parsePasskeys(raw) : [];
+  }
+
+  /**
+   * Signs out of one site on this machine: its session, what `webrail login` saved to sign in again,
+   * and the identity provider's sign-in when no other site needs it.
+   */
+  signOut(domain: string, profile = "default"): boolean {
+    const cleanDomain = normalizePortalDomain(domain);
+    const cleanProfile = sanitizeProfileName(profile);
+    let parent: string | undefined;
+    try {
+      parent = this.getStatus(cleanDomain, cleanProfile)?.config.ssoParentDomain;
+    } catch {
+      // A session that cannot be read is still deleted.
+    }
+    const deleted = this.delete(cleanDomain, cleanProfile);
+    const forgotten = this.forgetSignInSecrets(cleanDomain, cleanProfile);
+    if (parent) {
+      const rest = this.list().filter((m) => m.profile === cleanProfile);
+      const identity = rest.find((m) => m.domain === parent);
+      if (identity?.config.ssoOnly && !rest.some((m) => m.config.ssoParentDomain === parent)) {
+        this.delete(identity.domain, identity.profile);
+      }
+    }
+    // The browser profile still holds the cookies. It may be used for this site no longer.
+    if (!this.list().some((m) => m.profile === cleanProfile && isSameSite(m.domain, cleanDomain))) {
+      forgetProfileDomain(cleanDomain, cleanProfile);
+    }
+    return deleted || forgotten > 0;
+  }
+
+  /**
+   * True when the site has turned the saved password or passkey down too often. Many sites lock an
+   * account after three to five wrong ones, so it is not sent again until it was saved anew or a
+   * person has signed in.
+   */
+  savedSignInRejected(meta: SessionMetadata): boolean {
+    if ((meta.rejectedSignIns ?? 0) < MAX_REJECTED_SIGN_INS || !meta.rejectedAt) return false;
+    const refs = Object.values(meta.config.vaultRefs ?? {});
+    return !this.vault.list().some((e) => refs.includes(e.ref) && e.updatedAt > meta.rejectedAt!);
+  }
+
+  private noteRejectedSignIn(cleanDomain: string, cleanProfile: string, res: SessionRecoveryResult): void {
+    const noWay = res.errorCode === "NO_PASSWORD_ASKED";
+    const turnedDown =
+      noWay ||
+      /^REAUTH_(?:REJECTED|FAILED|NO_COOKIES)$/.test(res.errorCode ?? "") &&
+      !/HTTP (?:408|429|5\d\d)|net::|ECONN|ENOTFOUND|EAI_AGAIN|fetch failed|timed? ?out/i.test(res.error ?? "");
+    if (!turnedDown) return;
+    this.patchMetadata(cleanDomain, cleanProfile, (m) => ({
+      ...m,
+      rejectedSignIns: noWay ? MAX_REJECTED_SIGN_INS : (m.rejectedSignIns ?? 0) + 1,
+      rejectedAt: new Date().toISOString(),
+    }));
+  }
+
+  /**
+   * Forgets how the person signed in: the button, the provider, the account and the steps there. The
+   * session itself stays. Returns false when nothing had been learned.
+   */
+  forgetSignIn(domain: string, profile = "default"): boolean {
+    const cleanDomain = normalizePortalDomain(domain);
+    const cleanProfile = sanitizeProfileName(profile);
+    const keys = ["ssoParentDomain", "ssoRefreshUrl", "ssoButton", "ssoPress", "ssoSteps", "ssoHosts", "ssoAccounts"] as const;
+    const config = this.getStatus(cleanDomain, cleanProfile)?.config;
+    if (!config || !keys.some((k) => config.learned?.includes(k))) return false;
+    const mine = keys.filter((k) => config.learned?.includes(k));
+    this.patchMetadata(cleanDomain, cleanProfile, (m) => {
+      const next = { ...m.config, learned: m.config.learned?.filter((k) => !(mine as readonly string[]).includes(k)) };
+      for (const k of mine) delete next[k];
+      return { ...m, config: next };
+    });
+    return true;
+  }
+
+  /** Deletes the passwords and passkeys that `webrail login` saved. Returns how many were removed. */
+  forgetSignInSecrets(domain?: string, profile = "default"): number {
+    const own = domain
+      ? new Set(Object.values(signInSecretRefs(normalizePortalDomain(domain), sanitizeProfileName(profile))))
+      : null;
+    const refs = this.vault.list().map((e) => e.ref);
+    return refs
+      .filter((ref) => (own ? own.has(ref) : ref.startsWith(SIGN_IN_REF_PREFIX)))
+      .filter((ref) => this.vault.delete(ref)).length;
+  }
+
+  /** Offers the saved passkeys to a sign-in page. Returns true when the site accepted one. */
+  private async signInWithPasskey(
+    page: Page,
+    attached: AttachedPasskeys,
+    keys: StoredPasskey[],
+    findField: (kind: LoginFieldKind) => Promise<Frame | null>,
+    stepBudget: (stage: string, max?: number) => number,
+  ): Promise<boolean> {
+    const until = Date.now() + stepBudget("passkey", 15_000);
+    let nameSent = false;
+    while (Date.now() < until) {
+      const host = URL.canParse(page.url()) ? new URL(page.url()).hostname : "";
+      if (attached.uses() > 0) {
+        await page.waitForLoadState("networkidle", { timeout: stepBudget("passkey result", 4000) }).catch(() => {});
+        return true;
+      }
+      // Some pages ask for the passkey by themselves; others have a button, or want the name first.
+      if (!(await pressPasskeyButton(page)) && !nameSent) {
+        const name = keys.find((k) => k.userName && passkeyCovers(k.rpId, host))?.userName;
+        const frame = name ? await findField("username") : null;
+        if (name && frame && attached.uses() === 0 && !(await findField("password"))) {
+          // A page that asks for the passkey by itself can sign in and move on right here. The field is
+          // gone then, which is no failure.
+          nameSent = await frame
+            .fill(loginFieldSelector("username"), name, { timeout: stepBudget("passkey name", 1000) })
+            .then(() => true, () => false);
+          if (nameSent) await submitLoginStep(frame, "username", stepBudget("passkey name step")).catch(() => {});
+        }
+      }
+      await new Promise((r) => setTimeout(r, 300));
+    }
+    return false;
+  }
+
+  /** Stores passkeys so that they can be used only on their own sites and where they were created. */
+  savePasskeys(ref: string, keys: StoredPasskey[], extraHosts: string[] = []): void {
+    const hosts = new Set([...this.vault.getAllowedHosts(ref), ...extraHosts]);
+    // Another process may have signed in meanwhile. A site refuses a counter that goes backwards.
+    const raw = this.vault.get(ref);
+    const merged = new Map((raw ? parsePasskeys(raw) : []).map((k) => [k.credentialId, k] as const));
+    for (const k of keys) {
+      merged.set(k.credentialId, { ...k, signCount: Math.max(k.signCount, merged.get(k.credentialId)?.signCount ?? 0) });
+    }
+    for (const k of merged.values()) {
+      hosts.add(k.rpId);
+      if (k.rpId.includes(".") && !/^[\d.]+$/.test(k.rpId)) hosts.add(`*.${k.rpId}`);
+    }
+    this.vault.set(ref, serializePasskeys([...merged.values()]), { allowedHosts: [...hosts] });
+  }
+
+  /** Lets the browser the person signed in with renew the session, and copies the result. */
+  private async trySavedBrowser(
+    cleanDomain: string,
+    cleanProfile: string,
+    config: PortalSessionConfig,
+    opts: SessionNetworkOptions & { deadlineMs: number },
+    allowLocal: boolean,
+  ): Promise<SessionRecoveryResult | null> {
+    if (!hasSavedBrowserFor(cleanDomain, cleanProfile)) return null;
+    const before = this.signInFingerprint(cleanDomain, cleanProfile);
+    const visit = await this.visitSite(cleanDomain, cleanProfile, config, opts, allowLocal, "saved");
+    if (!visit || visit.refused || visit.signedIn === false) return null;
+    const alive = await this.probeSessionAlive(cleanDomain, cleanProfile, config, opts, allowLocal);
+    if (alive === false) return null;
+    const changed = this.signInFingerprint(cleanDomain, cleanProfile) !== before;
+    // A new cookie alone can be the one that every visitor gets.
+    if (alive === null && !(changed && config.browserTellsSignIn)) return null;
+    this.markVerified(cleanDomain, cleanProfile, { reauthed: changed });
+    return {
+      ok: true,
+      domain: cleanDomain,
+      profile: cleanProfile,
+      method: "saved_browser",
+      rotatedCookies: visit.capturedCount,
+      latencyMs: 0,
+    };
+  }
+
+  /** The site changed its sign-in and another button worked: the next return starts with that one. */
+  private rememberWay(domain: string, profile: string, config: PortalSessionConfig, way: WayIn | undefined): void {
+    const before = config.ssoPress;
+    // A provider's own button with a name on it says nothing about itself, see `pressProviderButton`.
+    if (!way || (!way.label && !way.id && !way.to)) return;
+    const page = way.page ? startAddress(way.page) : null;
+    if (before && before.label === way.label && before.id === way.id && before.to === way.to && (!page || before.page === page)) return;
+    const { page: _page, ...button } = way;
+    this.configure(
+      domain,
+      {
+        ssoPress: { ...button, ...(page ? { page } : {}) },
+        learned: [...new Set([...(config.learned ?? []), "ssoPress"])],
+      },
+      profile,
+    );
+  }
+
+  private visitSite(
+    cleanDomain: string,
+    cleanProfile: string,
+    config: PortalSessionConfig,
+    opts: SessionNetworkOptions & { deadlineMs: number },
+    allowLocal: boolean,
+    browser: "saved" | "isolated",
+    url = config.appUrl ?? config.keepaliveUrl ?? config.ssoRefreshUrl ?? `https://${cleanDomain}/`,
+    signInPages: string[] = [],
+    presses?: Map<string, number>,
+    taken?: Set<number>,
+  ): Promise<SignedInVisit | null> {
+    // A planned renewal has no person near it, so nothing that was learned from one is pressed there.
+    const file = config.ssoSteps?.length && taken && (!opts.proactive || opts.ownBrowser) ? this.readRawFile(cleanDomain, cleanProfile) : null;
+    const stepKey = file ? this.decryptPayload(file, cleanDomain, cleanProfile).stepKey : undefined;
+    return visitSignedIn(this, {
+      domain: cleanDomain,
+      profile: cleanProfile,
+      url,
+      browser,
+      config,
+      deadlineMs: opts.deadlineMs,
+      allowLocalhost: allowLocal,
+      policyCheck: opts.policyCheck,
+      // A sign-in at the provider starts as a signed-out person. What tells the site that it knows this
+      // device stays, or it asks for a code.
+      ...(opts.proactive || signInPages.length > 0
+        ? {
+            // An app that still finds the name of the person without a session signs out once more.
+            include: (c) => !isSessionCookie(c.name) && (opts.proactive || !namesUser(c.name)),
+            withoutSession: !opts.proactive || opts.ownBrowser === true,
+            isSessionCookie: (name: string) => isSessionCookie(name) || namesUser(name),
+          }
+        : {}),
+      ...(config.ssoParentDomain
+        ? {
+            parent: {
+              domain: normalizePortalDomain(config.ssoParentDomain),
+              profile: sanitizeProfileName(config.ssoParentProfile ?? cleanProfile),
+            },
+          }
+        : {}),
+      ...(config.ssoButton ? { button: config.ssoButton } : {}),
+      signInAgain: signInPages.length > 0 || opts.proactive === true,
+      providerHosts: config.ssoHosts ?? (config.ssoParentDomain ? [config.ssoParentDomain] : []),
+      ...(presses ? { presses } : {}),
+      ...(stepKey ? { stepKey, taken } : {}),
+      signInPages,
+    });
+  }
+
+  /** Changes when any sign-in cookie or stored token changes. */
+  private signInFingerprint(cleanDomain: string, cleanProfile: string): string {
+    const file = this.readRawFile(cleanDomain, cleanProfile);
+    if (!file) return "";
+    const payload = this.decryptPayload(file, cleanDomain, cleanProfile);
+    return JSON.stringify([
+      payload.cookies
+        .filter((c) => !isNonAuthCookieName(c.name))
+        .map((c) => `${cookieKey(c)}\0${c.value}\0${c.expires}`)
+        .sort(),
+      payload.webStorage ?? {},
+    ]);
+  }
+
+  /** Changes metadata in place. The revision stays, because no cookie changes. */
+  private patchMetadata(
+    cleanDomain: string,
+    cleanProfile: string,
+    change: (meta: SessionMetadata, payload: EncryptedSessionPayload) => SessionMetadata,
+  ): SessionMetadata | null {
+    return this.withSessionLock(cleanDomain, cleanProfile, () => {
+      const existing = this.readRawFile(cleanDomain, cleanProfile);
+      if (!existing) return null;
+      const payload = this.decryptPayload(existing, cleanDomain, cleanProfile);
+      const metadata = change(existing.metadata, payload);
+      writeAtomicSecureFile(
+        this.sessionFilePath(cleanDomain, cleanProfile),
+        JSON.stringify(this.encryptPayload(payload, metadata, existing.saltHex), null, 2) + "\n",
+      );
+      return metadata;
+    });
+  }
+
+  /**
+   * Opens the app headlessly with the saved cookies and web storage so its own code can renew an
+   * expired access token. Returns null when this session has no stored token or nothing was renewed.
+   */
+  private async tryBrowserRefresh(
+    cleanDomain: string,
+    cleanProfile: string,
+    config: PortalSessionConfig,
+    opts: SessionNetworkOptions & { deadlineMs: number },
+    allowLocal: boolean,
+  ): Promise<SessionRecoveryResult | null> {
+    const file = this.readRawFile(cleanDomain, cleanProfile);
+    if (!file) return null;
+    const payload = this.decryptPayload(file, cleanDomain, cleanProfile);
+    if (!hasLiveStoredAuth(payload).present) return null;
+    const appOrigin =
+      Object.keys(payload.webStorage ?? {}).find((o) => new URL(o).hostname.replace(/^www\./, "") === cleanDomain) ??
+      Object.keys(payload.webStorage ?? {})[0];
+    if (!appOrigin || opts.deadlineMs - Date.now() < 3000) return null;
+    const before = JSON.stringify([
+      ...(payload.authHeaders ?? []).map((h) => h.value),
+      ...Object.values(authHeadersForUrl(appOrigin, payload, { hasAuthCookie: false, sameSite: isSameSite })),
+    ]);
+    const fp = config.fingerprint ?? DEFAULT_FINGERPRINT;
+    let browser: Browser | null = null;
+    let guard: { dispose: () => void } | null = null;
+    try {
+      const { launchChromiumWithFallback } = await import("./dom-runner.js");
+      browser = await launchChromiumWithFallback({ headless: true });
+      const context = await browser.newContext({
+        userAgent: fp.userAgent,
+        viewport: fp.viewport,
+        locale: fp.locale,
+      });
+      const injected = await this.injectIntoPlaywrightContext(context, cleanDomain, cleanProfile);
+      const page = await context.newPage();
+      guard = await installPageSsrfGuards(page, {
+        isolatedContext: true,
+        allowSafePopups: false,
+        allowLocalhost: allowLocal,
+        policyCheck: opts.policyCheck,
+        actionKind: "read",
+      });
+      const budget = Math.min(opts.deadlineMs - Date.now(), 12_000);
+      await page.goto(`${appOrigin}/`, { waitUntil: "domcontentloaded", timeout: budget });
+      await page.waitForLoadState("networkidle", { timeout: Math.min(budget, 5000) }).catch(() => {});
+      const now = observedAuthHeaders(context).filter((h) => isSameSite(new URL(h.origin).hostname, cleanDomain));
+      const storage = await readWebStorage(context.pages(), (h) => isSameSite(h, cleanDomain));
+      const token = authHeadersForUrl(
+        appOrigin,
+        { webStorage: storage },
+        { hasAuthCookie: false, sameSite: isSameSite },
+      ).authorization;
+      const renewed = [...now.map((h) => h.value), ...(token ? [token] : [])].filter(
+        (v) => !before.includes(JSON.stringify(v).slice(1, -1)),
+      );
+      if (renewed.length === 0) return null;
+      const cap = await this.captureFromPlaywrightContext(context, cleanDomain, {
+        profile: cleanProfile,
+        verify: true,
+        reauthed: true,
+        baselineCookieKeys: injected.injectedCookieKeys,
+        ...(opts.sessionBorn !== undefined ? { sessionBorn: opts.sessionBorn } : {}),
+      });
+      return {
+        ok: true,
+        domain: cleanDomain,
+        profile: cleanProfile,
+        method: "browser_refresh",
+        rotatedCookies: cap.capturedCount,
+        latencyMs: 0,
+      };
+    } catch {
+      return null;
+    } finally {
+      guard?.dispose();
+      await browser?.close().catch(() => {});
+    }
+  }
+
   private async tryBrowserFormReauth(
     cleanDomain: string,
     cleanProfile: string,
     config: PortalSessionConfig,
-    creds: { username?: string; password?: string; totpSecret?: string },
+    creds: { username?: string; password?: string; totpSecret?: string; passkeys?: StoredPasskey[] },
     redactions: string[],
     opts: SessionNetworkOptions & { deadlineMs: number },
     allowLocal: boolean,
@@ -3732,21 +6111,65 @@ export class SessionManager {
     const fp = config.fingerprint ?? DEFAULT_FINGERPRINT;
 
     assertWithinDeadline(opts.deadlineMs, "browser_form launch");
+    // The browser the person signed in with is the one the site knows. A new one is asked for a code, or
+    // taken for a robot.
+    const saved = await import("./cdp-fallback.js");
+    const own =
+      hasSavedBrowserFor(cleanDomain, cleanProfile) && (!opts.proactive || opts.ownBrowser)
+        ? await saved
+            .launchPersistentProfilePage({ headless: true, requireExisting: true, profileDir: saved.chromeProfileDirFor(cleanProfile) })
+            .catch(() => null)
+        : null;
     const { launchChromiumWithFallback } = await import("./dom-runner.js");
-    const browser = await launchChromiumWithFallback({ headless: true });
-    let context: BrowserContext | null = null;
+    const browser = own ? null : await launchChromiumWithFallback({ headless: true });
+    let context: BrowserContext | null = own?.context ?? null;
+    /** What happens to the person's own browser at the end, and whether there is a new sign-in in it. */
+    let leaveBehind: (() => Promise<void>) | undefined;
+    let madeSignIn = false;
     let ssrfGuard: { dispose: () => void } | null = null;
     try {
       assertWithinDeadline(opts.deadlineMs, "browser_form context creation");
-      context = await browser.newContext({
+      context ??= await browser!.newContext({
         userAgent: fp.userAgent,
         viewport: fp.viewport,
         locale: fp.locale,
         ...(fp.timezoneId ? { timezoneId: fp.timezoneId } : {}),
       });
-      const injected = await this.injectIntoPlaywrightContext(context, cleanDomain, cleanProfile).catch(
+      const pages = [reauthUrl, ...(config.appUrl ? [config.appUrl] : []), `${new URL(reauthUrl).origin}/`];
+      const present = own && config.deviceBound ? new Set((await context.cookies().catch(() => [])).map((c) => `${c.name}\0${c.domain.replace(/^\./, "")}\0${c.path}`)) : null;
+      if (own) {
+        const inUse = context;
+        // A sign-in that is tied to this browser can only be renewed here, so it is never taken out.
+        const putBack = config.deviceBound ? undefined : await setSignInAside(inUse, pages, (name) => isSessionCookie(name) || namesUser(name));
+        leaveBehind = async () => {
+          const signedOut = opts.sessionBorn !== undefined && this.getStatus(cleanDomain, cleanProfile)?.createdAt !== opts.sessionBorn;
+          if (signedOut) await clearSignIn(inUse, pages);
+          else if (!madeSignIn) await putBack?.();
+        };
+      }
+      // Signing in again while still signed in would only land on the app, so the old sign-in stays out.
+      // Cookies that mark this device as known are kept, or the site would ask for a code.
+      const injected = await this.injectIntoPlaywrightContext(context, cleanDomain, cleanProfile, {
+        ...(present
+          ? { include: (c) => !present.has(`${c.name}\0${c.domain.replace(/^\./, "")}\0${c.path || "/"}`) }
+          : own ? { include: (c) => !isSessionCookie(c.name) && !namesUser(c.name) } : opts.proactive ? { include: (c) => !SESSION_COOKIE_RE.test(c.name) } : {}),
+      }).catch(
         () => ({ injectedCount: 0, injectedCookieKeys: [] as string[], revision: 0 }),
       );
+
+      const identity = config.ssoParentDomain
+        ? {
+            domain: normalizePortalDomain(config.ssoParentDomain),
+            profile: sanitizeProfileName(config.ssoParentProfile ?? cleanProfile),
+          }
+        : null;
+      const identityBorn = identity ? this.getStatus(identity.domain, identity.profile)?.createdAt : undefined;
+      if (identity) {
+        // Its cookies include the one that marks this device as known, which avoids a code request.
+        await this.injectIntoPlaywrightContext(context, identity.domain, identity.profile, { use: "sso" }).catch(
+          () => null,
+        );
+      }
 
       // H5: Snapshot pre-login cookies so pre-existing cookies cannot falsely confirm login success
       const preSnapshot = new Map<string, string>();
@@ -3759,7 +6182,7 @@ export class SessionManager {
         preSnapshot.set(key, `${c.value}\0${c.expires}`);
       }
 
-      const page = await context.newPage();
+      const page = own?.page ?? (await context.newPage());
       let lastMainStatus: number | null = null;
       let trackingSubmitStatus = false;
       const onResponse = (res: {
@@ -3788,36 +6211,273 @@ export class SessionManager {
       });
 
       const gotoBudget = Math.min(assertWithinDeadline(opts.deadlineMs, "browser_form goto"), 30_000);
-      await page.goto(reauthUrl, {
+      const passkeys = creds.passkeys?.length ? await attachPasskeys(page, creds.passkeys) : null;
+      // Earlier versions could learn an address that signs out.
+      await page.goto(isStateChangingGetUrl(reauthUrl) && config.learned?.includes("reauthUrl") ? new URL(reauthUrl).origin : reauthUrl, {
         waitUntil: "domcontentloaded",
         timeout: gotoBudget,
       });
 
-      if (creds.username && fields.usernameSelector) {
-        const b = Math.min(assertWithinDeadline(opts.deadlineMs, "browser_form username fill"), 8000);
-        await page.fill(fields.usernameSelector, creds.username, { timeout: b });
-      }
-      if (creds.password && fields.passwordSelector) {
-        const b = Math.min(assertWithinDeadline(opts.deadlineMs, "browser_form password fill"), 8000);
-        await page.fill(fields.passwordSelector, creds.password, { timeout: b });
-      }
-      // M19: Generate TOTP immediately before filling the browser TOTP input
-      if (creds.totpSecret && fields.totpSelector) {
-        const totpCode = await this.generateFreshTotpCode(
-          creds.totpSecret,
-          opts.deadlineMs,
-          redactions,
+      const stepBudget = (stage: string, max = 8000) =>
+        Math.min(assertWithinDeadline(opts.deadlineMs, `browser_form ${stage}`), max);
+      const refFor = (kind: LoginFieldKind) => config.vaultRefs?.[`${kind}Ref`] ?? "";
+      const accepts = (kind: LoginFieldKind) => (frame: Frame) => {
+        try {
+          this.assertCredentialDestination(refFor(kind), frameDocumentUrl(frame), reauthUrl);
+          return true;
+        } catch {
+          return false;
+        }
+      };
+      const findField = (kind: LoginFieldKind) => findLoginField(page, kind, accepts(kind));
+      const fillField = async (
+        kind: LoginFieldKind,
+        value: string | (() => Promise<string>),
+        selector?: string,
+      ) => {
+        const frame = selector
+          ? page.mainFrame()
+          : (await waitForLoginField(page, [kind], stepBudget(`${kind} field`, 6000), accepts(kind)))?.frame;
+        if (!frame) return null;
+        const budget = stepBudget(`${kind} fill`);
+        const field = await frame.waitForSelector(selector ?? loginFieldSelector(kind), { timeout: budget });
+        const text = typeof value === "string" ? value : await value();
+        // Any step before this one can have led to the page where a new account is made.
+        if (!ownFields && kind !== "totp" && (await isSignUpForm(page, frame))) return null;
+        this.assertCredentialDestination(refFor(kind), frameDocumentUrl(frame), reauthUrl);
+        // Filling through the element, not the selector, fails if the page has moved on since the check.
+        await field.fill(text, { timeout: budget });
+        return frame;
+      };
+      const fillTotp = async () => {
+        const secret = creds.totpSecret;
+        if (!secret) return null;
+        // M19: the code is generated once the field is ready, so a slow page cannot make it expire
+        return fillField(
+          "totp",
+          () => this.generateFreshTotpCode(secret, opts.deadlineMs, redactions),
+          fields.totpSelector,
         );
-        const b = Math.min(assertWithinDeadline(opts.deadlineMs, "browser_form TOTP fill"), 8000);
-        await page.fill(fields.totpSelector, totpCode, { timeout: b });
+      };
+      const missingField = (kind: LoginFieldKind): SessionRecoveryResult => ({
+        ok: false,
+        domain: cleanDomain,
+        profile: cleanProfile,
+        rotatedCookies: 0,
+        latencyMs: 0,
+        errorCode: "LOGIN_FIELD_NOT_FOUND",
+        error: `Could not find the ${kind} field on ${redactUrlForLog(page.url() || reauthUrl)}. Set it with --${kind}-selector.`,
+      });
+
+      const ownFields = Boolean(fields.usernameSelector || fields.passwordSelector);
+      const either = (ms: number) => waitForLoginField(page, ["username", "password"], stepBudget("login form", ms), accepts("username"));
+      /** Where the sign-in could be started, when that was not at the known address. */
+      let foundAt: string | null = null;
+      /** Some checks of the browser end by themselves after a few seconds, for everybody who waits. */
+      const letThrough = async () => {
+        const until = Date.now() + stepBudget("browser check", 12_000);
+        while ((heldUp = await isHeldBack(page)) && !(await showsPuzzle(page)) && Date.now() < until) await page.waitForTimeout(500);
+        everHeldUp ||= heldUp;
+      };
+      let heldUp = false;
+      let everHeldUp = false;
+      if (!ownFields) await letThrough();
+      const misplaced = isNoSignInStart(reauthUrl) || isStateChangingGetUrl(reauthUrl) || (await isSignUpForm(page));
+      // A field for a name is on many pages: a search, a newsletter. It counts only where a sign-in is asked for.
+      // The site's own "Log in" or "Sign in with email" leads there as well, when the field is new after it.
+      const ready = async (ms: number, ledThere = false) =>
+        Boolean(await either(ms)) && (ledThere || (await asksForName(page)) || (await showsLoginForm(page))) && !(await isSignUpForm(page));
+      // An address the person set themselves is believed.
+      const chosen = Boolean(config.reauthUrl) && !config.learned?.includes("reauthUrl") && reauthUrl !== `https://${cleanDomain}/`;
+      if (!ownFields && !config.ssoButton && (misplaced || (creds.password && !passkeys && !(await (chosen ? either(2500) : ready(2500)))))) {
+        // The known page does not ask to sign in, or not any more. The site's other pages lead there.
+        const { origin } = new URL(reauthUrl);
+        // The page the person uses sends a signed-out visitor to the sign-in, or offers it at the top.
+        const own = config.appUrl && isSameSite(new URL(config.appUrl).hostname, cleanDomain) && !isStateChangingGetUrl(config.appUrl) ? [config.appUrl] : [];
+        for (const start of new Set([reauthUrl, ...own, `${origin}/login`, `${origin}/`])) {
+          if (start !== reauthUrl) {
+            opts.policyCheck?.(start, "read");
+            await assertSafePublicUrl(start, { allowLocalhost: allowLocal });
+            const answer = await page.goto(start, { waitUntil: "domcontentloaded", timeout: stepBudget("sign-in page", 12_000) }).catch(() => null);
+            if (!answer) continue;
+            await letThrough();
+            if (await ready(2500)) foundAt = start;
+          } else if (misplaced) continue;
+          const fresh = !(await either(1));
+          const opened =
+            foundAt !== null ||
+            (creds.password && (await choosePasswordWay(page, "name", creds.username)) && (await ready(5000, fresh))) ||
+            ((await pressSignInOffer(page)) &&
+              ((await ready(5000, fresh)) || (creds.password && (await choosePasswordWay(page, "name", creds.username)) && (await ready(5000, fresh)))));
+          if (!opened) continue;
+          foundAt = start;
+          break;
+        }
+        if (!foundAt && (everHeldUp || (await isHeldBack(page)))) {
+          return {
+            ok: false,
+            domain: cleanDomain,
+            profile: cleanProfile,
+            rotatedCookies: 0,
+            latencyMs: 0,
+            errorCode: "BOT_BLOCKED",
+            error: `${cleanDomain} did not let the background browser in, so the saved sign-in could not be used.`,
+          };
+        }
+        if (!foundAt && !chosen && !passkeys) return missingField("username");
+      }
+      if (!ownFields && (await isSignUpForm(page))) return missingField("username");
+
+      // The site may show a login form of its own next to the button for the company sign-in.
+      if (config.ssoButton && ((await showsLoginForm(page)) || (await offersSignIn(page)))) {
+        if (await clickLabelled(page, config.ssoButton)) {
+          await page
+            .waitForURL((u) => !isSameSite(u.hostname, cleanDomain), {
+              waitUntil: "domcontentloaded",
+              timeout: stepBudget("company sign-in", 8000),
+            })
+            .catch(() => {});
+        }
+      }
+      const passkeyUsed = passkeys
+        ? await this.signInWithPasskey(page, passkeys, creds.passkeys!, findField, stepBudget)
+        : false;
+      if (passkeys && passkeyUsed && this.vault.get(config.vaultRefs!.passkeyRef!) !== undefined) {
+        this.savePasskeys(config.vaultRefs!.passkeyRef!, passkeys.current());
+      } else if (passkeys && !creds.password) {
+        return {
+          ok: false,
+          domain: cleanDomain,
+          profile: cleanProfile,
+          rotatedCookies: 0,
+          latencyMs: 0,
+          errorCode: "REAUTH_REJECTED",
+          error: `${cleanDomain} did not accept the saved passkey. Create a new one with: npx webrail login ${reauthUrl} --add-passkey`,
+        };
+      }
+
+      // Some sites show only buttons first: "Continue with Google", "Sign in with email".
+      if (creds.password && !passkeyUsed && !ownFields) {
+        if (!(await either(2500)) && (await choosePasswordWay(page, "name", creds.username))) await either(5000);
+      }
+
+      // Tracks which field was filled last, because that field's form is the one to submit.
+      let lastField: { kind: LoginFieldKind; frame: Frame } | null = null;
+      if (creds.username && !passkeyUsed) {
+        const frame = await fillField("username", creds.username, fields.usernameSelector);
+        if (!frame) return missingField("username");
+        lastField = { kind: "username", frame };
+      }
+      if (creds.password && !passkeyUsed) {
+        const passwordVisible = fields.passwordSelector
+          ? await page.isVisible(fields.passwordSelector).catch(() => false)
+          : Boolean(await findField("password"));
+        if (!passwordVisible && lastField) {
+          // Identifier-first login: the password is asked for only after the first step.
+          if (!fields.usernameSelector || (await findField("username"))) {
+            await submitLoginStep(lastField.frame, "username", stepBudget("identifier step"));
+          }
+          // After the name a site can offer to send a code, with the password as another way.
+          const asked = await waitForLoginField(page, ["password"], stepBudget("password step", 3500), accepts("password"));
+          const way = !asked && (await choosePasswordWay(page, "password"));
+          if (!fields.passwordSelector && (!asked || (await isSignUpForm(page, asked.frame)))) {
+            // The site mails a link or a code, or wants to make a new account for this name. Trying
+            // again would only send the person more mail.
+            const late = asked || (await waitForLoginField(page, ["password"], stepBudget("password step", way ? 6000 : 3000), accepts("password")));
+            if (!late || (await isSignUpForm(page, late.frame))) {
+              return {
+                ok: false,
+                domain: cleanDomain,
+                profile: cleanProfile,
+                rotatedCookies: 0,
+                latencyMs: 0,
+                errorCode: "NO_PASSWORD_ASKED",
+                error: `${cleanDomain} did not ask for the password after the name, so the saved one is not used there again.`,
+              };
+            }
+          }
+        }
+        const frame = await fillField("password", creds.password, fields.passwordSelector);
+        if (!frame) return missingField("password");
+        lastField = { kind: "password", frame };
+      }
+      let totpFilled = false;
+      if (creds.totpSecret && !passkeyUsed) {
+        const totpVisible = fields.totpSelector
+          ? await page.isVisible(fields.totpSelector).catch(() => false)
+          : Boolean(await findField("totp"));
+        if (totpVisible) {
+          const frame = await fillTotp();
+          if (frame) {
+            totpFilled = true;
+            lastField = { kind: "totp", frame };
+          }
+        }
       }
 
       trackingSubmitStatus = true;
       let postLoginMatched = false;
-      if (fields.submitSelector) {
+      /** The site had not answered yet when the time was up. That is no refusal. */
+      let stillWorking = false;
+      let puzzle = false;
+      const settle = async (frame: Frame | null, kind: LoginFieldKind | null) => {
+        const navP = page
+          .waitForNavigation({ waitUntil: "domcontentloaded", timeout: stepBudget("navigation", 4000) })
+          .catch(() => null);
+        await tickStaySignedIn(page, accepts("password"));
+        if (frame && kind) await submitLoginStep(frame, kind, stepBudget("submit"));
+        else await page.click(fields.submitSelector!, { timeout: stepBudget("submit") });
+        await navP;
+        if (frame && kind === "password") {
+          // Some sites check the browser for several seconds first, and the page waits as a person would.
+          const until = Date.now() + stepBudget("answer", 20_000);
+          const busy = async () => {
+            const now = await submitButtonState(frame);
+            return now !== null && now.asking && (now.off || now.text === "");
+          };
+          while ((stillWorking = await busy()) && !(puzzle = await showsPuzzle(page)) && Date.now() < until) await page.waitForTimeout(400);
+        }
+        const idleRem = opts.deadlineMs - Date.now();
+        if (idleRem > 50) {
+          await page.waitForLoadState("networkidle", { timeout: Math.min(idleRem, 1500) }).catch(() => {});
+        }
+      };
+      // A one-time code can be asked for on its own page after the password was accepted.
+      const completeTotpStep = async () => {
+        if (!creds.totpSecret || totpFilled) return;
+        const asked = fields.totpSelector
+          ? await page
+              .waitForSelector(fields.totpSelector, { timeout: stepBudget("TOTP step", 4000) })
+              .then(() => true, () => false)
+          : Boolean(await waitForLoginField(page, ["totp"], stepBudget("TOTP step", 2500), accepts("totp")));
+        if (!asked) return;
+        const frame = await fillTotp();
+        if (!frame) return;
+        totpFilled = true;
+        if (!(await findField("totp"))) {
+          await page.press(fields.totpSelector!, "Enter", { timeout: stepBudget("TOTP submit") });
+          await page.waitForLoadState("networkidle", { timeout: stepBudget("TOTP result", 4000) }).catch(() => {});
+          return;
+        }
+        await settle(frame, "totp");
+      };
+
+      if (!fields.submitSelector && lastField) {
+        // Mark the field again: a filled page may have re-rendered it.
+        await findField(lastField.kind);
+        await settle(lastField.frame, lastField.kind);
+        await completeTotpStep();
+        if (fields.postLoginSelector) {
+          postLoginMatched = await page
+            .waitForSelector(fields.postLoginSelector, { timeout: stepBudget("postLoginSelector") })
+            .then(() => true, () => false);
+        }
+      } else if (fields.submitSelector && !passkeyUsed) {
+        await tickStaySignedIn(page, accepts("password"));
         if (fields.postLoginSelector) {
           const clickBudget = Math.min(assertWithinDeadline(opts.deadlineMs, "browser_form submit"), 8000);
           await page.click(fields.submitSelector, { timeout: clickBudget });
+          await completeTotpStep();
           const waitBudget = Math.min(
             assertWithinDeadline(opts.deadlineMs, "browser_form postLoginSelector"),
             8000,
@@ -3842,6 +6502,7 @@ export class SessionManager {
               .waitForLoadState("networkidle", { timeout: Math.min(idleRem, 1500) })
               .catch(() => {});
           }
+          await completeTotpStep();
         }
       } else if (fields.postLoginSelector) {
         const waitBudget = Math.min(
@@ -3856,6 +6517,46 @@ export class SessionManager {
         }
       }
 
+      if (puzzle) {
+        return await this.triggerMfaHandoff(cleanDomain, {
+          proactive: opts.proactive,
+          profile: cleanProfile,
+          url: reauthUrl,
+          reason: `${cleanDomain} wants a person to solve a puzzle before it accepts the saved sign-in.`,
+          webhookUrl: opts.webhookUrl ?? config.webhookUrl,
+          webhookFormat: config.webhookFormat,
+          allowLocalhost: allowLocal,
+          offline: isOfflineMode(opts.offline),
+          policyCheck: opts.policyCheck,
+          deadlineMs: opts.deadlineMs,
+          reuseExisting: true,
+        });
+      }
+      if (stillWorking) {
+        return {
+          ok: false,
+          domain: cleanDomain,
+          profile: cleanProfile,
+          rotatedCookies: 0,
+          latencyMs: 0,
+          errorCode: "REAUTH_NO_ANSWER",
+          error: `${cleanDomain} was still checking the sign-in when the time was up, so it is not known whether it accepts it.`,
+        };
+      }
+      if (await acceptStaySignedIn(page)) {
+        await page.waitForLoadState("networkidle", { timeout: stepBudget("stay signed in", 3000) }).catch(() => {});
+      }
+      // A sign-in on another site ends with a redirect back to this one.
+      const landedHost = URL.canParse(page.url()) ? new URL(page.url()).hostname : "";
+      if (landedHost && !isSameSite(landedHost, cleanDomain) && !(await findField("password"))) {
+        await page
+          .waitForURL((u) => isSameSite(u.hostname, cleanDomain), {
+            waitUntil: "domcontentloaded",
+            timeout: stepBudget("return to the site", 6000),
+          })
+          .catch(() => {});
+      }
+
       const postHtml = await page.content().catch(() => "");
       const landedUrl = page.url();
       const httpStatus = lastMainStatus ?? 200;
@@ -3868,6 +6569,7 @@ export class SessionManager {
       });
       if (mfa.detected) {
         return await this.triggerMfaHandoff(cleanDomain, {
+          proactive: opts.proactive,
           profile: cleanProfile,
           url: landedUrl || reauthUrl,
           reason: `Browser auto-reauth for ${cleanDomain} hit MFA/human verification (${mfa.reason}).`,
@@ -3935,12 +6637,17 @@ export class SessionManager {
         const exp = typeof c.expires === "number" && Number.isFinite(c.expires) ? c.expires : -1;
         return (
           Boolean(c.name) &&
+          !isNonAuthCookieName(c.name) &&
           cookieAppliesToPortalHost(cDom, hostOnly, cleanDomain) &&
           !(exp >= 0 && exp <= nowSec)
         );
       });
 
-      if (applicableLive.length === 0) {
+      const storedAuthAfterLogin = hasLiveStoredAuth({
+        webStorage: await readWebStorage(context.pages(), (h) => isSameSite(h, cleanDomain)),
+        authHeaders: observedAuthHeaders(context),
+      }).live;
+      if (applicableLive.length === 0 && !storedAuthAfterLogin) {
         return {
           ok: false,
           domain: cleanDomain,
@@ -3952,7 +6659,7 @@ export class SessionManager {
         };
       }
 
-      let cookiesChangedOrAdded = false;
+      let cookiesChangedOrAdded = storedAuthAfterLogin && preSnapshot.size === 0;
       for (const c of applicableLive) {
         const key = cookieKey({ name: c.name, domain: c.domain, path: c.path || "/" });
         const sig = `${c.value}\0${c.expires}`;
@@ -3964,8 +6671,8 @@ export class SessionManager {
 
       if (!postLoginMatched) {
         // Without an explicit postLoginSelector, require affirmative evidence that login left the login form
-        const $post = cheerio.load(postHtml);
-        const hasPasswordInput = $post('input[type="password"]').length > 0;
+        const $post = loadPage(postHtml);
+        const hasPasswordInput = $post('input[type="password"]').length > 0 || (await showsLoginForm(page));
         let sameLoginPath = false;
         try {
           const u1 = new URL(reauthUrl);
@@ -3989,11 +6696,38 @@ export class SessionManager {
 
       const cap = await this.captureFromPlaywrightContext(context, cleanDomain, {
         profile: cleanProfile,
-        verify: true,
-        reauthed: true,
+        verify: false,
         reconcileDeletions: true,
         baselineCookieKeys: injected.injectedCookieKeys,
+        ...(opts.sessionBorn !== undefined ? { sessionBorn: opts.sessionBorn } : {}),
       });
+      if (
+        (await this.probeSessionAlive(cleanDomain, cleanProfile, config, opts, allowLocal)) === false
+      ) {
+        return {
+          ok: false,
+          domain: cleanDomain,
+          profile: cleanProfile,
+          rotatedCookies: 0,
+          latencyMs: 0,
+          errorCode: "REAUTH_REJECTED",
+          error: `Browser login for ${cleanDomain} finished, but ${redactUrlForLog(config.keepaliveUrl!)} still reports that the session is signed out.`,
+        };
+      }
+      if (identity && this.hasSession(identity.domain, identity.profile)) {
+        await this.captureFromPlaywrightContext(context, identity.domain, {
+          profile: identity.profile,
+          verify: true,
+          reconcileDeletions: false,
+          sessionBorn: identityBorn ?? "none",
+        }).catch(() => null);
+      }
+      madeSignIn = true;
+      this.markVerified(cleanDomain, cleanProfile, { reauthed: true });
+      if (foundAt && foundAt !== reauthUrl && config.learned?.includes("reauthUrl")) {
+        // The next return starts where this one worked.
+        this.configure(cleanDomain, { reauthUrl: foundAt }, cleanProfile);
+      }
 
       return {
         ok: true,
@@ -4021,10 +6755,13 @@ export class SessionManager {
       };
     } finally {
       ssrfGuard?.dispose();
-      if (context) {
-        await context.close().catch(() => {});
+      if (own) {
+        await leaveBehind?.().catch(() => {});
+        await own.release().catch(() => {});
+      } else {
+        await context?.close().catch(() => {});
+        await browser?.close().catch(() => {});
       }
-      await browser.close().catch(() => {});
     }
   }
 
@@ -4049,14 +6786,31 @@ export class SessionManager {
       startedAt?: number;
       /** When true, reuses an existing unexpired unresolved pending handoff instead of creating duplicates. */
       reuseExisting?: boolean;
+      /** Session status to store with the hand-off (default: "needs_mfa"). */
+      statusOnHandoff?: "needs_mfa" | "expired";
+      /** How long the resume link works (default: 30 minutes). */
+      handoffTtlMs?: number;
+      /** The session still works, so nobody is asked and its status stays. */
+      proactive?: boolean;
     },
   ): Promise<SessionRecoveryResult> {
     const start = opts.startedAt ?? performance.now();
     const cleanDomain = normalizePortalDomain(domain);
     const cleanProfile = sanitizeProfileName(opts.profile);
+    if (opts.proactive) {
+      return {
+        ok: false,
+        domain: cleanDomain,
+        profile: cleanProfile,
+        rotatedCookies: 0,
+        latencyMs: Math.round(performance.now() - start),
+        errorCode: "RENEWAL_NOT_AVAILABLE",
+        error: opts.reason,
+      };
+    }
     const allowLocal =
       opts.allowLocalhost ??
-      (process.env.VITEST === "true" || process.env.WEBRAIL_ALLOW_LOCALHOST === "true");
+      isLocalhostAllowedByEnv();
 
     const existingMeta = this.getStatus(cleanDomain, cleanProfile);
     if (opts.reuseExisting) {
@@ -4099,13 +6853,14 @@ export class SessionManager {
         dir: this.handoffsDir,
         sessionDomain: cleanDomain,
         sessionProfile: cleanProfile,
+        ...(opts.handoffTtlMs !== undefined ? { ttlMs: opts.handoffTtlMs } : {}),
       });
     } catch {
       // non-fatal if URL cannot create handoff
     }
 
     if (handoff) {
-      this.markStatus(cleanDomain, cleanProfile, "needs_mfa", {
+      this.markStatus(cleanDomain, cleanProfile, opts.statusOnHandoff ?? "needs_mfa", {
         pendingHandoffId: handoff.id,
         pendingHandoffExpiresAt: handoff.expiresAt,
       });

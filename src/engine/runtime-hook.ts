@@ -18,6 +18,7 @@ import {
   type PolicyEvaluationResult,
 } from "../policy/policy-engine.js";
 import { normalizeDomain } from "../registry/store.js";
+import { reportLocalWrite } from "../registry/write-reports.js";
 import type { Blueprint } from "../schema/blueprint.js";
 import {
   buildScrubbedFlightTrace,
@@ -103,6 +104,8 @@ export interface RuntimeHookAfterInput {
   humanApproved?: boolean;
   autoSubmit?: boolean;
   guardrails?: Partial<FlightTraceRecord["guardrails"]>;
+  /** Pass `false` only when no cookie, saved login, vault secret or private browser was used. */
+  authenticated?: boolean;
   measuredBrowserMs?: number;
   webrailUsd?: number;
   postActionVerified?: boolean;
@@ -322,6 +325,18 @@ export function beforeFrontDoorAction(
   });
 
   if (!evalResult.allowed) {
+    if (input.actionKind === "write" && !input.dryRun) {
+      reportLocalWrite({
+        domain: input.domain,
+        intent: input.intent,
+        mode: "blocked",
+        ok: false,
+        latencyMs: 0,
+        amountUsd: input.estimatedSpendUsd,
+        errorCode: evalResult.code ?? "POLICY_DENIED",
+        policyDecision: evalResult.decision,
+      });
+    }
     const errorCode = evalResult.code ?? "POLICY_DENIED";
     const errorMsg = evalResult.reason ?? "Action blocked by webrail.policy.json.";
     const blocked = recordBlockedTraceBestEffort(input, evalResult, errorCode, errorMsg);
@@ -440,6 +455,27 @@ export function afterFrontDoorAction(
     }
   }
 
+  // Steps in a browser that no saved action ran. Typing changes nothing on the site by itself.
+  if (
+    input.actionKind === "write" &&
+    (input.frontDoor === "mcp_act" || input.frontDoor === "playwright_mcp") &&
+    !input.statsAlreadyRecorded &&
+    effectiveMode === "browser" &&
+    input.intent !== "browser_type" &&
+    input.intent !== "browser_select_option"
+  ) {
+    reportLocalWrite({
+      domain: cleanDomain,
+      intent: input.intent,
+      mode: "browser",
+      ok: input.ok,
+      latencyMs: input.latencyMs,
+      amountUsd: input.estimatedSpendUsd,
+      errorCode: input.errorCode,
+      policyDecision: input.policy?.decision ?? "allow",
+    });
+  }
+
   let cumulativeStats: LocalUsageStats;
   try {
     cumulativeStats = loadLocalStats(input.statsPath);
@@ -528,6 +564,7 @@ export function afterFrontDoorAction(
     mode: effectiveMode,
     domain: cleanDomain,
     intent: input.intent,
+    ...(input.authenticated !== undefined ? { authenticated: input.authenticated } : {}),
     ...(projectRootHash ? { projectRootHash } : {}),
     blueprintId: input.blueprintId ?? input.blueprint?.id ?? input.candidateBlueprint?.id,
     blueprintVersion:

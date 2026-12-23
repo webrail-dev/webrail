@@ -1,5 +1,5 @@
 import { chromium } from "playwright";
-import { accelerate } from "../src/index.js";
+import { accelerate } from "webrail";
 
 /**
  * 1-line Playwright drop-in example:

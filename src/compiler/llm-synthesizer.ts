@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import * as cheerio from "cheerio";
+import { loadPage } from "../engine/bounded-dom.js";
 import {
   BlueprintSchema,
   detectPlaintextSecretOrCard,
@@ -19,7 +19,12 @@ import {
   type FieldExtractRule,
 } from "../schema/blueprint.js";
 import { BlueprintRegistry, normalizeDomain } from "../registry/store.js";
-import { assertSafePublicUrl, assertSafePublicUrlSync } from "../engine/net-guard.js";
+import { isHostBoundToDomain } from "../engine/host-binding.js";
+import {
+  assertSafePublicUrl,
+  assertSafePublicUrlSync,
+  isLocalhostAllowedByEnv,
+} from "../engine/net-guard.js";
 import { executeHttp } from "../engine/http-client.js";
 import {
   buildRequestUrl,
@@ -193,19 +198,6 @@ const DANGEROUS_PATTERNS = [
   /\bFunction\s*\(/i,
 ];
 
-const DOMAIN_SCOPED_API_HOSTS: Record<string, string[]> = {
-  "github.com": ["api.github.com"],
-  "npmjs.com": ["api.npmjs.org", "registry.npmjs.org"],
-  "news.ycombinator.com": ["hn.algolia.com", "hacker-news.firebaseio.com"],
-  "reddit.com": ["www.reddit.com", "old.reddit.com"],
-  "stackoverflow.com": ["api.stackexchange.com"],
-};
-
-const ATS_JOB_API_HOSTS = new Set([
-  "boards-api.greenhouse.io",
-  "api.ashbyhq.com",
-  "api.lever.co",
-]);
 
 const ANALYTICS_HOST_SUFFIXES = [
   "google-analytics.com",
@@ -1173,7 +1165,7 @@ function extractCompactHtmlSummary(
 ): SanitizedHtmlSummary {
   const { url: cleanUrl } = scrubUrlForLlm(page.url, markers);
   const boundedRaw = page.html.length > 400_000 ? page.html.slice(0, 400_000) : page.html;
-  const $ = cheerio.load(boundedRaw);
+  const $ = loadPage(boundedRaw);
 
   // Preserve compact preview of JSON-LD or __NEXT_DATA__ before stripping scripts
   let structuredDataPreview: string | undefined;
@@ -1443,36 +1435,6 @@ function findForbiddenHeader(headers: unknown): string | null {
   return null;
 }
 
-function isHostBoundToDomain(
-  urlHost: string,
-  blueprintDomain: string,
-  intent?: string,
-  allowLocalhost = false,
-): boolean {
-  const lowerHost = urlHost.toLowerCase();
-  const cleanHost = lowerHost.replace(/^www\./, "");
-  const cleanDomain = normalizeDomain(blueprintDomain).replace(/^www\./, "");
-  if (!cleanHost || !cleanDomain) return false;
-  if (cleanHost === cleanDomain || cleanHost.endsWith(`.${cleanDomain}`)) {
-    return true;
-  }
-  const allowedForDomain = DOMAIN_SCOPED_API_HOSTS[cleanDomain];
-  if (allowedForDomain && allowedForDomain.includes(lowerHost)) {
-    return true;
-  }
-  if (intent && /(^|_)jobs?($|_)/i.test(intent) && ATS_JOB_API_HOSTS.has(lowerHost)) {
-    return true;
-  }
-  if (
-    allowLocalhost &&
-    (cleanHost === "127.0.0.1" || cleanHost === "localhost") &&
-    (cleanDomain === "127.0.0.1" || cleanDomain === "localhost")
-  ) {
-    return true;
-  }
-  return false;
-}
-
 /**
  * Pure, open-core static safety gate for untrusted/LLM-synthesized Blueprints.
  * Enforces zero-eval, zero forbidden headers, zero plaintext secrets/cards,
@@ -1621,7 +1583,7 @@ export async function validateBlueprintSafety(
 
   const allowLocal =
     opts.allowLocalhost ??
-    (process.env.VITEST === "true" || process.env.WEBRAIL_ALLOW_LOCALHOST === "true");
+    isLocalhostAllowedByEnv();
 
   // SSRF + Domain-Host Binding Guard across ALL URL fields
   const urlsToCheck: string[] = [];
@@ -1645,7 +1607,12 @@ export async function validateBlueprintSafety(
     try {
       const sanitizedUrl = u.replace(/\{\{[^}]+\}\}/g, "placeholder");
       const parsedUrl = assertSafePublicUrlSync(sanitizedUrl, { allowLocalhost: allowLocal });
-      if (!isHostBoundToDomain(parsedUrl.hostname, bp.domain, bp.intent, allowLocal)) {
+      if (
+        !isHostBoundToDomain(parsedUrl.hostname, bp.domain, {
+          intent: bp.intent,
+          allowLocalhost: allowLocal,
+        })
+      ) {
         return {
           ok: false,
           reason: `Rejected cross-domain blueprint URL: host "${parsedUrl.hostname}" does not match blueprint domain "${bp.domain}"`,
@@ -1865,6 +1832,11 @@ function resolveConfiguredProvider(): {
     }
   }
   return null;
+}
+
+/** True when a model key is set on this machine. It is used only when the caller asks for a model. */
+export function hasModelKey(): boolean {
+  return resolveConfiguredProvider() !== null;
 }
 
 async function callProviderLlm(
@@ -2697,7 +2669,7 @@ export async function synthesizeBlueprintWithLlm(
 
   const allowLocal =
     opts.allowLocalhost ??
-    (process.env.VITEST === "true" || process.env.WEBRAIL_ALLOW_LOCALHOST === "true");
+    isLocalhostAllowedByEnv();
   // Infer write actionKind from write intent names even when caller omits optional `actionKind`
   const actionKind: "read" | "write" =
     opts.actionKind ?? (isWriteIntentName(opts.intent) ? "write" : "read");

@@ -1,6 +1,7 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import net from "node:net";
+import os from "node:os";
 import path from "node:path";
 import { domainToASCII } from "node:url";
 import { z } from "zod";
@@ -13,7 +14,9 @@ import {
   isPaymentPciParamKey,
   isSensitiveParamKey,
   isSensitiveSecretValue,
+  type Blueprint,
 } from "../schema/blueprint.js";
+import { interpolateBodyTemplate } from "../engine/extractor.js";
 import { isLikelyPaymentCard } from "../vault/local-vault.js";
 
 const PROTOTYPE_KEYS = new Set(["__proto__", "constructor", "prototype"]);
@@ -98,6 +101,8 @@ export interface PolicyEvaluationInput {
   domain: string;
   actionKind: "read" | "write";
   amountUsd?: number;
+  /** The action moves money but its amount could not be determined. */
+  amountUnknown?: boolean;
   idempotencyKey?: string;
   dryRun?: boolean;
   humanApproved?: boolean;
@@ -397,6 +402,18 @@ export function matchPolicyDomain(targetDomain: string, pattern: string): boolea
   return canonTarget === cleanPattern;
 }
 
+/**
+ * Deny rules also cover subdomains: blocking `example.com` while leaving `api.example.com` open is
+ * never what the author meant. Allow rules stay exact.
+ */
+export function matchDeniedDomain(target: string, rawPattern: string): boolean {
+  if (matchPolicyDomain(target, rawPattern)) return true;
+  if (rawPattern.includes("*")) return false;
+  const host = normalizePolicyHost(target, false);
+  const base = normalizePolicyHost(rawPattern, true);
+  return Boolean(host && base && !net.isIP(base) && host.endsWith(`.${base}`));
+}
+
 const DOLLAR_SPEND_KEYS = new Set([
   "amount",
   "amount_usd",
@@ -431,7 +448,62 @@ const DOLLAR_SPEND_KEYS = new Set([
   "value_usd",
   "max_price",
   "max_amount",
+  "total_amount",
+  "totalamount",
+  "total_price",
+  "totalprice",
+  "total_cost",
+  "transaction_amount",
+  "transfer_amount",
+  "donation_amount",
+  "refund_amount",
+  "withdrawal_amount",
+  "deposit_amount",
+  "bid_amount",
+  "offer_amount",
+  "tip_amount",
+  "amount_due",
+  "line_total",
 ]);
+
+/**
+ * Names that hold money in some APIs and plain text or settings in others (`value: "dark"`,
+ * `tip: "Use the side door"`), so they count only when the content itself reads as an amount.
+ */
+const AMBIGUOUS_SPEND_KEYS = new Set([
+  "bid",
+  "deposit",
+  "donation",
+  "fare",
+  "fee",
+  "gratuity",
+  "max_bid",
+  "offer",
+  "tip",
+]);
+
+/** Money that comes on top of a price or caps it. On its own it does not say what a write costs. */
+const PARTIAL_SPEND_KEYS = new Set([
+  "tip",
+  "tip_amount",
+  "gratuity",
+  "fee",
+  "deposit",
+  "deposit_amount",
+  "max_price",
+  "max_amount",
+]);
+
+export function isPartialSpendName(name: string): boolean {
+  return PARTIAL_SPEND_KEYS.has(normalizeSpendKey(name));
+}
+
+/** Matches `value` and similar only next to an explicit currency. */
+const CURRENCY_KEYS = new Set(["currency", "currency_code", "currencycode"]);
+const CURRENCY_MARK_RE = /[$€£¥₩₹]|\b(?:usd|eur|gbp|cad|aud)\b/i;
+
+const MONEY_MOVEMENT_TOKEN_RE =
+  /(?:^|_)(?:pay|payment|payout|purchase|buy|checkout|order|transfer|wire|donate|donation|tip|bid|refund|charge|withdraw|withdrawal|deposit|remit|subscribe|topup|invoice)(?:$|_)/;
 
 const CENTS_SPEND_KEYS = new Set([
   "amount_cents",
@@ -457,14 +529,31 @@ const UNIT_PRICE_KEYS = new Set([
 ]);
 
 const QUANTITY_KEYS = new Set(["quantity", "qty", "count"]);
+/** These multiply a price as well, and each other: seats for several nights. */
+const MULTIPLIER_KEYS = new Set(["units", "nights", "seats", "tickets", "copies", "pieces", "guests", "people", "persons", "passengers", "travelers"]);
 
 function normalizeSpendKey(rawKey: string): string {
   return rawKey
     .trim()
     .replace(/([a-z0-9])([A-Z])/g, "$1_$2")
     .replace(/[^a-zA-Z0-9_]+/g, "_")
-    .replace(/^_+|_+$/g, "")
+    .replace(/^_+|(?<!_)_+$/g, "")
     .toLowerCase();
+}
+
+/**
+ * Resolves thousands and decimal separators for both `1,234.56` and `1.234,56`. When a string can be
+ * read either way the larger reading wins, because the result is compared with a spend limit.
+ */
+function normalizeNumberSeparators(text: string): string {
+  const compact = text.replace(/(?<=\d)[\s'\u00a0\u202f](?=\d{3}(?!\d))/g, "");
+  const lastDot = compact.lastIndexOf(".");
+  const lastComma = compact.lastIndexOf(",");
+  if (lastComma > lastDot && lastDot !== -1) {
+    return compact.replace(/\./g, "").replace(",", ".");
+  }
+  if (compact.indexOf(".") !== lastDot) return compact.replace(/\./g, "");
+  return compact.replace(/,/g, "");
 }
 
 function parseMonetaryScalar(raw: unknown): number | "invalid" | undefined {
@@ -480,12 +569,12 @@ function parseMonetaryScalar(raw: unknown): number | "invalid" | undefined {
     if (/^\(.*\)$/.test(trimmed) || /(?:^|[\s$€£])-\s*\d/.test(trimmed) || trimmed.startsWith("-")) {
       return "invalid";
     }
-    // Strip currency codes/symbols and thousands separators cleanly
-    let cleaned = trimmed
-      .replace(/^(?:us\$|usd|eur|gbp|cad|aud|\$|€|£)\s*/i, "")
-      .replace(/\s*(?:us\$|usd|eur|gbp|cad|aud|\$|€|£)$/i, "")
-      .replace(/,/g, "")
-      .trim();
+    const cleaned = normalizeNumberSeparators(
+      trimmed
+        .replace(/^(?:us\$|usd|eur|gbp|cad|aud|\$|€|£)\s*/i, "")
+        .replace(/\s*(?:us\$|usd|eur|gbp|cad|aud|\$|€|£)$/i, "")
+        .trim(),
+    );
     if (!cleaned || !/^(?:\d+(?:\.\d+)?|\.\d+)(?:e[+-]?\d+)?$/i.test(cleaned)) {
       return "invalid";
     }
@@ -544,9 +633,20 @@ export function extractSafeSpendUsd(
 
   let unitPriceUsd: number | undefined;
   let quantityVal: number | undefined;
+  let multiplier = 1;
+  const namesCurrency = Object.keys(merged).some((k) => CURRENCY_KEYS.has(normalizeSpendKey(k)));
 
   for (const [k, rawVal] of Object.entries(merged)) {
     const norm = normalizeSpendKey(k);
+    const readsAsMoney =
+      AMBIGUOUS_SPEND_KEYS.has(norm) ||
+      (norm === "value" &&
+        (namesCurrency || (typeof rawVal === "string" && CURRENCY_MARK_RE.test(rawVal))));
+    if (readsAsMoney) {
+      const parsed = parseMonetaryScalar(rawVal);
+      if (typeof parsed === "number") consider(parsed);
+      continue;
+    }
     if (DOLLAR_SPEND_KEYS.has(norm)) {
       const parsed = parseMonetaryScalar(rawVal);
       consider(parsed);
@@ -569,16 +669,119 @@ export function extractSafeSpendUsd(
       if (typeof q === "number" && q > 0) {
         quantityVal = quantityVal === undefined ? q : Math.max(quantityVal, q);
       }
+    } else if (MULTIPLIER_KEYS.has(norm)) {
+      const times = parseMonetaryScalar(rawVal);
+      if (typeof times === "number" && times > 0) multiplier *= times;
     }
   }
 
-  if (unitPriceUsd !== undefined && quantityVal !== undefined) {
-    const product = unitPriceUsd * quantityVal;
+  if (unitPriceUsd !== undefined && (quantityVal !== undefined || multiplier !== 1)) {
+    const product = unitPriceUsd * (quantityVal ?? 1) * multiplier;
     consider(Number.isFinite(product) ? product : "invalid");
   }
 
   if (sawInvalid) return Number.NaN;
   return maxUsd;
+}
+
+/** Largest amount found anywhere in a rendered request body, summing repeated line items. */
+function extractBodySpendUsd(body: string): number | undefined {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(body);
+  } catch {
+    if (!body.includes("=")) return undefined;
+    parsed = Object.fromEntries(new URLSearchParams(body));
+  }
+  const visit = (node: unknown, depth: number): number | undefined => {
+    if (depth > 12 || !node || typeof node !== "object") return undefined;
+    if (Array.isArray(node)) {
+      const amounts = node.map((el) => visit(el, depth + 1)).filter((n) => n !== undefined);
+      return amounts.length > 0 ? amounts.reduce((sum, n) => sum + n, 0) : undefined;
+    }
+    const record = node as Record<string, unknown>;
+    const scalars = Object.fromEntries(
+      Object.entries(record).filter(([, v]) => v === null || typeof v !== "object"),
+    );
+    let max = extractSafeSpendUsd(scalars);
+    for (const child of Object.values(record)) {
+      const nested = visit(child, depth + 1);
+      if (nested === undefined) continue;
+      // NaN marks an unreadable amount and must survive the comparison.
+      max = max === undefined || Number.isNaN(nested) ? nested : Math.max(max, nested);
+    }
+    return max;
+  };
+  return visit(parsed, 0);
+}
+
+export interface WriteSpendAssessment {
+  /** Amount in dollars; NaN when an amount field exists but cannot be read; undefined when absent. */
+  usd: number | undefined;
+  /** The action moves money and no amount was found, so no limit can be checked against it. */
+  amountUnknown: boolean;
+}
+
+/**
+ * Works out what a write is about to spend from its parameters, the blueprint's own defaults, the
+ * request body it will actually send, and the caller's estimate. The highest figure wins.
+ */
+export function assessWriteSpend(input: {
+  intent: string;
+  params?: Record<string, unknown>;
+  inputs?: Record<string, { default?: unknown; example?: unknown }>;
+  estimatedSpendUsd?: number;
+  url?: string;
+  renderedBody?: string;
+}): WriteSpendAssessment {
+  const amounts = [
+    extractSafeSpendUsd(input.params, input.inputs, input.estimatedSpendUsd),
+    input.renderedBody ? extractBodySpendUsd(input.renderedBody) : undefined,
+  ].filter((n) => n !== undefined);
+  // Math.max propagates NaN, which keeps an unreadable amount visible to the policy check.
+  const usd = amounts.length > 0 ? Math.max(...amounts) : undefined;
+  if (usd !== undefined) return { usd, amountUnknown: false };
+  let pathname = "";
+  try {
+    pathname = input.url ? new URL(input.url).pathname : "";
+  } catch {
+    // unusual template; the intent name still decides
+  }
+  const tokens = `${input.intent}_${pathname}`
+    .replace(/([a-z0-9])([A-Z])/g, "$1_$2")
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "_");
+  return { usd: undefined, amountUnknown: MONEY_MOVEMENT_TOKEN_RE.test(tokens) };
+}
+
+/** Spend of a write as it will be sent, including amounts fixed in the blueprint's own body. */
+export function assessBlueprintSpend(
+  bp: Pick<Blueprint, "intent" | "inputs" | "tier1_http">,
+  params: Record<string, unknown>,
+  estimatedSpendUsd?: number,
+): WriteSpendAssessment {
+  const t1 = bp.tier1_http;
+  const contentType = t1?.headers?.["content-type"] ?? t1?.headers?.["Content-Type"];
+  let renderedBody: string | undefined;
+  try {
+    renderedBody = t1?.bodyTemplate
+      ? interpolateBodyTemplate(
+          t1.bodyTemplate,
+          params as Record<string, string | number | boolean>,
+          contentType,
+        )
+      : undefined;
+  } catch {
+    // A body that needs values from a pre-flight step cannot be rendered yet.
+  }
+  return assessWriteSpend({
+    intent: bp.intent,
+    params,
+    inputs: bp.inputs,
+    estimatedSpendUsd,
+    url: t1?.urlTemplate,
+    renderedBody,
+  });
 }
 
 function hasPrototypePollutionKey(node: unknown, depth = 0): boolean {
@@ -693,6 +896,44 @@ export function parsePolicyObject(raw: unknown): WebRailPolicy {
   return parsed;
 }
 
+const warnedParentPolicies = new Set<string>();
+
+/**
+ * Only the working directory is searched, so a policy one level up has no effect. Say so instead of
+ * silently running without the limits its author expects.
+ */
+function warnAboutIgnoredParentPolicy(cwd: string): void {
+  const home = os.homedir();
+  let dir = path.dirname(path.resolve(cwd));
+  for (let depth = 0; depth < 12 && dir !== path.dirname(dir) && dir !== home; depth++) {
+    const candidate = path.join(dir, "webrail.policy.json");
+    if (fs.existsSync(candidate)) {
+      if (!warnedParentPolicies.has(candidate)) {
+        warnedParentPolicies.add(candidate);
+        process.emitWarning(
+          `${candidate} is not applied because the working directory is ${path.resolve(cwd)}. Run from that folder or set WEBRAIL_POLICY_PATH.`,
+          { code: "WEBRAIL_POLICY_IGNORED" },
+        );
+      }
+      return;
+    }
+    dir = path.dirname(dir);
+  }
+}
+
+/**
+ * Loads the policy that applies to `cwd`, or returns `null` when none is configured. A policy that
+ * was named explicitly (option or WEBRAIL_POLICY_PATH) but cannot be found is an error, never "no
+ * policy".
+ */
+export function loadActivePolicy(opts?: {
+  cwd?: string;
+  policyPath?: string;
+}): LoadedPolicy | null {
+  const loaded = loadPolicy(opts);
+  return loaded.exists ? loaded : null;
+}
+
 /**
  * Resolves the active policy file path without walking parent directories above `cwd`.
  */
@@ -705,7 +946,7 @@ export function resolvePolicyPath(
     const exists = fs.existsSync(resolved);
     return {
       policyPath: resolved,
-      source: exists ? "env" : "default",
+      source: "env",
       exists,
     };
   }
@@ -715,7 +956,7 @@ export function resolvePolicyPath(
     const exists = fs.existsSync(resolved);
     return {
       policyPath: resolved,
-      source: exists ? "env" : "default",
+      source: "env",
       exists,
     };
   }
@@ -743,11 +984,12 @@ export function loadPolicy(opts?: {
   const cwd = opts?.cwd ?? process.cwd();
   const resolved = resolvePolicyPath(cwd, opts?.policyPath);
   if (!resolved.exists || !resolved.policyPath) {
-    if (opts?.mustExist) {
+    if (opts?.mustExist || resolved.source === "env") {
       throw new Error(
         `POLICY_NOT_FOUND: Policy file not found at ${resolved.policyPath ?? path.resolve(cwd, "webrail.policy.json")}.`,
       );
     }
+    warnAboutIgnoredParentPolicy(cwd);
     return {
       policy: DEFAULT_POLICY,
       source: "default",
@@ -1039,7 +1281,7 @@ export function evaluatePolicy(
   };
 
   // 1. Global denyDomains
-  const deniedPattern = policy.denyDomains.find((p) => matchPolicyDomain(exactDomain, p));
+  const deniedPattern = policy.denyDomains.find((p) => matchDeniedDomain(exactDomain, p));
   if (deniedPattern) {
     return finalizeViolation(
       "deny",
@@ -1051,7 +1293,7 @@ export function evaluatePolicy(
 
   // 2. Action-specific deny lists (optional extensions)
   if (input.actionKind === "read" && policy.denyReadDomains?.length) {
-    const matched = policy.denyReadDomains.find((p) => matchPolicyDomain(exactDomain, p));
+    const matched = policy.denyReadDomains.find((p) => matchDeniedDomain(exactDomain, p));
     if (matched) {
       return finalizeViolation(
         "deny",
@@ -1062,7 +1304,7 @@ export function evaluatePolicy(
     }
   }
   if (input.actionKind === "write" && policy.denyWriteDomains?.length) {
-    const matched = policy.denyWriteDomains.find((p) => matchPolicyDomain(exactDomain, p));
+    const matched = policy.denyWriteDomains.find((p) => matchDeniedDomain(exactDomain, p));
     if (matched) {
       return finalizeViolation(
         "deny",
@@ -1163,6 +1405,23 @@ export function evaluatePolicy(
         effectiveLimits,
       };
     }
+    // Autonomous headless autoSubmit MUST NEVER bypass a human check.
+    // Only explicit humanApproved === true OR interactive watchInBrowser pause (watchInBrowser: true && !autoSubmit) satisfies it.
+    const humanInTheLoop =
+      input.humanApproved === true ||
+      (input.watchInBrowser === true && input.autoSubmit !== true);
+    const hasSpendLimit =
+      effectiveLimits.maxWriteUsd !== undefined ||
+      effectiveLimits.requireWatchInBrowserAboveUsd !== undefined ||
+      effectiveLimits.maxAmountUsdPerDay !== undefined;
+    if (input.amountUnknown && hasSpendLimit && !input.dryRun && !humanInTheLoop) {
+      return finalizeViolation(
+        "require_watch",
+        "POLICY_AMOUNT_UNKNOWN",
+        `This action on "${cleanDomain}" moves money but no amount was found, so the spend limits in ${ruleLabel} cannot be checked. Pass estimatedSpendUsd, or review it in the browser.`,
+        ruleLabel,
+      );
+    }
     const spend = input.amountUsd ?? 0;
     if (effectiveLimits.maxWriteUsd !== undefined && spend > effectiveLimits.maxWriteUsd) {
       return finalizeViolation(
@@ -1172,16 +1431,11 @@ export function evaluatePolicy(
         ruleLabel,
       );
     }
-    // Autonomous headless autoSubmit MUST NEVER bypass requireWatchInBrowserAboveUsd.
-    // Only explicit humanApproved === true OR interactive watchInBrowser pause (watchInBrowser: true && !autoSubmit) satisfies it.
-    const interactiveWatchPause =
-      input.watchInBrowser === true && input.autoSubmit !== true;
     if (
       effectiveLimits.requireWatchInBrowserAboveUsd !== undefined &&
       spend > effectiveLimits.requireWatchInBrowserAboveUsd &&
       !input.dryRun &&
-      input.humanApproved !== true &&
-      !interactiveWatchPause
+      !humanInTheLoop
     ) {
       return finalizeViolation(
         "require_watch",
@@ -1207,6 +1461,7 @@ export function evaluatePolicy(
 
 export interface PolicyUrlCheckContext {
   amountUsd?: number;
+  amountUnknown?: boolean;
   idempotencyKey?: string;
   dryRun?: boolean;
   humanApproved?: boolean;
@@ -1290,6 +1545,7 @@ export function createPolicyUrlChecker(
       ...(actionKind === "write" && ctx
         ? {
             amountUsd: ctx.amountUsd,
+            amountUnknown: ctx.amountUnknown,
             idempotencyKey: ctx.idempotencyKey,
             dryRun: ctx.dryRun,
             humanApproved: ctx.humanApproved,

@@ -608,7 +608,10 @@ export function createCanonicalNamespaces(
         if (!res.ok || !raw) {
           return { ok: false as const, error: res.error, result: res };
         }
-        const { price, currency } = normalizePriceAndCurrency(raw.price);
+        // Store product pages give the price in cents.
+        const { price, currency } = normalizePriceAndCurrency(
+          raw.price ?? (typeof raw.priceCents === "number" ? raw.priceCents / 100 : undefined),
+        );
         const product: CanonicalProduct = {
           domain,
           blueprintId: res.blueprintId,

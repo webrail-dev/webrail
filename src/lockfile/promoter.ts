@@ -230,7 +230,7 @@ function toSnakeToken(raw: string): string {
     .replace(/([a-z0-9])([A-Z])/g, "$1_$2")
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, "_")
-    .replace(/^_+|_+$/g, "");
+    .replace(/^_+|(?<!_)_+$/g, "");
 }
 
 function deriveReadPageIntentFromUrl(rawUrl?: string): string {
@@ -276,7 +276,7 @@ function deriveReadPageIntentFromUrl(rawUrl?: string): string {
     }
     // Always append the 6-hex canonical URL hash for every non-root path so
     // `/news/latest` vs `/news-latest` never collide on the same blueprintId or slug.
-    const rawSuffix = chosen.join("_").replace(/_+/g, "_").replace(/^_+|_+$/g, "");
+    const rawSuffix = chosen.join("_").replace(/_+/g, "_").replace(/^_+|(?<!_)_+$/g, "");
     const maxPrefix = 42 - 7;
     const prefix =
       rawSuffix.length > maxPrefix
@@ -309,7 +309,7 @@ export function buildSuggestedToolSlug(
     }
   }
   let raw = [domToken, intentPart].filter(Boolean).join("_");
-  raw = raw.replace(/_+/g, "_").replace(/^_+|_+$/g, "");
+  raw = raw.replace(/_+/g, "_").replace(/^_+|(?<!_)_+$/g, "");
   if (!/^[a-z]/.test(raw)) {
     raw = `site_${raw || "action"}`;
   }
@@ -350,7 +350,10 @@ function assertToolDefinitionHasNoSecrets(toolDef: ProjectToolDefinition): void 
       return;
     }
     if (typeof node === "string") {
-      if (isPaymentCardText(node) || isLikelyPaymentCard(node)) {
+      // About 1 in 150 SHA-256 digests holds digits that pass the card checksum. Trace ids are similar.
+      const isDigest =
+        /^(?:sha256[:-])?(?=\d*[a-f])[\da-f]{64}$/.test(node) || /^wr_tr_(?=\d*[a-f])[\da-f]{16}$/.test(node);
+      if (!isDigest && (isPaymentCardText(node) || isLikelyPaymentCard(node))) {
         throw new Error(
           "PROMOTE_SECRET_REJECTED: Payment card number detected in promoted tool definition.",
         );
