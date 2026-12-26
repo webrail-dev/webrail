@@ -526,6 +526,8 @@ export function observeLogin(
       if (!req.isNavigationRequest() || inSubframe(req)) return;
       const url = new URL(req.url());
       if (url.protocol !== "https:" && url.protocol !== "http:") return;
+      // The given address led there by itself, so it was taken for somebody else at first. It is the site.
+      if (leaving?.hosts.some(onTarget)) leaving = undefined;
       if (onTarget(url.hostname)) {
         let start = req;
         while (start.redirectedFrom()) start = start.redirectedFrom()!;

@@ -1,3 +1,4 @@
+import { underColumn, type NamesKnown } from "./table-columns.js";
 import { listsByKind, readFrameworkData } from "./page-data.js";
 import type * as cheerio from "cheerio";
 import {
@@ -1334,6 +1335,44 @@ function normalizeHtmlKvLabel(raw: string): string {
     .toLowerCase();
 }
 
+/** What stands right after the element that says this word and nothing else, in pages that write their facts without a table. */
+function besideLabel($: cheerio.CheerioAPI, $root: cheerio.Cheerio<any>, label: string): string | undefined {
+  const wanted = normalizeHtmlKvLabel(label);
+  const textOf = (node: unknown) => normalizeInvisibleText($(node as never).text()).replace(/\s+/g, " ").trim();
+  let scanned = 0;
+  let places = 0;
+  let found: string | undefined;
+  $root.find("*").each((_i, node) => {
+    if (found !== undefined || ++scanned > 20_000) return false;
+    const own = $(node).children().length === 0 ? textOf(node) : "";
+    if (!own || own.length > 90 || normalizeHtmlKvLabel(own) !== wanted) return undefined;
+    // A word that stands there so often names no value.
+    if (++places > 200) return false;
+    // Up from the word, as long as it is all that the box around it says.
+    let at: unknown = node;
+    for (let level = 0; level < 4; level++) {
+      const parent = $(at as never).parent();
+      if (parent.length === 0) return undefined;
+      const all = parent.contents().toArray() as unknown[];
+      const place = all.indexOf(at);
+      const after = all.slice(place + 1).find((one) => textOf(one));
+      if (after !== undefined) {
+        // In the middle of a sentence it is a word like any other.
+        const before = all.slice(0, place).reverse().find((one) => textOf(one)) as { type?: string } | undefined;
+        // Names under each other in one cell stay apart.
+        const value = (after as { type?: string }).type === "text" ? textOf(after) : extractReadableElementText($, $(after as never)).replace(/\s+/g, " ").trim();
+        if (before?.type === "text" || value.length > 1200) return undefined;
+        found = value;
+        return false;
+      }
+      if (all.slice(0, place).some((one) => textOf(one))) return undefined;
+      at = parent.get(0);
+    }
+    return undefined;
+  });
+  return found;
+}
+
 function buildHtmlKeyValueMap(
   $: cheerio.CheerioAPI,
   $root: cheerio.Cheerio<any>,
@@ -1477,6 +1516,15 @@ export function extractReadableElementText(
     if (tag === "br" || tag === "hr") {
       pushSpace();
       return;
+    }
+    // "$0.0" with a small 5 and "3214" is not 0.053214, and a mark for a footnote is no digit of the figure before it.
+    if ((tag === "sub" || tag === "sup") && /\d$/.test(parts.at(-1) ?? "")) {
+      const small = $(node).text().trim();
+      if (/^\d{1,3}$/.test(small)) {
+        const as = tag === "sub" ? "\u2080\u2081\u2082\u2083\u2084\u2085\u2086\u2087\u2088\u2089" : "\u2070\u00b9\u00b2\u00b3\u2074\u2075\u2076\u2077\u2078\u2079";
+        parts.push(small.replace(/\d/g, (digit) => as[Number(digit)]!));
+        return;
+      }
     }
     const isBlock = BLOCK_SPACE_TAGS.has(tag);
     const isInlineBoundary = INLINE_BOUNDARY_TAGS.has(tag);
@@ -2279,6 +2327,7 @@ export function extractFromHtml(
     return rank(a) - rank(b);
   });
   const results: ExtractedItem[] = [];
+  const namesKnown: NamesKnown = new Map();
   const seen = new Set<string>();
   const seenUnlinkedTitles = new Set<string>();
   const seenEditorialSummaries = new Map<string, Set<string>>();
@@ -2385,7 +2434,10 @@ export function extractFromHtml(
           if (raw) break;
           continue;
         }
-        const target = sel === "@self" ? $el : $el.find(sel).first();
+        const named = rule.column && sel === rule.selector ? underColumn($ as never, $el as never, sel, rule.column, namesKnown) : undefined;
+        // This table has no such column. Something else stands at the counted place.
+        if (named === null) break;
+        const target = (named as typeof $el | undefined) ?? (sel === "@self" ? $el : $el.find(sel).first());
         if (target.length === 0) continue;
         const targetTag = String(target.prop("tagName") ?? "").toLowerCase();
         raw = rule.attr
@@ -2396,7 +2448,7 @@ export function extractFromHtml(
         if (raw && raw.trim() !== "") break;
       }
       if ((!raw || raw.trim() === "") && rule.labelMatch && kvMap) {
-        raw = kvMap.get(normalizeHtmlKvLabel(rule.labelMatch));
+        raw = (rule.isLabelAnywhere ? besideLabel($, $el, rule.labelMatch) : undefined) ?? kvMap.get(normalizeHtmlKvLabel(rule.labelMatch));
       }
       let transformed = applyTransform(raw, rule, effectivePageUrl);
       if (fieldName === "summary" && typeof transformed === "string") {

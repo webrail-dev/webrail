@@ -9,11 +9,11 @@ import {
   captureCompactAxTree,
   connectToLocalCdp,
   installPageSsrfGuards,
-  launchPersistentProfilePage,
   resolveConfiguredCdpUrl,
   type CompactAxSnapshot,
   type PersistentProfileConnection,
 } from "../engine/cdp-fallback.js";
+import { openSavedBrowser } from "../engine/session-browser.js";
 import { discoverTier15Http } from "./tier15-discovery.js";
 import { assessDiscoveryQuality, describeLowQuality } from "./discovery-quality.js";
 import { scopeFromName } from "../registry/address-scope.js";
@@ -81,13 +81,18 @@ import {
   type RecordedHtmlPage,
 } from "./html-infer.js";
 import { explainPageNumbers, GuestTokens, numbersOfPage, withoutExamples, type GuestToken } from "./guest-token.js";
-import { rememberDoor } from "../engine/door-memory.js";
+import { letsNoBrowserIn, noteNoBrowser, rememberDoor } from "../engine/door-memory.js";
 import { findPageTokens, inputsOfForm, withPageTokens } from "./sent-form.js";
 import { compileMultiStepChain } from "./chain-compiler.js";
-import { isSameList, printRecords } from "./find-records.js";
+import { isNamedBySite, isSameList, printRecords } from "./find-records.js";
 import { waitForPerson } from "../engine/browser-window.js";
-import { isAnotherList, waitForScreenList } from "./page-check.js";
-import { areNamedIn, asksForList, findOnScreen, isOnScreen, isSameAsScreen, readPageWords, lookThrough, readScreenLists, searchedOn, type ScreenList, withinItsPlace } from "./screen-list.js";
+import { lookAtPage, waitForScreenList } from "./page-check.js";
+import { bodyWithPlaces, factsOf, lookFor, stillHolds, tidyExample, withPlaces, type Answer, type Example, type FoundExample, type Given, readWhere, sourceAround, whyNotWhere, type ReadWhere, type Where, inWords, settle, valueOf, withOthers, type Another, type Doubt } from "./from-example.js";
+import { ANSWERS_PLAINLY, pageLines, waitForExample } from "./page-words.js";
+import { isCheckPage } from "../engine/robot-check.js";
+import { forNothing } from "../engine/request-shape.js";
+import { askAgain, isStillThere, lostQuestion } from "./lost-question.js";
+import { areNamedIn, asksForList, findOnScreen, isOnScreen, isSameAsScreen, readPageWords, inItsBox, rowsFound, lookThrough, readScreenLists, searchedOn, type ScreenList, withinItsPlace } from "./screen-list.js";
 import {
   assertSafePublicUrl,
   isLocalhostAllowedByEnv,
@@ -191,6 +196,8 @@ export interface RecordedExchange {
 
 interface CompileOptions {
   skipLiveVerify?: boolean;
+  /** Why the site is not asked a second time now, in words for whoever learns the action. */
+  askLater?: string;
   intent?: string;
   domain?: string;
   actionKind?: "read" | "write";
@@ -205,6 +212,16 @@ interface CompileOptions {
   asSteps?: boolean;
   /** Words on the page that say that the change was made. */
   proof?: string;
+  /** Whoever did it names a reading action that shows it. */
+  isReadBack?: boolean;
+  /** What was read, said by the one who did it. */
+  example?: Example;
+  /** What was given to get it, and may be something else next time. */
+  answersTo?: Given;
+  /** Where the values of the example stand, said by whoever has looked at the source. */
+  where?: Where;
+  /** The same for another value of what was given, to try it there before it is saved. */
+  another?: Another;
 }
 
 export interface SessionRecorderOptions {
@@ -214,6 +231,8 @@ export interface SessionRecorderOptions {
   visibility?: "public" | "private";
   orgId?: string;
   sampleQuery?: string;
+  /** The page is a copy that nothing is added to any more. */
+  isStill?: boolean;
   /**
    * True when the browser carries a pre-existing user session (e.g. --cdp, --profile, --private, or direct unit tests).
    * Set to false for fresh ephemeral unauthenticated browser sessions so anonymous cookies minted during public page load
@@ -264,14 +283,38 @@ export interface CompiledRecordingResult {
   /** Safe local CLI command to bind credentials in the local encrypted vault for 0-browser direct replay. */
   vaultSetupHint?: string;
   tierUsed?: "tier1.5_http_discovery" | "tier2_cdp" | "tier2_profile" | "tier2_playwright";
+  /** Where the site answers the same question now, when it dropped it from the address it was given. */
+  askedAgainAt?: string;
   /** Inputs the recorded page had. Only for a first run right after saving; never stored with the action. */
   sampleParams?: Record<string, string>;
+  /** What was typed and chosen, and on which page. Only for what is done right after saving; never stored with the action. */
+  entered?: { values: Array<{ input: string; value: string }>; page: string; /** Marks of what the page said when it was done. */ said: string[] };
   failureKind?: PageFailureKind;
+  /** The browser got 401 for the page itself, and was not led to a sign-in. */
+  isBrowserUnknown?: boolean;
   /** The site says that it wants no programs. */
   saysNo?: boolean;
   axSnapshot?: CompactAxSnapshot;
   sampleItems: ExtractedItem[];
   summary: string;
+  /** The words of the page in their order, for the one who asked, to say which of them name the entries. */
+  pageShows?: string[];
+  /** The source around the values of an example that was not found, for whoever is to say where they stand. */
+  source?: Array<{ from: string; address: string; shows: string[] }>;
+  /** What stands at the places that were named. */
+  gave?: ExtractedItem[];
+  /** What the example does not settle, in words. */
+  unsure?: string[];
+  /** What the site shows for a thing that does not exist, when that looks like an answer. */
+  forNothing?: string;
+  /** The values that it was held against. Others were not tried, unless `another` is there. */
+  rightFor?: Record<string, string>;
+  /** Why the other one that was given was not tried. */
+  notTried?: string;
+  /** What was read for the other one before this was saved. */
+  another?: { given: Record<string, string>; count: number; items: ExtractedItem[]; asItsPageSays?: boolean };
+  /** Whether the records are what the page shows, or what they were said to be. Nobody has looked when it is not set. */
+  isConfirmed?: boolean;
 }
 
 /**
@@ -930,6 +973,8 @@ export function createSessionRecorder(
   let isVisitor = opts.isVisitor ?? opts.isAuthenticatedSession === false;
 
   let lastPageHost = "";
+  /** What the last look at the page has shown. */
+  let shownNow: Pick<CompiledRecordingResult, "isConfirmed" | "pageShows"> = {};
   let lastPageOrigin = "";
   const trackPageHost = () => {
     try {
@@ -1930,7 +1975,10 @@ export function createSessionRecorder(
     async compileAndVerify(verifyOpts?: CompileOptions): Promise<CompiledRecordingResult> {
       const asSteps = await this.compileAsSteps(verifyOpts);
       if (asSteps.done) return asSteps.done;
-      const first = await this.compileFirstPage(verifyOpts);
+      shownNow = {};
+      const page1 = await this.compileFirstPage(verifyOpts);
+      const { isConfirmed, pageShows } = shownNow;
+      const first = { ...(pageShows && pageShows.length > 0 ? { pageShows } : {}), ...(isConfirmed && page1.ok ? { isConfirmed } : {}), ...page1 };
       // Somebody pointed at what says that it worked. A request that cannot tell it is no replacement for that.
       if (asSteps.isFinal) return { ...first, ok: false, blueprint: undefined, sampleParams: undefined, verifiedDirect: false, sampleItems: [], summary: `Nothing was saved: ${asSteps.why}.` };
       const compiled = asSteps.why ? { ...first, summary: `${first.summary} What was done on the page is not saved: ${asSteps.why}.` } : first;
@@ -1966,14 +2014,14 @@ export function createSessionRecorder(
       while (!lastPress.elsewhere && !page.isClosed() && lastPress.age < WATCH_MS) await new Promise((resolve) => setTimeout(resolve, 200));
       const result = await lastPress.result();
       const domain = normalizeDomain(now.domain ?? new URL(result.before.url).hostname);
-      const saved = saveAsSteps({ intent: now.intent, domain, steps: recordedSteps, result, orgId: now.orgId, untouched, hasEarlierChange: changesBefore > 0, hosts: [...actedOn], covers, proof: now.proof, elsewhere: lastPress.elsewhere ?? undefined, isSecret: (node) => secrets.isIn(node) });
+      const saved = saveAsSteps({ intent: now.intent, domain, steps: recordedSteps, result, orgId: now.orgId, untouched, hasEarlierChange: changesBefore > 0, hosts: [...actedOn], covers, proof: now.proof, isReadBack: now.isReadBack, elsewhere: lastPress.elsewhere ?? undefined, isSecret: (node) => secrets.isIn(node) });
       if ("why" in saved) return { why: saved.why, isFinal: now.proof !== undefined };
       const scrubbed = scrubBlueprintCredentials(sanitizeBlueprint(saved.blueprint), secrets).blueprint;
       if (secrets.isIn(scrubbed)) return { why: "a password is part of it" };
       const [proof] = scrubbed.tier2_dom!.shows ?? [];
       // Only what is shown is answered. The rest is asked when it comes again.
       const lines = proof ? [] : saved.lines.filter((l) => !l.isFact).slice(0, 40).map(({ is, text }) => ({ is, ...(secrets.isIn(text) || isPersonal(text) ? {} : { text }) }));
-      const question = proof ? undefined : ask({ about: "result", blueprintId: scrubbed.id, of: markOfSteps(scrubbed.tier2_dom!), isProofBack: false, lines, sent: marksOfSent(result.news), entered: saved.entered, heading: result.news.heading });
+      const question = proof || lines.length === 0 ? undefined : ask({ about: "result", blueprintId: scrubbed.id, of: markOfSteps(scrubbed.tier2_dom!), isProofBack: false, lines, sent: marksOfSent(result.news), entered: saved.entered, heading: result.news.heading });
       // Whoever pointed at the words may not have seen the rest, and from now on it counts as what is there when it works.
       const rest = proof ? saved.lines.filter((l) => !secrets.isIn(l.text) && !isPersonal(l.text)).map((l) => `"${l.text.slice(0, 100)}"`).slice(0, 15) : [];
       // Until somebody has said that it worked, nothing of it is known.
@@ -1992,10 +2040,13 @@ export function createSessionRecorder(
           verifiedDirect: false,
           llmTokensUsed: 0,
           sampleItems: [],
+          entered: { values: saved.entered.filter((e) => !secrets.isIn(e.value)).map(({ input, value }) => ({ input, value })), page: scrubbed.tier2_dom!.steps[0]?.action === "goto" ? scrubbed.tier2_dom!.steps[0].urlTemplate : result.before.url, said: [...new Set(saved.lines.flatMap((l) => (l.isFact ? [] : l.is)))].slice(0, 3_000) },
           ...(question ? { question: { id: question, asks: "Did it work?", says: lines.flatMap((l) => l.text ?? []), contentTrust: "untrusted_web_content" as const } } : {}),
           summary:
             (proof
               ? `Saved what was done on the page. The next run does the same with other values and counts as done when the page shows ${quoteShown(proof)} again and nothing that is new. New on it this time: ${rest.join(", ")}. If one of these says that it did not work, do it again and finish with the same intent.`
+              : lines.length === 0
+              ? "Saved what was done on the page. The page itself said nothing new after it."
               : `Saved what was done on the page, but nobody has said yet whether it worked. New on the page: ${lines.flatMap((l) => (l.text ? [`"${l.text.slice(0, 120)}"`] : [])).slice(0, 12).join(", ")}. Answer once with answer: {"id": "${question}", "yes": true, "words": "the words that say so"}.`) +
             (scrubbed.tier2_dom!.request ? " On this same page it goes without a browser once such a run has sent what is expected and nothing else." : ""),
         },
@@ -2351,11 +2402,12 @@ export function createSessionRecorder(
       const verifyBlueprintLive = async (
         candidate: Blueprint,
         runtimeVerifyParams?: Record<string, string>,
+        isInBrowser = false,
       ): Promise<{ ok: boolean; latencyMs: number; items: ExtractedItem[]; error?: string }> => {
         if (verifyOpts?.skipLiveVerify) {
           return { ok: true, latencyMs: 0, items: [] };
         }
-        if (opts.refusesPlain) return { ok: false, latencyMs: 0, items: [], error: "The site refused plain requests before." };
+        if (opts.refusesPlain && !isInBrowser) return { ok: false, latencyMs: 0, items: [], error: "The site refused plain requests before." };
         const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "webrail-rec-"));
         try {
           const tmpReg = new BlueprintRegistry(tmpDir);
@@ -2385,7 +2437,7 @@ export function createSessionRecorder(
             }
           }
           const verifyRes = await runner.run(candidate.domain, candidate.intent, testParams, {
-            allowBrowserFallback: false,
+            allowBrowserFallback: isInBrowser,
             autoHeal: false,
             noCache: true,
             vcrMode: "off",
@@ -2405,10 +2457,282 @@ export function createSessionRecorder(
         }
       };
 
+      /**
+       * Somebody has read the answer, so nothing is chosen here: it is looked for in what the site sent, first in the page
+       * itself, then in what the page asked for, and last in the page as it was drawn. Only what gives the same answer to a
+       * new request is saved.
+       */
+      const fromExample = async (example: Example): Promise<CompiledRecordingResult> => {
+        const facts = factsOf(example);
+        const given: Given = { ...(verifyOpts?.answersTo ?? {}) };
+        const fills = recordedSteps.flatMap((step) => (step.action === "fill" && step.value.trim() ? [step] : []));
+        for (const [i, step] of fills.entries()) {
+          if (Object.values(given).some((value) => value.trim().toLowerCase() === step.value.trim().toLowerCase())) continue;
+          const name = fills.length === 1 ? "query" : (step.label ?? /name=["']?([\w-]+)/i.exec(step.selector)?.[1] ?? "").toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_+|_+$/g, "").slice(0, 40);
+          given[/^[a-z]/.test(name) && !(name in given) && name !== "limit" ? name : `input_${i + 1}`] = step.value.trim();
+        }
+        if (Object.keys(given).length === 0 && activeOpts.sampleQuery) given.query = activeOpts.sampleQuery;
+        const isUsable = (value: string) => value.length <= 200 && !isPaymentCardText(value) && !isSensitiveSecretValue(value) && !secrets.isIn(value);
+        // Said by name it is an input, and its value is not saved with the action. Without a name it would be written into it.
+        const named = new Set(Object.keys(verifyOpts?.answersTo ?? {}));
+        const mayBeSent = (value: string) => value.length <= 200 && !isPaymentCardText(value) && !secrets.isIn(value);
+        for (const [name, value] of Object.entries(given)) if (!isUsable(value) && !(named.has(name) && mayBeSent(value))) delete given[name];
+
+        const base = {
+          capturedExchanges: exchanges.length,
+          capturedHtmlPages: htmlPages.length,
+          autoClassifiedVisibility: activeOpts.visibility ?? ("public" as const),
+          preFlightDetected: false,
+          twoQueryDiffUsed: false,
+          llmTokensUsed: 0,
+        };
+        const where = verifyOpts?.where;
+        const another = verifyOpts?.another && Object.values(verifyOpts.another.given).every(mayBeSent) ? verifyOpts.another : undefined;
+        const wrong = where ? whyNotWhere(where, example) : null;
+        const look = (answer: Answer): FoundExample | null => (where ? readWhere(example, answer, where) : lookFor(example, answer));
+        const drawnPage = page.isClosed() || (await wordsOf(page, lastPageHost)).length === 0 ? "" : await drawnHtml(page).catch(() => "");
+        type Sent = Answer & { method: "GET" | "POST"; postData?: string; contentType?: string; hadAuth: boolean };
+        const isRead = (method: string, url: string, body?: string) => method === "GET" || isStrictReadOnlyLookupPost({ method, status: 200, url, bodyTemplate: body });
+        const answers: Sent[] = [
+          ...[...htmlPages].reverse().filter((p) => p.status < 400 && isRead(p.method ?? "GET", p.url, p.postData)).map((p): Sent => ({ kind: "html", body: p.html, url: p.url, method: p.method ?? "GET", ...(p.postData ? { postData: p.postData } : {}), ...(p.requestContentType ? { contentType: p.requestContentType } : {}), hadAuth: observedAuthOnHtml })),
+          ...[...exchanges].reverse().filter((e) => e.status < 400 && !e.hadPci && isRead(e.method, e.url, e.postData)).slice(0, 80).map((e): Sent => ({ kind: "json", body: JSON.stringify(e.responseJson), url: e.url, method: e.method, ...(e.postData ? { postData: e.postData } : {}), ...(e.requestContentType ? { contentType: e.requestContentType } : {}), hadAuth: Boolean(e.hadAuthHeader) && !e.guest })),
+        ];
+        const found = answers.flatMap((sent) => {
+          const at = wrong ? null : look(sent);
+          return at ? [{ sent, at }] : [];
+        });
+        const whole = found.filter(({ at }) => at.missing.length === 0);
+        const domain = normalizeDomain(activeOpts.domain ?? (lastPageHost || new URL(page.url()).hostname));
+        const inputsFor = (used: string[]): Blueprint["inputs"] =>
+          ({
+            ...Object.fromEntries(used.map((name) => [name, { type: "string" as const, required: true, ...(isSafeRecordedDefaultValue(given[name]!) ? { default: given[name]! } : {}) }])),
+            ...(example.length > 1 ? { limit: { type: "number" as const, required: false, default: 20 } } : {}),
+          }) as Blueprint["inputs"];
+        const make = (used: string[], hadAuth: boolean, host: string, ways: Pick<Blueprint, "tier1_http" | "tier2_dom">): Blueprint =>
+          sanitizeBlueprint({
+            id: `${domain}/${activeOpts.intent}`,
+            domain,
+            intent: activeOpts.intent,
+            actionKind: "read",
+            visibility: classifyRecordedVisibility({ explicitVisibility: activeOpts.visibility, hostname: host, hadAuthHeader: hadAuth }),
+            orgId: activeOpts.orgId,
+            description: `Reads ${facts.join(", ")} at ${host}`.slice(0, 300),
+            version: 1,
+            updatedAt: new Date().toISOString(),
+            source: "learned",
+            inputs: inputsFor(used),
+            ...ways,
+            outputContract: { minItems: 1, requiredFields: [facts[0]!], minFieldCoverage: 0.5 },
+            telemetry: { runs: 0, tier1Hits: 0, tier2Fallbacks: 0, heals: 0, avgTier1Ms: 0, preferredMode: ways.tier1_http ? "direct" : "browser", directFailStreak: 0 },
+          } as Parameters<typeof sanitizeBlueprint>[0]);
+        const unused = (used: string[]) => Object.keys(given).filter((name) => !used.includes(name));
+        const said = (bp: Blueprint, items: ExtractedItem[], used: string[], how: string, more: Partial<CompiledRecordingResult>, doubts?: Doubt[]): CompiledRecordingResult => ({
+          ...base,
+          ok: true,
+          chainStepCount: 1,
+          responseTypeUsed: "none",
+          verifiedDirect: false,
+          blueprint: bp,
+          autoClassifiedVisibility: bp.visibility ?? "public",
+          sampleItems: items.slice(0, 10),
+          sampleParams: Object.fromEntries(used.filter((name) => isUsable(given[name]!)).map((name) => [name, given[name]!])),
+          isConfirmed: true,
+          ...(another && used.some((name) => another.given[name] !== undefined) ? { notTried: verifyOpts?.askLater ? "the site answers nothing for a while" : treatCookiesAsSessionAuth || observedAuthOnHtml ? "the page is behind a sign-in" : "the site lets only a browser in" } : {}),
+          ...(used.length > 0 ? { rightFor: Object.fromEntries(used.map((name) => [name, given[name]!])) } : {}),
+          summary: `Saved ${bp.id}: ${facts.join(", ")} ${how}.${unused(used).length > 0 ? ` What was given as ${unused(used).join(", ")} stands nowhere in the request, so it cannot be another one next time.` : ""}`,
+          ...more,
+          ...openOnes([...(more.unsure ?? inWords(doubts)), ...(isSaidByName(unused(used)) ? [`What was given as ${unused(used).join(", ")} has no place of its own in the request, so the answer would be the same for another one. When it holds a "/", give each part a name of its own.`] : [])]),
+        });
+        const openOnes = (unsure: string[]) => (unsure.length > 0 ? { unsure } : {});
+        const isSaidByName = (names: string[]) => names.some((name) => name in (verifyOpts?.answersTo ?? {}));
+
+        const first = recordedSteps.find((step) => step.action === "goto");
+        const askedFor = first?.action === "goto" && URL.canParse(first.url) ? new URL(first.url) : null;
+        /** The page as it is drawn, for the day when the direct way fails, or when there is none. */
+        const inPage = drawnPage && !wrong ? look({ kind: "html", body: drawnPage, url: page.url() }) : null;
+        const throughPage = (used: string[]): Blueprint["tier2_dom"] => {
+          if (!inPage || inPage.missing.length > 0 || inPage.rules.responseType !== "html") return undefined;
+          const recipe = attachParameterizedTier2Recipe({ actionKind: "read", inputs: inputsFor(used) } as Blueprint, Object.fromEntries(used.map((name) => [name, given[name]!])));
+          const steps = recipe.tier2_dom?.steps ?? [{ action: "goto" as const, urlTemplate: withPlaces(recordedSteps.every((step) => step.action === "goto") && askedFor ? askedFor.href : page.url(), given).template, waitUntil: "domcontentloaded" as const }];
+          // Each fact of one thing can be drawn at another moment, so each of them is waited for.
+          const facts = [...new Set(Object.values(inPage.rules.fields).flatMap((rule) => (rule.selector && rule.selector !== "@self" && !rule.attr ? [rule.selector] : [])))];
+          const shown = inPage.rules.itemSelector === "body" ? facts : [inPage.rules.itemSelector!];
+          return { steps: [...steps.filter((step) => step.action !== "waitForSelector"), ...shown.slice(0, 8).map((selector, i) => ({ action: "waitForSelector" as const, selector, timeoutMs: i === 0 ? 8_000 : 3_000 }))], itemSelector: inPage.rules.itemSelector!, fields: inPage.rules.fields } as Blueprint["tier2_dom"];
+        };
+
+        let why = "";
+        /** What was read for the other one, when that is not what its page says. */
+        let notRight: { asked: string; names: string[]; read: ExtractedItem[] } | undefined;
+        /**
+         * Tried for the other one before it is saved, with every place that was right for the first. Null when no other one
+         * was given.
+         */
+        const isEmptyValue = (value: unknown): boolean => value === null || value === undefined || String(value).trim() === "";
+        const tryAnother = async (bp: Blueprint, at: FoundExample, way: "tier1_http" | "tier2_dom", all: string[], items: ExtractedItem[]): Promise<{ bp: Blueprint; items: ExtractedItem[]; more: Partial<CompiledRecordingResult> } | "not right" | null> => {
+          const changed = another ? all.filter((name) => another.given[name] !== undefined && another.given[name] !== given[name]) : [];
+          const ways = bp[way];
+          if (all.length === 0 || !ways?.fields) return null;
+          const isInBrowser = way === "tier2_dom";
+          const saved = ways.fields;
+          const withFields = (from: Blueprint, fields: typeof saved) => ({ ...from, [way]: { ...from[way], fields } }) as Blueprint;
+          const withAll = withFields(bp, withOthers(saved, at.others));
+          const values = Object.fromEntries(all.map((name) => [name, another?.given[name] ?? given[name]!]));
+          const asked = JSON.stringify(Object.fromEntries(changed.map((name) => [name, values[name]])));
+          const other = changed.length > 0 ? await verifyBlueprintLive(withAll, values, isInBrowser) : null;
+          if (!other && isInBrowser) return null;
+          if (other && !other.ok) return { bp, items, more: { unsure: [...inWords(at.doubts), `Asked for ${asked}, nothing came back: ${(other.error ?? "no entries").slice(0, 200)}`] } };
+          // Asked for something that does not exist. What the site shows then is no answer to anything. A browser would wait long for it.
+          const nobody = isInBrowser ? null : forNothing(bp, values, changed.length > 0 ? changed : undefined);
+          const absent = nobody ? await verifyBlueprintLive(withAll, nobody as Record<string, string>).catch(() => null) : null;
+          const nothing = absent?.ok ? absent.items : [];
+          const { fields, wrong: notThere, open, alsoForNothing } = settle(saved, at.others, other?.items ?? items, { ...(changed.length > 0 && another ? { example: another.example, none: another.none } : { example }), nothing });
+          if (notThere.length > 0 && other) {
+            notRight = { asked, names: notThere, read: other.items.slice(0, 3).map((item) => Object.fromEntries(Object.entries(item).filter(([name]) => name in fields)) as ExtractedItem) };
+            why = `for ${asked} it does not read what its page says about ${notThere.join(", ")}`;
+            return "not right";
+          }
+          // What is empty for a thing that does not exist, and there for those that do, tells them apart in every later run.
+          const isThere = (name: string) => !alsoForNothing.includes(name) && items.every((item) => !isEmptyValue(item[name])) && (other?.items ?? []).every((item) => !isEmptyValue(valueOf(item, name, saved, fields, at.others)));
+          const tellsApart = nothing.length === 0 ? undefined : facts.find(isThere);
+          const contract = tellsApart && !bp.outputContract.requiredFields.includes(tellsApart) ? { ...bp.outputContract, requiredFields: [tellsApart] } : bp.outputContract;
+          const isElsewhere = Object.keys(fields).some((name) => fields[name] !== saved[name]);
+          const isChanged = isElsewhere || contract !== bp.outputContract;
+          // The place in the drawn page was chosen like the first one here, so it may be the wrong one as well.
+          const { tier2_dom: drawn, ...rest } = withFields(bp, fields);
+          const settled = isChanged ? sanitizeBlueprint({ ...rest, outputContract: contract, ...(drawn && (isInBrowser || !isElsewhere) ? { tier2_dom: drawn } : {}) } as Parameters<typeof sanitizeBlueprint>[0]) : bp;
+          const now = isChanged ? await verifyBlueprintLive(settled, Object.fromEntries(all.map((name) => [name, given[name]!])), isInBrowser) : { ok: true, items };
+          if (!now.ok || !stillHolds(now.items, example)) {
+            why = "asked again, the site gave another answer";
+            return "not right";
+          }
+          const plain = (from: ExtractedItem[]) => from.map((item) => Object.fromEntries(Object.keys(item).flatMap((name) => (name in fields || !name.startsWith("other_") ? [[name, valueOf(item, name, saved, fields, at.others)]] : []))) as ExtractedItem);
+          // Read with the other places beside it, so each entry is what the settled ones give.
+          const read = plain(other?.items ?? []);
+          const unsure = [...inWords(at.doubts?.filter((doubt) => fields[doubt.fact] === saved[doubt.fact])), ...(other ? open.map(({ fact, either }) => `${fact}: the example fits two places. For ${asked} one says "${either[0]}" and the other "${either[1]}". The first one is taken now.`) : [])];
+          let shownForNothing: string | undefined;
+          if (nothing.length > 0 && !tellsApart) {
+            const shown = JSON.stringify(Object.fromEntries(Object.entries(plain(nothing)[0]!).filter(([name]) => name in fields))).slice(0, 240);
+            const askedFor = `Asked for ${JSON.stringify(nobody)}, which does not exist,`;
+            const isSame = stillHolds(plain(nothing), example);
+            const looksAtIt = Boolean(other && !stillHolds(read, example));
+            if (isSame && !looksAtIt) unsure.push(`${askedFor} the site gives the same answer. Either it does not look at this value, or it shows this for whatever it does not find. Give another to tell them apart.`);
+            else if (example.length === 1) unsure.push(`${askedFor} this reads ${shown}. So for a thing that is not there it would answer with something else. Say with where at a place that is empty then, such as the heading of the page itself.`);
+            // A list has no place that is empty then: the site itself shows other entries. Whoever reads them has to know.
+            else shownForNothing = `${askedFor} the site shows entries all the same, beginning with ${shown}. So look whether the entries belong to what was asked for.`;
+          }
+          const isWhole = facts.every((name) => another?.none?.includes(name) || another?.example?.every((entry) => entry[name] !== undefined));
+          return { bp: settled, items: now.items, more: { ...(unsure.length > 0 ? { unsure } : {}), ...(shownForNothing ? { forNothing: shownForNothing } : {}), ...(other ? { another: { given: values, count: read.length, items: read.slice(0, 3), ...(isWhole ? { asItsPageSays: true } : {}) } } : {}) } };
+        };
+        /** A page can add a number of this visit to its address. The one that was asked for is the one to ask again. */
+        const addressOf = (sent: Sent): string => {
+          const at = new URL(sent.url);
+          if (sent.method !== "GET" || !askedFor) return sent.url;
+          if (sent.kind === "html" && askedFor.host === at.host && askedFor.pathname === at.pathname) return askedFor.href;
+          // Sent on to another address, such as the one of today or of this visit. The one that was given leads there again. Only
+          // the one with more of what was given in it is better, and after a press the page is another one.
+          const isPage = sent.url.split("#")[0] === page.url().split("#")[0];
+          const [here, asked] = [withPlaces(sent.url, given).used.length, withPlaces(askedFor.href, given).used.length];
+          const isUnpressed = recordedSteps.every((step) => step.action === "goto");
+          return isPage && (asked > here || (isUnpressed && asked === here)) ? askedFor.href : sent.url;
+        };
+        /** Something has to be given that nobody knows, such as the number of one visit. Then it cannot be asked again. */
+        const lacks = (bp: Blueprint) => Object.entries(bp.inputs).flatMap(([name, input]) => (input.required && !(name in given) ? [name] : []));
+        const looksLikeKey = (names: string[]) => `a part of its address looks like a key or the number of one visit, and that is never saved (${names.join(", ")}). When it is the name of something, give it a name in given as well, so that it is an input`;
+        for (const { sent, at } of whole.slice(0, 5)) {
+          const { template, used } = withPlaces(addressOf(sent), given);
+          const body = sent.postData === undefined ? undefined : bodyWithPlaces(sent.postData, given);
+          const all = [...new Set([...used, ...(body?.used ?? [])])];
+          let bp: Blueprint;
+          try {
+            bp = make(all, sent.hadAuth, new URL(sent.url).hostname, {
+              tier1_http: {
+                method: sent.method,
+                urlTemplate: template,
+                headers: { accept: sent.kind === "json" ? "application/json" : "text/html,application/xhtml+xml", ...(body ? { "content-type": sent.contentType ?? "application/json" } : {}) },
+                impersonate: "chrome",
+                blockIndicators: [...DEFAULT_BLOCK_INDICATORS],
+                ...(body ? { bodyTemplate: body.template } : {}),
+                ...at.rules,
+              },
+              ...(throughPage(all) ? { tier2_dom: throughPage(all) } : {}),
+            } as Pick<Blueprint, "tier1_http" | "tier2_dom">);
+          } catch (err) {
+            why = err instanceof Error ? err.message.slice(0, 160) : String(err).slice(0, 160);
+            continue;
+          }
+          const scrubbed = scrubBlueprintCredentials(bp, secrets);
+          bp = scrubbed.scrubbedCount > 0 ? sanitizeBlueprint({ ...scrubbed.blueprint, visibility: "private" }) : scrubbed.blueprint;
+          if (lacks(bp).length > 0) {
+            why = looksLikeKey(lacks(bp));
+            continue;
+          }
+          const how = at.rules.responseType === "json" ? "from the data that the page asks for" : "from what the site sends for this address";
+          // Behind a sign-in nothing is asked for a second time here. The first run after saving does that.
+          if (verifyOpts?.askLater) return said(bp, at.items, all, `${how}. ${verifyOpts.askLater}`, { responseTypeUsed: at.rules.responseType }, at.doubts);
+          if (treatCookiesAsSessionAuth || sent.hadAuth || verifyOpts?.skipLiveVerify) return said(bp, at.items, all, how, { responseTypeUsed: at.rules.responseType }, at.doubts);
+          const again = await verifyBlueprintLive(bp, Object.fromEntries(all.map((name) => [name, given[name]!])));
+          if (again.ok && stillHolds(again.items, example)) {
+            const right = `${how}, read again in ${again.latencyMs} ms without a browser`;
+            const more = { responseTypeUsed: at.rules.responseType, verifiedDirect: true };
+            const tried = await tryAnother(bp, at, "tier1_http", all, again.items);
+            if (tried === "not right") continue;
+            return said(tried?.bp ?? bp, tried?.items ?? again.items, all, right, { ...more, ...(tried?.more ?? {}) }, tried?.more.unsure || tried?.more.another ? undefined : at.doubts);
+          }
+          // The site opened in this browser and refuses the same request without one. Each run goes in the way that worked.
+          if (!again.ok && opts.door && sent.kind === "html" && REFUSED_RE.test(again.error ?? "")) {
+            rememberDoor(bp.domain, opts.door, Date.now(), opts.isSlow === true);
+            return said(bp, at.items, all, `${how}. ${bp.domain} ${/HTTP 5\d\d|time|did not answer/i.test(again.error ?? "") ? `did not answer the plain request (${/HTTP 5\d\d/i.exec(again.error ?? "")?.[0] ?? "no answer in time"})` : "refuses plain requests"}, so each run opens the page ${opts.door === "own" ? "in a tab of your own Chrome, signed in as you" : opts.door === "window" ? "in a window" : "in a hidden browser"}`, { responseTypeUsed: at.rules.responseType }, at.doubts);
+          }
+          why = again.ok ? "asked again, the site gave another answer" : (again.error ?? "asked again, the site gave no answer");
+        }
+        const { template: at, used } = withPlaces(page.url(), given);
+        const steps = drawnPage && !opts.isStill && !notRight ? throughPage([...new Set([...used, ...fills.flatMap((step) => Object.keys(given).filter((name) => given[name] === step.value.trim()))])]) : undefined;
+        if (steps && inPage) {
+          const all = Object.keys(given).filter((name) => JSON.stringify(steps.steps).includes(`{{${name}}}`));
+          const scrubbed = scrubBlueprintCredentials(make(all, observedAuthOnHtml, new URL(at.replace(/\{\{[^}]*\}\}/g, "x")).hostname, { tier2_dom: steps } as Pick<Blueprint, "tier1_http" | "tier2_dom">), secrets);
+          if (lacks(scrubbed.blueprint).length === 0) {
+            const bp = scrubbed.scrubbedCount > 0 ? sanitizeBlueprint({ ...scrubbed.blueprint, visibility: "private" }) : scrubbed.blueprint;
+            const canTry = !treatCookiesAsSessionAuth && !observedAuthOnHtml && !verifyOpts?.skipLiveVerify && (opts.door === undefined || opts.door === "hidden");
+            const tried = canTry ? await tryAnother(bp, inPage, "tier2_dom", all, inPage.items) : null;
+            if (tried !== "not right") return said(tried?.bp ?? bp, tried?.items ?? inPage.items, all, "from the page as it is drawn, so each run opens it in a hidden browser", { responseTypeUsed: "html", ...(tried?.more ?? {}) }, tried?.more.unsure || tried?.more.another ? undefined : inPage.doubts);
+          } else why = looksLikeKey(lacks(scrubbed.blueprint));
+        }
+        const most: FoundExample | null = [...found.map(({ at }) => at), ...(inPage ? [inPage] : [])].sort((a, b) => a.missing.length - b.missing.length || b.items.length - a.items.length)[0] ?? null;
+        const valuesOf = (names: string[]) => names.map((name) => `${name} ("${example[0]![name]!.slice(0, 80)}")`).join(", ");
+        return {
+          ...base,
+          ok: false,
+          chainStepCount: 0,
+          responseTypeUsed: "none",
+          verifiedDirect: false,
+          sampleItems: [],
+          pageShows: await wordsOf(page, lastPageHost),
+          source: sourceAround(
+            example,
+            [...answers.map((sent) => ({ ...sent, name: sent.kind === "json" ? "data that the page asked for" : "what the site sends" })), ...(drawnPage ? [{ name: "the page as it is drawn", kind: "html" as const, body: drawnPage, url: page.url() }] : [])],
+            facts,
+          ),
+          ...(notRight ? { gave: notRight.read } : where && most && "got" in most ? { gave: (most as ReadWhere).got } : {}),
+          summary: wrong
+            ? `Nothing was saved: ${wrong}.`
+            : notRight
+              ? `Nothing was saved. The first example is right. For ${notRight.asked}, no place that fits the first one says what the other example says about ${notRight.names.join(", ")}.`
+            : where && (!most || most.missing.length > 0)
+              ? `Nothing was saved. ${most ? `What stands there for ${most.missing.join(", ")} is not what the example says${(most as ReadWhere).empty?.length ? ` (${(most as ReadWhere).empty.join("; ").slice(0, 500)})` : ""}` : "Nothing stands at these places"}.`
+              : most && most.missing.length > 0
+              ? `Nothing was saved. Found ${facts.filter((name) => !most.missing.includes(name)).join(", ")}. Not found beside it: ${valuesOf(most.missing)}. When source shows it, say with where at which place. Otherwise leave it out.`
+              : most
+                ? `Nothing was saved. The answer is there, and cannot be asked for again: ${why}`
+                : `Nothing was saved. ${valuesOf(facts)} does not stand together in anything that the site sent.`,
+        };
+      };
+
       const desiredKind: "read" | "write" | undefined =
         activeOpts.actionKind ??
         // A page counts its visitors with requests that look like writes. Who asks for a list means the list.
         (isWriteIntentName(activeOpts.intent) ? "write" : asksForList(activeOpts.intent) ? "read" : undefined);
+      const example = desiredKind === "write" ? null : tidyExample(verifyOpts?.example);
+      if (example) return fromExample(example);
       let visitedPageHost = lastPageHost;
       if (!visitedPageHost) {
         try {
@@ -2822,6 +3146,26 @@ export function createSessionRecorder(
             }
             else Object.assign(t1, { itemSelector, fallbackItemSelectors });
           }
+          // The first link of a row can be the series and not the book. What the screen calls it decides.
+          const drawnRules = await readDrawn();
+          if (drawnRules) {
+            const before = { itemSelector: t1.itemSelector, fallbackItemSelectors: t1.fallbackItemSelectors, fields: t1.fields };
+            Object.assign(t1, { itemSelector: drawnRules.itemSelector, fallbackItemSelectors: undefined, fields: drawnRules.fields });
+            const asDrawn = readFrom(shownPage);
+            if (isRight(asDrawn) && (!isRight(items) || rowsFound(asDrawn, seen) > rowsFound(items, seen))) items = asDrawn;
+            else {
+              Object.assign(t1, before);
+              // Both read the same today. Where the site itself names the place of the title, that name also holds on a
+              // day with other rows, and "the first link in it" may not.
+              const { title, url } = drawnRules.fields;
+              if (isNamedBySite(title?.selector) && (isNamedBySite(url?.selector) || url?.selector === `${title!.selector} a`) && t1.fields.title && t1.fields.url) {
+                t1.fields = { ...t1.fields, title: title!, url: url! };
+                const asNamed = readFrom(shownPage);
+                if (isRight(asNamed) && rowsFound(asNamed, seen) >= rowsFound(items, seen)) items = asNamed;
+                else t1.fields = before.fields;
+              }
+            }
+          }
           if (isRight(items)) {
             rememberDoor(cleanHtmlBp.domain, opts.door, Date.now(), isLongPage);
             return {
@@ -3073,8 +3417,7 @@ export function createSessionRecorder(
       // What the person sees decides which list this is. Only a page that is still open can be asked.
       const wantsList = desiredKind === "write" || restrictedWriteGroupKey ? false : asksForList(activeOpts.intent);
       let isLongPage = opts.isSlow === true;
-      let lists =
-        wantsList === false || (verifyOpts?.requiredFields ?? []).length > 0 ? null : await readScreenLists(page, activeOpts.intent, lastPageHost);
+      let lists = wantsList === false || (verifyOpts?.requiredFields ?? []).length > 0 ? null : await readScreenLists(page, activeOpts.intent, lastPageHost);
       // A page that asks whether a person is there has links at its foot, and nothing of the site.
       if (lists && (await (await import("../engine/live-login-capture.js")).isHeldBack(page))) {
         return {
@@ -3100,6 +3443,7 @@ export function createSessionRecorder(
         if (more && (more[0]?.rows.length ?? 0) > (lists[0]?.rows.length ?? 0)) (lists = more), (isLongPage = true);
       }
       const seen: ScreenList | undefined = lists ? await firstReadable(lists) : undefined;
+      shownNow = { pageShows: await wordsOf(page, lastPageHost) };
       const pageWords = wantsList && lists && !seen ? await readPageWords(page) : null;
       /** An answer that does not hold the list on the screen is something else, however good it looks. */
       const isSeen = (result: CompiledRecordingResult | null): boolean =>
@@ -3173,8 +3517,11 @@ export function createSessionRecorder(
       const compileRendered = async (): Promise<CompiledRecordingResult | null> => {
         // Nothing else speaks for this list, so it has to look like one or be called what was asked for.
         if (!seen || !(seen.isNamed || (seen.rows.length >= 3 && seen.rows.some((r) => r.url)))) return null;
-        const rules = await readDrawn();
-        if (!rules) return null;
+        const found = await readDrawn();
+        if (!found) return null;
+        // The menu and what else is on offer can be made of the same rows, so it is bound to where the list stands.
+        const shownHtml = await drawnHtml(page).catch(() => "");
+        const rules = { ...found, itemSelector: inItsBox(shownHtml, withinItsPlace(shownHtml, found.itemSelector!, seen), found.fields.title?.selector, seen) };
         const asked = typedInputs[0] ?? activeOpts.sampleQuery ?? askedInAddress(page.url());
         const base = sanitizeBlueprint({
           id: `${normalizeDomain(activeOpts.domain ?? new URL(page.url()).hostname)}/${activeOpts.intent}`,
@@ -3209,6 +3556,19 @@ export function createSessionRecorder(
           }),
           secrets,
         );
+        // Read in the person's own Chrome, it has to be read there each time. A page of ours would be refused as before.
+        // Only when its address says all of it: a word that was typed into the page would be lost, and any word would
+        // get the same list.
+        const [open, ...then] = scrubbed.blueprint.tier2_dom!.steps;
+        const isAllInAddress = open?.action === "goto" && then.every((step) => step.action === "waitForSelector") && Object.keys(scrubbed.blueprint.inputs ?? {}).every((name) => open.urlTemplate.includes(`{{${name}}}`));
+        if (opts.door === "own" && scrubbed.scrubbedCount === 0 && open?.action === "goto" && isAllInAddress) {
+          scrubbed.blueprint = sanitizeBlueprint({
+            ...scrubbed.blueprint,
+            tier1_http: { method: "GET", urlTemplate: open.urlTemplate, headers: { accept: "text/html,application/xhtml+xml" }, impersonate: "chrome", responseType: "html", blockIndicators: [...DEFAULT_BLOCK_INDICATORS], itemSelector: rules.itemSelector!, fields: rules.fields },
+            telemetry: { ...scrubbed.blueprint.telemetry, preferredMode: "direct" },
+          });
+          rememberDoor(scrubbed.blueprint.domain, "own", Date.now(), isLongPage);
+        }
         return {
           ok: true,
           blueprint: scrubbed.scrubbedCount > 0 ? sanitizeBlueprint({ ...scrubbed.blueprint, visibility: "private" }) : scrubbed.blueprint,
@@ -3223,7 +3583,7 @@ export function createSessionRecorder(
           llmTokensUsed: 0,
           sampleItems: rules.items.slice(0, 10),
           ...(asked ? { sampleParams: { query: asked } } : {}),
-          summary: `Compiled ${scrubbed.blueprint.id} from the list on the page. Its data cannot be asked for directly, so each run opens the page without a window.`,
+          summary: `Compiled ${scrubbed.blueprint.id} from the list on the page. Its data cannot be asked for directly, so each run opens the page ${opts.door === "own" ? "in a tab of your own Chrome, signed in as you" : "without a window"}.`,
         };
       };
       /** The page's own markup. The usual rules know more fields, so they come first when they read the same list. */
@@ -4649,8 +5009,24 @@ export interface InteractiveRecordingOptions {
   refusesPlain?: boolean;
   /** Set by this module: the page as the person's own Chrome showed it. Nothing is asked from the site again. */
   given?: string;
+  /** Set by this module: the address on the same site that `given` came from, when the site led on to it. */
+  givenAt?: string;
+  /** Set by this module: this address was found by asking the site once more. */
+  isAskedAgain?: boolean;
   /** Set by this module: that page went on drawing after it seemed to be done. */
   isSlow?: boolean;
+  /** Set by this module: `given` is what the site sends to a plain request, where it lets no browser in that nobody sees. */
+  isPlain?: boolean;
+  /** Set by this module: the site sent `given` a moment ago and answers nothing at present. */
+  askLater?: string;
+  /** What was read on the page, said by the one who read it. Then no rule chooses anything. */
+  example?: unknown;
+  /** What was given to get it, such as a word that was searched for, and may be something else next time. */
+  answersTo?: Given;
+  /** Where the values of the example stand, said by whoever has looked at the source. */
+  where?: Where;
+  /** The same for another value of what was given, to try it there before it is saved. */
+  another?: Another;
   url: string;
   intent: string;
   actionKind?: "read" | "write";
@@ -4695,6 +5071,39 @@ const mayGoOn = (r: CompiledRecordingResult): boolean =>
  * step further whenever the site refuses: a plain request, a browser without a window, and last a window.
  */
 export async function recordInteractiveSession(opts: InteractiveRecordingOptions): Promise<CompiledRecordingResult> {
+  const example = tidyExample(opts.example) ?? undefined;
+  const read = await recordAsFarAsItGoes({ ...opts, example });
+  // What was read with the saved sign-in is asked for with it from then on.
+  const made = opts.useProfile && read.tierUsed === "tier2_profile" ? withSignIn(read) : read;
+  // Who read the answer can read the next one as well. Rules would look for something else there.
+  if (example) return made;
+  const isVisitors = opts.headless === true && !opts.cdpUrl && !opts.useProfile && !opts.window && opts.given === undefined && !made.readInOwnChrome;
+  if (!made.ok || !made.blueprint || !isVisitors) return made;
+  const { checkWithAnotherWord } = await import("./another-word.js");
+  const better = await checkWithAnotherWord(made.blueprint, made.sampleItems, { url: opts.url, intent: opts.intent, allowLocalhost: opts.allowLocalhost, policyCheck: opts.policyCheck });
+  return better ? { ...made, blueprint: better.blueprint, sampleItems: better.items } : made;
+}
+
+/**
+ * No browser was let in. Many of these sites answer a plain request all the same, and what they send is there to be pointed
+ * at, so "blocked" is only said when that is no page either.
+ */
+async function recordAsFarAsItGoes(opts: InteractiveRecordingOptions): Promise<CompiledRecordingResult> {
+  const plain: { read?: CompiledRecordingResult } = {};
+  const done = await recordThroughDoors(opts, plain);
+  const isRefused = done.failureKind === "bot_blocked" || done.isBrowserUnknown === true;
+  if (done.ok || done.saysNo || !isRefused || isWriteIntentName(opts.intent) || opts.actionKind === "write" || opts.cdpUrl || opts.useProfile) return done;
+  // A 401 is only taken for a refused browser when everybody gets the page at this very address, and no sign-in.
+  if (done.isBrowserUnknown && !(await isForEverybody(opts))) return done;
+  const pageShows = plain.read ? [] : await wordsAt(opts);
+  if (!plain.read && pageShows.length === 0) return done;
+  noteNoBrowser(opts.url);
+  if (plain.read) return plain.read;
+  const { failureKind: _refused, axSnapshot: _none, ...rest } = done;
+  return { ...rest, tierUsed: "tier1.5_http_discovery", pageShows, summary: `Nothing was saved yet. ${ANSWERS_PLAINLY}` };
+}
+
+async function recordThroughDoors(opts: InteractiveRecordingOptions, plain: { read?: CompiledRecordingResult }): Promise<CompiledRecordingResult> {
   const isUnseen = opts.headless === true && !opts.cdpUrl && !opts.useProfile && !opts.window;
   if (!isUnseen) return recordOnce(opts);
   /** Some sites do not refuse such a browser but leave it without an answer. */
@@ -4716,7 +5125,27 @@ export async function recordInteractiveSession(opts: InteractiveRecordingOptions
       summary: `${new URL(opts.url).hostname} did not answer.`,
     };
   };
+  // The answer is known, so nothing has to be guessed: the page that was asked for is looked through first, as the site
+  // sends it to a plain request. A browser can be led to an address of its own, and some sites let none in.
+  let sentPlainly: CompiledRecordingResult | undefined;
+  if (opts.example && !isWriteIntentName(opts.intent) && opts.actionKind !== "write") {
+    // A page that must not be asked for is not taken out of memory either.
+    const fresh = await plainPage(opts).catch(unlessDenied);
+    const kept = fresh === null ? keptPage(opts) : null;
+    const page = fresh ?? kept;
+    const sent = page?.body;
+    const askLater = kept ? `The site sent this page ${Math.max(1, Math.round((Date.now() - kept.at) / 1_000))} seconds ago and answers nothing at present, because it has just seen a browser. That passes after some minutes, at some sites after a quarter of an hour or more: run it once then` : undefined;
+    const read = sent ? await recordOnce({ ...opts, httpFirst: false, given: sent, ...(page && page.url !== opts.url ? { givenAt: page.url } : {}), isPlain: true, ...(askLater ? { askLater } : {}) }).catch(() => null) : null;
+    if (read?.ok && read.isConfirmed) return { ...read, tierUsed: "tier1.5_http_discovery" };
+    if (read && !read.ok && !read.failureKind && read.source?.length) plain.read = { ...read, tierUsed: "tier1.5_http_discovery" };
+    const named = factsOf(tidyExample(opts.example) ?? [{}]);
+    if (read && !read.ok && read.source?.some(({ shows }) => named.every((name) => shows.some((line) => line.startsWith(`${name}: `))))) sentPlainly = { ...read, tierUsed: "tier1.5_http_discovery" };
+  }
+  // One more visit of a browser would only be turned away, and close the plain way as well for a while.
+  if (plain.read && letsNoBrowserIn(opts.url)) return plain.read;
   let done = await recordOnce(opts).catch(unanswered);
+  // The site refuses the browser and has answered the plain request. What it sent there is still there to be pointed at.
+  if (sentPlainly && done.failureKind === "bot_blocked") return sentPlainly;
   const refusesPlain = done.tierUsed === "tier1.5_http_discovery" || /did not answer\.$/.test(done.summary);
   // A site can be out of order, or say so to programs only. A browser that nobody sees tells which.
   const isBusy = done.failureKind === "service_unavailable";
@@ -4724,7 +5153,7 @@ export async function recordInteractiveSession(opts: InteractiveRecordingOptions
   const { opensWindowByItself } = await import("../engine/browser-window.js");
   if (isWriteIntentName(opts.intent) || opts.actionKind === "write") return done;
   // The last way is the Chrome that the person uses every day. Its page is read there and looked at here.
-  const { canReadInOwnChrome, isLetIn, readInOwnChrome, rememberMadeInOwnChrome } = await import("../engine/own-chrome.js");
+  const { canReadInOwnChrome, isLetIn, noteReadRight, readInOwnChrome, rememberMadeInOwnChrome } = await import("../engine/own-chrome.js");
   let why = "";
   const readInOwn = async (): Promise<CompiledRecordingResult | null> => {
     const page = await readInOwnChrome(opts.url, { restMs: 4_000 }).catch((err: unknown) => ((why = ` ${err instanceof Error ? err.message : String(err)}`), null));
@@ -4739,7 +5168,11 @@ export async function recordInteractiveSession(opts: InteractiveRecordingOptions
       return null;
     }
     const made = await recordOnce({ ...opts, httpFirst: false, headless: true, window: false, refusesPlain: true, given: page.styled, isSlow: page.isSlow }).catch(() => null);
-    if (made?.ok && made.blueprint) rememberMadeInOwnChrome(made.blueprint);
+    if (made?.ok && made.blueprint) {
+      // Who named the entries knows better than any look at the screen.
+      rememberMadeInOwnChrome(made.blueprint, made.isConfirmed ? undefined : opts.url);
+      if (made.isConfirmed) noteReadRight(made.blueprint, opts.url);
+    }
     return made;
   };
   if (!mayGoOn(done)) {
@@ -4774,7 +5207,75 @@ export async function recordInteractiveSession(opts: InteractiveRecordingOptions
   return seen?.failureKind ? seen : done;
 }
 
+/** The words of a page, as long as it is still one of this site. What another site shows has nothing to do with it. */
+const wordsOf = async (page: Page, host: string): Promise<string[]> => {
+  if (typeof page.isClosed !== "function" || page.isClosed() || !URL.canParse(page.url()) || (host && normalizeDomain(new URL(page.url()).hostname) !== normalizeDomain(host))) return [];
+  return pageLines(await drawnHtml(page).catch(() => ""));
+};
+
+type PlainPage = { body: string; at: number; /** Where the site led to. */ url: string };
+type PlainAsk = Pick<InteractiveRecordingOptions, "url" | "allowLocalhost" | "policyCheck">;
+/** Pages that a site sent to a plain request, for the minutes in which it answers nothing because it has seen a browser. */
+const sentLately = new Map<string, PlainPage>();
+const SENT_LATELY_MS = 10 * 60_000;
+/** The rules may have changed since, for the address and for the one it led to. */
+const keptPage = ({ url, policyCheck }: PlainAsk): PlainPage | null => {
+  const kept = letsNoBrowserIn(url) ? sentLately.get(url) : undefined;
+  if (!kept || Date.now() - kept.at >= SENT_LATELY_MS) return null;
+  policyCheck?.(url, "read");
+  policyCheck?.(kept.url, "read");
+  return kept;
+};
+/** Nothing came. A "no" of the rules is no such thing, and whoever asked has to hear it. */
+const unlessDenied = (err: unknown): undefined => {
+  if (err instanceof Error && /^POLICY_/.test(err.message)) throw err;
+  return undefined;
+};
+
+/** What the site sends to a plain request, or null when that is no page of this site either. Asked once, whatever it answers. */
+async function plainPage(opts: PlainAsk): Promise<PlainPage | null> {
+  const allowLocalhost = opts.allowLocalhost ?? isLocalhostAllowedByEnv();
+  await assertSafePublicUrl(opts.url, { allowLocalhost });
+  opts.policyCheck?.(opts.url, "read");
+  const { executeHttp } = await import("../engine/http-client.js");
+  const { status, body, headers, finalUrl } = await executeHttp({ method: "GET", url: opts.url, headers: { accept: "text/html,application/xhtml+xml" }, timeoutMs: 6_000, impersonate: "chrome", retryOnThrottle: false, ...(opts.policyCheck ? { policyCheck: opts.policyCheck } : {}) });
+  const url = finalUrl ?? opts.url;
+  // Another site says nothing about this one, and its links would be taken for links of this one.
+  if (normalizeDomain(new URL(url).hostname) !== normalizeDomain(new URL(opts.url).hostname)) return null;
+  if (status !== 200 || !/html/i.test(String(headers["content-type"] ?? "text/html")) || !/<\w/.test(body) || isCheckAlone(body, url)) return null;
+  const page = { body, at: Date.now(), url };
+  sentLately.delete(opts.url);
+  sentLately.set(opts.url, page);
+  // Only the last few, and nothing of it leaves this program.
+  if (sentLately.size > 12) sentLately.delete(sentLately.keys().next().value!);
+  return page;
+}
+
+/** A check for people is a page as well, and says nothing about what was asked for. */
+const isCheckAlone = (body: string, url: string): boolean =>
+  isCheckPage({ body, status: 200, url }) || classifyHttpResponseFailure({ status: 200, body, finalUrl: url, contentType: "text/html", blockIndicators: DEFAULT_BLOCK_INDICATORS, checkLoginAndGeo: false }) !== null;
+
+/** Does a plain request get the page at this address, and not a sign-in? */
+async function isForEverybody(opts: PlainAsk): Promise<boolean> {
+  const page = (await plainPage(opts).catch(unlessDenied)) ?? keptPage(opts);
+  return Boolean(page) && page!.url === new URL(opts.url).href && classifyHttpResponseFailure({ status: 200, body: page!.body, finalUrl: page!.url, contentType: "text/html", blockIndicators: DEFAULT_BLOCK_INDICATORS, checkLoginAndGeo: true }) === null;
+}
+
+/** The words of a page as the site sends it to a plain request, and where it led to. */
+export const pageAt = async (opts: PlainAsk): Promise<{ lines: string[]; url: string } | null> => {
+  const page = (await plainPage(opts).catch(unlessDenied)) ?? keptPage(opts);
+  const lines = page ? pageLines(page.body) : [];
+  return page && lines.length > 0 ? { lines, url: page.url } : null;
+};
+export const wordsAt = async (opts: Pick<InteractiveRecordingOptions, "url" | "intent" | "policyCheck" | "allowLocalhost">): Promise<string[]> => (await pageAt(opts))?.lines ?? [];
+
 async function recordOnce(opts: InteractiveRecordingOptions): Promise<CompiledRecordingResult> {
+  const done = await recordAt(opts);
+  // The site has moved its search. What was asked for goes to where it is now.
+  return done.askedAgainAt && !opts.isAskedAgain ? recordAt({ ...opts, url: done.askedAgainAt, isAskedAgain: true }) : done;
+}
+
+async function recordAt(opts: InteractiveRecordingOptions): Promise<CompiledRecordingResult> {
   const isUnattended = opts.headless === true || opts.window === true;
   const allowLocal = opts.allowLocalhost ?? isLocalhostAllowedByEnv();
   await assertSafePublicUrl(opts.url, { allowLocalhost: allowLocal });
@@ -4785,13 +5286,16 @@ async function recordOnce(opts: InteractiveRecordingOptions): Promise<CompiledRe
     const refusal = profileDomainRefusal(opts.url);
     throw new Error(`${refusal.errorCode}: ${refusal.error} ${refusal.hint}`);
   }
+  /** The page comes from the Chrome that the person uses every day. */
+  const isFromOwn = opts.given !== undefined && !opts.isPlain;
   const effectiveVisibility: "public" | "private" | undefined =
-    cdpUrl || useProfile || opts.given !== undefined ? "private" : opts.visibility;
+    cdpUrl || useProfile || isFromOwn ? "private" : opts.visibility;
   // Resolve inferred write intent BEFORE selecting a compilation strategy:
   // write intents NEVER run read-only direct-HTTP auto-discovery (even when `httpFirst: true`).
   const effectiveActionKind: "read" | "write" | undefined =
     opts.actionKind ?? (isWriteIntentName(opts.intent) ? "write" : undefined);
   const tryTier15First =
+    !opts.example &&
     effectiveActionKind !== "write" &&
     (opts.httpFirst ??
       (opts.headless === true &&
@@ -4801,6 +5305,7 @@ async function recordOnce(opts: InteractiveRecordingOptions): Promise<CompiledRe
 
   // Try browserless direct-HTTP auto-discovery FIRST (~300-500ms, 0 browser launched)
   let isSilent = false;
+  let shows: string[] | undefined;
   if (tryTier15First) {
     try {
       const t15 = await discoverTier15Http({
@@ -4814,7 +5319,9 @@ async function recordOnce(opts: InteractiveRecordingOptions): Promise<CompiledRe
         allowLocalhost: allowLocal,
         policyCheck: opts.policyCheck,
       });
-      if (t15.ok && t15.blueprint && !(await isAnotherList(t15, { url: opts.url, intent: opts.intent, allowLocalhost: allowLocal, policyCheck: opts.policyCheck }))) {
+      const looked = t15.ok && t15.blueprint ? await lookAtPage(t15, { url: opts.url, intent: opts.intent, allowLocalhost: allowLocal, policyCheck: opts.policyCheck }) : null;
+      if (looked && !looked.isOther) shows = looked.shows ?? await wordsAt(opts);
+      if (t15.ok && t15.blueprint && looked && !looked.isOther) {
         const respType =
           t15.blueprint.tier1_http?.responseType === "nextdata"
             ? "nextdata"
@@ -4837,6 +5344,7 @@ async function recordOnce(opts: InteractiveRecordingOptions): Promise<CompiledRe
           tierUsed: "tier1.5_http_discovery",
           sampleItems: t15.items,
           summary: t15.summary,
+          ...(shows ? { pageShows: shows } : {}),
         };
       }
       // Who does not answer a request at all does not answer a browser without a window either, and neither does who
@@ -4910,10 +5418,7 @@ async function recordOnce(opts: InteractiveRecordingOptions): Promise<CompiledRe
       });
       page = cdpConn.page;
     } else if (useProfile) {
-      profileConn = await launchPersistentProfilePage({
-        headless: opts.headless ?? true,
-        requireExisting: true,
-      });
+      profileConn = await openSavedBrowser(opts.url, { headless: opts.headless });
       page = profileConn.page;
     } else {
       browser = await launchChromiumWithFallback({ headless: opts.window ? false : (opts.headless ?? false), ...(opts.window ? { prefer: "chrome" as const } : {}) });
@@ -4929,10 +5434,11 @@ async function recordOnce(opts: InteractiveRecordingOptions): Promise<CompiledRe
       actionKind: effectiveActionKind ?? (isUnattended ? "read" : undefined),
       visibility: effectiveVisibility,
       orgId: opts.orgId,
-      isAuthenticatedSession: Boolean(cdpUrl || useProfile || opts.given !== undefined || opts.visibility === "private"),
-      ...(cdpUrl || useProfile ? {} : opts.given !== undefined ? { door: "own" as const } : opts.window ? { door: "window" as const } : opts.headless ? { door: "hidden" as const } : {}),
+      isAuthenticatedSession: Boolean(cdpUrl || useProfile || isFromOwn || opts.visibility === "private"),
+      ...(cdpUrl || useProfile ? {} : isFromOwn ? { door: "own" as const } : opts.window ? { door: "window" as const } : opts.headless ? { door: "hidden" as const } : {}),
       ...(opts.refusesPlain ? { refusesPlain: true } : {}),
       ...(opts.isSlow ? { isSlow: true } : {}),
+      ...(opts.given !== undefined ? { isStill: true } : {}),
       ...(opts.visibleTextSamples ? { visibleTextSamples: opts.visibleTextSamples } : {}),
     });
 
@@ -4955,7 +5461,7 @@ async function recordOnce(opts: InteractiveRecordingOptions): Promise<CompiledRe
       const body = opts.given;
       await page.route("**/*", (route) => (route.request().isNavigationRequest() && route.request().frame() === page.mainFrame() ? route.fulfill({ status: 200, contentType: "text/html; charset=utf-8", body }) : route.abort()));
     }
-    const gotoRes = await page.goto(opts.url, { waitUntil: "domcontentloaded", timeout: 15000 });
+    const gotoRes = await page.goto((opts.given !== undefined ? opts.givenAt : undefined) ?? opts.url, { waitUntil: "domcontentloaded", timeout: 15000 });
     recorder.noteActionStep({ action: "goto", url: opts.url });
     if (navigationSsrfError) {
       throw new Error(navigationSsrfError);
@@ -4981,22 +5487,47 @@ async function recordOnce(opts: InteractiveRecordingOptions): Promise<CompiledRe
         earlyBlockedOrGated = true;
       }
     }
-    if (!earlyBlockedOrGated && !page.isClosed() && isUnattended && !cdpUrl) {
+    if (!earlyBlockedOrGated && !page.isClosed() && isUnattended && !cdpUrl && !opts.isPlain) {
       // Pages of shops and papers never fall silent. Where the site only lets a browser in, a long list that stands
       // there already is all there is to wait for.
-      const standing = opts.refusesPlain && asksForList(opts.intent) ? await waitForScreenList(page, opts.intent, 4_000) : null;
-      if ((standing?.[0]?.rows.length ?? 0) < 8) await page.waitForLoadState("networkidle", { timeout: 5000 }).catch(() => {});
-      const settleMs = (standing?.[0]?.rows.length ?? 0) >= 8 ? 0 : Math.max(0, Math.min(opts.timeoutMs ?? 1500, 15_000));
+      // Who has read the answer knows when the page is ready: as soon as it says it.
+      const example = tidyExample(opts.example);
+      if (example) await waitForExample(page, example, 10_000, lookThrough, opts.where);
+      const standing = !example && opts.refusesPlain && asksForList(opts.intent) ? await waitForScreenList(page, opts.intent, 4_000) : null;
+      if (!example && (standing?.[0]?.rows.length ?? 0) < 8) await page.waitForLoadState("networkidle", { timeout: 5000 }).catch(() => {});
+      const settleMs = example || (standing?.[0]?.rows.length ?? 0) >= 8 ? 0 : Math.max(0, Math.min(opts.timeoutMs ?? 1500, 15_000));
       // Once the list stands on the page and stays, there is nothing more to wait for.
       if (settleMs > 0 && asksForList(opts.intent) !== false) await waitForScreenList(page, opts.intent, settleMs);
       else if (settleMs > 0) await new Promise((r) => setTimeout(r, settleMs));
+      const lost = opts.given === undefined ? await lostQuestion(page, opts.url) : null;
+      if (lost) {
+        const { host, pathname } = new URL(page.url());
+        const ledTo = isStillThere(opts.url, page.url()) ? pathname : `another site, ${host},`;
+        const askedAgainAt = opts.isAskedAgain ? null : await askAgain(page, lost, opts.url);
+        return {
+          ok: false,
+          capturedExchanges: 0,
+          capturedHtmlPages: 0,
+          chainStepCount: 0,
+          responseTypeUsed: "none",
+          autoClassifiedVisibility: opts.visibility ?? "public",
+          preFlightDetected: false,
+          twoQueryDiffUsed: false,
+          verifiedDirect: false,
+          llmTokensUsed: 0,
+          tierUsed: "tier2_playwright",
+          sampleItems: [],
+          ...(askedAgainAt ? { askedAgainAt } : {}),
+          summary: `The site led to ${ledTo} and dropped "${lost.slice(0, 60)}" from the address, so what it shows there is not the answer and nothing was saved. Use the address of its search as it is now.`,
+        };
+      }
     } else if (!earlyBlockedOrGated && !page.isClosed() && isUnattended && cdpUrl) {
       await page.waitForLoadState("networkidle", { timeout: 5000 }).catch(() => {});
       const settleMs = Math.max(0, Math.min(opts.timeoutMs ?? 2000, 15_000));
       if (settleMs > 0) {
         await new Promise((r) => setTimeout(r, settleMs));
       }
-    } else if (!earlyBlockedOrGated && !page.isClosed()) {
+    } else if (!earlyBlockedOrGated && !page.isClosed() && !opts.isPlain) {
       // Interactive completion path (user performs action then closes the tab):
       // Capture bounded visible DOM snapshots WHILE the tab is still open so closing the tab
       // does not forfeit DOM-to-JSON cross-matching evidence.
@@ -5185,6 +5716,7 @@ async function recordOnce(opts: InteractiveRecordingOptions): Promise<CompiledRe
           verifiedDirect: false,
           tierUsed,
           failureKind: "auth_required",
+          ...(renderedStatus === 401 ? { isBrowserUnknown: true } : {}),
           sampleItems: [],
           summary: `Login required on ${requestedDomain} (${finalFailure.reason}). Sign in once via \`npx webrail login ${safeOrigin}\` or attach Chrome via: npx webrail compile <url> <intent> --private --cdp http://127.0.0.1:9222`,
         };
@@ -5223,11 +5755,16 @@ async function recordOnce(opts: InteractiveRecordingOptions): Promise<CompiledRe
       allowLlmAssist: opts.allowLlmAssist,
       llmCall: opts.llmCall,
       requiredFields: opts.requiredFields,
+      ...(opts.example ? { example: opts.example as Example } : {}),
+      ...(opts.askLater ? { askLater: opts.askLater } : {}),
+      ...(opts.answersTo ? { answersTo: opts.answersTo } : {}),
+      ...(opts.where ? { where: opts.where } : {}),
+      ...(opts.another ? { another: opts.another } : {}),
     });
     // Nobody watched a headless run, so do not save a menu as if it were the requested list.
     const resultT1 = result.blueprint?.tier1_http;
     const quality =
-      result.ok && isUnattended && effectiveActionKind !== "write"
+      result.ok && isUnattended && effectiveActionKind !== "write" && !result.isConfirmed
         ? assessDiscoveryQuality({
             items: result.sampleItems,
             intent: opts.intent,

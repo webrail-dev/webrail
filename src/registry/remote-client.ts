@@ -26,6 +26,7 @@ import {
   isPrivateOrReservedIp,
 } from "../engine/net-guard.js";
 import { isUsualNextPage } from "../engine/paging.js";
+import { isMadeInOwnChrome } from "../engine/own-chrome.js";
 import { RUNTIME_PLACEHOLDERS, withoutPlaceholders } from "../engine/request-shape.js";
 import { isOfflineMode } from "../engine/safety-policy.js";
 import { isShareDisabledEnv } from "../config/user-config.js";
@@ -419,7 +420,8 @@ export function createRemoteSyncHooks(
           },
 
           async pushPrivate(bp: Blueprint): Promise<boolean> {
-            if (!apiKey) return false;
+            // Read in the person's own Chrome: only this computer can run it, and names on such a page can be anybody's.
+            if (!apiKey || isMadeInOwnChrome(bp)) return false;
             const url = `${base}/v1/actions/private`;
             const scrubbedPrivate = scrubBlueprintCredentials({
               ...bp,

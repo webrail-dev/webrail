@@ -110,7 +110,7 @@ export const hasSentAll = (path: Path, news: ShownLines): boolean => {
 };
 /** Another host that did something for the site when it was saved. */
 export const markOfHost = (host: string): string => markOf(`host: ${host}`);
-const NOT_SENT = "The page did not send what it sent each time when this worked.";
+export const NOT_SENT = "The page did not send what it sent each time when this worked.";
 
 /**
  * A line that repeats what the page said before the press, such as the color that was chosen: "Color: Black". It is
@@ -489,6 +489,8 @@ interface AskedCover {
   is: string;
   /** Its mark with any other numbers in it. */
   loose: string;
+  /** Nothing was pressed yet, so it is about the site and not about what is being done. */
+  isAtStart?: true;
 }
 interface AskedControl {
   about: "control";
@@ -598,6 +600,9 @@ export class StepQuestion extends Error {
   }
 }
 
+/** What is done with a box from now on. */
+export const boxFrom = (question: Pick<AskedCover, "is" | "loose">, answer: Answer) => ({ is: answer.anyNumber ? question.loose : question.is, ...(answer.anyNumber ? { anyNumber: true } : {}), ...(answer.press ? { press: answer.press.trim().slice(0, 120) } : {}) });
+
 const EMPTY = { worked: [], failed: [], covers: [], sends: [], later: [], hosts: [], beside: [] };
 /** The action with the answer in it, or why the answer does not fit. */
 export function applyAnswer(tier2: Tier2Dom, question: Question, answer: Answer): Tier2Dom | string {
@@ -631,7 +636,7 @@ export function applyAnswer(tier2: Tier2Dom, question: Question, answer: Answer)
   }
   if (question.about === "cover") {
     if (!answer.press && !answer.yes) return "Say what to press on it, or yes: true to go on without answering it.";
-    const cover = { is: answer.anyNumber ? question.loose : question.is, ...(answer.anyNumber ? { anyNumber: true } : {}), ...(answer.press ? { press: answer.press.trim().slice(0, 120) } : {}) };
+    const cover = boxFrom(question, answer);
     return { ...tier2, seen: { ...seen, covers: [...seen.covers.filter((c) => c.is !== question.is && c.is !== question.loose), cover].slice(-20) } };
   }
   const step = tier2.steps[question.step];

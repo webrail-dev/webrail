@@ -1274,7 +1274,7 @@ const SEARCH_FIELD =
   'input[type="search"], input[role="searchbox"], input[name="q"], input[name*="search" i], input[name="query"], input[name="term"], input[placeholder*="search" i], input[aria-label*="search" i], [role="search"] input[type="text"]';
 
 /** Searches the way a person does: into the search field, then Enter. False when the page has none. */
-async function typeSearch(page: Page, value: string): Promise<boolean> {
+export async function typeSearch(page: Page, value: string): Promise<boolean> {
   const visible = async () => {
     for (const field of await page.locator(SEARCH_FIELD).all()) {
       if (!(await field.isVisible().catch(() => false))) continue;

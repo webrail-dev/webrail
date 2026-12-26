@@ -137,6 +137,26 @@ It tries direct HTTPS first. If the page needs a browser, a window opens: do the
 | `--profile` | The page needs the sign-in you saved with `webrail login <url>` |
 | `--llm` | The built-in rules cannot find the data. Set `ANTHROPIC_API_KEY`, `OPENAI_API_KEY` or `GEMINI_API_KEY`. The model is used once, to write the action. Cookies, tokens, emails and phone numbers are removed from what it reads |
 
+## Say what you read, and it is read again
+
+Your agent opens a page, reads it, and tells `webrail_learn` what it read. webrail finds where these values stand, and from then on `webrail_run` reads the same facts for other things on the site, without a model:
+
+```json
+{
+  "url": "https://books.example.com/book/17", "intent": "get_book",
+  "given": { "book": "17" }, "example": { "title": "Emma", "price": "$4.99" },
+  "another": { "given": { "book": "23" }, "example": { "title": "Persuasion", "price": "$5.20" } }
+}
+```
+
+- **`another` is a second thing that you have read too.** The action is tried on it before it is saved. Two things that look different from each other show more than two that look alike.
+- **`where` says the place** when the values are not found by themselves: a selector, `{"label": "Price"}` for the word beside it, or a path in the data. `source` in the answer shows how the page is written.
+- **It says what it does not know.** `confirmed` is true only when what you read came out again. Facts that could be meant in two ways are in `unsure`, and a fact that is missing in a later run is named in `check`.
+
+A page is asked for plainly first, and a browser is opened only when that is not enough. A site that lets no browser in and answers a plain request is read that way. When a site refuses both, you are told so.
+
+Two examples can still look alike where a third thing is different, so look at the first few answers for other things.
+
 ## Do it once, repeat it with other values
 
 Let your agent do something on a page with `webrail_act`: put a product into the cart, fill in a form. When it is done, it finishes with the words on the page that say so, and the steps are saved:
@@ -154,6 +174,7 @@ From then on `webrail_run` does the same on another page of the site, or with ot
 With `webrail playwright-mcp` the steps are saved by themselves when the page is closed, and the agent is asked once whether it worked.
 
 - **It counts as done only when the page shows it again.** The site has to have answered, and new words in the main part of the page are asked about first. Anything else comes back as `ok: false`.
+- **On a site that you signed in to with `webrail login`, "did it work?" is asked once for the whole site.** After that the words come back as `news`, and the agent decides by them. Such a run stays `ok: false` until the page is known.
 - **What is new is asked once.** New words after the last press, a box over the page or a button that changed come back as a `question`. The agent reads it and passes `answer`, or you use `webrail answer`. The answer is remembered with the action.
 - **It looks before it presses.** A button is known by its name and by what stands around it, such as the row of a table or the heading over it. When that has changed on the page the action was saved on, nothing is pressed and you are asked. Another page (`page_url`) says other things, so there the button has to stand in the same place, seen from the heading of the page. Any other place is asked about once, even when it is the only button of that name, because it can belong to something that the page only recommends.
 - **It stays on the page you asked for.** When the site leads somewhere else or says that the page is gone, nothing is pressed. The result tells in `doneOn` which page it was, which heading stood over it and what stood beside the button.
@@ -162,6 +183,21 @@ With `webrail playwright-mcp` the steps are saved by themselves when the page is
 - **Paying stays with a person.** Buttons and pages that take a payment are left to them.
 
 When a site asks whether you are a person, a repeat that changes something stops and says so.
+
+### Read a change back
+
+On a page that you sign in to, let your agent name a reading action that shows the change. Teach the reading first with `webrail_learn`, then finish the change with `seenBy`:
+
+```json
+{ "action": "finish", "sessionId": "act_…", "intent": "update_note", "actionKind": "write", "seenBy": { "intent": "get_note", "params": { "customer": "41" } } }
+```
+
+Every later run reads it before and after the change. The answer has `shownBy` with what stands there now, and nobody is asked whether it worked.
+
+- **`ok: true` means that what was entered stands there now.** It does not mean that somebody agreed to it. An order can stand in the list as declined. When the page says something that it did not say when you taught it, `check` and `alsoSaid` tell you, so read them.
+- **When the page says "saved" and the value is not there**, the run is not called done. The same goes for a list that shows only its first entries: look yourself before you send it again.
+- **What is entered and not shown by the reading** is named in `shownBy.notShown`.
+- **When the value stood there already before the run**, the reading says nothing about this time, and `check` says so. You see that when you try the same value twice.
 
 ## Search many stores or job boards at once
 
@@ -430,7 +466,7 @@ npx -y webrail login https://app.example.com --add-passkey     # creates a passk
 
 ```bash
 npx -y webrail session status app.example.com         # state, next check, and what was learned about the site
-npx -y webrail session autostart on                   # keep sessions alive while no agent is running (macOS, Linux)
+npx -y webrail session autostart on                   # keep sessions alive while no agent is running (macOS, Linux, and new on Windows)
 npx -y webrail login https://app.example.com --profile work   # a second account, in a browser of its own
 npx -y webrail logout                                 # delete every session, browser profile and saved sign-in
 npx -y webrail session delete app.example.com         # the same for one site

@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { assertSafePublicUrl } from "./net-guard.js";
+import { getRegistrableDomain } from "./public-suffix.js";
 import {
   isSensitiveParamKey,
   isSensitiveSecretValue,
@@ -87,6 +88,31 @@ export interface HumanHandoffRecord {
   sessionDomain?: string;
   /** Optional named session profile bound to this handoff (e.g. "work"). */
   sessionProfile?: string;
+  /** When somebody was really told: a message arrived, or an agent was shown it. */
+  toldAt?: string;
+  /** They were told before, at this time, and have not come yet. Never kept in the file. */
+  askedAt?: string;
+}
+
+/** For an agent, so that the person is called once for a site and not at every run. */
+export const askedAlready = (at: string, command: string): string =>
+  `This was reported at ${new Date(at).toISOString().slice(0, 16).replace("T", " ")} UTC and is not done yet. When the person has heard of it from you, do not ask again. When they have not, tell them once. Go on with what does not need this site. It is: ${command}`;
+
+/** The call for the same site and the same reason that nobody has answered yet. Another reason is another call. */
+function openCall(dir: string, asked: { url: string; kind: string; reason: string; sessionDomain?: string; sessionProfile?: string; heldAt?: string }): HumanHandoffRecord | null {
+  const host = new URL(asked.url).host;
+  let found: HumanHandoffRecord | null = null;
+  for (const name of fs.readdirSync(dir)) {
+    if (!name.endsWith(".json") || !SAFE_HANDOFF_ID_RE.test(name.slice(0, -5))) continue;
+    try {
+      const old = JSON.parse(fs.readFileSync(path.join(dir, name), "utf-8")) as HumanHandoffRecord;
+      const isSame = old.id === name.slice(0, -5) && !old.resolvedAt && old.kind === asked.kind && old.reason === asked.reason && new URL(old.url).host === host && old.sessionDomain === asked.sessionDomain && old.sessionProfile === asked.sessionProfile;
+      if (isSame && Date.now() - Date.parse(old.createdAt) < PRUNE_AGE_MS && !(asked.heldAt && Date.parse(asked.heldAt) > Date.parse(old.createdAt)) && (!found || old.createdAt > found.createdAt)) found = old;
+    } catch {
+      // not one of ours
+    }
+  }
+  return found;
 }
 
 export function getDefaultHandoffsDir(): string {
@@ -142,34 +168,38 @@ export async function createHumanHandoff(opts: {
   dir?: string;
   sessionDomain?: string;
   sessionProfile?: string;
+  /** When the sign-in was last seen to hold. A call from before that was answered. */
+  heldAt?: string;
 }): Promise<HumanHandoffRecord> {
   const sanitizedUrl = sanitizeHandoffUrl(opts.url);
   await assertSafePublicUrl(sanitizedUrl, { allowLocalhost: opts.allowLocalhost ?? false });
   const dir = ensureHandoffsDir(opts.dir);
   pruneStaleHandoffs(dir);
 
-  const id = `ho_${crypto.randomBytes(8).toString("hex")}`;
-  const now = Date.now();
-  const ttl = Math.max(60_000, Math.min(opts.ttlMs ?? DEFAULT_HANDOFF_TTL_MS, 24 * 60 * 60_000));
   const cleanReason = opts.reason
     .replace(/https?:\/\/\S+/g, (u) => redactUrlForLog(u))
     .slice(0, 300);
+  const before = openCall(dir, { ...opts, url: sanitizedUrl, reason: cleanReason });
+  const id = before?.id ?? `ho_${crypto.randomBytes(8).toString("hex")}`;
+  const now = Date.now();
+  const ttl = Math.max(60_000, Math.min(opts.ttlMs ?? DEFAULT_HANDOFF_TTL_MS, 24 * 60 * 60_000));
   const record: HumanHandoffRecord = {
     id,
     url: sanitizedUrl,
     reason: cleanReason,
     kind: opts.kind,
-    createdAt: new Date(now).toISOString(),
+    createdAt: before?.createdAt ?? new Date(now).toISOString(),
     expiresAt: new Date(now + ttl).toISOString(),
     ...(opts.sessionDomain ? { sessionDomain: opts.sessionDomain } : {}),
     ...(opts.sessionProfile ? { sessionProfile: opts.sessionProfile } : {}),
+    ...(before?.toldAt ? { toldAt: before.toldAt } : {}),
   };
 
   const fp = path.join(dir, `${id}.json`);
   const tmp = `${fp}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
   fs.writeFileSync(tmp, JSON.stringify(record, null, 2) + "\n", { encoding: "utf-8", mode: 0o600 });
   fs.renameSync(tmp, fp);
-  return record;
+  return before?.toldAt ? { ...record, askedAt: before.toldAt } : record;
 }
 
 export async function loadHumanHandoff(
@@ -225,6 +255,38 @@ export async function loadLatestPendingHandoff(
     }
   }
   return null;
+}
+
+/** Somebody was told now. Until then the next one who can tell the person does. */
+export function noteTold(id: string, dir = getDefaultHandoffsDir()): void {
+  const file = path.join(path.resolve(dir), `${id}.json`);
+  if (!SAFE_HANDOFF_ID_RE.test(id) || !fs.existsSync(file)) return;
+  try {
+    const record = JSON.parse(fs.readFileSync(file, "utf-8")) as HumanHandoffRecord;
+    if (record.toldAt) return;
+    const temp = `${file}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
+    fs.writeFileSync(temp, JSON.stringify({ ...record, toldAt: new Date().toISOString() }, null, 2) + "\n", { encoding: "utf-8", mode: 0o600 });
+    fs.renameSync(temp, file);
+  } catch {
+    // The next one tells them again.
+  }
+}
+
+/** The person has signed in to this site, so whatever they were called for there is done. */
+export function closeCallsFor(url: string, dir = getDefaultHandoffsDir()): void {
+  if (!URL.canParse(url) || !fs.existsSync(dir)) return;
+  const site = getRegistrableDomain(new URL(url).hostname) ?? new URL(url).hostname;
+  for (const name of fs.readdirSync(dir)) {
+    const id = name.slice(0, -5);
+    if (!name.endsWith(".json") || !SAFE_HANDOFF_ID_RE.test(id)) continue;
+    try {
+      const old = JSON.parse(fs.readFileSync(path.join(dir, name), "utf-8")) as HumanHandoffRecord;
+      const host = new URL(old.url).hostname;
+      if (!old.resolvedAt && (getRegistrableDomain(host) ?? host) === site) markHumanHandoffResolved(id, dir);
+    } catch {
+      // not one of ours
+    }
+  }
 }
 
 export function markHumanHandoffResolved(id: string, dir = getDefaultHandoffsDir()): boolean {

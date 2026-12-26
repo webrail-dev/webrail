@@ -46,3 +46,41 @@ export function rememberDoor(domain: string, door: BrowserDoor | null, now = Dat
     // Without it the next run only takes longer.
   }
 }
+
+/**
+ * Sites that let in no browser of ours and answer a plain request. Such a visit helps nobody, and some of these sites
+ * answer nothing at all for some minutes after it. So it is not made again; after a day it is tried once more.
+ */
+const plainFile = () => path.join(path.dirname(getDefaultChromeProfileDir()), "plain-only.json");
+
+function readPlainOnly(): Record<string, number> {
+  try {
+    const sites = JSON.parse(fs.readFileSync(plainFile(), "utf8")) as Record<string, number>;
+    return sites && typeof sites === "object" && !Array.isArray(sites) ? sites : {};
+  } catch {
+    return {};
+  }
+}
+
+/** The site of an address, which can also be one with inputs in it. */
+const hostIn = (address: string): string => {
+  const whole = address.replace(/\{\{[^}]*\}\}/g, "x");
+  return URL.canParse(whole) ? new URL(whole).host.toLowerCase().replace(/^www\./, "") : "";
+};
+
+export const letsNoBrowserIn = (address: string, now = Date.now()): boolean => {
+  const at = readPlainOnly()[hostIn(address)];
+  return typeof at === "number" && now - at < KEPT_MS;
+};
+
+export function noteNoBrowser(address: string, now = Date.now()): void {
+  const kept = Object.entries({ ...readPlainOnly(), [hostIn(address)]: now }).filter(([, at]) => now - at < KEPT_MS).sort((a, b) => b[1] - a[1]).slice(0, MAX_SITES);
+  try {
+    fs.mkdirSync(path.dirname(plainFile()), { recursive: true, mode: 0o700 });
+    const temp = `${plainFile()}.${process.pid}.tmp`;
+    fs.writeFileSync(temp, JSON.stringify(Object.fromEntries(kept)), { mode: 0o600 });
+    fs.renameSync(temp, plainFile());
+  } catch {
+    // Without it the site is visited in vain once more.
+  }
+}

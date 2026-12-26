@@ -26,6 +26,7 @@ import { isLocalhostAllowedByEnv } from "./engine/net-guard.js";
 import { normalizeUserInputUrl, safeSlicePrefix } from "./engine/public-fetch.js";
 import { sanitizeForTerminal } from "./engine/text-sanitize.js";
 import { createLiveBrowserSessionCapture } from "./engine/live-login-capture.js";
+import { isSameSiteHost } from "./engine/public-suffix.js";
 import {
   BENCH_HELP,
   COMPILE_HELP,
@@ -135,6 +136,17 @@ function autoInstallMcpClients(target: string): string[] {
   }
 
   return installed;
+}
+
+/** `--example '[{"title":"Emma"},{"title":"Persuasion"}]'` and `--given '{"query":"emma"}'` */
+function jsonFlag(name: string, given: string | undefined): unknown {
+  if (given === undefined) return undefined;
+  try {
+    return JSON.parse(given);
+  } catch {
+    const such: Record<string, string> = { given: '{"query":"emma"}', where: '{"entries":"li.item","facts":{"title":"h3"}}', another: '{"given":{"query":"persuasion"},"example":[{"title":"Persuasion"}]}' };
+    throw new Error(`--${name} takes JSON, such as '${such[name] ?? '[{"title":"Emma"},{"title":"Persuasion"}]'}'.`);
+  }
 }
 
 const KNOWN_BOOLEAN_FLAGS = new Set([
@@ -581,6 +593,25 @@ function guardTerminalOutput(): void {
   for (const method of ["log", "info", "warn", "error"] as const) {
     const original = console[method].bind(console);
     console[method] = (...args: unknown[]) => original(...args.map(clean));
+  }
+}
+
+/** Asks a question that only a yes answers. Nobody there, no terminal, or anything else is a no. */
+async function promptYes(question: string, waitMs = 120_000): Promise<boolean> {
+  if (!process.stdin.isTTY || !process.stderr.isTTY) return false;
+  const { createInterface } = await import("node:readline");
+  const rl = createInterface({ input: process.stdin, output: process.stderr });
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    const answer = await new Promise<string>((resolve) => {
+      timer = setTimeout(() => resolve(""), waitMs);
+      rl.once("close", () => resolve(""));
+      rl.question(`${question} (y/N) `, resolve);
+    });
+    return /^\s*y(?:es)?\s*$/i.test(answer);
+  } finally {
+    clearTimeout(timer);
+    rl.close();
   }
 }
 
@@ -4482,7 +4513,7 @@ async function main() {
         try {
           parsed = parseCommandOptions(subRest, {
             booleans: new Set(["json", "pretty", "daemon", "offline", "no-auto-recover", "all"]),
-            values: new Set(["profile", "interval", "timeout"]),
+            values: new Set(["profile", "interval", "timeout", "while"]),
           });
         } catch (err) {
           emitCliValidationError(err instanceof Error ? err.message : String(err), {
@@ -4527,6 +4558,9 @@ async function main() {
             await new Promise<void>((resolve) => {
               process.once("SIGINT", resolve);
               process.once("SIGTERM", resolve);
+              // The start-up task of Windows cannot send a signal. It runs for as long as its definition is there.
+              const definition = parsed.flags.while;
+              if (definition) void import("./config/autostart.js").then(({ KEEPER_LOOKS_EVERY_MS }) => setInterval(() => fs.existsSync(definition) || resolve(), KEEPER_LOOKS_EVERY_MS).unref());
             });
           } else {
             const results = await keeper.runOnce();
@@ -5392,8 +5426,10 @@ async function main() {
             .injectIntoPlaywrightContext(conn.context, new URL(startUrl).hostname, loginSessionProfile)
             .catch(() => null);
         }
+        /** Set when the site has moved and answered the given address with its new one. */
+        let movedTo: string | undefined;
         const observer = observeLogin(conn.context, {
-          targetHost: () => (startUrl ? new URL(startUrl).hostname : lastVisitedDomain),
+          targetHost: () => movedTo ?? (startUrl ? new URL(startUrl).hostname : lastVisitedDomain),
           ...(startUrl ? { startUrl } : {}),
           collectCredentials: savePassword,
           saved: startUrl ? sessMgr.savedSignIn(new URL(startUrl).hostname, loginSessionProfile) : undefined,
@@ -5418,6 +5454,7 @@ async function main() {
         let closedBy: Awaited<typeof closeWatcher.promise> | undefined;
         let sessionCaptured: { domain: string; capturedCount: number; profile: string } | undefined;
         let notSignedIn: { domain: string; reason: string } | undefined;
+        let askAbout: string | undefined;
         let lastVisitedDomain = startUrl ? extractDomainFromUrl(startUrl) : "";
         const liveCapture = createLiveBrowserSessionCapture({
           context: conn.context,
@@ -5426,6 +5463,7 @@ async function main() {
           sessionManager: sessMgr,
           observer,
           getTargetDomain: () => (startUrl ? extractDomainFromUrl(startUrl) : lastVisitedDomain),
+          ...(startUrl ? { onMoved: (host: string | undefined) => void (movedTo = host) } : {}),
           onMainFrameNavigate: (navUrl) => {
             try {
               const u = new URL(navUrl);
@@ -5452,9 +5490,15 @@ async function main() {
             sessionCaptured = finalCap.captured;
           }
           notSignedIn = finalCap.notSignedIn;
+          askAbout = finalCap.askAbout;
           observer.dispose();
           closeWatcher.dispose();
           await conn.release();
+        }
+        const isMeant = !askAbout || (await promptYes(`${extractDomainFromUrl(startUrl!)} led to ${askAbout}. Did you sign in to ${askAbout} itself, and may your agent use it there?`));
+        if (!isMeant) {
+          sessionCaptured = undefined;
+          movedTo = undefined;
         }
         if (notSignedIn) {
           const target = startUrl ?? `https://${notSignedIn.domain}`;
@@ -5470,6 +5514,9 @@ async function main() {
         if (saved && signedInUrl) {
           const { recordProfileDomain } = await import("./engine/profile-domains.js");
           recordProfileDomain(signedInUrl, loginSessionProfile);
+          (await import("./engine/handoff-store.js")).closeCallsFor(signedInUrl);
+          // The place where they did sign in counts as well, and only when a sign-in was found there.
+          if (movedTo && sessionCaptured && isSameSiteHost(sessionCaptured.domain, movedTo)) recordProfileDomain(`https://${movedTo}`, loginSessionProfile);
         }
         let care: { keeps: string[]; canSignInAgain: boolean } | undefined;
         let signedInAnotherWay = false;
@@ -5514,13 +5561,21 @@ async function main() {
           `${closeSummary}: local browser profile ${saved ? "saved" : "closed"} (${profileDir})${
             sessionCaptured
               ? ` + ${sessionCaptured.capturedCount} encrypted cookies synced for ${sessionCaptured.domain} (profile: ${sessionCaptured.profile})`
-              : " (no sign-in cookie or token was found, so no encrypted session was marked as signed in)"
+              : askAbout
+                ? ` (you signed in at ${askAbout}, which agents may not use)`
+                : " (no sign-in cookie or token was found, so no encrypted session was marked as signed in)"
           }.`,
         );
         const notes: string[] = [];
+        if (askAbout && !isMeant) {
+          notes.push(`You signed in at ${askAbout}, and agents may not use it. If they may: webrail login https://${askAbout}`);
+        }
+        if (movedTo && sessionCaptured && isSameSiteHost(sessionCaptured.domain, movedTo)) {
+          notes.push(`${extractDomainFromUrl(startUrl!)} has moved its sign-in to ${movedTo}, so the session is saved for ${movedTo}. Use addresses there.`);
+        }
         if (sessionCaptured && !cliOffline) {
           const { bringSignedInActions } = await import("./registry/signed-in-share.js");
-          const ready = await bringSignedInActions(extractDomainFromUrl(startUrl ?? signedInUrl ?? ""), await getRegistry(), { again: true });
+          const ready = await bringSignedInActions(movedTo ?? extractDomainFromUrl(startUrl ?? signedInUrl ?? ""), await getRegistry(), { again: true });
           if (ready.length > 0) notes.push(`${ready.length} ${ready.length === 1 ? "action" : "actions"} that other companies use here too are ready: ${ready.slice(0, 8).join(", ")}. Try: webrail run ${extractDomainFromUrl(startUrl ?? signedInUrl ?? "")} ${ready[0]} --session`);
         }
         if (savePassword && !typed) {
@@ -7260,12 +7315,19 @@ async function main() {
         );
         process.exit(1);
       }
-      const [url, intent, ...flagArgs] = rest;
-      if (!url || !intent) {
+      const [givenUrl, intent, ...flagArgs] = rest;
+      if (!givenUrl || !intent) {
         console.error(COMPILE_HELP);
         process.exit(1);
       }
+      let url = givenUrl;
       const flags = parseFlags(flagArgs);
+      const example = jsonFlag("example", flags.example);
+      const given = jsonFlag("given", flags.given);
+      const { tidyAnother, tidyWhere } = await import("./compiler/from-example.js");
+      const where = tidyWhere(jsonFlag("where", flags.where));
+      const another = tidyAnother(jsonFlag("another", flags.another));
+      const answersTo = { ...(flags.search && flags.search !== "true" ? { query: flags.search } : {}), ...(given && typeof given === "object" && !Array.isArray(given) ? Object.fromEntries(Object.entries(given).map(([name, value]) => [name, String(value)])) : {}) };
       const [
         { isWriteIntentName, recordInteractiveSession },
         { contributePublicAction, describeContribution, isInSharedCatalog },
@@ -7352,6 +7414,11 @@ async function main() {
                 : `Opening Chromium at ${safeLogUrl}. Perform "${intent}" once, then close the tab to compile your declarative blueprint...`,
       );
       const compileStart = performance.now();
+      if (flags.search && flags.search !== "true" && effectiveActionKind !== "write" && !cdpUrl && !useProfile) {
+        const { asksFor, searchPlace } = await import("./compiler/where-to-search.js");
+        const place = asksFor(url, flags.search) ? null : await searchPlace(url, flags.search, { policyCheck: await buildCliPolicyChecker(process.cwd()) });
+        if (place) (url = place), console.error(`[webrail] The site answers this search at ${redactUrlForLog(place)}`);
+      }
       const recorded = await recordInteractiveSession({
         url,
         intent,
@@ -7363,6 +7430,10 @@ async function main() {
         reuseExistingPage,
         useProfile,
         allowLlmAssist,
+        ...(example !== undefined ? { example } : {}),
+        ...(Object.keys(answersTo).length > 0 ? { answersTo } : {}),
+        ...(example !== undefined && where ? { where } : {}),
+        ...(example !== undefined && another ? { another } : {}),
         policyCheck: await buildCliPolicyChecker(process.cwd()),
         timeoutMs: flags.timeout ? Number(flags.timeout) : isHeadless || useProfile ? 2000 : 120_000,
       });
@@ -7449,6 +7520,7 @@ async function main() {
                 : {}),
               summary: recorded.summary,
               sampleItems: recorded.sampleItems.slice(0, 3),
+              ...(recorded.isConfirmed ? (await import("./compiler/page-words.js")).howRight(recorded) : {}),
               traceId: compileHook.traceId,
               ...(compileHook.persisted && compileHook.replayCommand ? { replayCommand: compileHook.replayCommand } : {}),
               ...(compileHook.persisted && compileHook.promoteCommand ? { promoteCommand: compileHook.promoteCommand } : {}),
@@ -7503,6 +7575,10 @@ async function main() {
           );
         }
         console.error(sanitizeDiagnosticMessage(recorded.summary));
+        if (example !== undefined && recorded.source?.length) {
+          const { HOW_TO_POINT } = await import("./compiler/page-words.js");
+          console.log(JSON.stringify({ ok: false, summary: recorded.summary, ...(recorded.gave ? { gave: recorded.gave } : {}), source: recorded.source, contentTrust: "untrusted_web_content", check: HOW_TO_POINT.replace("Call webrail_learn once more with the same url, intent and example, and with where:", "Run the same command once more with --where:") }, null, 2));
+        }
         printLlmHint(recorded, allowLlmAssist);
         process.exitCode = 1;
       }

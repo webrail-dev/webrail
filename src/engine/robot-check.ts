@@ -109,7 +109,8 @@ export function isCutOff(at: VerifiedPublicUrl, opts: { timeoutMs?: number; ca?:
       const { NGHTTP2_INTERNAL_ERROR, NGHTTP2_PROTOCOL_ERROR, NGHTTP2_ENHANCE_YOUR_CALM } = http2.constants;
       asked.once("response", () => done(false));
       asked.on("error", () => {});
-      asked.once("close", () => done([NGHTTP2_INTERNAL_ERROR, NGHTTP2_PROTOCOL_ERROR, NGHTTP2_ENHANCE_YOUR_CALM].includes(asked.rstCode ?? 0)));
+      // When the line itself has ended, by a reset for example, what was asked on it closes with the same mark. That can be anybody.
+      asked.once("close", () => done(!session.destroyed && [NGHTTP2_INTERNAL_ERROR, NGHTTP2_PROTOCOL_ERROR, NGHTTP2_ENHANCE_YOUR_CALM].includes(asked.rstCode ?? 0)));
       asked.end();
     });
   });

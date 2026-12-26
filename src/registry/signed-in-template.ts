@@ -170,7 +170,8 @@ function shapeOf(bp: Blueprint, how: { ownNames: boolean; words: boolean }): Sig
     ...(t1.itemsPath !== undefined ? { itemsPath: t1.itemsPath } : {}),
     ...(t1.embeddedSource ? { embeddedSource: t1.embeddedSource } : {}),
     ...(t1.itemSelector ? { itemSelector: t1.itemSelector } : {}),
-    fields: t1.fields,
+    // The name over a column can hold the word of one company, and the place says the same without it.
+    fields: Object.fromEntries(Object.entries(t1.fields).map(([name, { column: _column, ...rule }]) => [name, rule])),
     required: [...bp.outputContract.requiredFields].sort(),
     inputs: make.inputs,
     writes: bp.actionKind === "write",

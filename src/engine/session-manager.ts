@@ -28,6 +28,7 @@ import { classifyHttpResponseFailure } from "./extractor.js";
 import { isSameFirstPartySite } from "./public-fetch.js";
 import {
   createHumanHandoff,
+  noteTold,
   loadHumanHandoff,
   redactUrlForLog,
   type HumanHandoffRecord,
@@ -812,6 +813,21 @@ function cookieMatchesPath(cookiePath: string, targetPath: string): boolean {
   return tp.startsWith(cp.endsWith("/") ? cp : `${cp}/`);
 }
 
+/** A cookie of a browser as the store keeps it. */
+function asStored(c: Awaited<ReturnType<BrowserContext["cookies"]>>[number]): StoredSessionCookie {
+  return {
+    name: c.name.trim(),
+    value: typeof c.value === "string" ? c.value : "",
+    domain: c.domain.trim().replace(/^\.+/, "").toLowerCase(),
+    hostOnly: !c.domain.trim().startsWith("."),
+    path: typeof c.path === "string" && c.path.startsWith("/") ? c.path : "/",
+    expires: typeof c.expires === "number" && Number.isFinite(c.expires) ? clampCookieExpiresSec(c.expires) : -1,
+    httpOnly: Boolean(c.httpOnly),
+    secure: Boolean(c.secure),
+    sameSite: c.sameSite === "Strict" || c.sameSite === "None" ? c.sameSite : "Lax",
+  };
+}
+
 function cookieKey(c: Pick<StoredSessionCookie, "name" | "domain" | "path">): string {
   return `${c.name}\0${c.domain.replace(/^\.+/, "").toLowerCase()}\0${c.path || "/"}`;
 }
@@ -1238,6 +1254,8 @@ export class SessionManager {
   private readonly keychain?: Keychain | null;
   private readonly vault: LocalBlindVault;
   private readonly handoffsDir?: string;
+  /** An agent was shown that the person has to come. */
+  readonly noteTold = (id: string): void => noteTold(id, this.handoffsDir);
   private readonly minKeepaliveIntervalMs: number;
   private readonly derivedKeyCache = new Map<string, Buffer>();
 
@@ -1577,8 +1595,8 @@ export class SessionManager {
     assertSafeNotSymlink(this.sessionsDir);
     let removed = 0;
     for (const name of fs.readdirSync(this.sessionsDir)) {
-      const m = /^(.+)__([a-zA-Z0-9_-]{1,48})\.enc\.json$/.exec(name);
-      // Deleting by file name also removes sessions that can no longer be decrypted.
+      const m = /^(.+)__([a-zA-Z0-9_-]{1,48})\.enc\.json(?:\.lent)?$/.exec(name);
+      // Deleting by file name also removes sessions that can no longer be decrypted, and a note without its session.
       if (m && this.delete(m[1]!, m[2]!)) removed++;
     }
     return removed;
@@ -2393,17 +2411,7 @@ export class SessionManager {
           ? clampCookieExpiresSec(c.expires)
           : -1;
       if (exp >= 0 && exp <= nowSec) continue;
-      matched.push({
-        name: c.name.trim(),
-        value: typeof c.value === "string" ? c.value : "",
-        domain: cDom,
-        hostOnly,
-        path: typeof c.path === "string" && c.path.startsWith("/") ? c.path : "/",
-        expires: exp,
-        httpOnly: Boolean(c.httpOnly),
-        secure: Boolean(c.secure),
-        sameSite: c.sameSite === "Strict" || c.sameSite === "None" ? c.sameSite : "Lax",
-      });
+      matched.push(asStored(c));
     }
     const accepts = (host: string) => allowedDomains.some((d) => isSameSite(host, d));
     const webStorage =
@@ -2455,6 +2463,8 @@ export class SessionManager {
       use?: "site" | "sso";
       /** Which stored cookies to load (default: all that are live). */
       include?: (cookie: StoredSessionCookie) => boolean;
+      /** Only cookies, and nothing of what pages keep for themselves. */
+      isCookiesOnly?: boolean;
     } = {},
   ): Promise<{ injectedCount: number; injectedCookieKeys: string[]; revision: number }> {
     const cleanDomain = normalizePortalDomain(domain);
@@ -2469,7 +2479,7 @@ export class SessionManager {
       (c) => !isCookieExpired(c, nowSec) && (opts.include?.(c) ?? true),
     );
     if (typeof context.on === "function") observeAuthHeaders(context as Pick<BrowserContext, "on">);
-    if (payload.webStorage && typeof context.addInitScript === "function") {
+    if (!opts.isCookiesOnly && payload.webStorage && typeof context.addInitScript === "function") {
       await seedWebStorage(
         context as Pick<BrowserContext, "addInitScript">,
         payload.webStorage,
@@ -2496,6 +2506,92 @@ export class SessionManager {
       injectedCookieKeys: live.map(cookieKey),
       revision: file.metadata.revision ?? 1,
     };
+  }
+
+  /** Is there while cookies of this sign-in are in the browser of the person. */
+  private lentNote(domain: string, profile: string): string {
+    return `${this.sessionFilePath(domain, profile)}.lent`;
+  }
+
+  /**
+   * The browser that the person signed in with forgets on closing what is meant for one visit, and for many sites that is
+   * the sign-in. The cookies that were stored of it are lent to the browser until it closes. Nothing that it still has is
+   * touched, and what it would have kept and no longer has was taken away by the site, so that stays away.
+   *
+   * The answer takes them home again, as the site left them: with a new value, or gone when somebody signed out. While
+   * they are out a note says so. When it is still there at the next visit, nobody knows what became of them, and an old
+   * one can end the sign-in at a site that gives a new one each time. So they are only lent again after the stored ones
+   * have proven themselves since.
+   */
+  async lendForgotten(context: BrowserContext, url: string, profile = "default"): Promise<(() => Promise<void>) | null> {
+    const domain = this.resolveSessionDomain(new URL(url).hostname, profile);
+    const status = domain ? this.getStatus(domain, profile) : null;
+    if (!domain || !status) return null;
+    const note = this.lentNote(domain, profile);
+    if (fs.existsSync(note)) {
+      const last = JSON.parse(fs.readFileSync(note, "utf-8")) as { born?: string; at?: number };
+      const provenAt = Date.parse(status.lastVerifiedAt ?? "") || 0;
+      if (last.born === status.createdAt && provenAt <= (last.at ?? Number.MAX_SAFE_INTEGER)) return null;
+    }
+    const has = new Set((await context.cookies()).map((c) => cookieKey(asStored(c))));
+    const isForgotten = (c: StoredSessionCookie) => !(c.expires > 0) && !has.has(cookieKey(c));
+    writeAtomicSecureFile(note, JSON.stringify({ born: status.createdAt, at: Date.now() }));
+    const lent = await this.injectIntoPlaywrightContext(context, domain, profile, { isCookiesOnly: true, include: isForgotten });
+    if (lent.injectedCount === 0) {
+      fs.rmSync(note, { force: true });
+      return null;
+    }
+    let revision = lent.revision;
+    let isHome = false;
+    let last: Promise<void> = Promise.resolve();
+    const bring = (isEnd: boolean) =>
+      (last = last.catch(() => {}).then(async () => {
+        if (isHome) return;
+        const saved = await this.takeHome(context, domain, profile, lent.injectedCookieKeys, { sessionBorn: status.createdAt, revision });
+        revision = saved ?? revision;
+        if (!isEnd) return;
+        isHome = true;
+        fs.rmSync(note, { force: true });
+      }));
+    // Also on the way, because this program can be ended at any moment and others ask with the stored ones meanwhile.
+    let timer: NodeJS.Timeout | undefined;
+    context.on("response", (res) => {
+      if (isHome || !res.request().isNavigationRequest()) return;
+      clearTimeout(timer);
+      timer = setTimeout(() => void bring(false).catch(() => {}), 200);
+      timer.unref();
+    });
+    return () => {
+      clearTimeout(timer);
+      return bring(true);
+    };
+  }
+
+  /**
+   * The store gets of these cookies what the browser has now: another value, or that one is gone. No other cookie is
+   * added. Returns the new revision, or null when the sign-in was replaced or removed meanwhile.
+   */
+  async takeHome(context: Pick<BrowserContext, "cookies">, domain: string, profile: string, keys: readonly string[], opts: { sessionBorn?: string; revision?: number } = {}): Promise<number | null> {
+    let timer: NodeJS.Timeout | undefined;
+    const now = await Promise.race([context.cookies(), new Promise<never>((_, no) => (timer = setTimeout(() => no(new Error("The browser did not say what it has.")), 1500)))]).finally(() => clearTimeout(timer));
+    const mine = now.map(asStored).filter((c) => keys.includes(cookieKey(c)));
+    const saved = this.upsertCookies(domain, mine, {
+      profile,
+      allowCreate: false,
+      ...(opts.sessionBorn !== undefined ? { sessionBorn: opts.sessionBorn } : {}),
+      ...(opts.revision !== undefined ? { expectedRevision: opts.revision } : {}),
+      reconcileDeletions: true,
+      baselineCookieKeys: [...keys],
+    });
+    return saved.metadata ? saved.revision : null;
+  }
+
+  /** Which of the stored cookies a browser has now, by name, place and path. */
+  async storedKeysIn(context: Pick<BrowserContext, "cookies">, domain: string, profile: string): Promise<string[]> {
+    const file = this.readRawFile(normalizePortalDomain(domain), sanitizeProfileName(profile));
+    if (!file) return [];
+    const stored = new Set(this.decryptPayload(file, normalizePortalDomain(domain), sanitizeProfileName(profile)).cookies.map(cookieKey));
+    return (await context.cookies()).map((c) => cookieKey(asStored(c))).filter((key) => stored.has(key));
   }
 
   /**
@@ -2652,6 +2748,8 @@ export class SessionManager {
       const fp = this.sessionFilePath(cleanDomain, cleanProfile);
       assertSafeNotSymlink(fp);
       SHARED_FAILURE_HISTORY.delete(this.scopeKey(cleanDomain, cleanProfile));
+      // The note about lent cookies has the name of the site.
+      fs.rmSync(this.lentNote(cleanDomain, cleanProfile), { force: true });
       if (!fs.existsSync(fp)) return false;
       fs.rmSync(fp, { force: true });
       return true;
@@ -7075,7 +7173,7 @@ export class SessionManager {
           method: "human_handoff",
           rotatedCookies: 0,
           needsMfa: true,
-          handoff: reusable,
+          handoff: { ...reusable, ...(reusable.toldAt ? { askedAt: reusable.toldAt } : {}) },
           resumeCommand,
           webhookDelivered: false,
           latencyMs: Math.round(performance.now() - start),
@@ -7105,6 +7203,7 @@ export class SessionManager {
         sessionDomain: cleanDomain,
         sessionProfile: cleanProfile,
         ...(opts.handoffTtlMs !== undefined ? { ttlMs: opts.handoffTtlMs } : {}),
+        ...(existingMeta?.lastVerifiedAt ? { heldAt: existingMeta.lastVerifiedAt } : {}),
       });
     } catch {
       // non-fatal if URL cannot create handoff
@@ -7132,7 +7231,8 @@ export class SessionManager {
         ? Math.min(8000, opts.deadlineMs - Date.now())
         : Math.min(8000, opts.timeoutMs ?? 8000);
 
-    if (targetWebhook && !isOfflineMode(opts.offline) && webhookTimeoutMs > 50) {
+    // Who was called for this site already is not called once more.
+    if (targetWebhook && !handoff?.askedAt && !isOfflineMode(opts.offline) && webhookTimeoutMs > 50) {
       try {
         assertSafePublicUrlSync(targetWebhook, { allowLocalhost: allowLocal });
         opts.policyCheck?.(targetWebhook, "write");
@@ -7201,6 +7301,7 @@ export class SessionManager {
           actionKind: "write",
         });
         webhookDelivered = whResp.status >= 200 && whResp.status < 300;
+        if (webhookDelivered && handoff) this.noteTold(handoff.id);
       } catch {
         webhookDelivered = false;
       }

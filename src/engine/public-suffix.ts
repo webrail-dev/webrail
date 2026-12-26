@@ -126,6 +126,18 @@ export function getRegistrableDomain(host: string): string | null {
   return clean;
 }
 
+/**
+ * True for one name with two endings, such as notion.so and notion.com. On shared hosting anybody can take a name, so
+ * there it says nothing.
+ */
+export function isSameNameElsewhere(a: string, b: string): boolean {
+  const [left, right] = [a, b].map((host) => (isIpOrLocalHostname(cleanHostname(host)) ? null : getRegistrableDomain(host)));
+  if (!left || !right || left === right) return false;
+  const [nameA, ...endingA] = left.split(".");
+  const [nameB, ...endingB] = right.split(".");
+  return nameA === nameB && nameA!.length > 1 && ![endingA, endingB].some((ending) => isSharedHostingSuffix(ending.join(".")));
+}
+
 /** True when both hosts belong to the same registrable domain (never true across shared hosting). */
 export function isSameSiteHost(a: string, b: string): boolean {
   const left = cleanHostname(a);

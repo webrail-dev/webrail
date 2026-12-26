@@ -333,6 +333,10 @@ export const FieldExtractRuleSchema = z.object({
     .optional(),
   /** Declarative HTML key-value label match (extracts adjacent <TD>/<DD> value for matching <TH>/<DT> label). */
   labelMatch: z.string().min(1).max(80).optional(),
+  /** The word may stand in any element, not only in the head of a line of a table. Said by whoever saw it on the page. */
+  isLabelAnywhere: z.boolean().optional(),
+  /** What the page writes over the column of a value whose place only counts cells, and how many columns there were. */
+  column: z.object({ name: z.string().min(1).max(80), of: z.number().int().min(2).max(80) }).optional(),
   attr: z.string().optional(),
   /** When true on HTML selectors, joins text from all matching child elements cleanly. */
   joinAll: z.boolean().optional(),
@@ -3149,8 +3153,18 @@ function scrubBodyTemplateForPublic(body?: string): string | undefined {
  * POST body literals across top-level tier1_http, EVERY preFlight step, and postActionVerify
  * before submitting a public schema so personal data or credentials never leave the user's machine.
  */
+/** A name over a column with a longer number in it can be about one person. The place says the same without it. */
+function withoutPersonalColumns(bp: Blueprint): Blueprint {
+  const clean = (fields: Record<string, FieldExtractRule>): Record<string, FieldExtractRule> =>
+    Object.fromEntries(Object.entries(fields).map(([name, rule]) => {
+      const { column, ...place } = rule;
+      return [name, column && column.name.replace(/\D/g, "").length >= 5 ? place : rule];
+    }));
+  return { ...bp, ...(bp.tier1_http ? { tier1_http: { ...bp.tier1_http, fields: clean(bp.tier1_http.fields) } } : {}), ...(bp.tier2_dom ? { tier2_dom: { ...bp.tier2_dom, fields: clean(bp.tier2_dom.fields) } } : {}) };
+}
+
 export function scrubBlueprintForPublicShare(bp: Blueprint): Blueprint {
-  const credClean = scrubBlueprintCredentials(bp).blueprint;
+  const credClean = withoutPersonalColumns(scrubBlueprintCredentials(bp).blueprint);
   const scrubbedInputs: Blueprint["inputs"] = {};
   for (const [k, def] of Object.entries(bp.inputs)) {
     if (isSensitiveParamKey(k)) continue;

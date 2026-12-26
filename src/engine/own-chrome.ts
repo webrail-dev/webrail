@@ -519,25 +519,64 @@ async function askPerson(host: string): Promise<void> {
 const wait = (ms: number) => new Promise<void>((done) => setTimeout(done, ms));
 
 const learnedFile = () => path.join(folder(), "own-chrome-actions.json");
-type Action = Pick<Blueprint, "domain" | "tier1_http">;
-const printOf = ({ domain, tier1_http: t1 }: Action): string | null => (t1 ? createHash("sha256").update(JSON.stringify([domain, t1.method, t1.urlTemplate])).digest("hex") : null);
+type Action = Pick<Blueprint, "domain" | "tier1_http" | "tier2_dom">;
+const hashOf = (value: unknown): string => createHash("sha256").update(JSON.stringify(value)).digest("hex");
+const printOf = ({ domain, tier1_http: t1 }: Action): string | null => (t1 ? hashOf([domain, t1.method, t1.urlTemplate]) : null);
+/** One that only opens a page has no request of its own. What it reads there can change, the page it opens does not. */
+const pagePrintOf = ({ domain, tier2_dom: t2 }: Action): string | null => (t2 ? hashOf([domain, "opens", t2.steps.find((step) => step.action === "goto")?.urlTemplate ?? null]) : null);
+const printsOf = (action: Action): string[] => [printOf(action), pagePrintOf(action)].filter((print) => print !== null);
 
 /**
  * Keeps in mind that an action was made on this computer, from a page that the person's own Chrome read. Whether an
  * action is private says less: the ones of a team and of other companies are private as well.
  */
-export function rememberMadeInOwnChrome(action: Action): void {
-  const print = printOf(action);
-  if (!print) return;
-  const { prints = [] } = readFrom<{ prints: string[] }>(learnedFile());
-  writeTo(learnedFile(), { prints: [...prints.filter((known) => known !== print), print].slice(-2_000) });
+export function rememberMadeInOwnChrome(action: Action, from?: string): void {
+  const prints = printsOf(action);
+  if (prints.length === 0) return;
+  const known = learned();
+  const way = wayOf(action);
+  const made = from ? { ...known.made, [way]: pageHashOf(from) } : known.made;
+  writeTo(learnedFile(), { ...known, prints: [...known.prints.filter((one) => !prints.includes(one)), ...prints].slice(-4_000), made: Object.fromEntries(Object.entries(made).slice(-2_000)) });
+}
+
+type Learned = {
+  prints: string[];
+  /** From which page a way to read was made. Only hashes: neither the page nor what was searched for can be read here. */
+  made: Record<string, string>;
+  /** Ways that have read another page than their own just as its screen shows it. */
+  right: string[];
+};
+const learned = (): Learned => {
+  const { prints, made, right } = readFrom<Learned>(learnedFile());
+  return { prints: Array.isArray(prints) ? prints : [], made: made && typeof made === "object" ? made : {}, right: Array.isArray(right) ? right : [] };
+};
+const wayOf = ({ domain, tier1_http: t1 }: Action): string => hashOf([domain, t1?.itemSelector, t1?.fields]).slice(0, 24);
+const pageHashOf = (address: string): string => {
+  const { pathname, searchParams } = new URL(address);
+  return hashOf([pathname, [...searchParams.values()].map((value) => value.trim().toLowerCase()).sort()]).slice(0, 24);
+};
+
+/** Made on this computer from a page that the person's own Chrome read. Nobody else can run it, so it goes nowhere. */
+export function isMadeInOwnChrome(action: Action): boolean {
+  const { prints } = learned();
+  return printsOf(action).some((print) => prints.includes(print));
+}
+
+/** Whether a way to read has only ever been held against the page that it was made from. */
+export const isUntried = (action: Action): boolean => isMadeInOwnChrome(action) && !learned().right.includes(wayOf(action));
+
+/** It has read this page as the screen shows it. That says something when it is another page than its own. */
+export function noteReadRight(action: Action, address: string): void {
+  const known = learned();
+  const way = wayOf(action);
+  if (known.made[way] === pageHashOf(address) || known.right.includes(way)) return;
+  writeTo(learnedFile(), { ...known, right: [...known.right, way].slice(-2_000) });
 }
 
 /** Whether an action may read in the person's own Chrome: it was made there, or it is about a site they named. */
 export function mayReadInOwnChrome(action: Action): boolean {
   const print = printOf(action);
-  const { prints } = readFrom<{ prints: string[] }>(learnedFile());
-  return (print !== null && Array.isArray(prints) && prints.includes(print)) || isAgreedSite(action.tier1_http?.urlTemplate ?? `https://${action.domain}/`);
+  return (print !== null && learned().prints.includes(print)) || isAgreedSite(action.tier1_http?.urlTemplate ?? `https://${action.domain}/`);
 }
 
 /** Whether the person named the site of this address, or of an action with placeholders in its address. */

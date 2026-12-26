@@ -610,6 +610,23 @@ export class ExecutionLedger {
     }, false);
   }
 
+  /** What was not certain has shown itself on the site. */
+  confirmIdempotency(storageKey: string, items: ExtractedItem[]): void {
+    this.withFileLock(() => {
+      try {
+        this.reloadFromDisk(true);
+      } catch {
+        return;
+      }
+      const existing = this.idempotencyStore.get(storageKey);
+      if (!existing) return;
+      const now = Date.now();
+      const { error: _error, ...rest } = existing;
+      this.idempotencyStore.set(storageKey, { ...rest, status: "CONFIRMED", updatedAt: new Date(now).toISOString(), expiresAt: new Date(now + CONFIRMED_IDEMPOTENCY_TTL_MS).toISOString(), items: items.slice(0, 20), postActionVerified: true });
+      this.saveToDisk(false);
+    }, false);
+  }
+
   abortIdempotencyBeforeSend(storageKey: string, strict = false): void {
     this.withFileLock(() => {
       if (strict) {

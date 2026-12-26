@@ -21,7 +21,6 @@ import {
   connectToLocalCdp,
   hasSavedChromeProfile,
   installPageSsrfGuards,
-  launchPersistentProfilePage,
   resolveConfiguredCdpUrl,
   type CompactAxSnapshot,
   type LocalCdpConnection,
@@ -32,6 +31,7 @@ import { trackPageActivity, type PageActivity } from "./page-settle.js";
 import { assertSafePublicUrl, hasRawUrlUserinfo, isLocalhostAllowedByEnv } from "./net-guard.js";
 import { isProfileDomain, profileDomainRefusal } from "./profile-domains.js";
 import { isSameSiteHost } from "./public-suffix.js";
+import { openSavedBrowser } from "./session-browser.js";
 import {
   isEffectiveWriteBlueprint,
   isOfflineMode,
@@ -39,6 +39,7 @@ import {
   isStrictReadOnlyLookupPost,
   isWriteIntentName,
 } from "./safety-policy.js";
+import { letsNoBrowserIn, noteNoBrowser } from "./door-memory.js";
 import { classifyHttpResponseFailure, detectBlock } from "./extractor.js";
 import {
   computeWriteRequestFingerprint,
@@ -47,10 +48,11 @@ import {
   type WriteReservation,
 } from "./write-guard.js";
 import { isLikelyPaymentCard } from "../vault/local-vault.js";
-import { createHumanHandoff, redactUrlForLog } from "./handoff-store.js";
+import { askedAlready, createHumanHandoff, noteTold, redactUrlForLog } from "./handoff-store.js";
 import {
   createSessionRecorder,
   withSignIn,
+  wordsAt,
   hasSessionAuthCookie,
   hasSessionSetCookie,
   type CompiledRecordingResult,
@@ -69,6 +71,9 @@ import {
 } from "../schema/blueprint.js";
 import type { BlueprintRegistry } from "../registry/store.js";
 import type { LlmTransportFn } from "../compiler/llm-synthesizer.js";
+import { tidyExample, type Given, type Another, type Where } from "../compiler/from-example.js";
+import { ANSWERS_PLAINLY, waitForExample } from "../compiler/page-words.js";
+import { lookThrough } from "../compiler/screen-list.js";
 
 const MAX_CONCURRENT_ACT_SESSIONS = 3;
 const MAX_BATCH_STEPS = 12;
@@ -1650,6 +1655,8 @@ export interface ActOpenOptions {
   offline?: boolean;
   /** Optional policy hook enforced BEFORE navigation and on all guarded browser requests. */
   policyCheck?: (url: string, actionKind: "read" | "write") => void;
+  /** Whoever calls has sent the plain request a moment ago, and no page came. */
+  isAskedPlainly?: boolean;
   /** Optional project directory for `webrail.policy.json` loading inside browser guards. */
   cwd?: string;
   /** Optional explicit policy file path override. */
@@ -1673,6 +1680,8 @@ export interface ActOpenResult {
   errorCode?: string;
   error?: string;
   hint?: string;
+  /** What the site sends to a plain request, when it lets no browser in. */
+  pageShows?: string[];
   checkoutHandoffUrl?: string;
   humanActionRequired?: boolean;
   handoffId?: string;
@@ -1899,6 +1908,7 @@ export class ActSessionManager {
       const isCi = process.env.CI === "true" || process.env.CI === "1";
       let handoffId: string | undefined;
       let resumeCommand: string | undefined;
+      let askedAt: string | undefined;
       if (!isCi && currentUrl && /^https?:\/\//i.test(currentUrl)) {
         const rec = await createHumanHandoff({
           url: currentUrl,
@@ -1908,15 +1918,19 @@ export class ActSessionManager {
         }).catch(() => null);
         if (rec) {
           handoffId = rec.id;
+          askedAt = rec.askedAt;
+          noteTold(rec.id);
           resumeCommand = `npx webrail resume ${rec.id}`;
         }
       }
       return {
         safe: false,
         errorCode: "BLOCKED",
-        humanActionRequired: true,
+        ...(askedAt ? {} : { humanActionRequired: true }),
         ...(handoffId ? { handoffId, resumeCommand } : {}),
-        error: resumeCommand
+        error: resumeCommand && askedAt
+          ? `Target presented a human verification / anti-bot challenge (${blockReason}). ${askedAlready(askedAt, resumeCommand)}`
+          : resumeCommand
           ? `Target presented a human verification / anti-bot challenge (${blockReason}). webrail stops cleanly without bypassing challenges. Complete verification in a visible browser via \`${resumeCommand}\`, then retry.`
           : `Target presented a human verification / anti-bot challenge (${blockReason}). webrail stops cleanly without bypassing challenges.`,
         url: safeReturnedUrl,
@@ -1925,11 +1939,40 @@ export class ActSessionManager {
     return { safe: true };
   }
 
+  /** Opens a page for an agent. Where no browser is let in, it gets the words of the page that the site sends to a plain request. */
+  async open(opts: ActOpenOptions): Promise<ActOpenResult> {
+    const isPlainRead = !opts.isAskedPlainly && opts.actionKind !== "write" && !opts.cdpUrl && !opts.useProfile && !isOfflineMode(opts.offline) && URL.canParse(opts.url);
+    /** The rules can forbid the address, or the one that it leads to. That is an answer like any other here. */
+    let denied: ActOpenResult | undefined;
+    const words = () =>
+      wordsAt({ url: opts.url, intent: opts.intent ?? "", ...(opts.allowLocalhost !== undefined ? { allowLocalhost: opts.allowLocalhost } : {}), ...(opts.policyCheck ? { policyCheck: opts.policyCheck } : {}) }).catch((err: unknown) => {
+        const error = err instanceof Error ? err.message : String(err);
+        denied = { ok: false, errorCode: /^(POLICY_[A-Z0-9_]+):/.exec(error)?.[1] ?? "SSRF_BLOCKED", error };
+        return [];
+      });
+    // One more visit of a browser would only be turned away, and close the plain way as well for a while.
+    if (isPlainRead && letsNoBrowserIn(opts.url)) {
+      const pageShows = await words();
+      if (denied) return denied;
+      if (pageShows.length > 0) return { ok: false, errorCode: "BLOCKED", error: ANSWERS_PLAINLY, url: redactUrlForLog(opts.url), pageShows };
+    }
+    const opened = await this.openThroughDoors(opts);
+    // Some sites do not refuse a browser in words but cut the line, or leave it without an answer.
+    const isTurnedAway = opened.errorCode === "BLOCKED" || (opened.errorCode === "NAVIGATION_FAILED" && /\bTimeout \d+ms exceeded|ERR_(?:HTTP2|CONNECTION|TIMED_OUT|EMPTY)/.test(opened.error ?? ""));
+    if (!isPlainRead || opened.ok || !isTurnedAway || opened.saysNo) return opened;
+    const pageShows = await words();
+    if (denied) return denied;
+    if (pageShows.length === 0) return opened;
+    noteNoBrowser(opts.url);
+    const { humanActionRequired: _nobody, ...rest } = opened;
+    return { ...rest, errorCode: "BLOCKED", pageShows, error: ANSWERS_PLAINLY };
+  }
+
   /**
-   * Opens a page for an agent. A site that refuses a browser without a window gets an ordinary one only where the
+   * A site that refuses a browser without a window gets an ordinary one only where the
    * person has allowed windows to come up, and only the person answers what it asks there.
    */
-  async open(opts: ActOpenOptions): Promise<ActOpenResult> {
+  private async openThroughDoors(opts: ActOpenOptions): Promise<ActOpenResult> {
     const unseen = await this.openOnce(opts);
     if (unseen.ok || unseen.errorCode !== "BLOCKED" || unseen.saysNo || opts.headless === false || unseen.tierUsed === "tier2_cdp" || !opensWindowByItself()) return unseen;
     const seen = await this.openOnce({ ...opts, headless: false, isWindow: true });
@@ -2051,10 +2094,7 @@ export class ActSessionManager {
           });
           page = cdpConn.page;
         } else if (shouldUseProfile) {
-          profileConn = await launchPersistentProfilePage({
-            headless: opts.headless ?? true,
-            requireExisting: true,
-          });
+          profileConn = await openSavedBrowser(opts.url, { headless: opts.headless });
           page = profileConn.page;
         } else {
           browser = await launchChromiumWithFallback({
@@ -2930,6 +2970,16 @@ export class ActSessionManager {
     llmCall?: LlmTransportFn;
     /** Words that are new on the page and say that the change was made. */
     proof?: string;
+    /** Whoever did it names a reading action that shows it. */
+    isReadBack?: boolean;
+    /** What was read on the page, said by the one who read it. */
+    example?: unknown;
+    /** What was given to get it, apart from what was typed here. */
+    answersTo?: Given;
+    /** Where the values of the example stand. */
+    where?: Where;
+    /** The same for another value of what was given. */
+    another?: Another;
     /** False keeps only the request that was sent, and not what was done on the page. */
     asSteps?: boolean;
   }): Promise<ActFinishResult> {
@@ -2954,6 +3004,11 @@ export class ActSessionManager {
       }
       const wrong = opts.proof && opts.asSteps !== false && !opts.skipCompile ? await session.recorder.checkProof(opts.proof) : null;
       if (wrong) return { ok: false, sessionId: opts.sessionId, errorCode: "PROOF_NOT_FOUND", error: wrong };
+      const example = tidyExample(opts.example);
+      const lost = example && !opts.skipCompile ? await waitForExample(session.page, example, 3_000, lookThrough) : [];
+      if (lost.length > 0) {
+        return { ok: false, sessionId: opts.sessionId, errorCode: "EXAMPLE_NOT_FOUND", error: `The page does not say ${lost.slice(0, 4).map((value) => `"${value.slice(0, 80)}"`).join(", ")}. It is still open: give the facts as they stand on it.` };
+      }
       const finalUrl = session.page.url();
       const titleOutcome = await withTimeout(
         session.page.title().catch(() => ""),
@@ -2981,6 +3036,11 @@ export class ActSessionManager {
               allowLlmAssist: opts.allowLlmAssist,
               llmCall: opts.llmCall,
               ...(opts.proof ? { proof: opts.proof } : {}),
+              ...(opts.isReadBack ? { isReadBack: true } : {}),
+              ...(example ? { example } : {}),
+              ...(opts.answersTo ? { answersTo: opts.answersTo } : {}),
+              ...(opts.where ? { where: opts.where } : {}),
+              ...(opts.another ? { another: opts.another } : {}),
               // What was done in the person's own open Chrome cannot be done there again without them.
               asSteps: tierUsed !== "tier2_cdp" && opts.asSteps !== false,
             }),

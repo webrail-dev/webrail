@@ -1067,9 +1067,12 @@ function collectAxNodes({
   const total = els.length;
   if (total > limit) {
     // The menus of a shop alone can fill the list. What one came for stands in the page itself, or in a dialog over it.
+    const MAX_CHOICES = 40;
     const isAround = (el: Element) => el.closest("header, nav, footer, [role='navigation'], [role='banner'], [role='contentinfo']") !== null;
     const places = new Set<string>();
-    const named = new Map<string, number>();
+    const named = new Map<string, { times: number; box: Element | null; said: Set<string> }>();
+    /** The way a person tells them apart, also when only a picture stands on it. */
+    const saidOn = (el: HTMLElement) => (el.getAttribute("aria-label") || el.innerText || (el as HTMLLabelElement).control?.getAttribute("aria-label") || el.querySelector("img[alt]")?.getAttribute("alt") || "").replace(/\s+/g, " ").trim().slice(0, 60);
     const worth = (el: HTMLElement): number => {
       // A link that leads nowhere is a button.
       const isLink = el.matches("a[href]:not([role='button'])") && !/^(?:#|javascript:)/i.test(el.getAttribute("href") ?? "");
@@ -1081,10 +1084,17 @@ function collectAxNodes({
       if (isAround(el)) return isLink ? 0 : isHeading ? 0 : 3;
       if (isAgain) return 1;
       // A heart at each of a hundred products says no more than the first few.
-      const name = `${el.tagName} ${(el.getAttribute("aria-label") || el.innerText || "").replace(/\d+/g, "#").slice(0, 60)}`;
-      const times = (named.get(name) ?? 0) + 1;
-      named.set(name, times);
-      if (!isLink && times > 3) return 1;
+      const said = saidOn(el);
+      const name = `${el.tagName} ${said.replace(/\d+/g, "#")}`;
+      const box = el.parentElement?.parentElement ?? null;
+      const known = named.get(name) ?? { times: 0, box: null, said: new Set<string>() };
+      // The sizes of a shoe stand side by side and differ in their number alone. One left out can never be chosen.
+      const isChoice = known.box !== null && (known.box === box || known.box === el.parentElement) && !known.said.has(said) && known.said.size < MAX_CHOICES;
+      if (!isChoice) known.times++;
+      known.said.add(said);
+      known.box ??= box;
+      named.set(name, known);
+      if (!isLink && known.times > 3) return 1;
       return isLink ? 2 : el.tagName === "H1" ? 6 : isHeading ? 2 : 5;
     };
     const ranked = els.map((el, i) => ({ el, i, worth: worth(el) }));
@@ -1122,7 +1132,11 @@ function collectAxNodes({
       const lbl = document.querySelector(`label[for="${CSS.escape(elId)}"]`);
       if (lbl) labelText = (lbl.textContent || "").replace(/\s+/g, " ").trim();
     }
-    const ariaLabel = el.getAttribute("aria-label") || "";
+    // A label around its field needs no number to belong to it.
+    if (!labelText && tag !== "label") labelText = ((el as HTMLInputElement).labels?.[0]?.textContent || "").replace(/\s+/g, " ").trim();
+    // Shops hide the round button itself and show a color or a picture in its place. What it is called stands on the hidden one.
+    const behind = tag === "label" ? (el as HTMLLabelElement).control : null;
+    const ariaLabel = el.getAttribute("aria-label") || behind?.getAttribute("aria-label") || "";
     const placeholder = el.getAttribute("placeholder") || "";
     const inner = (el.innerText || el.textContent || "").replace(/\s+/g, " ").trim();
     const inputValueLabel =
@@ -1140,6 +1154,9 @@ function collectAxNodes({
       inputValueLabel ||
       placeholder ||
       el.getAttribute("title") ||
+      behind?.getAttribute("title") ||
+      el.querySelector("img[alt]")?.getAttribute("alt") ||
+      el.querySelector("svg > title")?.textContent ||
       el.getAttribute("name") ||
       ""
     )

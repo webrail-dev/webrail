@@ -5,6 +5,10 @@ import path from "node:path";
 
 const LABEL = "dev.webrail.sessions";
 const UNIT = "webrail-sessions.service";
+/** All accounts of a computer share one list of tasks, so the name says whose this is. */
+const taskOf = (userId: string) => `webrail sessions ${userId}`;
+/** How often a keeper that was started with `--while <file>` looks whether the file is still there. */
+export const KEEPER_LOOKS_EVERY_MS = 1_500;
 
 export interface AutostartState {
   supported: boolean;
@@ -20,6 +24,7 @@ function definitionPath(): string | null {
     const base = process.env.XDG_CONFIG_HOME?.trim() || path.join(os.homedir(), ".config");
     return path.join(base, "systemd", "user", UNIT);
   }
+  if (process.platform === "win32") return path.join(os.homedir(), ".webrail", "sessions-task.xml");
   return null;
 }
 
@@ -33,7 +38,7 @@ export function keeperCommand(cliPath = process.argv[1] ?? "", nodePath = proces
   }
   const args = ["session", "keepalive", "--all", "--daemon"];
   return /[\\/]_npx[\\/]/.test(real)
-    ? [path.join(path.dirname(nodePath), "npx"), "-y", "webrail", ...args]
+    ? [path.join(path.dirname(nodePath), process.platform === "win32" ? "npx.cmd" : "npx"), "-y", "webrail", ...args]
     : [nodePath, real, ...args];
 }
 
@@ -77,9 +82,65 @@ WantedBy=default.target
 `;
 }
 
+/**
+ * Task for the Windows Task Scheduler, for the account of this person only and without administrator rights.
+ * - A program for the terminal would put a window on the screen, so it runs in a terminal that has none.
+ * - The scheduler does not start a program again that ended with an error. So it looks every five minutes and does
+ *   nothing while the program is running.
+ * - Without a time limit of zero it would end the program after three days.
+ * - Ending the task would end only that terminal, and what runs in it would go on alone. So the program looks itself
+ *   whether its definition is still there (`--while`), and stops when it is gone.
+ */
+export function windowsTaskDefinition(command: string[], logFile: string, userId: string, system32: string): string {
+  const inner = `${command.map((c) => `"${c}"`).join(" ")} 2>>"${logFile}"`;
+  // cmd.exe replaces %NAME% also between quotes, and there is no safe way to write it so that it does not.
+  if (inner.split("%").length > 2) {
+    throw new Error("AUTOSTART_FAILED: The folder of webrail or of your account has % signs in its name, and Windows would start something else. Install webrail in another folder, or run `webrail session keepalive --all --daemon` yourself.");
+  }
+  const args = `--headless "${path.win32.join(system32, "cmd.exe")}" /d /v:off /s /c "${inner}"`;
+  return `<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo><Description>Keep saved webrail sessions signed in</Description></RegistrationInfo>
+  <Triggers>
+    <LogonTrigger><Enabled>true</Enabled><UserId>${xml(userId)}</UserId></LogonTrigger>
+    <TimeTrigger>
+      <Repetition><Interval>PT5M</Interval><StopAtDurationEnd>false</StopAtDurationEnd></Repetition>
+      <StartBoundary>2026-01-01T00:00:00</StartBoundary>
+      <Enabled>true</Enabled>
+    </TimeTrigger>
+  </Triggers>
+  <Principals>
+    <Principal id="Author"><UserId>${xml(userId)}</UserId><LogonType>InteractiveToken</LogonType><RunLevel>LeastPrivilege</RunLevel></Principal>
+  </Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <StartWhenAvailable>true</StartWhenAvailable>
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+    <Priority>7</Priority>
+  </Settings>
+  <Actions Context="Author">
+    <Exec><Command>${xml(path.win32.join(system32, "conhost.exe"))}</Command><Arguments>${xml(args)}</Arguments></Exec>
+  </Actions>
+</Task>
+`;
+}
+
+const system32 = () => path.win32.join(process.env.SystemRoot ?? "C:\\Windows", "System32");
+const schtasks = (...args: string[]) => run(path.win32.join(system32(), "schtasks.exe"), args);
+
+/** Number of the account that is signed in. Its name may hold letters that a program of the terminal writes differently. */
+async function windowsUserId(): Promise<string> {
+  const { output } = await run(path.win32.join(system32(), "whoami.exe"), ["/user", "/fo", "csv", "/nh"]);
+  const id = /"(S-1-[\d-]+)"/.exec(output)?.[1];
+  if (!id) throw new Error("AUTOSTART_FAILED: Windows did not say which account is signed in.");
+  return id;
+}
+
 function run(file: string, args: string[]): Promise<{ ok: boolean; output: string }> {
   return new Promise((resolve) => {
-    execFile(file, args, { timeout: 15_000 }, (err, stdout, stderr) => {
+    execFile(file, args, { timeout: 15_000, windowsHide: true }, (err, stdout, stderr) => {
       resolve({ ok: !err, output: `${stdout}${stderr}`.trim() });
     });
   });
@@ -98,17 +159,29 @@ export async function enableAutostart(command = keeperCommand()): Promise<Autost
   const logDir = path.join(os.homedir(), ".webrail");
   fs.mkdirSync(path.dirname(file), { recursive: true });
   fs.mkdirSync(logDir, { recursive: true, mode: 0o700 });
-  const mac = process.platform === "darwin";
-  const before = fs.existsSync(file);
-  if (before && mac) await run("launchctl", ["bootout", `${launchdTarget()}/${LABEL}`]);
-  fs.writeFileSync(
-    file,
-    mac ? launchdDefinition(command, path.join(logDir, "sessions.log")) : systemdDefinition(command),
-    { encoding: "utf-8", mode: 0o644 },
-  );
-  const started = mac
-    ? await run("launchctl", ["bootstrap", launchdTarget(), file])
-    : await run("systemctl", ["--user", "enable", "--now", UNIT]);
+  const logFile = path.join(logDir, "sessions.log");
+  let started: { ok: boolean; output: string };
+  if (process.platform === "win32") {
+    // The scheduler reads the file as UTF-16, and only with the mark at its start.
+    const userId = await windowsUserId();
+    const task = taskOf(userId);
+    const definition = `\ufeff${windowsTaskDefinition([...command, "--while", file], logFile, userId, system32())}`;
+    if (fs.existsSync(file)) {
+      fs.rmSync(file);
+      await new Promise((resolve) => setTimeout(resolve, 2 * KEEPER_LOOKS_EVERY_MS));
+    }
+    fs.writeFileSync(file, definition, { encoding: "utf16le", mode: 0o600 });
+    started = await schtasks("/Create", "/TN", task, "/XML", file, "/F");
+    if (started.ok) started = await schtasks("/Run", "/TN", task);
+    if (!started.ok) await schtasks("/Delete", "/TN", task, "/F");
+  } else {
+    const mac = process.platform === "darwin";
+    if (fs.existsSync(file) && mac) await run("launchctl", ["bootout", `${launchdTarget()}/${LABEL}`]);
+    fs.writeFileSync(file, mac ? launchdDefinition(command, logFile) : systemdDefinition(command), { encoding: "utf-8", mode: 0o644 });
+    started = mac
+      ? await run("launchctl", ["bootstrap", launchdTarget(), file])
+      : await run("systemctl", ["--user", "enable", "--now", UNIT]);
+  }
   if (!started.ok) {
     fs.rmSync(file, { force: true });
     throw new Error(`AUTOSTART_FAILED: ${started.output || "The system refused to start the background check."}`);
@@ -120,7 +193,11 @@ export async function disableAutostart(): Promise<AutostartState> {
   const file = definitionPath();
   if (!file || !fs.existsSync(file)) return autostartState();
   if (process.platform === "darwin") await run("launchctl", ["bootout", `${launchdTarget()}/${LABEL}`]);
-  else await run("systemctl", ["--user", "disable", "--now", UNIT]);
+  else if (process.platform === "win32") {
+    const task = taskOf(await windowsUserId());
+    const gone = await schtasks("/Delete", "/TN", task, "/F");
+    if (!gone.ok && (await schtasks("/Query", "/TN", task)).ok) throw new Error(`AUTOSTART_FAILED: ${gone.output || "Windows did not remove the task."}`);
+  } else await run("systemctl", ["--user", "disable", "--now", UNIT]);
   fs.rmSync(file, { force: true });
   return autostartState();
 }

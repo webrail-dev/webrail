@@ -318,6 +318,8 @@ export interface PathOptions {
   hosts?: string[];
   /** Words on the page that say that it worked, as somebody who can read pointed at them. */
   proof?: string;
+  /** A reading action is named that shows it, so the page itself does not have to say anything. */
+  isReadBack?: boolean;
   /** Another page of the site that was opened after the last press, to see whether it was done. */
   elsewhere?: { url: string; news: ShownLines };
   /** Boxes over the page that were answered before anything was done. */
@@ -375,7 +377,7 @@ export function saveAsSteps(opts: PathOptions): { blueprint: Blueprint; lines: M
   const unfit = there && whyNotToOpen(there.url);
   if (unfit) return { why: unfit };
   // A page that stays as it is says nothing, and nobody could tell later whether it worked.
-  if (saidIn(lines).length === 0) return { why: "nothing new stood on the page after the last press, so a later run could not tell whether it worked" };
+  if (saidIn(lines).length === 0 && !opts.isReadBack) return { why: "nothing new stood on the page after the last press, so a later run could not tell whether it worked" };
   const proof = words ? proofOf(saidIn(lines), words, open, news.heading) : undefined;
   if (words && (!proof || isPersonal(words) || opts.isSecret(words))) return { why: `"${words.slice(0, 120)}" cannot be used as proof. Take words that are new on the page and the same for everybody. New on it: ${saidIn(lines).slice(0, 12).map((text) => `"${text.slice(0, 120)}"`).join(", ")}` };
   const start = new URL(steps[0].url);
@@ -427,7 +429,7 @@ export function saveAsSteps(opts: PathOptions): { blueprint: Blueprint; lines: M
   };
 }
 
-const withDefaults = (bp: Pick<Blueprint, "inputs">, params: Record<string, unknown>) =>
+export const withDefaults = (bp: Pick<Blueprint, "inputs">, params: Record<string, unknown>) =>
   ({ ...Object.fromEntries(Object.entries(bp.inputs).flatMap(([name, def]) => (def.default === undefined ? [] : [[name, def.default]]))), ...params }) as Record<string, string | number | boolean>;
 
 /** Another size or color was asked for than the one that was seen. */

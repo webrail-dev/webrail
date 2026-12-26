@@ -144,6 +144,9 @@ function identityFields(records: RecordPrint[]): string[] {
     .sort((a, b) => rank(a) - rank(b));
 }
 
+/** What is looked for in every record. Two jobs can be called the same, and still each has its name. */
+const soughtIn = (records: RecordPrint[]): string[] => [...identityFields(records).slice(0, 2), ...(records.some((r) => r.title) ? ["title"] : [])];
+
 /** How many of the old records an answer contains, compared by the field that tells them apart best. */
 export function countKnown(records: RecordPrint[], items: ExtractedItem[]): number {
   if (records.length === 1) {
@@ -265,7 +268,7 @@ export function listsOf(json: unknown): Array<{ path: string; rows: unknown[] }>
 }
 
 /** For an action that returns one thing: the answer itself, and each object in it. */
-function objectsOf(json: unknown): Array<{ path: string; rows: unknown[] }> {
+export function objectsOf(json: unknown): Array<{ path: string; rows: unknown[] }> {
   const out: Array<{ path: string; rows: unknown[] }> = [];
   const walk = (value: unknown, path: string, depth: number) => {
     if (out.length >= 100 || depth > 4 || !value || typeof value !== "object") return;
@@ -282,7 +285,7 @@ function objectsOf(json: unknown): Array<{ path: string; rows: unknown[] }> {
 
 /** The old rule without the part that says where the value is. */
 function conversionOf(rule: FieldExtractRule | undefined): FieldExtractRule {
-  const { path: _p, fallbackPaths: _fp, selector: _s, fallbackSelectors: _fs, labelMatch: _l, attr: _a, joinAll: _j, ...rest } =
+  const { path: _p, fallbackPaths: _fp, selector: _s, fallbackSelectors: _fs, labelMatch: _l, column: _c, attr: _a, joinAll: _j, ...rest } =
     rule ?? { transform: "trim", regexGroup: 1 };
   return rest;
 }
@@ -339,7 +342,7 @@ function findInJson(body: string, records: RecordPrint[], oldFields: FieldRules,
     if (best && join.rowOf.size < best.matched) continue;
     const fields: FieldRules = {};
     const missing: string[] = [];
-    for (const name of new Set([...Object.keys(oldFields), ...identities.slice(0, 2)])) {
+    for (const name of new Set([...Object.keys(oldFields), ...soughtIn(records)])) {
       const known = [...join.rowOf].filter(([record]) => records[record]![name]);
       if (known.length === 0) {
         // Empty in every record we remember, so nothing is lost by keeping its rule.
@@ -406,12 +409,12 @@ const STATE_CLASS = /^(?:active|selected|current|first|last|odd|even|open|hidden
 /** Made by a build step: gone with the next release of the site. */
 const BUILD_CLASS = /(?:^|[-_])(?=[a-z0-9]*\d)(?=[a-z0-9]*[a-z])[a-z0-9]{5,}$|^(?:css|sc|jsx|emotion)-/i;
 
-function isElement(node: CheerioAnyNode | null | undefined): node is Element {
+export function isElement(node: CheerioAnyNode | null | undefined): node is Element {
   return Boolean(node && "tagName" in node && typeof (node as Element).tagName === "string");
 }
 
 /** Text of an element, or nothing when it is longer than a value would be. */
-function shortText(el: Element, max = MAX_TEXT): string | undefined {
+export function shortText(el: Element, max = MAX_TEXT): string | undefined {
   let text = "";
   const stack: CheerioAnyNode[] = [...el.children].reverse();
   while (stack.length > 0) {
@@ -453,19 +456,23 @@ function partsOfLink(el: Element): Array<{ attr: string; raw: string; regex: str
   return [...href.matchAll(/([?&][a-z_-]{1,20}=)([\w-]{2,64})/gi)].slice(0, 8).map(([, before, value]) => ({ attr: "href", raw: href, regex: `${before!.slice(1)}(${/^\d+$/.test(value!) ? "\\d+" : "[\\w-]+"})` }));
 }
 
+/** Whether the site itself says what stands there. Boxes around it hold the same words only until something is added. */
+export const isNamedBySite = (selector: string | undefined): boolean => /^\[(?:itemprop|data-testid|data-test)="[^"]*"\]$/.test(selector ?? "");
+
 /** Ways to name an element inside its record, from sturdy to loose. */
-function namesInside(el: Element, record: Element): string[] {
+export function namesInside(el: Element, record: Element): string[] {
   if (el === record) return ["@self"];
   const tag = el.tagName.toLowerCase();
   const names: string[] = [];
-  for (const attr of ["itemprop", "data-testid", "data-test", "rel"]) {
-    const value = el.attribs?.[attr];
-    if (value && /^[\w -]{1,60}$/.test(value)) names.push(`[${attr}="${value}"]`);
-  }
+  const saidOf = (of: Element, attrs: string[]) =>
+    attrs.flatMap((attr) => (/^[\w -]{1,60}$/.test(of.attribs?.[attr] ?? "") ? [`[${attr}="${of.attribs![attr]}"]`] : []));
+  names.push(...saidOf(el, ["itemprop", "data-testid", "data-test", "rel"]));
   const classes = classesOf(el).sort((a, b) => Number(BUILD_CLASS.test(a)) - Number(BUILD_CLASS.test(b)));
   for (const c of classes.slice(0, 4)) names.push(`${tag}.${c}`);
   const parent = parentOf(el);
   if (parent && parent !== record) {
+    // A link in the box that is called the title is the one of the title, also where a row has another link before it.
+    for (const said of saidOf(parent, ["itemprop", "data-testid", "data-test"])) names.push(`${said} ${tag}`);
     for (const c of classesOf(parent).slice(0, 3)) names.push(`${parent.tagName.toLowerCase()}.${c} ${tag}`);
     names.push(`${parent.tagName.toLowerCase()} ${tag}`);
   }
@@ -492,7 +499,7 @@ function namesInside(el: Element, record: Element): string[] {
 }
 
 /** Selectors that could stand for all given elements at once. */
-function namesForAll(els: Element[]): string[] {
+export function namesForAll(els: Element[]): string[] {
   const tags = new Set(els.map((e) => e.tagName.toLowerCase()));
   if (tags.size !== 1) return [];
   const tag = [...tags][0]!;
@@ -635,7 +642,7 @@ function rulesFor(
 
   const fields: FieldRules = {};
   const missing: string[] = [];
-  const names = new Set([...Object.keys(oldFields), ...identityFields(records).slice(0, 2)]);
+  const names = new Set([...Object.keys(oldFields), ...soughtIn(records)]);
   for (const name of names) {
     const known = [...boxes].filter(([record]) => records[record]![name]);
     const old = oldFields[name];
@@ -670,7 +677,11 @@ function rulesFor(
               const hits = hitsOf(rule).length;
               others.push(rule);
               const wasAttr = Boolean(old?.attr) === Boolean(attr);
-              const better = !top || hits > top.hits || (hits === top.hits && wasAttr && Boolean(old?.attr) !== Boolean(top.rule.attr));
+              const better =
+                !top ||
+                hits > top.hits ||
+                (hits === top.hits && wasAttr && Boolean(old?.attr) !== Boolean(top.rule.attr)) ||
+                (hits === top.hits && attr === top.rule.attr && asked.regex === top.rule.regex && isNamedBySite(selector) && !isNamedBySite(top.rule.selector));
               if (better) top = { hits, rule };
             }
           }
@@ -686,6 +697,13 @@ function rulesFor(
       else missing.push(name);
     }
   }
+  // The link inside of what the site calls the title is the one of the title, whatever else a row links to.
+  const { title, url } = fields;
+  if (title && url && !title.attr && !url.regex && isNamedBySite(title.selector) && !isNamedBySite(url.selector)) {
+    const inTitle: FieldExtractRule = { ...url, selector: `${title.selector} a`, attr: "href", fallbackSelectors: undefined };
+    const right = (rule: FieldExtractRule) => [...boxes].filter(([r, b]) => records[r]!.url && printValue(readField($, $(b), rule, pageUrl)) === records[r]!.url).length;
+    if (right(inTitle) >= Math.max(1, right(url))) fields.url = inTitle;
+  }
   // Every card of the list has these; a selector that also catches other boxes shows by their absence.
   const main = ["url", "title"].filter((n) => fields[n]);
   if (main.length === 0) main.push(...Object.keys(fields).slice(0, 1));
@@ -693,6 +711,13 @@ function rulesFor(
 
   if (records.length === 1) {
     const enough = share(Object.keys(fields).length, Object.keys(records[0]!).length) >= 0.5;
+    // The first of several that look the same is the right one here by chance. On a page that has none of its own, the first is
+    // somebody else's. So one fact at least has to stand at a place that the page has only once, whatever its number in a row.
+    const isOnlyOne = Object.values(fields).some((rule) => {
+      if (!rule.selector || rule.selector === "@self" || /:nth-|:first|:last/.test(rule.selector)) return false;
+      return $(rule.selector).toArray().filter((node) => isElement(node) && $(node).text().trim() !== "").length === 1;
+    });
+    if (!isOnlyOne) return null;
     return enough ? { responseType: "html", itemSelector: all[0]!.tagName.toLowerCase(), fields, missing } : null;
   }
   let best = null as { selector: string; good: number } | null;
@@ -764,7 +789,11 @@ function withFallbacks(
     fallbacks.push(best.selector);
     for (const r of best.gain) covered.add(r);
   }
-  return fallbacks.length > 0 ? { ...rule, fallbackSelectors: fallbacks } : rule;
+  if (fallbacks.length === 0) return rule;
+  // Where the main one reads something else, and not nothing, the others would never have their turn. Then they go first.
+  const inTurn = (selectors: string[]): FieldExtractRule => ({ ...rule, selector: selectors[0]!, fallbackSelectors: selectors.slice(1) });
+  const [mainFirst, mainLast] = [inTurn([rule.selector!, ...fallbacks]), inTurn([...fallbacks, rule.selector!])];
+  return hitsOf(mainLast).length > hitsOf(mainFirst).length ? mainLast : mainFirst;
 }
 
 function readField($: CheerioAPI, box: Cheerio<any>, rule: FieldExtractRule, pageUrl: string): string | number | boolean | null {

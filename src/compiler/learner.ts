@@ -10,11 +10,11 @@ import {
   DOM_MUTATION_BLOCKED,
   installBinaryResourceBlocker,
   installPageSsrfGuards,
-  launchPersistentProfilePage,
   resolveConfiguredCdpUrl,
   type LocalCdpConnection,
   type PersistentProfileConnection,
 } from "../engine/cdp-fallback.js";
+import { openSavedBrowser } from "../engine/session-browser.js";
 import { isLikelyPaymentCard } from "../vault/local-vault.js";
 import {
   assertZeroPciDomStep,
@@ -459,10 +459,12 @@ export async function learnFromUrl(opts: LearnOptions): Promise<LearnResult> {
       offline: opts.offline,
     }).catch(() => null);
     if (found?.ok && found.blueprint && !(await isAnotherList(found, { url: opts.url, intent: opts.intent, allowLocalhost: opts.allowLocalhost, policyCheck: opts.policyCheck }))) {
+      const { checkWithAnotherWord } = await import("./another-word.js");
+      const better = await checkWithAnotherWord(found.blueprint, found.items, { url: opts.url, intent: opts.intent, allowLocalhost: opts.allowLocalhost, policyCheck: opts.policyCheck });
       return {
         ok: true,
-        blueprint: found.blueprint,
-        items: found.items,
+        blueprint: better?.blueprint ?? found.blueprint,
+        items: better?.items ?? found.items,
         tier1Verified: true,
         summary: found.summary,
         llmTokensUsed: 0,
@@ -1419,7 +1421,7 @@ async function healBlueprintUnchecked(
       });
       page = cdpConn.page;
     } else if (explicitProfile) {
-      profileConn = await launchPersistentProfilePage({ headless: true, requireExisting: true });
+      profileConn = await openSavedBrowser(`https://${broken.domain}/`);
       page = profileConn.page;
     } else {
       const browser = await getSharedBrowser();

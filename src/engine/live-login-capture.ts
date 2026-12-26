@@ -1,9 +1,9 @@
-import type { BrowserContext, Frame, Page } from "playwright";
+import type { BrowserContext, Frame, Page, Request } from "playwright";
 import { runInPage, type DeepAll } from "./deep-dom.js";
 import { SECOND_STEP_RE, SIGN_UP_RE, findLoginField, isSignUpAddress } from "./login-form.js";
 import type { LoginObserver } from "./login-observer.js";
 import type { SessionManager } from "./session-manager.js";
-import { isSameSiteHost } from "./public-suffix.js";
+import { getRegistrableDomain, isSameNameElsewhere, isSameSiteHost } from "./public-suffix.js";
 import { observeAuthHeaders } from "./session-storage.js";
 
 const LOGIN_URL_RE = /(?:^|[/._-])(?:log-?in|sign-?in|signon|sso|auth(?:enticate|orize)?)(?:[/?#._-]|$)/i;
@@ -276,10 +276,39 @@ async function askedToLogInAgain(page: Page): Promise<boolean> {
 /**
  * Saves the session while a person signs in, because nothing can be read once the window is closed.
  */
+/**
+ * Whether this address belongs to somebody who signs people in for others. Such a page is told for whom it does so
+ * and where to send the person afterwards; a site that has only moved is told neither. Not every one of them says so,
+ * so this alone never makes a sign-in usable.
+ */
+export function signsInForAnother(raw: string, start: string): boolean {
+  if (!URL.canParse(raw)) return true;
+  const url = new URL(raw);
+  if (PROVIDER_HOST_RE.test(url.hostname)) return true;
+  const site = (getRegistrableDomain(start) ?? start).toLowerCase();
+  let whole = raw.toLowerCase();
+  // An address inside of an address is written in code, sometimes twice.
+  for (let i = 0; i < 2; i++) {
+    try {
+      whole += ` ${decodeURIComponent(whole)}`;
+    } catch {
+      break;
+    }
+  }
+  if (whole.includes(site)) return true;
+  const given = [...url.searchParams, ...new URLSearchParams(url.hash.replace(/^#\/?[^?]*\?|^#/, ""))];
+  return given.some(([name]) => /^(?:client_?id|redirect_?ur[il]|response_type|saml(?:request|response)|relaystate|wa|wtrealm|service|openid\..+)$/i.test(name));
+}
+
 export function createLiveBrowserSessionCapture(opts: {
   context: BrowserContext;
   initialPage: Page;
   getTargetDomain: () => string;
+  /**
+   * The person gave an address, and the site can have moved: it answers with another address of its own, and the
+   * sign-in is there. Told whenever it changes, with nothing when the window is back at the address that was given.
+   */
+  onMoved?: (host: string | undefined) => void;
   onMainFrameNavigate?: (url: string) => void;
   profile: string;
   sessionManager: SessionManager;
@@ -299,6 +328,8 @@ export function createLiveBrowserSessionCapture(opts: {
   const existedBefore = new Map<string, boolean>();
   /** A login form was there and then gave way to the site. */
   let signedInHere = false;
+  /** What the browser had when somebody was signed in here in this window. */
+  let heldThen: { domain: string; keys: string[] } | undefined;
   let formSeen = false;
   /** No login form appeared yet, and the page still offers to sign in: this is a visitor. */
   let onlyVisiting = false;
@@ -310,6 +341,57 @@ export function createLiveBrowserSessionCapture(opts: {
   let unfinishedAt: string | undefined;
   /** What the browser held while the site last asked to sign in. */
   let asVisitor: Set<string> | undefined;
+  /** Where the given address led by itself, before anybody could press anything. */
+  let ledTo: string | undefined;
+  /** The same, while the window is there or somewhere on the way from there. */
+  let movedTo: string | undefined;
+  let hasArrived = false;
+  /** Some address on the way said that somebody signs people in there for others. What comes after it says nothing. */
+  let isForAnother = false;
+  const targetNow = () => movedTo ?? opts.getTargetDomain().trim();
+  const moveTo = (now: string | undefined) => {
+    if (now === movedTo) return;
+    if (!now && lastCaptured && isSameSiteHost(lastCaptured.domain, movedTo!)) lastCaptured = undefined;
+    movedTo = now;
+    asVisitor = undefined;
+    opts.onMoved?.(now);
+  };
+  /**
+   * Another name can be the same company, or its sign-in service, or somebody else altogether. Only the person knows,
+   * so until they have said it the sign-in there opens nothing but the sites behind it.
+   */
+  const wasUsable = new Map<string, boolean>();
+  const isUnsure = (host: string | undefined): host is string => host !== undefined && !isSameNameElsewhere(opts.getTargetDomain().trim(), host) && wasUsable.get(host) !== true;
+  /** Every address the first page asks for, also those that only lead on, until somebody could do something there. */
+  const onWay = (req: Request) => {
+    if (!opts.onMoved || isForAnother || formSeen || !req.isNavigationRequest()) return;
+    try {
+      if (req.frame() !== opts.initialPage.mainFrame()) return;
+    } catch {
+      return;
+    }
+    const start = opts.getTargetDomain().trim();
+    if (!start || !URL.canParse(req.url()) || !/^https?:/.test(req.url())) return;
+    const { hostname } = new URL(req.url());
+    if (isSameSiteHost(hostname, start) || (ledTo && !isSameSiteHost(hostname, ledTo)) || !signsInForAnother(req.url(), start)) return;
+    isForAnother = true;
+    ledTo = undefined;
+    moveTo(undefined);
+  };
+  const noteArrival = (raw: string) => {
+    if (!opts.onMoved || !/^https?:/.test(raw) || !URL.canParse(raw)) return;
+    const start = opts.getTargetDomain().trim();
+    const { hostname } = new URL(raw);
+    const isFirst = !hasArrived;
+    hasArrived = true;
+    const isBack = isSameSiteHost(hostname, start);
+    if (isFirst && start && !isBack && !isForAnother && !signsInForAnother(raw, start)) {
+      ledTo = hostname;
+      trail.push(start);
+    }
+    // Somebody who signs people in for others sends them back, and then it was only on the way.
+    moveTo(isBack ? undefined : ledTo && isSameSiteHost(hostname, ledTo) ? ledTo : movedTo);
+  };
   /** Sites in the order the window showed them. A provider sits between two visits to the same site. */
   const trail: string[] = [];
   const isStopover = (host: string) =>
@@ -324,11 +406,12 @@ export function createLiveBrowserSessionCapture(opts: {
       await inFlight.catch(() => {});
       return;
     }
-    const targetDomain = opts.getTargetDomain().trim();
+    const targetDomain = targetNow();
     if (!targetDomain || targetDomain === "(unknown host)") return;
     if (!existedBefore.has(targetDomain)) {
       const before = opts.sessionManager.getStatus(targetDomain, opts.profile);
       existedBefore.set(targetDomain, before !== null);
+      wasUsable.set(targetDomain, before !== null && !before.config.ssoOnly);
       if (before?.pendingHandoffId) opts.observer?.noteWaitedFor();
     }
     const task = (async () => {
@@ -378,6 +461,11 @@ export function createLiveBrowserSessionCapture(opts: {
           );
           unfinishedAt = unfinished ? new URL(unfinished.url()).hostname : undefined;
         }
+        if ((loginFormOpen || onlyVisiting) && heldThen?.domain === targetDomain) {
+          // Somebody signed out. What the site took away is no sign-in for anybody any more. Whoever only gives up at
+          // the form had none of it in this window, and keeps the old one.
+          await opts.sessionManager.takeHome(opts.context, targetDomain, opts.profile, heldThen.keys);
+        }
         if (loginFormOpen || onlyVisiting || unfinishedAt || (humanCheck && !signedInHere)) {
           // Visitor cookies are not a session. Nothing is saved while the site asks to log in, and
           // what was saved before the form appeared goes too, in case the window is killed now.
@@ -400,7 +488,10 @@ export function createLiveBrowserSessionCapture(opts: {
         ]);
         if (cap) {
           liveSnapshotCompleted = true;
+          // At once, because the window can be ended at any moment.
+          if (movedTo && targetDomain === movedTo && isUnsure(movedTo)) opts.sessionManager.keepOnlyForSso(targetDomain, opts.profile);
           if (cap.signedIn) {
+            heldThen = { domain: targetDomain, keys: await opts.sessionManager.storedKeysIn(opts.context, targetDomain, opts.profile) };
             if (formSeen) signedInHere = true;
             const visitor = asVisitor;
             if (visitor && [...(await opts.sessionManager.signInCookiesIn(opts.context, targetDomain))].some((c) => !visitor.has(c))) {
@@ -442,6 +533,7 @@ export function createLiveBrowserSessionCapture(opts: {
       try {
         if (frame === p.mainFrame()) {
           loginFormOpen = undefined;
+          if (p === opts.initialPage) noteArrival(frame.url());
           const host = URL.canParse(frame.url()) ? new URL(frame.url()).hostname : "";
           if (host && !(trail.length > 0 && isSameSiteHost(trail.at(-1)!, host))) trail.push(host);
           opts.onMainFrameNavigate?.(frame.url());
@@ -469,6 +561,7 @@ export function createLiveBrowserSessionCapture(opts: {
   attachPage(opts.initialPage);
   const onNewPage = (p: Page) => attachPage(p);
   opts.context.on("page", onNewPage);
+  opts.initialPage.on("request", onWay);
 
   const timer = setInterval(() => {
     void captureSnapshotOnce();
@@ -479,6 +572,11 @@ export function createLiveBrowserSessionCapture(opts: {
     captureNow: captureSnapshotOnce,
     async finalize(optsFinalize: { markVerified?: boolean } = {}): Promise<{
       captured?: { domain: string; profile: string; capturedCount: number };
+      /**
+       * The sign-in is at another site than the one that was given, with another name. It is kept only to sign in to
+       * the sites behind it, until the person has said that they mean this one.
+       */
+      askAbout?: string;
       /** Set when the window was closed while the site still showed its login form. */
       notSignedIn?: { domain: string; reason: string };
       liveSnapshotCompleted: boolean;
@@ -486,6 +584,7 @@ export function createLiveBrowserSessionCapture(opts: {
       clearInterval(timer);
       try {
         opts.context.off("page", onNewPage);
+        opts.initialPage.off("request", onWay);
       } catch {
         // ignore
       }
@@ -512,7 +611,7 @@ export function createLiveBrowserSessionCapture(opts: {
             : unfinishedAt
               ? `was still waiting for the sign-in to finish at ${unfinishedAt}`
               : "was still asking for a human check, or refused this browser,";
-        return { notSignedIn: { domain: opts.getTargetDomain().trim(), reason }, liveSnapshotCompleted };
+        return { notSignedIn: { domain: targetNow(), reason }, liveSnapshotCompleted };
       }
 
       // Without a start address the window can save the identity provider as a site of its own on the way.
@@ -537,6 +636,7 @@ export function createLiveBrowserSessionCapture(opts: {
               capturedCount: lastCaptured.capturedCount,
             }
           : undefined,
+        ...(lastCaptured && isUnsure(movedTo) && isSameSiteHost(lastCaptured.domain, movedTo) ? { askAbout: movedTo } : {}),
         liveSnapshotCompleted,
       };
     },

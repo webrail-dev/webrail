@@ -35,7 +35,6 @@ import {
   mutationBlockedReason,
   PRIVATE_REMOTE_ADDRESS_BLOCKED,
   privateRemoteAddressReason,
-  launchPersistentProfilePage,
   resolveConfiguredCdpUrl,
   type CompactAxSnapshot,
   type OutgoingBrowserRequest,
@@ -299,8 +298,12 @@ export interface ExecuteTier2DomOptions {
   signal?: AbortSignal;
   /** Optional absolute epoch ms deadline propagated from outer runner. */
   deadlineAt?: number;
+  /** Another action shows afterwards whether it was done. */
+  isReadBack?: boolean;
   /** When true, stages downloaded files in temp files and returns `stagedDownloads` for caller-controlled atomic commit. */
   stageDownloadsOnly?: boolean;
+  /** Boxes that were answered for another action of this site, before anything was pressed there. */
+  siteBoxes?: Array<{ is: string; press?: string; anyNumber?: boolean }>;
   /** Invoked on the FIRST dispatch-capable step (after browser setup & any leading local `waitMs`) to persist durable `SENT` marker. */
   onBeforeSteps?: () => void;
   /** Invoked if step 0 async DNS/SSRF validation rejects BEFORE any browser navigation/action is dispatched. */
@@ -1263,7 +1266,8 @@ export async function executeTier2Dom(
       page = cdpConn.page;
       browserMode = "cdp";
     } else if (opts.useProfile) {
-      profileConn = await launchPersistentProfilePage({ headless: true, requireExisting: true });
+      const { openSavedBrowser } = await import("./session-browser.js");
+      profileConn = await openSavedBrowser(baseOrigin, { sessionManager: opts.sessionManager });
       page = profileConn.page;
       browserMode = "profile";
     } else {
@@ -1730,12 +1734,13 @@ export async function executeTier2Dom(
               onPress();
             };
             try {
-              await pressControl(activePage, button.at, { onPress: before, beforeCover, covers: tier2.seen?.covers });
+              await pressControl(activePage, button.at, { onPress: before, beforeCover, covers: [...(tier2.seen?.covers ?? []), ...(hasPressedAny ? [] : (opts.siteBoxes ?? []))] });
               // Something else stood there when the press arrived, so it did not reach the page.
               if (!(await button.wasHeld())) break;
               [hasChanged, isPressing] = [true, false];
               throw new Error("STEP_NOT_FOUND: What stands beside the button changes all the time, so it is not clear what would be pressed.");
             } catch (err) {
+              if (err instanceof StepQuestion && err.asked.about === "cover" && !hasPressedAny) err.asked.isAtStart = true;
               // Some pages are built anew while they load. Then the button is another element with the same name.
               const isGone = !isPressing && !(err instanceof StepQuestion) && (hasChanged || (await button.at.count().catch(() => 1)) === 0);
               if (!isGone || tries >= 3) throw err;
@@ -1823,6 +1828,9 @@ export async function executeTier2Dom(
         verdict = judge(tier2, news, entered);
         if (verdict.is === "failed") break;
         const now = Date.now();
+        // Where it is read back afterwards, its words do not decide. But the page has to have sent all that it sent when it
+        // was taught, because some ask first and save a moment later, and what a closed page still wanted to send is lost.
+        if (opts.isReadBack && verdict.is !== "worked" && !isOpen && !watch.isWaiting() && watch.answeredAt && now - watch.answeredAt >= 1_000 && hasSent(tier2, news) && (watch.age >= WATCH_MS || (!tier2.request && !watch.mayGoOn && hasSentAll(tier2, news)))) break;
         if (verdict.is === "worked") {
           const answered = watch.answeredAt || start;
           // A page that is closed too soon cannot send what it sends a moment later. And whether the last request was

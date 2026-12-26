@@ -21,6 +21,8 @@ export type BrowserDoor = "hidden" | "window" | "own";
 export interface BrowserTransport {
   /** The way that the last answer came by. */
   door: BrowserDoor;
+  /** The last page that the person's own Chrome has read, as it was sent and as it stood on the screen. */
+  page?: { html: string; styled: string; url: string };
   send: (request: HttpRequestOptions) => Promise<HttpResponse>;
   close: () => Promise<void>;
 }
@@ -79,6 +81,7 @@ function readerInOwnChrome(opts: DoorOptions): BrowserTransport {
       const body = isData ? alone : page.html;
       if (body.length > limit) throw new Error(`The answer is longer than ${limit} bytes.`);
       const isIn = isData || isLetIn(page);
+      through.page = isIn && !isData && page.isDrawn ? { html: page.html, styled: page.styled, url: page.url } : undefined;
       return { status: isIn ? 200 : 403, ok: isIn, headers: { "content-type": isData ? "application/json" : "text/html; charset=utf-8" }, body, finalUrl: page.url, latencyMs: Date.now() - started, transport: "native-fetch" };
     },
   };

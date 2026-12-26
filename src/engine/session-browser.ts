@@ -5,6 +5,7 @@ import {
   hasSavedChromeProfile,
   installPageSsrfGuards,
   launchPersistentProfilePage,
+  type PersistentProfileConnection,
 } from "./cdp-fallback.js";
 import { asksToSignIn, isAtProvider, isHeldBack, isLoginAddress, isSecondStep, offersSignIn, pressSignInOffer, showsLoginForm } from "./live-login-capture.js";
 import { observeLogin, readFingerprint, startsSignIn, type LoginObservation } from "./login-observer.js";
@@ -113,6 +114,22 @@ export async function clearSignIn(context: BrowserContext, urls: readonly string
   for (const c of await context.cookies([...urls]).catch(() => [])) {
     await context.clearCookies({ name: c.name, domain: c.domain, path: c.path }).catch(() => {});
   }
+}
+
+/** Opens the browser that the person signed in with, for a page of a site that they signed in to there. */
+export async function openSavedBrowser(url: string, opts: { headless?: boolean; sessionManager?: SessionManager } = {}): Promise<PersistentProfileConnection> {
+  const conn = await launchPersistentProfilePage({ headless: opts.headless ?? true, requireExisting: true });
+  const store = opts.sessionManager ?? new (await import("./session-manager.js")).SessionManager();
+  const takeHome = await store.lendForgotten(conn.context, url).catch(() => null);
+  if (!takeHome) return conn;
+  return {
+    ...conn,
+    release: async () => {
+      // When it fails the note about them stays, and they are not lent again before they have proven themselves.
+      await takeHome().catch(() => {});
+      await conn.release();
+    },
+  };
 }
 
 /** One start page can fail and the next one work, so a step is taken a few times in one return. */

@@ -398,6 +398,12 @@ function rewriteRedirectedSearchPath(
 const AMBIGUOUS_METADATA_PARAM_RE =
   /^(?:lang|language|locale|hl|gl|tab|page|p|limit|per_?page|offset|sort|order|dir|type|format|view|mode|theme|currency|country|region|version|v|ref|source|utm_[a-z0-9_]+|callback|_)$/i;
 
+/** The words that an address asks for. What only says how to show the answer, or where somebody came from, is none of them. */
+export function askedWords(address: string): string[] {
+  const { value } = extractQueryFromUrl(new URL(address));
+  return value && value.length <= 80 && /\p{L}/u.test(value) ? [value] : [];
+}
+
 function extractQueryFromUrl(
   urlObj: URL,
   explicitQuery?: string,

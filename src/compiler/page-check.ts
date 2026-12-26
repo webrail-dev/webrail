@@ -4,6 +4,7 @@ import type { ExtractedItem } from "../engine/extractor.js";
 import { assertSafePublicUrl, isLocalhostAllowedByEnv } from "../engine/net-guard.js";
 import { installPageSsrfGuards } from "../engine/cdp-fallback.js";
 import { printValue } from "./find-records.js";
+import { pageLines } from "./page-words.js";
 import { asksForList, isOnScreen, readScreenLists, type ScreenList } from "./screen-list.js";
 import type { Tier15DiscoveryResult } from "./tier15-discovery.js";
 
@@ -80,12 +81,15 @@ export async function comparePage(page: Page, intent: string, items: ExtractedIt
   return main && shown.read < rows.length * 0.3 && printValue(rows[0]!.title) !== printValue(main.rows[0]!.title) ? "other" : "unknown";
 }
 
-/** Null when the list may be saved as it is, or why it may not. */
-export async function isAnotherList(
-  found: Pick<Tier15DiscoveryResult, "ok" | "strategy" | "items" | "blueprint">,
-  opts: { url: string; intent: string; allowLocalhost?: boolean; policyCheck?: (url: string, actionKind: "read" | "write") => void },
-): Promise<boolean> {
-  if (!found.ok || !found.blueprint || !GUESSES.has(found.strategy) || asksForList(opts.intent) === false) return false;
+type Asked = { url: string; intent: string; allowLocalhost?: boolean; policyCheck?: (url: string, actionKind: "read" | "write") => void };
+type Found = Pick<Tier15DiscoveryResult, "ok" | "strategy" | "items" | "blueprint">;
+
+/** Whether the list may not be saved as it is. */
+export const isAnotherList = async (found: Found, opts: Asked): Promise<boolean> => (await lookAtPage(found, opts)).isOther;
+
+/** What the page itself says about the records that were found for it, and what else it shows. `isSame` is false when they are a guess and could not be compared. */
+export async function lookAtPage(found: Found, opts: Asked): Promise<{ isOther: boolean; isSame?: boolean; shows?: string[] }> {
+  if (!found.ok || !found.blueprint || !GUESSES.has(found.strategy) || asksForList(opts.intent) === false) return { isOther: false };
   let browser: Browser | null = null;
   let guard: Awaited<ReturnType<typeof installPageSsrfGuards>> | null = null;
   try {
@@ -95,12 +99,13 @@ export async function isAnotherList(
     const allowLocalhost = opts.allowLocalhost ?? isLocalhostAllowedByEnv();
     guard = await installPageSsrfGuards(page, { allowLocalhost, isolatedContext: true, ...(opts.policyCheck ? { policyCheck: opts.policyCheck } : {}), actionKind: "read" });
     const answer = await page.goto(opts.url, { waitUntil: "domcontentloaded", timeout: OPEN_MS });
-    if (!answer || answer.status() >= 400 || answer.status() === 202) return false;
+    if (!answer || answer.status() >= 400 || answer.status() === 202) return { isOther: false, isSame: false };
     await assertSafePublicUrl(page.url(), { allowLocalhost });
-    return (await comparePage(page, opts.intent, found.items)) === "other";
+    const verdict = await comparePage(page, opts.intent, found.items);
+    return { isOther: verdict === "other", isSame: verdict === "same", shows: pageLines(await page.content()) };
   } catch {
     // Without a browser on this computer the list is saved as before.
-    return false;
+    return { isOther: false, isSame: false };
   } finally {
     guard?.dispose();
     await browser?.close().catch(() => {});

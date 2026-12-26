@@ -19,7 +19,7 @@ import {
 import { mayShowPrivatePages, modelForRepair } from "../compiler/repair-model.js";
 import type { KnownRun, RepairOptions } from "../compiler/repair.js";
 import type { ExtractedItem } from "../engine/extractor.js";
-import { canReplaceRequest, losesPages } from "../engine/request-shape.js";
+import { forNothing, canReplaceRequest, losesPages } from "../engine/request-shape.js";
 import { WebRailRunner, type RemoteSyncHooks, type RunResult } from "../engine/runner.js";
 import { isEffectiveWriteBlueprint, isOfflineMode } from "../engine/safety-policy.js";
 import type { SessionManager } from "../engine/session-manager.js";
@@ -183,7 +183,7 @@ function savedParams(bp: Blueprint): Record<string, string | number | boolean> |
 }
 
 /** Runs one definition without touching the saved copy, the usage figures or the trace history. */
-async function runQuietly(bp: Blueprint, deps: SiteCheckDeps): Promise<RunResult> {
+async function runQuietly(bp: Blueprint, deps: SiteCheckDeps, params = savedParams(bp) ?? {}): Promise<RunResult> {
   const only = Object.create(deps.registry) as BlueprintRegistry;
   only.get = () => bp;
   only.save = (b: Blueprint) => b;
@@ -194,7 +194,7 @@ async function runQuietly(bp: Blueprint, deps: SiteCheckDeps): Promise<RunResult
     disableProjectOverlay: true,
     skipLocalStats: true,
   });
-  return runner.run(bp.domain, bp.intent, savedParams(bp) ?? {}, {
+  return runner.run(bp.domain, bp.intent, params, {
     limit: RECORDS_READ,
     noCache: true,
     autoHeal: false,
@@ -276,13 +276,19 @@ async function findRepair(
 ): Promise<{ next?: Blueprint; pulled?: boolean; sawAnotherList: boolean; later?: "sign_in" | "unreachable"; isPointedAt?: boolean }> {
   const run = deps.run ?? ((bp: Blueprint) => runQuietly(bp, deps));
   let sawAnotherList = false;
+  /** A page about one thing can show others beside it. A place that has something for a thing that does not exist reads those. */
+  const readsOthers = async (candidate: Blueprint, count: number): Promise<boolean> => {
+    const nobody = count === 1 && !deps.run ? forNothing(candidate, savedParams(broken) ?? {}) : null;
+    const read = nobody ? await runQuietly(candidate, deps, nobody).catch(() => null) : null;
+    return Boolean(read?.ok && read.items.length > 0);
+  };
   const accept = async (candidate: Blueprint | undefined): Promise<Blueprint | undefined> => {
     if (!candidate?.tier1_http || isEffectiveWriteBlueprint(candidate)) return undefined;
     const res = await run(candidate);
     if (!res.ok) return undefined;
     const filled = filledFields(res.items);
     const complete = (before?.fields ?? []).every((name) => filled.includes(name));
-    if (before?.known?.length && complete && lostInputs(broken, candidate).length === 0 && returnsSameList(before.known, hashed(res.items))) return candidate;
+    if (before?.known?.length && complete && lostInputs(broken, candidate).length === 0 && returnsSameList(before.known, hashed(res.items)) && !(await readsOthers(candidate, before.known.length))) return candidate;
     sawAnotherList = true;
     return undefined;
   };
@@ -311,7 +317,7 @@ async function findRepair(
   const known = recallRun(broken.id);
   if (known) {
     const done = await repairFromMemory(broken, known, deps, allowBrowser).catch(() => null);
-    if (done?.ok && !done.isPartial && !whyNotReplaced(broken, done.blueprint, known, done.items, { isAlone: true })) return { next: { ...done.blueprint, version: broken.version + 1 }, sawAnotherList, isPointedAt: done.way === "model" };
+    if (done?.ok && !done.isPartial && !whyNotReplaced(broken, done.blueprint, known, done.items, { isAlone: true }) && !(await readsOthers(done.blueprint, known.records.length))) return { next: { ...done.blueprint, version: broken.version + 1 }, sawAnotherList, isPointedAt: done.way === "model" };
     if (done && !done.ok && (done.signedOut || done.noAnswer)) return { sawAnotherList, later: done.signedOut ? "sign_in" : "unreachable" };
   }
   if (!broken.sessionRequired) {

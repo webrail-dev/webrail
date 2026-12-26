@@ -173,6 +173,17 @@ function collectLists({ nouns, maxRows, isSearch, onlyTerm = false }: { nouns: s
     }
     return out;
   };
+  /** Parts of a page with a purpose of their own. What stands before one of them is the name of something else. */
+  const OWN_PART = "nav,footer,header,aside,dialog,[role=navigation],[role=contentinfo],[role=banner],[role=complementary],[role=dialog],[role=alertdialog],[aria-modal=true]";
+  /** Laid over the page, such as a word about cookies: a dialog, or a strip that stays where it is and is no whole page. */
+  const isLaidOver = (el: Element): boolean => {
+    for (let e: Element | null = el; e && e !== document.body; e = e.parentElement) {
+      if (e.matches("dialog,[role=dialog],[role=alertdialog],[aria-modal=true]")) return true;
+      const r = e.getBoundingClientRect();
+      if (r.width * r.height < pageWidth * (window.innerHeight || 800) * 0.5 && getComputedStyle(e).position === "fixed") return true;
+    }
+    return false;
+  };
   /** What stands over the list, or nothing when only the page has a name. */
   const labelOf = (box: Element): string => {
     for (let e: Element | null = box, up = 0; e && up < 5; e = e.parentElement, up++) {
@@ -181,6 +192,7 @@ function collectLists({ nouns, maxRows, isSearch, onlyTerm = false }: { nouns: s
       const by = e.getAttribute("aria-labelledby");
       const named = by ? document.getElementById(by.split(/\s+/)[0]!) : null;
       if (named) return tidy(named.textContent).slice(0, 120);
+      if (e.matches(OWN_PART)) return "";
       for (let p = e.previousElementSibling, n = 0; p && n < 3; p = p.previousElementSibling, n++) {
         // The part before it can be the line before, and what stands there is the name of an entry.
         if (p.tagName === e.tagName && p.className && p.className === e.className) continue;
@@ -290,6 +302,7 @@ function collectLists({ nouns, maxRows, isSearch, onlyTerm = false }: { nouns: s
         // The heading of the whole page can stand right before them.
         if (isLegal && !nouns.some((n) => /^(?:links?|legal|polic|terms|privacy|foot|menu|nav)/.test(n))) continue;
         if ((place === 0.15 || isFoot(box)) && !isAsked) continue;
+        if (members.length < 5 && !isAsked && isLaidOver(box)) continue;
         const about = `${label} ${named.slice(0, 5).map((n) => { try { return n.url ? new URL(n.url).pathname : ""; } catch { return ""; } }).join(" ")}`.toLowerCase();
         const share = nouns.length > 0 ? nouns.filter((n) => about.includes(n)).length / nouns.length : 0;
         // A list that is called by every word of the action is the one that was asked for.
@@ -521,6 +534,10 @@ export function isSameAsScreen(items: ExtractedItem[], list: ScreenList): boolea
   return shareOnScreen(items, list.rows, isRow) >= MIN_SHARE_ON_SCREEN;
 }
 
+/** How many of the first rows on the screen are among the records, called and linked as they are there. */
+export const rowsFound = (items: ExtractedItem[], list: ScreenList): number =>
+  list.rows.slice(0, 10).filter((row) => items.some((item) => (row.url && item.url ? alike(item.url, row.url) : alike(item.title, row.title)) && (alike(item.title, row.title) || startsRow(row, item.title)))).length;
+
 /** Names from the data that stand inside the rows of the page, one for each row. */
 function namesWithin(body: string, list: ScreenList): ExtractedItem[] {
   const rows = list.rows.slice(0, 10);
@@ -704,6 +721,35 @@ export function withinItsPlace(body: string, itemSelector: string, list: ScreenL
     }
   }
   return itemSelector;
+}
+
+/**
+ * Menus and offers beside the list can be made of the same rows, and those have no name in the place where a row of the
+ * list has it. When there are many of them, only the rows in the box of the list are meant.
+ */
+export function inItsBox(body: string, itemSelector: string, title: string | undefined, list: ScreenList): string {
+  if (!title || title === "@self" || itemSelector.includes(",")) return itemSelector;
+  const $ = loadPage(body);
+  const rows = $(itemSelector).toArray().slice(0, READ_ROWS);
+  type Node = (typeof rows)[number];
+  const nameOf = (row: Node) => tidyWords($(row).find(title).first().text());
+  if (rows.filter((row) => nameOf(row) !== "").length >= rows.length * 0.9) return itemSelector;
+  const names = new Set(list.rows.map((row) => tidyWords(row.title)));
+  const boxes = new Map<Node, Node[]>();
+  for (const row of rows) {
+    const box = $(row).parent().get(0) as Node | undefined;
+    if (box) boxes.set(box, [...(boxes.get(box) ?? []), row]);
+  }
+  const shownIn = (inside: Node[]) => new Set(inside.map(nameOf).filter((name) => names.has(name))).size;
+  const [box, inside] = [...boxes].sort((x, y) => shownIn(y[1]) - shownIn(x[1]))[0] ?? [];
+  if (!box || !inside || shownIn(inside) < Math.min(3, names.size) || inside.filter((row) => nameOf(row) !== "").length < inside.length * 0.75) return itemSelector;
+  const last = itemSelector.split(/[\s>]+/).at(-1)!;
+  for (const name of ($(box).attr("class") ?? "").split(/\s+/).filter((one) => /^[a-z][\w-]{2,60}$/i.test(one)).slice(0, 20)) {
+    const bound = `.${name} > ${last}`;
+    if ($(`.${name}`).length === 1 && $(bound).length === inside.length) return bound;
+  }
+  const id = $(box).attr("id");
+  return id && /^[a-z][\w-]{2,60}$/i.test(id) && $(`#${id} > ${last}`).length === inside.length ? `#${id} > ${last}` : itemSelector;
 }
 
 export function findOnScreen(answer: { body: string; json: boolean }, list: ScreenList, pageUrl: string): ScreenRules | null {
