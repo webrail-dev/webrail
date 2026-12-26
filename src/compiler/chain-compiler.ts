@@ -306,6 +306,9 @@ export function compileMultiStepChain(
     }
   }
 
+  // An answer that repeats what the caller says is not where it comes from.
+  for (const value of enteredValues) producerMap.delete(value);
+
   // Backward BFS/DFS from targetIdx to find minimal upstream dependency chain
   const stepExtracts = new Map<number, PreFlightExtract[]>();
   const stepParamReplacements = new Map<

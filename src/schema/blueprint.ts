@@ -388,6 +388,8 @@ export const PreFlightStepSchema = z.object({
   headers: z.record(z.string(), z.string().max(512)).optional(),
   bodyTemplate: z.string().max(16_384).optional(),
   extract: z.array(PreFlightExtractSchema).max(12).default([]),
+  /** Mark of the page where this worked. The request is only sent when the very same page comes. */
+  same: z.string().max(24).optional(),
 });
 
 export const PaginationSchema = z.object({
@@ -450,6 +452,22 @@ export const DEFAULT_BLOCK_INDICATORS: string[] = [
   "Checking your browser before accessing",
 ];
 
+/** One line of a page. `{{name}}` stands for an input, `{{#}}` for any number. */
+const ShownLineSchema = z.string().min(1).max(200);
+
+const MarkSchema = z.string().max(24);
+/**
+ * Marks of what the answers to a request said when it had worked: what each of them had, everything that any of them
+ * said, where it was another value each time, where the same value came back, and what the page showed of it.
+ */
+const AnswerSchema = z.object({
+  always: z.array(MarkSchema).max(1_500),
+  known: z.array(MarkSchema).max(3_000),
+  open: z.array(MarkSchema).max(1_500).default([]),
+  fixed: z.array(MarkSchema).max(1_500).default([]),
+  shown: z.array(MarkSchema).max(1_500).default([]),
+});
+
 export const Tier1HttpSchema = z.object({
   method: z.enum(["GET", "POST", "PUT", "PATCH", "DELETE"]).default("GET"),
   urlTemplate: z.string().min(1).max(2048),
@@ -491,6 +509,8 @@ export const Tier1HttpSchema = z.object({
   dedupeBy: z.string().optional(),
   /** Opt-in editorial filtering (boilerplate region skip, min paragraph len, empty heading skip) for auto-inferred section rules. */
   editorialFilter: z.boolean().optional(),
+  /** How the site answered this request when the page showed that it had worked. */
+  answer: AnswerSchema.optional(),
   // Field map (reject __proto__/constructor/prototype keys BEFORE Zod record parsing)
   fields: z.preprocess(
     (val) => {
@@ -520,6 +540,9 @@ export const Tier1HttpSchema = z.object({
   ),
 });
 
+/** What a button or a field is called, so that it is found again where it moved to. */
+const NamedControlSchema = z.object({ role: z.string().max(20), name: z.string().min(1).max(80), near: z.string().max(80).optional(), /** Mark of what stands in the box around it. */ row: z.string().max(24).optional(), /** Mark of what stands around that. */ around: z.string().max(24).optional(), entry: z.boolean().optional(), freely: z.boolean().optional(), /** Mark of the kinds of boxes around it. */ place: z.string().max(24).optional(), /** Marks of where it stands, seen from the heading of the page. */ spots: z.array(z.string().max(24)).max(20).optional(), /** Marks of rows on other pages that somebody has said yes to. */ rows: z.array(z.string().max(24)).max(50).optional(), /** Any number may stand in the name. */ anyNumber: z.boolean().optional(), /** No other had this name when it was saved. */ alone: z.boolean().optional() });
+
 export const DomStepSchema = z.discriminatedUnion("action", [
   z.object({
     action: z.literal("goto"),
@@ -527,6 +550,8 @@ export const DomStepSchema = z.discriminatedUnion("action", [
     waitUntil: z
       .enum(["domcontentloaded", "load", "networkidle"])
       .default("domcontentloaded"),
+    /** The input that names another page of the same site to do this on. */
+    pageInput: z.string().regex(/^[a-z][a-z0-9_]{0,63}$/i).optional(),
   }),
   z.object({
     action: z.literal("waitForSelector"),
@@ -539,12 +564,15 @@ export const DomStepSchema = z.discriminatedUnion("action", [
   }),
   z.object({
     action: z.literal("fill"),
+    /** The page has this from the start, so nothing is typed when it is what is wanted. */
+    asIs: z.string().max(60).optional(),
     selector: z
       .string()
       .min(1)
       .max(200)
       .refine(isSafeCssSelector, "Unsafe or overly complex CSS selector rejected"),
     valueTemplate: z.string().max(512),
+    control: NamedControlSchema.optional(),
   }),
   z.object({
     action: z.literal("select"),
@@ -554,6 +582,7 @@ export const DomStepSchema = z.discriminatedUnion("action", [
       .max(200)
       .refine(isSafeCssSelector, "Unsafe or overly complex CSS selector rejected"),
     valueTemplate: z.string().max(512),
+    control: NamedControlSchema.optional(),
   }),
   z.object({
     action: z.literal("click"),
@@ -564,6 +593,11 @@ export const DomStepSchema = z.discriminatedUnion("action", [
       .refine(isSafeCssSelector, "Unsafe or overly complex CSS selector rejected"),
     /** Optional explicit submit annotation for showBrowser draft gating. */
     isSubmit: z.boolean().optional(),
+    control: NamedControlSchema.optional(),
+    /** It stood in a box over the page before anything was done, so it may not be there the next time. Then that is asked soon. */
+    maybe: z.boolean().optional(),
+    /** The input that says which one of several is pressed. Its name stands in `control.name`. */
+    choice: z.string().regex(/^[a-z][a-z0-9_]{0,63}$/i).optional(),
   }),
   z.object({
     action: z.literal("press"),
@@ -575,6 +609,7 @@ export const DomStepSchema = z.discriminatedUnion("action", [
     key: z.string().min(1).max(32),
     /** Optional explicit submit annotation for showBrowser draft gating. */
     isSubmit: z.boolean().optional(),
+    control: NamedControlSchema.optional(),
   }),
   z.object({
     action: z.literal("waitMs"),
@@ -618,6 +653,43 @@ export const Tier2DomSchema = z
       .max(5)
       .optional(),
     dedupeBy: z.string().optional(),
+    /** The site shows this page only in an ordinary browser window. */
+    window: z.boolean().optional(),
+    /** Other sites that the page led to when it was done, such as one that takes the request. */
+    hosts: z.array(z.string().max(253)).max(5).optional(),
+    /** A page of the site that is opened after the last press to see whether it was done, such as the cart. */
+    check: z.string().url().max(2048).optional(),
+    /** Words on the page that say that it worked. Empty until somebody who can read has pointed at them. */
+    shows: z.array(ShownLineSchema).max(8).optional(),
+    /** What is known already, as marks. Whatever is not among it is asked. */
+    seen: z
+      .object({
+        /** Lines that stood there when it had worked, and lines that said that it had not. */
+        worked: z.array(MarkSchema).max(3_000).default([]),
+        failed: z.array(MarkSchema).max(200).default([]),
+        /** Cards of other things that somebody has said change each time. */
+        beside: z.array(MarkSchema).max(20).default([]),
+        /** What the page sent first each time that it had worked, and what it sent after that when it was done the first time. */
+        sends: z.array(MarkSchema).max(20).default([]),
+        later: z.array(MarkSchema).max(20).default([]),
+        /** Other hosts that took a change then and said that it was fine. */
+        hosts: z.array(MarkSchema).max(10).default([]),
+        /** Boxes that lay over the page, and what was pressed on them. Without that they are passed by. */
+        covers: z.array(z.object({ is: MarkSchema, press: z.string().max(120).optional(), /** Any number may stand in it. */ anyNumber: z.boolean().optional() })).max(20).default([]),
+      })
+      .optional(),
+    /** What the page sent then. It is used once runs with other values have sent exactly what it predicts. */
+    request: z
+      .object({
+        http: Tier1HttpSchema.pick({ method: true, urlTemplate: true, queryParams: true, headers: true, bodyTemplate: true, preFlight: true }),
+        /** Inputs that were not yet seen with another value, each with a mark of the first one. */
+        unseen: z.record(z.string().max(64), z.string().max(24)).default({}),
+        /** How the site answered it when the page showed that it had worked. */
+        answer: AnswerSchema.optional(),
+        /** How often it was used and did not do the same. */
+        failed: z.number().int().min(0).default(0),
+      })
+      .optional(),
     fields: z.record(z.string(), FieldExtractRuleSchema).default({}),
   })
   .superRefine((val, ctx) => {
@@ -857,13 +929,19 @@ export function detectPlaintextSecretOrCard(raw: unknown): string | null {
   return null;
 }
 
+/** A value the page hands out for each visit is no secret of anybody, as long as only its place is saved. */
+export const isPageTokenHeader = (name: string, value: string): boolean =>
+  (/^x-(?:csrf|xsrf)-token$/i.test(name.trim()) && /^\{\{\s*csrfToken\d*\s*\}\}$/.test(value)) ||
+  // What a site gives to every visitor, asked for anew each time (guest-token.ts).
+  (/^(?:authorization|x-auth-token|x-access-token|x-session-token)$/i.test(name.trim()) && /^(?:Bearer )?\{\{guestToken\}\}$/.test(value));
+
 export function sanitizeHeaders(
   headers?: Record<string, string>,
 ): Record<string, string> {
   if (!headers) return {};
   const clean: Record<string, string> = {};
   for (const [k, v] of Object.entries(headers)) {
-    if (!FORBIDDEN_HEADERS.has(k.toLowerCase().trim())) {
+    if (!FORBIDDEN_HEADERS.has(k.toLowerCase().trim()) || isPageTokenHeader(k, v)) {
       clean[k] = v;
     }
   }
@@ -1013,7 +1091,7 @@ const BENIGN_CODE_PARAM_KEYS = new Set([
   "hs_code",
 ]);
 
-function namesPassword(rawKey: string): boolean {
+export function namesPassword(rawKey: string): boolean {
   // Without accents, and with the letters that are not Latin
   const word = rawKey
     .slice(0, 200)
@@ -1047,6 +1125,8 @@ export interface SecretParts {
 }
 
 function isSecretPart(name: string, value: string, typed?: SecretParts): boolean {
+  // A field that was left empty has no secret in it, whatever it is called.
+  if (value === "") return false;
   return isSensitiveParamKey(name) || isSensitiveSecretValue(value) || (typed?.isSecret(name, value) ?? false);
 }
 
@@ -1112,6 +1192,12 @@ function decodeMultiSafe(raw: string, maxPasses = 3): string {
   return cur;
 }
 
+/** "Fabric-Storage-Box-P-09984-H" is the name of a page, although it has capitals and numbers. None of its parts is a key. */
+const isNameOfPage = (segment: string): boolean => {
+  const parts = segment.split(/[-_+.]+/);
+  return parts.filter((part) => /^[A-Za-z]?[a-z]{3,}$/.test(part)).length >= 2 && !parts.some((part) => part.length >= 10 && isSensitiveSecretValue(part));
+};
+
 export function scrubUrlPathTokens(urlTemplate: string, typed?: SecretParts): {
   urlTemplate: string;
   scrubbed: string[];
@@ -1158,7 +1244,7 @@ export function scrubUrlPathTokens(urlTemplate: string, typed?: SecretParts): {
           : "redacted";
       }
     }
-    if (precededBySensitive || isSensitiveSecretValue(decoded) || typed?.isSecretPath(decoded)) {
+    if (precededBySensitive || (isSensitiveSecretValue(decoded) && !isNameOfPage(decoded)) || typed?.isSecretPath(decoded)) {
       const name = toSafeTemplateParamName(
         precededBySensitive ? `${prevSeg}_token` : "path_token",
         "path_token",
@@ -1357,6 +1443,10 @@ function scrubCredentialsFromHeaders(
   let count = 0;
   for (const [k, v] of Object.entries(headers)) {
     const lower = k.toLowerCase().trim();
+    if (isPageTokenHeader(k, v)) {
+      clean[k] = v;
+      continue;
+    }
     if (
       FORBIDDEN_HEADERS.has(lower) ||
       isPaymentPciParamKey(k) ||
@@ -1763,8 +1853,25 @@ export function scrubBlueprintCredentials(bp: Blueprint, typed?: SecretParts): {
       }
       return out;
     };
+    const sent = nextTier2.request?.http;
+    const inSent = (name: string) => void name;
+    // A request that holds a secret of its own is not kept as a prediction. The steps do without it.
+    const secretsIn = (r: Pick<NonNullable<typeof sent>, "urlTemplate" | "queryParams" | "bodyTemplate"> & { headers?: Record<string, string> }) =>
+      scrubCredentialsFromUrl(r.urlTemplate, inSent, typed).count +
+      scrubCredentialsFromQueryMap(r.queryParams, inSent, typed).count +
+      scrubCredentialsFromHeaders(r.headers, typed).count +
+      scrubBodyCredentials(r.bodyTemplate, inSent, typed).count;
+    const isSentClean = !sent || [sent, ...(sent.preFlight ?? [])].every((r) => secretsIn(r) === 0);
+    const isCheckClean = !nextTier2.check || scrubCredentialsFromUrl(nextTier2.check, inSent, typed).count === 0;
+    // A line of the page can hold a key that was made just then.
+    const isOpen = (line: string) => !line.split(/[\s"'<>()]+/).some((word) => word.length >= 8 && isSensitiveSecretValue(word));
+    const shows = nextTier2.shows?.filter(isOpen);
+    if (shows && shows.length < nextTier2.shows!.length) scrubbedCount++;
     nextTier2 = {
       ...nextTier2,
+      ...(shows ? { shows: shows.length > 0 ? shows : [] } : {}),
+      ...(isSentClean ? {} : { request: undefined }),
+      ...(isCheckClean ? {} : { check: undefined }),
       fields: scrubTier2FieldPrefixes(nextTier2.fields),
       steps: nextTier2.steps
         .filter((step) => {

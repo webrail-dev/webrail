@@ -48,20 +48,21 @@ function machineKey(): Buffer {
   return Buffer.from(fs.readFileSync(file, "utf-8").trim(), "base64");
 }
 
-function seal(memory: Memory): string {
+/** Something that only this computer can read again, and only under the name it was kept by. */
+export function seal(content: { id: string }): string {
   const iv = crypto.randomBytes(12);
   const cipher = crypto.createCipheriv("aes-256-gcm", machineKey(), iv);
-  cipher.setAAD(Buffer.from(memory.id));
-  const data = Buffer.concat([cipher.update(JSON.stringify(memory), "utf-8"), cipher.final()]);
+  cipher.setAAD(Buffer.from(content.id));
+  const data = Buffer.concat([cipher.update(JSON.stringify(content), "utf-8"), cipher.final()]);
   return JSON.stringify({ version: 1, iv: iv.toString("base64"), tag: cipher.getAuthTag().toString("base64"), data: data.toString("base64") });
 }
 
-function open(raw: string, id: string): Memory {
+export function open<T = Memory>(raw: string, id: string): T {
   const box = JSON.parse(raw) as { iv: string; tag: string; data: string };
   const decipher = crypto.createDecipheriv("aes-256-gcm", machineKey(), Buffer.from(box.iv, "base64"));
   decipher.setAAD(Buffer.from(id));
   decipher.setAuthTag(Buffer.from(box.tag, "base64"));
-  return JSON.parse(Buffer.concat([decipher.update(Buffer.from(box.data, "base64")), decipher.final()]).toString("utf-8")) as Memory;
+  return JSON.parse(Buffer.concat([decipher.update(Buffer.from(box.data, "base64")), decipher.final()]).toString("utf-8")) as T;
 }
 
 function fileOf(id: string): string {
@@ -78,7 +79,7 @@ export function recallRun(id: string): KnownRun | undefined {
   try {
     const memory = open(fs.readFileSync(fileOf(id), "utf-8"), id);
     return memory?.version === 1 && memory.id === id && Array.isArray(memory.records)
-      ? { params: memory.params ?? {}, records: memory.records, ...(Array.isArray(memory.sizes) ? { sizes: memory.sizes } : {}) }
+      ? { params: memory.params ?? {}, records: memory.records, ...(Array.isArray(memory.sizes) ? { sizes: memory.sizes } : {}), ...(typeof memory.total === "number" ? { total: memory.total } : {}), ...(memory.isCut === true ? { isCut: true } : {}) }
       : undefined;
   } catch {
     return undefined;
@@ -93,8 +94,15 @@ export function lostFields(known: KnownRun | undefined, items: ExtractedItem[]):
   return [...names].filter((n) => known.records.filter((r) => r[n]).length >= known.records.length / 2 && !now.some((r) => r[n]));
 }
 
+/** How long the list was. A run that asks for less does not forget what an earlier one with the same inputs has found out. */
+function lengthOf(items: ExtractedItem[], limit: number | undefined, params: KnownRun["params"], before: KnownRun | undefined): Pick<KnownRun, "total" | "isCut"> {
+  if (limit !== undefined && items.length < limit) return { total: items.length };
+  const inputsOf = (all: KnownRun["params"]): string => JSON.stringify(Object.entries(all).filter(([name]) => name !== "limit").sort(([a], [b]) => (a < b ? -1 : 1)));
+  return before?.total !== undefined && before.total >= items.length && inputsOf(before.params) === inputsOf(params) ? { total: before.total } : { isCut: true };
+}
+
 /** Never fails the run it describes. */
-export function rememberRun(id: string, params: Record<string, unknown>, items: ExtractedItem[], opts: { afterRepair?: boolean } = {}): void {
+export function rememberRun(id: string, params: Record<string, unknown>, items: ExtractedItem[], opts: { afterRepair?: boolean; /** How many entries were asked for. With fewer than that the list was a whole one. */ limit?: number } = {}): void {
   if (isOff() || items.length === 0) return;
   try {
     const target = fileOf(id);
@@ -108,7 +116,7 @@ export function rememberRun(id: string, params: Record<string, unknown>, items: 
     }
     // A page that lost a field is remembered as it was, or the field could not be found again.
     if (!opts.afterRepair && lostFields(recallRun(id), items).length > 0) return;
-    const memory: Memory = { version: 1, id, params: plain, records: printRecords(items), sizes: sizeRecords(items) };
+    const memory: Memory = { version: 1, id, params: plain, records: printRecords(items), sizes: sizeRecords(items), ...lengthOf(items, opts.limit, plain, recallRun(id)) };
     if (memory.records.length === 0) return;
     fs.mkdirSync(folder(), { recursive: true, mode: 0o700 });
     const tmp = `${target}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;

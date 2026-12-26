@@ -647,7 +647,7 @@ export function computeAgentReadinessGrade(input: AgentReadinessInput): AgentRea
     score = 15;
     grade = "F";
     headline =
-      "Anti-bot or WAF challenge blocks direct HTTP agents. Webrail never bypasses bot walls.";
+      "Anti-bot or WAF challenge blocks direct HTTP agents.";
     agentTaxLabel = "Blocked: anti-bot / WAF challenge";
   } else if (boundary === "http_error") {
     score = 20;

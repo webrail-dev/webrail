@@ -604,6 +604,60 @@ const LOGOUT_HELP = help({
   examples: ["webrail logout", "webrail session delete app.example.com    (one site only)"],
 });
 
+export const CHROME_HELP = help({
+  usage: ["webrail chrome [on [site] | off | status] [--json]"],
+  about: ["Read sites that block webrail in a new tab of the Chrome you use every day. It asks you before the first page. Mac only."],
+  body: [
+    "  webrail chrome on         Turn it on again. Only a person at a terminal can do that",
+    "  webrail chrome on <site>  Also for a site that refuses and does not say why",
+    "  webrail chrome off        Never use your Chrome. Some features may be limited",
+    "  webrail chrome status     Whether it is on (the default)",
+  ],
+  options: [["--json", "Print the result as JSON"]],
+  notes: ["The page is read signed in as you, and the agent that asked gets what it says.", "Some sites can only be read this way. They do not work while it is off."],
+  examples: ["webrail chrome on", "webrail chrome on shop.example.com", "webrail chrome off"],
+});
+
+export const ANSWER_HELP = help({
+  usage: ['webrail answer <site> <action> <id> yes|no [--words "…"] [--beside]', 'webrail answer <site> <action> <id> --press "…" [--any-number]'],
+  about: ["Answer once what webrail asked. It is remembered with the action."],
+  body: [
+    "  A run asks when a page shows something that it never showed when the action worked:",
+    "    after the last press   Did it work? yes or no, and the words on the page that say so",
+    "    a box over the page    What to press on it, or yes to go on without answering it",
+    "    a button that is gone  Which one it is now, or no when it is not needed any more",
+  ],
+  options: [["--words", "The words on the page that say so, without names"], ["--beside", "What is new is only shown beside it and changes each time, such as suggestions"], ["--press", "What to press"], ["--any-number", "Only a number in the button or the box changes"], ["--json", "Print the result as JSON"]],
+  notes: ["After an answer about a result nothing is sent."],
+  examples: ['webrail answer shop.example.com add_to_cart q_1a2b3c4d5e yes --words "Added to your cart"', 'webrail answer shop.example.com add_to_cart q_1a2b3c4d5e --press "Reject all"'],
+});
+
+export const WATCH_HELP = help({
+  usage: ["webrail watch <site> <action> [--<input> <value>] [options]", "webrail watch [list | check | remove <id> | background <on|off|status>]"],
+  about: ["Check a site again and again and hear about what is different: a lower price, back in stock, a new entry, another status."],
+  body: [
+    "  webrail watch                  What is watched, and when it was last checked",
+    "  webrail watch check [id]       Check now and print the differences (--daemon: keep checking)",
+    "  webrail watch remove <id>      Stop watching",
+    "  webrail watch background on    Check whenever you are logged in to this computer",
+  ],
+  options: [
+    ["--every <time>", "How often: 30m, 1h, 1d (default: 1h, at least 5m)"],
+    ["--on <kinds>", "Only these: new, gone, price, price-drop, stock, back-in-stock, changed"],
+    ["--below <price>", "Only prices at or under this"],
+    ["--session [name]", "Use the saved sign-in of the site"],
+    ["--webhook <url>", "Send it to Slack, Discord or your own address as well"],
+    ["--no-desktop", "No message on this computer (the default when there is a webhook)"],
+    ["--params <json>", "The inputs of the action as JSON"],
+    ...JSON_OPTIONS,
+  ],
+  notes: ["What was seen stays on this computer, encrypted. A site that does not answer is never reported as empty."],
+  examples: [
+    'webrail watch allbirds.com search_products --query "wool runner" --on price-drop,back-in-stock',
+    "webrail watch app.example.com list_invoices --session --every 1d --on new,changed",
+  ],
+});
+
 export const SITES_HELP = help({
   usage: ["webrail sites [domain] [options]", "webrail sites check [domain] [options]"],
   about: ["See whether the sites you use still work, and repair the ones whose page changed."],
@@ -919,12 +973,30 @@ export const REPORT_WRITES_HELP = help({
   examples: ["webrail account report-writes on"],
 });
 
+export const SHARE_SIGNED_IN_HELP = help({
+  usage: ["webrail account share-signed-in [on | off | status] [--json]", "webrail account share-signed-in preview <site> <action>"],
+  about: [
+    "Actions on sites you sign in to stay on this machine. Turn this on to help each other: when five",
+    "independent companies have the very same action, others get it ready-made after they sign in.",
+    "It is off until you turn it on.",
+  ],
+  options: [["--json", "Print the result as JSON"]],
+  notes: [
+    "First only a fingerprint is sent, which nobody can read. The bare request behind it follows only when",
+    "five companies sent the same fingerprint, so what only your company has never leaves this machine.",
+    "It holds no values, cookies, names or answers: `preview` shows it. Sites of banks, health care and",
+    "governments, addresses of one company, and actions that need a key are never offered.",
+  ],
+  examples: ["webrail account share-signed-in preview app.example.com list_invoices", "webrail account share-signed-in on"],
+});
+
 export const ACCOUNT_HELP = help({
   usage: ["webrail account <command> [options]"],
   about: ["Reports and settings of the account you are connected to."],
   body: [
     "  webrail account repairs                         Actions you use that broke and were repaired",
     "  webrail account report-writes [on|off|status]   Report writes made on this machine to your audit log",
+    "  webrail account share-signed-in [on|off|status] Offer actions of signed-in sites that others have too",
     "",
     "Run `webrail account <command> --help` for its options.",
   ],
@@ -1130,7 +1202,7 @@ const COMMANDS: Readonly<Record<string, CommandHelp>> = {
     usage: "account <command>",
     summary: "See repaired actions; report local writes to your audit log",
     text: ACCOUNT_HELP,
-    subcommands: { repairs: REPAIRS_HELP, "report-writes": REPORT_WRITES_HELP },
+    subcommands: { repairs: REPAIRS_HELP, "report-writes": REPORT_WRITES_HELP, "share-signed-in": SHARE_SIGNED_IN_HELP },
   },
   whoami: {
     group: "Share with a team",
@@ -1168,6 +1240,24 @@ const COMMANDS: Readonly<Record<string, CommandHelp>> = {
     summary: "Decide which sites and writes are allowed",
     text: POLICY_HELP,
     subcommands: { init: POLICY_INIT_HELP, show: POLICY_SHOW_HELP, check: POLICY_CHECK_HELP },
+  },
+  chrome: {
+    group: "Use actions",
+    usage: "chrome <on|off|status>",
+    summary: "Let sites that refuse everything else be read in your own Chrome (Mac)",
+    text: CHROME_HELP,
+  },
+  answer: {
+    group: "Use actions",
+    usage: "answer <site> <action> <id>",
+    summary: "Answer once what an action asked, and have it remembered",
+    text: ANSWER_HELP,
+  },
+  watch: {
+    group: "Use actions",
+    usage: "watch <site> <action>",
+    summary: "Hear about a lower price, a new entry or another status",
+    text: WATCH_HELP,
   },
   replay: {
     group: "Look back and debug",

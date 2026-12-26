@@ -103,6 +103,11 @@ function wordsOf(intent: string): string[] {
   return intent.replace(/([a-z0-9])([A-Z])/g, "$1_$2").toLowerCase().split(/[^a-z0-9]+/).filter(Boolean).map(singular);
 }
 
+/** The things an action is about, in the singular: "list_cat_breeds" is about a cat and a breed. */
+export function subjectWords(intent: string): Set<string> {
+  return new Set(wordsOf(intent).filter((word) => word.length > 2 && !ACTION_WORDS.has(word)));
+}
+
 const ACTION_WORDS = new Set([
   "list", "search", "find", "get", "fetch", "read", "show", "browse", "top", "latest", "recent", "new", "newest",
   "all", "item", "result", "page", "data", "frontpage", "home", "record", "entry", "feed", "by", "for", "of", "and",
@@ -193,7 +198,8 @@ export function judgeSubject(input: SubjectInput): SubjectVerdict {
     }
   })();
   // `/`, `/en/` and `/us/en/` are all front pages.
-  const isFrontPage = /^\/(?:[a-z]{2}(?:[-_][a-z]{2})?\/?){0,2}$/.test(pagePath);
+  // Each part of its own: "/jobs" and "/shop" are no two languages.
+  const isFrontPage = pagePath.split("/").filter(Boolean).length <= 2 && pagePath.split("/").filter(Boolean).every((part) => /^[a-z]{2}(?:[-_][a-z]{2})?$/.test(part));
   const named = (text: string) => subjects.some((s) => text.includes(s));
   const inLinks = items.filter((it) => named(directories(it.url, input.requestedUrl).join("/"))).length;
   if (inLinks / items.length >= 0.5 || named(source)) return { verdict: "match" };
@@ -203,7 +209,11 @@ export function judgeSubject(input: SubjectInput): SubjectVerdict {
   const label = KINDS[requested[requested.length - 1]!].plural;
   if (found) {
     const compatible = requested.some(
-      (k) => (found === "product" && SOLD_AS_PRODUCT.has(k)) || (found === "article" && WRITTEN_AS_ARTICLE.has(k)),
+      (k) =>
+        (found === "product" && SOLD_AS_PRODUCT.has(k)) ||
+        // What a bookshop sells are books.
+        (k === "product" && (found === "book" || found === "game" || (SOLD_AS_PRODUCT.has(found) && items.some((it) => it.price !== null && it.price !== undefined && it.price !== "")))) ||
+        (found === "article" && WRITTEN_AS_ARTICLE.has(k)),
     );
     // On a page someone chose, an order may well link to its products, so links alone prove nothing there.
     const linksMayMislead = personal && !isFrontPage && !fromSource;

@@ -1,3 +1,4 @@
+import { subjectWords } from "./intent-subject.js";
 import * as cheerio from "cheerio";
 import { loadPage } from "../engine/bounded-dom.js";
 
@@ -13,6 +14,7 @@ import {
   sanitizeBlueprint,
   type Blueprint,
   type FieldExtractRule,
+  type PreFlightStep,
   type SecretParts,
 } from "../schema/blueprint.js";
 import { normalizeDomain } from "../registry/store.js";
@@ -40,6 +42,7 @@ import {
   resolveSafeRecordedDefault,
 } from "./diff-infer.js";
 import type { ScreenRules } from "./screen-list.js";
+import { findConfirmation, findPageTokens, inputsOfForm, withPageTokens, type PageTokens } from "./sent-form.js";
 
 export interface RecordedHtmlPage {
   timestamp: number;
@@ -52,6 +55,8 @@ export interface RecordedHtmlPage {
   requestContentType?: string;
   /** True when the raw captured request (URL, headers, or body) contained PCI signals before normalization. */
   hadPci?: boolean;
+  /** The site answered the form by sending the browser on to this page. */
+  isAfterRedirect?: boolean;
 }
 
 export interface HtmlInferenceResult {
@@ -77,7 +82,7 @@ const PRICE_ONLY_TITLE_RE =
   /^(?:(?:from|dès|ab|starting\s+at|only)\s+)?(?:[$€£¥₩₹]\s?\d[\d.,\s]*|\d[\d.,\s]*\s?(?:[$€£¥₩₹%]|USD|EUR|GBP|KRW|JPY))(?:\s*(?:off|%|only))?$/i;
 
 const METADATA_ONLY_TITLE_RE =
-  /^(?:\d+\s*(?:min(?:ute)?s?\s*read|secs?\s*read|hrs?|hours?|days?|views?|likes?|comments?)|(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\s+\d{1,2},?\s+\d{4}|\d{1,2}\s+(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\s+\d{4})$/i;
+  /^(?:[\d.,]+\s*[kmb]?\+?|\d+\s*(?:min(?:ute)?s?\s*read|secs?\s*read|hrs?|hours?|days?|views?|likes?|comments?)|(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\s+\d{1,2},?\s+\d{4}|\d{1,2}\s+(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\s+\d{4})$/i;
 
 const MACHINE_SLUG_TITLE_RE =
   /^(?:[a-z0-9]+(?:_[a-z0-9]+)+|[a-z0-9]+(?:-[a-z0-9]+){2,})$/;
@@ -152,6 +157,7 @@ const LAYOUT_ENUM_TITLE_RE =
 function scoreJsonArrayCandidate(
   records: Record<string, unknown>[],
   origin: string,
+  isAsked = false,
 ): { score: number; fields: Record<string, FieldExtractRule> } | null {
   if (records.length < 2) return null;
   // Omit persisted `urlPrefix` for same-document embedded JSON so runtime `resp.finalUrl` resolves relative URLs
@@ -183,10 +189,10 @@ function scoreJsonArrayCandidate(
   }
   if (titles.length < 2) return null;
   // Reject internal machine-identifier lists (e.g. "news_news_top", "channel_feed_id")
-  if (machineSlugCount >= Math.ceil(titles.length * 0.5)) return null;
+  if (!isAsked && machineSlugCount >= Math.ceil(titles.length * 0.5)) return null;
   const uniqueTitles = new Set(titles).size;
   const uniqueUrls = new Set(urls).size;
-  const isLowercaseLayoutEnum = titles.every((t) => LAYOUT_ENUM_TITLE_RE.test(t));
+  const isLowercaseLayoutEnum = !isAsked && titles.every((t) => LAYOUT_ENUM_TITLE_RE.test(t));
   const hasDistinctUrls =
     !isLowercaseLayoutEnum &&
     urls.length >= Math.ceil(sample.length * 0.9) &&
@@ -204,11 +210,14 @@ function scoreJsonArrayCandidate(
   return { score, fields };
 }
 
+const bearsName = (key: string, asked: ReadonlySet<string>): boolean => asked.size > 0 && [...subjectWords(key)].some((word) => asked.has(word));
+
 function findBestArray(
   obj: unknown,
   origin: string,
   prefix = "",
   depth = 0,
+  asked: ReadonlySet<string> = new Set(),
 ): { path: string; items: Record<string, unknown>[]; score: number; fields: Record<string, FieldExtractRule> } | null {
   if (depth > 8 || !obj || typeof obj !== "object") return null;
   if (Array.isArray(obj)) {
@@ -216,7 +225,10 @@ function findBestArray(
       (x): x is Record<string, unknown> =>
         Boolean(x) && typeof x === "object" && !Array.isArray(x),
     );
-    const scored = scoreJsonArrayCandidate(records, origin);
+    // A list that bears the name of what was asked for comes before a longer or richer one beside it.
+    const isAsked = bearsName(prefix.split(".").filter((part) => !/^\d+$/.test(part)).at(-1) ?? "", asked);
+    const scored = scoreJsonArrayCandidate(records, origin, isAsked);
+    if (scored && isAsked) scored.score += 60;
     let best: {
       path: string;
       items: Record<string, unknown>[];
@@ -233,7 +245,7 @@ function findBestArray(
         if (!el || typeof el !== "object" || Array.isArray(el)) continue;
         inspected++;
         const subPath = prefix ? `${prefix}.${i}` : String(i);
-        const nested = findBestArray(el, origin, subPath, depth + 1);
+        const nested = findBestArray(el, origin, subPath, depth + 1, asked);
         if (nested && (!best || nested.score > best.score + 15)) {
           best = nested;
         }
@@ -248,16 +260,19 @@ function findBestArray(
     fields: Record<string, FieldExtractRule>;
   } | null = null;
   for (const [k, v] of Object.entries(obj as Record<string, unknown>)) {
-    if (BOILERPLATE_JSON_ARRAY_KEY_RE.test(k)) continue;
+    if (BOILERPLATE_JSON_ARRAY_KEY_RE.test(k) && !bearsName(k, asked)) continue;
     const escapedKey = encodeJsonKeySegment(k);
     const nextPath = prefix ? `${prefix}.${escapedKey}` : escapedKey;
-    const cand = findBestArray(v, origin, nextPath, depth + 1);
+    const cand = findBestArray(v, origin, nextPath, depth + 1, asked);
     if (cand && (!best || cand.score > best.score)) {
       best = cand;
     }
   }
   return best;
 }
+
+const ABOUT_THE_SITE_RE =
+  /^(?:Organization|Corporation|LocalBusiness|Brand|Person|WebSite|(?:Collection|About|Contact|FAQ|Item|Profile|SearchResults)?Page|WebPage(?:Element)?|SiteNavigationElement|WP(?:Header|Footer|SideBar)|BreadcrumbList|SearchAction|ImageObject|ContactPoint|PostalAddress|ItemList|ListItem)$/i;
 
 function tryInferJsonLd(
   $: cheerio.CheerioAPI,
@@ -269,11 +284,16 @@ function tryInferJsonLd(
     if (!raw) continue;
     try {
       const parsed = JSON.parse(raw) as unknown;
-      const nodes: Record<string, unknown>[] = Array.isArray(parsed)
+      const top: Record<string, unknown>[] = Array.isArray(parsed)
         ? parsed.filter((x): x is Record<string, unknown> => Boolean(x) && typeof x === "object")
         : parsed && typeof parsed === "object"
           ? [parsed as Record<string, unknown>]
           : [];
+      const nodes = top.flatMap((node) =>
+        Array.isArray(node["@graph"])
+          ? [node, ...node["@graph"].filter((x): x is Record<string, unknown> => Boolean(x) && typeof x === "object" && !Array.isArray(x))]
+          : [node],
+      );
       for (const node of nodes) {
         const typeVal = typeof node["@type"] === "string" ? node["@type"] : undefined;
         if (typeVal === "ItemList" && Array.isArray(node.itemListElement) && node.itemListElement.length >= 2) {
@@ -298,12 +318,17 @@ function tryInferJsonLd(
           }
         }
       }
-      if (nodes.length >= 2) {
-        const fields = alignSemanticFields(nodes[0], undefined);
-        if (fields.title) {
-          const t = typeof nodes[0]["@type"] === "string" ? nodes[0]["@type"] : undefined;
-          return { jsonLdType: t, fields };
-        }
+      // Several records of one kind are a list. The site, its owner and the page itself are none.
+      const byKind = new Map<string, Record<string, unknown>[]>();
+      for (const node of nodes) {
+        const kind = Array.isArray(node["@type"]) ? node["@type"][0] : node["@type"];
+        if (typeof kind !== "string" || ABOUT_THE_SITE_RE.test(kind)) continue;
+        byKind.set(kind, [...(byKind.get(kind) ?? []), node]);
+      }
+      const [most] = [...byKind].sort((a, b) => b[1].length - a[1].length);
+      if (most && most[1].length >= 2) {
+        const fields = alignSemanticFields(most[1][0]!, undefined);
+        if (fields.title) return { jsonLdType: most[0], fields };
       }
     } catch {
       // ignore malformed JSON-LD
@@ -315,12 +340,13 @@ function tryInferJsonLd(
 function tryInferNextData(
   $: cheerio.CheerioAPI,
   origin: string,
+  intent: string,
 ): { itemsPath?: string; fields: Record<string, FieldExtractRule> } | null {
   const raw = $("script#__NEXT_DATA__").first().html()?.trim();
   if (!raw || raw.length > 1_500_000) return null;
   try {
     const parsed = JSON.parse(raw) as unknown;
-    const found = findBestArray(parsed, origin);
+    const found = findBestArray(parsed, origin, "", 0, subjectWords(intent));
     if (!found || found.items.length < 2) return null;
     // Require either a url/price/summary field or >= 3 rich unique titles so app config blobs never pass
     const hasRichField = Boolean(found.fields.url || found.fields.price || found.fields.summary);
@@ -362,6 +388,7 @@ function chooseBestJsonDedupeBy(
 function tryInferEmbeddedStateJson(
   html: string,
   origin: string,
+  intent: string,
 ): {
   itemsPath: string;
   fields: Record<string, FieldExtractRule>;
@@ -380,7 +407,7 @@ function tryInferEmbeddedStateJson(
     score: number;
   } | null = null;
   for (const entry of embedded) {
-    const found = findBestArray(entry.data, origin);
+    const found = findBestArray(entry.data, origin, "", 0, subjectWords(intent));
     if (!found || !found.path || found.items.length < 4) continue;
     if (!found.fields.title) continue;
     const hasRichField = Boolean(found.fields.url || found.fields.price || found.fields.summary);
@@ -396,7 +423,10 @@ function tryInferEmbeddedStateJson(
     if (avgTitleLen < 4) continue;
     // Reject short external footer/partner link lists in embedded JSON (e.g. regulatory/legal link arrays)
     const urlKey = found.fields.url?.path;
-    if (urlKey && avgTitleLen < 14) {
+    const isAsked = bearsName(found.path.split(".").filter((part) => !/^\d+$/.test(part)).at(-1) ?? "", subjectWords(intent));
+    // The new Next.js sends its menus the same way as its content.
+    if (!isAsked && entry.sourceId === "app:next-stream" && avgTitleLen < 14 && found.items.length < 8) continue;
+    if (urlKey && avgTitleLen < 14 && !isAsked) {
       const pageRoot = getRootHost(origin);
       let extUrls = 0;
       const sampleItems = found.items.slice(0, 10);
@@ -1987,7 +2017,26 @@ const SINGLE_FORM_QUERY_KEY_RE =
  */
 export function inferHtmlBlueprintFromPages(
   pages: RecordedHtmlPage[],
-  opts: {
+  opts: HtmlInferenceOptions,
+): HtmlInferenceResult | null {
+  const steps = new Map<string, PageTokens>();
+  const placeholders = new Set<string>();
+  const ready = pages.map((page) => {
+    if (page.method !== "POST" || !page.postData) return page;
+    const found = findPageTokens(pages, { url: page.url, body: page.postData, contentType: page.requestContentType });
+    if (!found) return page;
+    for (const t of found.tokens) placeholders.add(`{{${t.asParam}}}`);
+    const postData = withPageTokens(page.postData, page.requestContentType, found.tokens);
+    steps.set(postData, found);
+    return { ...page, postData };
+  });
+  const result = inferFromPages(ready, opts, placeholders);
+  const found = result?.selectedPage?.postData !== undefined ? steps.get(result.selectedPage.postData) : undefined;
+  if (!result || !found || !result.blueprint.tier1_http) return result;
+  return { ...result, blueprint: sanitizeBlueprint({ ...result.blueprint, inputs: inputsOfForm(found, result.blueprint.inputs), tier1_http: { ...result.blueprint.tier1_http, preFlight: [found.step] } }) };
+}
+
+interface HtmlInferenceOptions {
     intent: string;
     domain?: string;
     visibility?: "public" | "private";
@@ -2004,7 +2053,12 @@ export function inferHtmlBlueprintFromPages(
     /** What a person typed or chose. It becomes an input whatever its field is called. */
     enteredValues?: ReadonlySet<string>;
     secrets?: SecretParts;
-  },
+}
+
+function inferFromPages(
+  pages: RecordedHtmlPage[],
+  opts: HtmlInferenceOptions,
+  pageTokens: ReadonlySet<string>,
 ): HtmlInferenceResult | null {
   if (pages.length === 0) return null;
 
@@ -2243,6 +2297,7 @@ export function inferHtmlBlueprintFromPages(
         sharedSearchValToParam: htmlSearchValToParam,
         typedSearchValues: typedCandidates,
         runtimeVerifyParams,
+        compilerExactBodyPlaceholders: pageTokens,
         ...(opts.enteredValues ? { enteredValues: opts.enteredValues } : {}),
         secrets: opts.secrets,
       });
@@ -2320,6 +2375,7 @@ export function inferHtmlBlueprintFromPages(
             ...(seen.embeddedSource ? { embeddedSource: seen.embeddedSource, isExactPath: true } : {}),
             ...(seen.itemsPath ? { itemsPath: seen.itemsPath } : {}),
             ...(seen.itemSelector ? { itemSelector: seen.itemSelector } : {}),
+            ...(seen.dedupeBy ? { dedupeBy: seen.dedupeBy } : {}),
             fields: seen.fields,
           },
           outputContract: { minItems: 1, requiredFields: [seen.fields.title ? "title" : Object.keys(seen.fields)[0]!], minFieldCoverage: 0.7 },
@@ -2377,6 +2433,47 @@ export function inferHtmlBlueprintFromPages(
       continue;
     }
 
+    // A form that was sent: what counts is that the site says it took it. Its menus and its lists say nothing about that.
+    if (primaryMethod === "POST" && effectiveActionKind === "write" && !inferKeyValueTableRule(primary.html)) {
+      const before = pages.filter((p) => (p.method ?? "GET") === "GET" && p.timestamp <= primary.timestamp && p.html !== primary.html).at(-1);
+      const entered = [...(opts.enteredValues ?? []), ...typedCandidates, ...new URLSearchParams(primary.postData ?? "").values()];
+      const said = findConfirmation(primary.html, before, entered);
+      if (said) {
+        return {
+          blueprint: sanitizeBlueprint({
+            id: `${domain}/${opts.intent}`,
+            domain,
+            intent: opts.intent,
+            actionKind: effectiveActionKind,
+            visibility: opts.visibility ?? "public",
+            orgId: opts.orgId,
+            description: `Sends the form (POST ${urlObj.pathname}) and reads the confirmation`,
+            version: 1,
+            updatedAt: new Date().toISOString(),
+            source: "learned",
+            inputs,
+            tier1_http: {
+              method: primaryMethod,
+              urlTemplate,
+              queryParams: Object.keys(queryParams).length > 0 ? queryParams : undefined,
+              headers: requestHeaders,
+              ...(bodyTemplate !== undefined ? { bodyTemplate } : {}),
+              impersonate: baseImpersonate,
+              responseType: "html",
+              itemSelector: "body",
+              fields: said.fields,
+            },
+            outputContract: { minItems: 1, requiredFields: ["title"], minFieldCoverage: 0.7 },
+          }),
+          responseType: "html",
+          twoUrlDiffUsed,
+          selectorSummary: "the confirmation of the site",
+          selectedPage: primary,
+          ...(verifyParamPayload ? { runtimeVerifyParams: verifyParamPayload } : {}),
+        };
+      }
+    }
+
     // Tier A: JSON-LD embedded inside HTML
     const jsonLd = tryInferJsonLd($, primary.url);
     if (jsonLd) {
@@ -2421,7 +2518,7 @@ export function inferHtmlBlueprintFromPages(
     }
 
     // Tier B: Next.js __NEXT_DATA__ embedded inside HTML
-    const nextData = tryInferNextData($, primary.url);
+    const nextData = tryInferNextData($, primary.url, opts.intent);
     if (nextData) {
       const bp = sanitizeBlueprint({
         id: `${domain}/${opts.intent}`,
@@ -2465,7 +2562,7 @@ export function inferHtmlBlueprintFromPages(
 
     // Tier B2: Embedded SSR JSON hydration state (`<script type="application/json">` or `window.* = {...}`)
     // Require `url` or `price` on embedded JSON so unlinked secondary widgets never preempt rich linked HTML cards.
-    const embeddedJson = tryInferEmbeddedStateJson(primary.html, primary.url);
+    const embeddedJson = tryInferEmbeddedStateJson(primary.html, primary.url, opts.intent);
     if (embeddedJson && (embeddedJson.fields.url || embeddedJson.fields.price)) {
       const bp = sanitizeBlueprint({
         id: `${domain}/${opts.intent}`,

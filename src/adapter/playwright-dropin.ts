@@ -1,8 +1,11 @@
+import { FastPages, type FastPagesOptions } from "./fast-pages.js";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type { Page, Response as PwResponse } from "playwright";
 import { BlueprintRegistry, normalizeDomain } from "../registry/store.js";
+import { assessDiscoveryQuality } from "../compiler/discovery-quality.js";
+import type { ExtractedItem } from "../engine/extractor.js";
 import { createRemoteSyncHooks } from "../registry/remote-client.js";
 import {
   WebRailRunner,
@@ -224,6 +227,8 @@ export interface AccelerationStats {
   accelerationRatePct: number;
   totalDirectLatencyMs: number;
   estimatedMsSaved: number;
+  /** Pages of your own code that were loaded without scripts and pictures. */
+  fastPages: number;
 }
 
 export type AccelerationEvent =
@@ -255,6 +260,15 @@ export type AccelerationEvent =
       stats: AccelerationStats;
     }
   | {
+      /** A page that your own code opened, loaded without its scripts and pictures. */
+      type: "fast_page";
+      url: string;
+      latencyMs: number;
+      /** How long the same page took in full. */
+      fullMs: number;
+      stats: AccelerationStats;
+    }
+  | {
       type: "replay_call";
       domain: string;
       intent: string;
@@ -265,6 +279,11 @@ export type AccelerationEvent =
     };
 
 export interface AccelerateOptions extends WebRailConfig {
+  /**
+   * Your own code on this page gets faster from its second run: pages whose values already stand in what the server
+   * sends are loaded without scripts and pictures. On by default; `false` leaves every page as it is.
+   */
+  fastPages?: boolean | FastPagesOptions;
   /** Suppress live 1-line stderr acceleration feedback (also honors WEBRAIL_QUIET=1). */
   quiet?: boolean;
   /** Optional structured callback invoked on passive compilation, direct HTTPS hits, replays, and browser fallbacks. */
@@ -1154,6 +1173,21 @@ export function createWebRail(config: WebRailConfig = {}): WebRailClient {
   return new WebRailClient(config);
 }
 
+/** Whether a list holds what the person's own code returned: most of its rows are named in there. */
+function saysTheSame(returned: unknown, items: ExtractedItem[]): boolean {
+  const plain = (value: unknown) => String(value ?? "").replace(/\s+/g, " ").trim().toLowerCase();
+  const texts: string[] = [];
+  const collect = (value: unknown, depth: number): void => {
+    if (typeof value === "string") texts.push(plain(value));
+    else if (value && typeof value === "object" && depth < 5 && texts.length < 2_000) for (const part of Object.values(value)) collect(part, depth + 1);
+  };
+  collect(returned, 0);
+  const all = texts.join("\n");
+  const rows = items.slice(0, 10).map((row) => plain(row.title ?? row.name));
+  const known = rows.filter((name) => name.length >= 3 && all.includes(name));
+  return known.length > 0 && known.length >= rows.length / 2;
+}
+
 /**
  * 1-line Playwright drop-in accelerator with Passive 2nd-Run Auto-Compile & Never-Break Passthrough:
  *   const fast = accelerate(page);
@@ -1173,11 +1207,12 @@ export function accelerate(
   const pageContext = typeof page.context === "function" ? page.context() : undefined;
   // Kept in memory only, until the caller saves the session with `syncSession`.
   if (pageContext && typeof pageContext.on === "function") observeAuthHeaders(pageContext);
-  let activeFallback: { domain: string; intent: string } | null = null;
+  let activeFallback: { domain: string; intent: string; returned: Promise<unknown> } | null = null;
   let directCalls = 0;
   let browserCalls = 0;
   let totalDirectLatencyMs = 0;
   let estimatedMsSaved = 0;
+  let fastPageCount = 0;
 
   const getStats = (): AccelerationStats => {
     const totalCalls = directCalls + browserCalls;
@@ -1191,6 +1226,7 @@ export function accelerate(
       accelerationRatePct,
       totalDirectLatencyMs,
       estimatedMsSaved,
+      fastPages: fastPageCount,
     };
   };
 
@@ -1219,11 +1255,31 @@ export function accelerate(
     }
   };
 
+  const fast =
+    options.fastPages === false
+      ? null
+      : FastPages.start(page, typeof options.fastPages === "object" ? options.fastPages : {}, ({ url, latencyMs, fullMs }) => {
+          fastPageCount++;
+          estimatedMsSaved += Math.max(0, Math.round(fullMs - latencyMs));
+          const { host, origin, pathname } = new URL(url);
+          emitStderrLine(`[webrail] ${host}${pathname} in ${latencyMs}ms instead of ${Math.round(fullMs)}ms, without its scripts and pictures`);
+          emitAccelerationEvent({ type: "fast_page", url: `${origin}${pathname}`, latencyMs, fullMs: Math.round(fullMs), stats: getStats() });
+        });
+  /** When this library works with the page itself, it is the whole page. */
+  const inFull = async <T>(work: () => Promise<T>): Promise<T> => {
+    await fast?.pause();
+    try {
+      return await work();
+    } finally {
+      fast?.resume();
+    }
+  };
+
   const recordPassiveCompiled = (domain: string, intent: string): void => {
     const blueprintId = `${domain}/${intent}`;
     if (compiledBlueprintsSet.has(blueprintId)) return;
     compiledBlueprintsSet.add(blueprintId);
-    const message = `[webrail] Run #1 observed on ${domain} -> compiled & verified -> Run #2+ accelerated (direct HTTPS, $0 AI)`;
+    const message = `[webrail] Run #1 observed on ${domain} -> compiled & verified -> direct HTTPS from now on with webrail_run ${blueprintId}`;
     emitStderrLine(message);
     emitAccelerationEvent({
       type: "passive_compiled",
@@ -1317,10 +1373,14 @@ export function accelerate(
           const method = req.method();
           const urlObj = new URL(response.url());
           const domain = normalizeDomain(urlObj.hostname);
-          const targetIntent =
-            activeFallback && activeFallback.domain === domain
-              ? activeFallback.intent
-              : "search_items";
+          const own = activeFallback?.domain === domain ? activeFallback : null;
+          const targetIntent = own?.intent ?? "search_items";
+          /** Next time this answers instead of the person's own code, so it has to say the same. */
+          const isWorthKeeping = async (found: Blueprint, items: ExtractedItem[]): Promise<boolean> => {
+            if (own) return saysTheSame(await own.returned, items);
+            const t1 = found.tier1_http;
+            return assessDiscoveryQuality({ items, intent: targetIntent, requestedUrl: page.url(), source: t1?.itemSelector ?? t1?.itemsPath }).ok;
+          };
           const compileKey = `${domain}/${targetIntent}`;
           if (!domain || compiledKeys.has(compileKey)) return;
 
@@ -1396,7 +1456,7 @@ export function accelerate(
                 autoHeal: false,
                 noCache: true,
               });
-              verifyOk = verify.ok;
+              verifyOk = verify.ok && (await isWorthKeeping(candidate, verify.items));
             } finally {
               fs.rmSync(tmpDir, { recursive: true, force: true });
             }
@@ -1573,7 +1633,7 @@ export function accelerate(
               sampleQuery ? { query: sampleQuery, limit: 3 } : { limit: 3 },
               { allowBrowserFallback: false, autoHeal: false, noCache: true },
             );
-            verifyOk = verify.ok;
+            verifyOk = verify.ok && (await isWorthKeeping(candidate, verify.items));
           } finally {
             fs.rmSync(tmpDir, { recursive: true, force: true });
           }
@@ -1603,6 +1663,7 @@ export function accelerate(
       void task.finally(() => pendingCompiles.delete(task));
     });
   }
+  fast?.expectListeners();
 
   const runImpl = async (
     domain: string,
@@ -1611,7 +1672,7 @@ export function accelerate(
     opts?: AcceleratedRunOptions,
   ): Promise<RunResult> => {
     const res = opts?.showBrowser
-      ? await client.runner.runInTabBrowser(page, domain, intent, params, opts)
+      ? await inFull(() => client.runner.runInTabBrowser(page, domain, intent, params, opts))
       : await client.run(domain, intent, params, opts);
     recordRunOutcome(normalizeDomain(domain), intent, res);
     return res;
@@ -1935,14 +1996,17 @@ export function accelerate(
       }
       // Execute user fallback OUTSIDE webrail try/catch so it runs AT MOST ONCE even if it throws
       const normalizedFbDomain = normalizeDomain(domain);
-      activeFallback = { domain: normalizedFbDomain, intent };
+      let tellReturned: (value: unknown) => void = () => {};
+      activeFallback = { domain: normalizedFbDomain, intent, returned: new Promise((resolve) => (tellReturned = resolve)) };
       const fbStart = performance.now();
       let fbSucceeded = false;
       let value: T;
       try {
         value = await fallback(page);
         fbSucceeded = true;
+        tellReturned(value);
       } finally {
+        tellReturned(undefined);
         activeFallback = null;
         const fbLatencyMs = Math.max(0, Math.round(performance.now() - fbStart));
         browserCalls++;
@@ -2002,7 +2066,7 @@ export function accelerate(
         return client.download(merged.url, merged);
       }
       const from = merged.url ?? (typeof page.url === "function" ? page.url() : "");
-      return traceDownload(client.traces, from, merged, "browser", () => downloadInPage(merged));
+      return traceDownload(client.traces, from, merged, "browser", () => inFull(() => downloadInPage(merged)));
     },
     commerce: client.commerce,
     jobs: client.jobs,
@@ -2039,7 +2103,7 @@ export function accelerate(
       return res;
     },
     act: client.act,
-    snapshot: (opts) => captureCompactAxTree(page, opts),
+    snapshot: (opts) => inFull(() => captureCompactAxTree(page, opts)),
     savings: () => client.savings(),
     getStats,
     read: (url, opts) => client.read(url, opts),

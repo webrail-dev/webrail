@@ -412,7 +412,7 @@ export async function launchPersistentProfilePage(opts: {
     args.push("--no-sandbox");
   }
   const baseLaunchOpts = {
-    headless: opts.headless ?? true,
+    headless: (opts.headless ?? true) || process.env.WEBRAIL_TEST_UNSEEN === "1",
     chromiumSandbox: !disableSandbox,
     viewport: { width: 1280, height: 860 },
   };
@@ -975,15 +975,30 @@ function collectAxNodes({
   limit,
   firstRef,
   textChars,
+  find = "",
+  keep = false,
 }: {
   limit: number;
   firstRef: number;
   textChars: number;
+  find?: string;
+  /** A control keeps its number for as long as it is there, so that an older view of the page stays right. */
+  keep?: boolean;
 }) {
   // Clear stale webrail ref markers before stamping fresh [e1]..[eN] refs
-  document.querySelectorAll("[data-wr-ref]").forEach((node) => {
-    node.removeAttribute("data-wr-ref");
-  });
+  const given = new Set<string>();
+  let next = firstRef;
+  const clear = (root: Document | ShadowRoot): void => {
+    root.querySelectorAll("[data-wr-ref]").forEach((node) => {
+      const ref = node.getAttribute("data-wr-ref")!;
+      // A copy of a control carries the number of the first one.
+      if (!keep || given.has(ref)) return node.removeAttribute("data-wr-ref");
+      given.add(ref);
+      next = Math.max(next, Number(ref.slice(1)) + 1 || next);
+    });
+    root.querySelectorAll("*").forEach((node) => node.shadowRoot && clear(node.shadowRoot));
+  };
+  clear(document);
 
   const selector = [
     "h1",
@@ -1005,6 +1020,8 @@ function collectAxNodes({
     "[role='tab']",
     "[role='menuitem']",
     "[role='option']",
+    "[onclick]",
+    "label",
   ].join(",");
 
   const SENSITIVE_FIELD_RE =
@@ -1022,21 +1039,60 @@ function collectAxNodes({
     isSensitiveField?: boolean;
   }> = [];
   const seen = new Set<string>();
-  const els = document.querySelectorAll(selector);
+  // Controls can be part of components with a tree of their own.
+  const inTree = (root: Document | ShadowRoot): HTMLElement[] => {
+    const all = [...root.querySelectorAll<HTMLElement>("*")];
+    return all.flatMap((el) => [...(el.matches(selector) ? [el] : []), ...(el.shadowRoot ? inTree(el.shadowRoot) : [])]);
+  };
+  let els = inTree(document).slice(0, 4_000).filter((el) => {
+    // The words of an option stand for it where the option itself is hidden. Other labels are no controls.
+    if (el.tagName === "LABEL") {
+      const option = (el as HTMLLabelElement).control as HTMLInputElement | null;
+      if (!option || !/^(?:radio|checkbox)$/.test(option.type)) return false;
+      const size = option.getBoundingClientRect();
+      if (size.width >= 2 && size.height >= 2 && option.checkVisibility({ opacityProperty: true, visibilityProperty: true })) return false;
+    }
+    const style = window.getComputedStyle(el);
+    if (style.display === "none" || style.visibility === "hidden" || parseFloat(style.opacity || "1") === 0) return false;
+    const rect = el.getBoundingClientRect();
+    return rect.width >= 2 && rect.height >= 2;
+  });
+  const wanted = find.toLowerCase().split(/\s+/).filter(Boolean);
+  if (wanted.length > 0) {
+    els = els.filter((el) => {
+      const said = [el.innerText ?? el.textContent, el.getAttribute("aria-label"), el.getAttribute("title"), el.getAttribute("placeholder"), ...[...((el as HTMLInputElement).labels ?? [])].map((l) => l.innerText), el.getAttribute("href"), (el as HTMLInputElement).type === "password" ? "" : (el as HTMLInputElement).value, ...[...el.querySelectorAll("img[alt]")].slice(0, 3).map((i) => i.getAttribute("alt"))].join(" ").toLowerCase();
+      return wanted.every((word) => said.includes(word));
+    });
+  }
+  const total = els.length;
+  if (total > limit) {
+    // The menus of a shop alone can fill the list. What one came for stands in the page itself, or in a dialog over it.
+    const isAround = (el: Element) => el.closest("header, nav, footer, [role='navigation'], [role='banner'], [role='contentinfo']") !== null;
+    const places = new Set<string>();
+    const named = new Map<string, number>();
+    const worth = (el: HTMLElement): number => {
+      // A link that leads nowhere is a button.
+      const isLink = el.matches("a[href]:not([role='button'])") && !/^(?:#|javascript:)/i.test(el.getAttribute("href") ?? "");
+      const place = isLink ? (el as HTMLAnchorElement).href : "";
+      const isAgain = isLink && places.has(place);
+      if (isLink) places.add(place);
+      if (el.closest("dialog[open], [aria-modal='true'], [role='dialog'], [role='alertdialog']")) return 6;
+      const isHeading = /^H[1-3]$/.test(el.tagName);
+      if (isAround(el)) return isLink ? 0 : isHeading ? 0 : 3;
+      if (isAgain) return 1;
+      // A heart at each of a hundred products says no more than the first few.
+      const name = `${el.tagName} ${(el.getAttribute("aria-label") || el.innerText || "").replace(/\d+/g, "#").slice(0, 60)}`;
+      const times = (named.get(name) ?? 0) + 1;
+      named.set(name, times);
+      if (!isLink && times > 3) return 1;
+      return isLink ? 2 : el.tagName === "H1" ? 6 : isHeading ? 2 : 5;
+    };
+    const ranked = els.map((el, i) => ({ el, i, worth: worth(el) }));
+    els = ranked.sort((a, b) => b.worth - a.worth || a.i - b.i).slice(0, limit).sort((a, b) => a.i - b.i).map(({ el }) => el);
+  }
 
   for (let i = 0; i < els.length && results.length < limit; i++) {
-    const el = els[i] as HTMLElement;
-    const style = window.getComputedStyle(el);
-    if (
-      style.display === "none" ||
-      style.visibility === "hidden" ||
-      parseFloat(style.opacity || "1") === 0
-    ) {
-      continue;
-    }
-    const rect = el.getBoundingClientRect();
-    if (rect.width < 2 || rect.height < 2) continue;
-
+    const el = els[i]!;
     const tag = el.tagName.toLowerCase();
     const explicitRole = el.getAttribute("role");
     let role = explicitRole || tag;
@@ -1055,6 +1111,7 @@ function collectAxNodes({
       } else if (tag === "textarea") role = "textbox";
       else if (tag === "select") role = "combobox";
       else if (/^h[1-3]$/.test(tag)) role = "heading";
+      else if (tag === "label") role = ((el as HTMLLabelElement).control as HTMLInputElement).type;
     } else if (tag === "input") {
       inputType = (el.getAttribute("type") || "text").trim().toLowerCase();
     }
@@ -1103,6 +1160,7 @@ function collectAxNodes({
       inputType === "password" || SENSITIVE_FIELD_RE.test(fieldMeta) ? true : undefined;
 
     let valuePreview: string | undefined;
+    if (tag === "label") valuePreview = ((el as HTMLLabelElement).control as HTMLInputElement).checked ? "checked" : "unchecked";
     if (tag === "input" || tag === "textarea" || tag === "select") {
       if (inputType === "checkbox" || inputType === "radio") {
         valuePreview = (el as HTMLInputElement).checked ? "checked" : "unchecked";
@@ -1140,7 +1198,7 @@ function collectAxNodes({
     const visibleText =
       isInteractive && ariaLabel && !isFormField ? (inner || inputValueLabel).slice(0, 100) : "";
 
-    const ref = `e${firstRef + results.length}`;
+    const ref = keep ? (el.getAttribute("data-wr-ref") ?? `e${next++}`) : `e${firstRef + results.length}`;
     el.setAttribute("data-wr-ref", ref);
 
     results.push({
@@ -1161,7 +1219,7 @@ function collectAxNodes({
     document.body;
   const visibleTextSnippet = ((mainRoot?.innerText || "").replace(/\s+/g, " ").trim()).slice(0, textChars);
 
-  return { nodes: results, visibleTextSnippet };
+  return { nodes: results, visibleTextSnippet, more: Math.max(0, total - els.length) };
 }
 
 function cleanAxNode({ visibleText, ...n }: CompactAxNode & { visibleText?: string }): CompactAxNode {
@@ -1237,7 +1295,7 @@ async function captureAxFrames(page: Page, limit: number, firstRef: number): Pro
  */
 export async function captureCompactAxTree(
   page: Page,
-  opts: { maxNodes?: number; includeFrames?: boolean } = {},
+  opts: { maxNodes?: number; includeFrames?: boolean; /** Only what has these words. */ find?: string } = {},
 ): Promise<CompactAxSnapshot> {
   const maxNodes = Math.max(10, Math.min(opts.maxNodes ?? 80, 200));
   const rawUrl = page.url();
@@ -1245,8 +1303,8 @@ export async function captureCompactAxTree(
   const title = cleanAxText(await page.title().catch(() => ""));
 
   const rawData = await page
-    .evaluate(collectAxNodes, { limit: maxNodes, firstRef: 1, textChars: 280 })
-    .catch(() => ({ nodes: [] as CompactAxNode[], visibleTextSnippet: "" }));
+    .evaluate(collectAxNodes, { limit: maxNodes, firstRef: 1, textChars: 280, keep: !opts.includeFrames, ...(opts.find ? { find: opts.find } : {}) })
+    .catch(() => ({ nodes: [] as CompactAxNode[], visibleTextSnippet: "", more: 0 }));
 
   const nodes: CompactAxNode[] = rawData.nodes.map(cleanAxNode);
   const visibleTextSnippet = cleanAxText(rawData.visibleTextSnippet) || undefined;
@@ -1260,6 +1318,7 @@ export async function captureCompactAxTree(
     `url: ${url}`,
     ...(visibleTextSnippet ? [`text: ${visibleTextSnippet}`] : []),
     ...nodes.map(formatAxNode),
+    ...(rawData.more > 0 ? [`(${rawData.more} more, mostly links of menus and lists, are not shown. Take a snapshot with find to see those with certain words, such as find: "cart")`] : []),
     ...frames.flatMap((f) => [
       `iframe: ${f.url}`,
       ...(f.text ? [`text: ${f.text}`] : []),
@@ -1561,6 +1620,8 @@ export async function installPageSsrfGuards(
     onPopup?: (popup: Page) => void;
     /** True when the context is dedicated to webrail (not user's shared --cdp Chrome). */
     isolatedContext?: boolean;
+    /** Other runs use this browser at the same time and later, so what is set belongs to the page alone. */
+    isShared?: boolean;
     /** True ONLY for human-interactive `webrail resume` so OAuth popups can open safely while still SSRF-guarded. */
     allowSafePopups?: boolean;
     /** When true (e.g. borrowed reused user tab), avoid non-configurable page global overrides (`window.open`). */
@@ -1588,6 +1649,13 @@ export async function installPageSsrfGuards(
      * page, and for a visitor in a browser that holds no sign-in.
      */
     ownVisit?: () => string | undefined;
+    /**
+     * Host and path of a page that refused a visitor who has pressed nothing yet. Such a page may send its form to
+     * its own address: that is the check at the door handing the page over. Never in a browser that holds a sign-in.
+     */
+    atDoor?: () => string | undefined;
+    /** True while a window shows a person the check of a site. What the check sends has to go through. */
+    isAtCheck?: () => boolean;
     /**
      * True once a button was pressed that belongs to no search. What the page then sends over an open
      * connection cannot be read, so in a run that only reads it is held back, and so is every request of a
@@ -1679,7 +1747,7 @@ export async function installPageSsrfGuards(
     /** A second check of the same request follows, which sees its frame and its whole body. */
     isCheckedAgain = false,
   ): boolean => {
-    if (!opts.blockStateChanges) return false;
+    if (!opts.blockStateChanges || opts.isAtCheck?.()) return false;
     const req = describe();
     // A button without a word about searching was pressed. What it asks for by address may be the change itself.
     if (req.isData && opts.hasPressed?.() && (addressNamesChange(req.url, req.method) || bodyNamesChange(req.body ?? ""))) {
@@ -1688,6 +1756,8 @@ export async function installPageSsrfGuards(
     }
     const visited = opts.ownVisit?.();
     if (visited && isAskedByOwnPage(req, visited, !isCheckedAgain)) return false;
+    const door = req.isDocument && isMainFrame && req.method.toUpperCase() === "POST" ? opts.atDoor?.() : undefined;
+    if (door && URL.canParse(req.url) && `${new URL(req.url).host}${new URL(req.url).pathname}` === door && !addressNamesChange(req.url) && !bodyNamesChange(req.body ?? "")) return false;
     if (!isStateChangingBrowserRequest(req)) return false;
     if (req.isData) opts.onHeld?.(mutationBlockedReason(req.url, req.method), false, req.body ?? "");
     if (req.isDocument && isMainFrame) {
@@ -2438,7 +2508,7 @@ export async function installPageSsrfGuards(
     }
   };
 
-  if (opts.isolatedContext) {
+  if (opts.isolatedContext && !opts.isShared) {
     await attachWsGuard(context);
   } else {
     await attachWsGuard(page);
@@ -2482,7 +2552,7 @@ export async function installPageSsrfGuards(
     void (async () => {
       try {
         await attachCdpFetchGuard(popup);
-        if (!opts.isolatedContext) {
+        if (!opts.isolatedContext || opts.isShared) {
           await attachWsGuard(popup);
         }
         const popUrl = popup.url();

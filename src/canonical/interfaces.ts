@@ -1,3 +1,4 @@
+import { cancelCheckout, openCheckout, prepareCheckout, readCheckout, type CheckoutOptions, type CheckoutRequest } from "../engine/shop-checkout.js";
 import type { BlueprintRegistry } from "../registry/store.js";
 import type { WebRailRunner, RunOptions, RunResult } from "../engine/runner.js";
 import { isOfflineMode } from "../engine/safety-policy.js";
@@ -664,6 +665,14 @@ export function createCanonicalNamespaces(
           item: res.items[0],
           error: res.error,
         };
+      },
+
+      /** What an order costs in the end, and the store's own page for the person to pay on. */
+      checkout: {
+        prepare: (request: CheckoutRequest, opts?: CheckoutOptions) => prepareCheckout(request, opts),
+        open: (domain: string, checkoutId: string, opts?: CheckoutOptions & { seconds?: number }) => openCheckout(domain, checkoutId, { seconds: opts?.seconds }, opts),
+        status: (domain: string, checkoutId: string, opts?: CheckoutOptions & { seconds?: number }) => readCheckout(domain, checkoutId, { seconds: opts?.seconds }, opts),
+        cancel: (domain: string, checkoutId: string, opts?: CheckoutOptions) => cancelCheckout(domain, checkoutId, opts),
       },
     },
 

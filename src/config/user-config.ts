@@ -77,6 +77,11 @@ export interface WebRailUserConfig {
    * audit log of this organisation on this server. Absent means nothing is reported.
    */
   reportWrites?: { registry: string; orgId: string };
+  /**
+   * Set only by `webrail account share-signed-in on`: fingerprints of actions that worked on sites this person signs
+   * in to are sent to this server. Absent means nothing about them leaves this machine.
+   */
+  shareSignedIn?: { registry: string; orgId: string };
   /** Per-registry-origin credential map so switching --registry / WEBRAIL_REGISTRY_URL never leaks another origin's key. */
   keysByOrigin?: Record<
     string,

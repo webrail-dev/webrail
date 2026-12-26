@@ -70,15 +70,24 @@ import {
   enteredIn,
 } from "./diff-infer.js";
 import { TypedSecrets } from "./typed-secrets.js";
+import { isPersonal, quoteShown, saveAsSteps } from "./action-path.js";
+import { ask, markOfSteps, marksOfSent, newWords, proofOf } from "./judging.js";
+import { ChangeWatch, PressWatch, WATCH_MS } from "../engine/press-watch.js";
+import type { Choice, KnownCover, NamedControl } from "../engine/named-control.js";
 export { findBestArrayOrObject, sanitizeVisibleTextSamples };
 import type { DomTextCue } from "./learn-types.js";
 import {
   inferHtmlBlueprintFromPages,
   type RecordedHtmlPage,
 } from "./html-infer.js";
+import { explainPageNumbers, GuestTokens, numbersOfPage, withoutExamples, type GuestToken } from "./guest-token.js";
+import { rememberDoor } from "../engine/door-memory.js";
+import { findPageTokens, inputsOfForm, withPageTokens } from "./sent-form.js";
 import { compileMultiStepChain } from "./chain-compiler.js";
 import { isSameList, printRecords } from "./find-records.js";
-import { areNamedIn, asksForList, findOnScreen, isOnScreen, isSameAsScreen, readPageWords, readScreenLists, type ScreenList } from "./screen-list.js";
+import { waitForPerson } from "../engine/browser-window.js";
+import { isAnotherList, waitForScreenList } from "./page-check.js";
+import { areNamedIn, asksForList, findOnScreen, isOnScreen, isSameAsScreen, readPageWords, lookThrough, readScreenLists, searchedOn, type ScreenList, withinItsPlace } from "./screen-list.js";
 import {
   assertSafePublicUrl,
   isLocalhostAllowedByEnv,
@@ -149,6 +158,17 @@ function rootSiteDomain(hostname: string): string {
   return getRegistrableDomain(host) ?? host;
 }
 
+/** The request that a chain of redirects began with. */
+function firstOfRedirects(req: PwRequest): PwRequest {
+  let first = req;
+  for (let i = 0; i < 10; i++) {
+    const from = typeof first.redirectedFrom === "function" ? first.redirectedFrom() : null;
+    if (!from) break;
+    first = from;
+  }
+  return first;
+}
+
 export interface RecordedExchange {
   seq?: number;
   timestamp: number;
@@ -163,6 +183,8 @@ export interface RecordedExchange {
   authKind?: "authorization" | "cookie";
   /** True when the raw captured request (URL, headers, or body) contained PCI signals before normalization. */
   hadPci?: boolean;
+  /** It carried a token that the site gives to every visitor. */
+  guest?: GuestToken;
   status: number;
   responseJson: unknown;
 }
@@ -179,6 +201,10 @@ interface CompileOptions {
   requiredFields?: string[];
   visibleTextSamples?: string[];
   visibleDomCues?: DomTextCue[];
+  /** False when the steps could not be done again by a later run. */
+  asSteps?: boolean;
+  /** Words on the page that say that the change was made. */
+  proof?: string;
 }
 
 export interface SessionRecorderOptions {
@@ -194,6 +220,14 @@ export interface SessionRecorderOptions {
    * do not skip direct-HTTP verification or attach bogus Vault cookie bindings.
    */
   isAuthenticatedSession?: boolean;
+  /** The browser started empty: no saved sign-in, no profile, not the person's own Chrome. */
+  isVisitor?: boolean;
+  /** The kind of browser this runs in, when it was opened because the site refuses plain requests or may do so. */
+  door?: "hidden" | "window" | "own";
+  /** It refused a plain request a moment ago. More of them would only make it close the door that is open now. */
+  refusesPlain?: boolean;
+  /** The page went on drawing after it seemed to be done, so each run has to wait for it as well. */
+  isSlow?: boolean;
   /** Optional bounded visible DOM text samples for 0-LLM-token DOM-to-JSON cross-matching. */
   visibleTextSamples?: string[];
   /** Optional lightweight DOM role/href cues paired with visible text samples. */
@@ -202,13 +236,15 @@ export interface SessionRecorderOptions {
 
 export type RecordedActionStep =
   | { action: "goto"; url: string }
-  | { action: "fill"; selector: string; value: string; label?: string }
-  | { action: "click"; selector: string; label?: string }
-  | { action: "select"; selector: string; value: string; label?: string }
-  | { action: "press"; selector: string; key: string; label?: string }
+  | { action: "fill"; selector: string; value: string; label?: string; control?: NamedControl }
+  | { action: "click"; selector: string; label?: string; control?: NamedControl; choice?: Choice }
+  | { action: "select"; selector: string; value: string; label?: string; control?: NamedControl }
+  | { action: "press"; selector: string; key: string; label?: string; control?: NamedControl }
   | { action: "waitMs"; ms: number };
 
 export interface CompiledRecordingResult {
+  /** The page was read in the Chrome that the person uses every day, signed in as they are. */
+  readInOwnChrome?: true;
   ok: boolean;
   blueprint?: Blueprint;
   capturedExchanges: number;
@@ -219,6 +255,8 @@ export interface CompiledRecordingResult {
   preFlightDetected: boolean;
   twoQueryDiffUsed: boolean;
   verifiedDirect: boolean;
+  /** Nobody has said yet whether the change was made. Whoever can read answers it once. */
+  question?: { id: string; asks: string; says: string[]; contentTrust: "untrusted_web_content" };
   /** Number of LLM tokens spent during compilation (0 on Fast Path). */
   llmTokensUsed?: number;
   /** True when the action succeeded in an authenticated session (e.g. --cdp) and requires local encrypted vault credentials for direct HTTP replay. */
@@ -229,6 +267,8 @@ export interface CompiledRecordingResult {
   /** Inputs the recorded page had. Only for a first run right after saving; never stored with the action. */
   sampleParams?: Record<string, string>;
   failureKind?: PageFailureKind;
+  /** The site says that it wants no programs. */
+  saysNo?: boolean;
   axSnapshot?: CompactAxSnapshot;
   sampleItems: ExtractedItem[];
   summary: string;
@@ -373,6 +413,37 @@ export function classifyRecordedVisibility(opts: {
   }
   if (scopeFromName(h) === "internal") return "private";
   return opts.explicitVisibility ?? "public";
+}
+
+/** Some sites answer only when their own page says who is asking, as `x-consumer-name: Web Cart` does. Words only: what looks like a number of somebody stays out. */
+function wordsInHeaders(headers: Record<string, string> | undefined): Record<string, string> {
+  return Object.fromEntries(
+    Object.entries(headers ?? {}).filter(
+      ([name, value]) =>
+        /^(?:x-[a-z][a-z-]{2,40}|accept-language)$/i.test(name) &&
+        !/token|session|trace|request-?id|correlation|csrf|xsrf|auth|key|cookie|fingerprint|device|visitor|user|b3|datadog|newrelic|amz|forward|real-ip|client-data|secret|sign|time|date/i.test(name) &&
+        /^[A-Za-z][A-Za-z .,/;-]{0,60}$/.test(value),
+    ),
+  );
+}
+
+/** What the check at the door adds to an address for itself. */
+function withoutCheckMarks(address: string): string {
+  if (!URL.canParse(address)) return address;
+  const url = new URL(address);
+  for (const name of [...url.searchParams.keys()]) if (/^(?:__cf_|chal_t$|force_referer$)/.test(name)) url.searchParams.delete(name);
+  return url.toString();
+}
+
+/** Whether a request names the thing whose page is open, as `/product/1438` and `pid=1438` do. */
+function carriesPageNumber(pageUrl: string, body: string | undefined): boolean {
+  if (!body || !URL.canParse(pageUrl)) return false;
+  const { pathname, search } = new URL(pageUrl);
+  return (`${pathname}${search}`.match(/\d{3,}/g) ?? []).some((number) => new RegExp(`(?<!\\d)${number}(?!\\d)`).test(body));
+}
+
+function isPageReport(url: URL, kind: string): boolean {
+  return kind === "ping" || /^\/cdn-cgi\//.test(url.pathname) || /\/(?:rmkt|ccm|g|j|r)\/collect(?:\/|$)|\/(?:rum|beacons?|telemetry|metrics|collect|pixel|track(?:ing)?|analytics|events?\/(?:batch|track)|csp-report|errorlog|client-?log(?:s|ging)?)(?:\/|$)/i.test(url.pathname);
 }
 
 function isAnalyticsHost(hostname: string): boolean {
@@ -733,6 +804,7 @@ export function createSessionRecorder(
   const exchanges: RecordedExchange[] = [];
   const exchangeByteSizes: number[] = [];
   let totalExchangeBytes = 0;
+  let firstActAt = 0;
   // Extract RPC/command discriminator (`action`, `op`, `operation`, `operationName`, `command`, `cmd`,
   // `intent`, `method`, `mutation`) from JSON/form POST bodies so separate operations sharing one endpoint
   // (e.g. `POST /api/articles` with `action: "save_draft"` vs `"publish"`) are NEVER merged as sibling samples.
@@ -793,6 +865,8 @@ export function createSessionRecorder(
   // Unified sequence-aware ledger of EVERY mutating attempt (JSON, HTML, HTTP 4xx/5xx, 204, network-failed,
   // unresolved, or oversized/dropped) registered at request time and reconciled on response/failure.
   type MutatingAttemptRecord = {
+    /** It carries the number of the thing whose page is open. */
+    isAboutPage?: boolean;
     seq: number;
     timestamp: number;
     method: string;
@@ -813,7 +887,21 @@ export function createSessionRecorder(
   const typedInputs: string[] = [];
   /** Typed or chosen, also what is no search word. */
   const enteredValues = new Set<string>();
+  const guestTokens = new GuestTokens();
   const secrets = new TypedSecrets();
+  /** Watches what came of the last press. */
+  let lastPress: PressWatch | null = null;
+  let untouched: Array<{ selector: string; value: string; control?: NamedControl }> = [];
+  /** What was changed on the site since something was done on the page, and how much of it before the last press. */
+  let sentChanges: ChangeWatch | null = null;
+  let changesBefore = 0;
+  let stepsBegun = 0;
+  let ownPresses = 0;
+  let isOnlyLooking = false;
+  const covers: KnownCover[] = [];
+  const actedOn = new Set<string>();
+  /** Why the recorded steps are not all that was done. */
+  let missingStep: string | null = null;
   const recordedSteps: RecordedActionStep[] = [];
   let visibleTextSamples: string[] = sanitizeVisibleTextSamples(opts.visibleTextSamples);
   let visibleDomCues: DomTextCue[] = sanitizeVisibleDomCues(opts.visibleDomCues);
@@ -838,6 +926,8 @@ export function createSessionRecorder(
   let lastMainDocumentUrl = "";
   let lastMainDocumentFailure: HttpFailureClassification | null = null;
   const treatCookiesAsSessionAuth = opts.isAuthenticatedSession !== false;
+  // Nobody is signed in here. Once a password is typed, that is over.
+  let isVisitor = opts.isVisitor ?? opts.isAuthenticatedSession === false;
 
   let lastPageHost = "";
   let lastPageOrigin = "";
@@ -928,6 +1018,8 @@ export function createSessionRecorder(
       const rawUrl = explicitUrl ?? req.url();
       const urlObj = new URL(rawUrl);
       if (isAnalyticsHost(urlObj.hostname)) return null;
+      // What a page reports about its visitors, and the checks that stand in front of it, are not what was done on it.
+      if (isPageReport(urlObj, req.resourceType())) return null;
       const postData = req.postData() ?? undefined;
       if (
         isStrictReadOnlyLookupPost({
@@ -950,6 +1042,7 @@ export function createSessionRecorder(
       const attempt: MutatingAttemptRecord = {
         seq,
         timestamp: Date.now(),
+        isAboutPage: carriesPageNumber(page.url(), postData),
         method: reqMethod,
         url: scrubUrlPaymentPci(rawUrl),
         origin,
@@ -1077,10 +1170,13 @@ export function createSessionRecorder(
         if (isAnalyticsHost(urlObj.hostname)) return;
 
         const method = req.method();
-        const [rawReqHeaders, rawResHeaders] = await Promise.all([
+        const [allReqHeaders, rawResHeaders] = await Promise.all([
           req.allHeaders().catch(() => req.headers()),
           response.allHeaders().catch(() => response.headers()),
         ]);
+        // A token that every visitor gets is no sign-in.
+        const guest = isVisitor ? guestTokens.of(allReqHeaders) : null;
+        const rawReqHeaders = guest ? Object.fromEntries(Object.entries(allReqHeaders).filter(([name]) => name.toLowerCase() !== guest.header)) : allReqHeaders;
         const ct = (rawResHeaders["content-type"] ?? "").toLowerCase();
         const declaredContentLength = Number(rawResHeaders["content-length"] ?? "");
         const rawReqContentLength = rawReqHeaders["content-length"];
@@ -1110,8 +1206,9 @@ export function createSessionRecorder(
             Boolean(reqContentTypeHeader));
 
         const hasExplicitApiAuthHeader = hasApiAuthRequestHeader(rawReqHeaders);
+        // A browser that started empty and in which nobody typed a password has only a visitor's cookies.
         const cookieCountsAsAuth =
-          treatCookiesAsSessionAuth && hasSessionAuthCookie(rawReqHeaders.cookie);
+          treatCookiesAsSessionAuth && !isVisitor && hasSessionAuthCookie(rawReqHeaders.cookie);
         if (hasExplicitApiAuthHeader || cookieCountsAsAuth) {
           // Track whether pre-existing auth headers/cookies were sent on non-CSRF-minted requests
           const reqCookieNames = (rawReqHeaders.cookie ?? "")
@@ -1299,15 +1396,18 @@ export function createSessionRecorder(
             if (totalHtmlBytes + totalPageBytes <= MAX_TOTAL_HTML_BYTES) {
               totalHtmlBytes += totalPageBytes;
               htmlPageByteSizes.push(totalPageBytes);
+              // Nobody presses anything on a page that opened by itself. A form it sent is the check at the door handing
+              // the page over, with values that are good for this one time.
+              const isHandedOver = Boolean(opts.door) && firstActAt === 0 && method === "POST" && isMainFrameNavPre;
               htmlPages.push({
                 timestamp: Date.now(),
-                url: safeRecordedUrl,
+                url: isHandedOver ? withoutCheckMarks(safeRecordedUrl) : safeRecordedUrl,
                 pathname: safeRecordedPathname,
                 status,
                 html,
-                method,
-                ...(safeRecordedPostData ? { postData: safeRecordedPostData } : {}),
-                ...(rawReqHeaders["content-type"]
+                method: isHandedOver ? "GET" : method,
+                ...(safeRecordedPostData && !isHandedOver ? { postData: safeRecordedPostData } : {}),
+                ...(rawReqHeaders["content-type"] && !isHandedOver
                   ? { requestContentType: rawReqHeaders["content-type"] }
                   : {}),
                 ...(capturedHadPci ? { hadPci: true } : {}),
@@ -1315,6 +1415,35 @@ export function createSessionRecorder(
               if (mutAttempt) {
                 mutAttempt.outcome = "html_ok";
                 mutAttempt.reason = undefined;
+              }
+              // Most forms answer by sending the browser on to a page that says thank you.
+              const form = method === "GET" && isMainFrameNavPre ? firstOfRedirects(req) : req;
+              const formAttempt = form === req ? undefined : requestMutatingAttemptMap.get(form);
+              const formBody = formAttempt?.method === "POST" ? form.postData() : null;
+              if (formAttempt && formBody && Buffer.byteLength(formBody, "utf8") < 600_000 && formAttempt.origin === urlObj.origin.toLowerCase()) {
+                let formHadPci = false;
+                try {
+                  assertZeroPciRenderedRequest(form.url(), formBody, form.headers());
+                } catch {
+                  formHadPci = true;
+                }
+                const sentBody = scrubBodyPaymentPci(formBody) ?? "";
+                htmlPageByteSizes.push(Buffer.byteLength(sentBody, "utf8"));
+                totalHtmlBytes += Buffer.byteLength(sentBody, "utf8");
+                htmlPages.push({
+                  timestamp: Date.now(),
+                  url: formAttempt.url,
+                  pathname: formAttempt.pathname,
+                  status,
+                  html,
+                  method: "POST",
+                  postData: sentBody,
+                  ...(form.headers()["content-type"] ? { requestContentType: form.headers()["content-type"] } : {}),
+                  ...(formHadPci ? { hadPci: true } : {}),
+                  isAfterRedirect: true,
+                });
+                formAttempt.outcome = "html_ok";
+                formAttempt.reason = undefined;
               }
               if (isMainFrameNavPre && navGen > 0) {
                 mainDocSettled = true;
@@ -1356,11 +1485,12 @@ export function createSessionRecorder(
         const totalEntryBytes = textBytes + retainedPostBytes;
         if (!text || textBytes > 600_000) return;
         const parsed = scrubJsonValuePaymentPci(JSON.parse(text) as unknown);
+        if (isVisitor) guestTokens.note({ method, url: response.url(), ...(postData ? { body: postData } : {}), headers: allReqHeaders }, parsed);
 
         const safeReqHeaders: Record<string, string> = {};
         for (const [hk, hv] of Object.entries(rawReqHeaders)) {
           const lower = hk.toLowerCase();
-          if (lower.startsWith("x-") && lower !== "x-forwarded-for") {
+          if ((lower.startsWith("x-") && lower !== "x-forwarded-for") || (lower === "accept-language" && /^[a-z]{2}(?:-[a-z]{2})?$/i.test(hv))) {
             let headerIsPci = false;
             try {
               assertZeroPciRenderedRequest("https://hdr.invalid/", undefined, { [hk]: hv });
@@ -1410,6 +1540,7 @@ export function createSessionRecorder(
             ? { requestContentType: rawReqHeaders["content-type"] }
             : {}),
           requestHeaders: Object.keys(safeReqHeaders).length > 0 ? safeReqHeaders : undefined,
+          ...(guest ? { guest } : {}),
           hadAuthHeader:
             hasExplicitApiAuthHeader ||
             cookieCountsAsAuth ||
@@ -1597,6 +1728,7 @@ export function createSessionRecorder(
       ).catch(() => []);
       for (const field of found.flat()) {
         secrets.addField(...field.names);
+        if (field.value.trim() && !secrets.has(field.value)) this.noteMissingStep("something secret was typed by hand");
         if (field.value.trim() && !secrets.has(field.value)) this.noteSecret(field.value, await page.content().catch(() => ""));
       }
     },
@@ -1623,8 +1755,87 @@ export function createSessionRecorder(
       }
     },
 
+    /** A password or code is typed: what the site gives out from now on belongs to somebody. */
+    noteSigningIn(): void {
+      isVisitor = false;
+    },
+    /** Called before anything is pressed or typed. */
+    noteActing(): void {
+      firstActAt ||= Date.now();
+    },
+    /** Call it right before something is pressed. */
+    async beforePress(beside: typeof untouched = []): Promise<void> {
+      if (isOnlyLooking) missingStep ??= "something was pressed on a page that was opened by its address after the action";
+      untouched = beside;
+      // What the page sent before anything was done on it is its own affair.
+      changesBefore = stepsBegun > 1 ? (sentChanges?.asked.length ?? 0) : 0;
+      sentChanges?.notePress();
+      lastPress?.stop();
+      lastPress = await PressWatch.start(page);
+    },
+
+    /** Some notices are gone soon after the press. */
+    async afterPress(): Promise<void> {
+      await lastPress?.settle(10_000);
+    },
+
+    /** Whether something was pressed that belongs to the action. */
+    hasPressed: (): boolean => ownPresses > 0,
+    /** Something in the page itself was pressed, and no box over it. */
+    noteOwnPress(): void {
+      ownPresses++;
+    },
+
+    /** Another page is only looked at now, such as the cart. What tells that it worked was seen before. */
+    async lookAt(url: string): Promise<void> {
+      sentChanges?.stop();
+      isOnlyLooking = true;
+      await lastPress?.lookAt(url);
+    },
+
+    /** Why these words cannot tell that it worked, while there is still time to look again. Null when they can. */
+    async checkProof(words: string): Promise<string | null> {
+      if (!lastPress) return null;
+      const says = async () => proofOf([await lastPress!.look(), ...(lastPress!.elsewhere ? [lastPress!.elsewhere.news] : [])].flatMap(newWords), words, [], (await lastPress!.look()).heading);
+      // A notice can still be on its way.
+      while (!lastPress.elsewhere && lastPress.age < (lastPress.isWaiting() ? 40_000 : 7_000) && !(await says())) await new Promise((resolve) => setTimeout(resolve, 400));
+      const news = await lastPress.look();
+      const { elsewhere } = lastPress;
+      const lines = [news, ...(elsewhere ? [elsewhere.news] : [])].flatMap(newWords).filter((line) => !secrets.isIn(line));
+      if (lines.length === 0) return "Nothing new stands on the page since the last press, so nothing tells that it worked. Nothing was saved and the session is still open. If the site says nothing, open the page where it can be seen, such as the cart, with action open and this sessionId, and finish again with words from there: the name of the product is best.";
+      if (proofOf(lines, words, [], news.heading)) return null;
+      return `"${words.slice(0, 120)}" is not among what is new on the page since the last press. New are: ${lines.slice(0, 25).map((line) => `"${line.slice(0, 140)}"`).join(", ")}. Nothing was saved and the session is still open. Finish again with words from there that say that it was done.`;
+    },
+
+    /** Call it right before a box over the page is answered: what that asks for belongs to the action too. */
+    beforeCover(): void {
+      sentChanges?.notePress();
+    },
+    /** A box over the page was answered before anything was done. It is no step: it may be gone next time. */
+    noteCover(cover: KnownCover): void {
+      covers.push(cover);
+    },
+
+    /** Call it before something is typed or pressed. */
+    beforeStep(): void {
+      if (URL.canParse(page.url())) actedOn.add(new URL(page.url()).hostname);
+      stepsBegun++;
+      if (typeof page.on === "function") sentChanges ??= new ChangeWatch(page);
+    },
+
+    /** Something was done on the page that cannot be repeated from what is known of it. */
+    noteMissingStep(why: string): void {
+      missingStep ??= why;
+    },
+
     noteActionStep(step: RecordedActionStep): void {
-      if (recordedSteps.length >= 24) return;
+      const before = recordedSteps.length;
+      this.keepActionStep(step);
+      if (recordedSteps.length === before && step.action !== "goto") missingStep ??= "a field that is not recorded was filled in";
+    },
+
+    keepActionStep(step: RecordedActionStep): void {
+      if (recordedSteps.length >= 40) return;
       if (step.action === "goto") {
         const rawGotoUrl = step.url.trim();
         if (!/^https?:\/\//i.test(rawGotoUrl)) return;
@@ -1708,6 +1919,8 @@ export function createSessionRecorder(
     },
 
     detach(): void {
+      lastPress?.stop();
+      sentChanges?.stop();
       page.off("request", onRequest);
       page.off("requestfailed", onRequestFailed);
       page.off("response", onResponse);
@@ -1715,8 +1928,15 @@ export function createSessionRecorder(
     },
 
     async compileAndVerify(verifyOpts?: CompileOptions): Promise<CompiledRecordingResult> {
-      const compiled = await this.compileFirstPage(verifyOpts);
-      const result = { ...compiled, sampleItems: compiled.sampleItems.filter((item) => !secrets.isIn(item)) };
+      const asSteps = await this.compileAsSteps(verifyOpts);
+      if (asSteps.done) return asSteps.done;
+      const first = await this.compileFirstPage(verifyOpts);
+      // Somebody pointed at what says that it worked. A request that cannot tell it is no replacement for that.
+      if (asSteps.isFinal) return { ...first, ok: false, blueprint: undefined, sampleParams: undefined, verifiedDirect: false, sampleItems: [], summary: `Nothing was saved: ${asSteps.why}.` };
+      const compiled = asSteps.why ? { ...first, summary: `${first.summary} What was done on the page is not saved: ${asSteps.why}.` } : first;
+      // What a visitor sees, everybody sees. Behind a sign-in an example would be somebody's own number.
+      const general = compiled.blueprint && !isVisitor ? { ...compiled, blueprint: withoutExamples(compiled.blueprint) } : compiled;
+      const result = { ...general, sampleItems: general.sampleItems.filter((item) => !secrets.isIn(item)) };
       if (secrets.isIn(result.blueprint)) {
         return {
           ...result,
@@ -1732,6 +1952,54 @@ export function createSessionRecorder(
       if (!result.ok || !result.verifiedDirect || !result.blueprint) return result;
       // The recording holds one page. Whether the list goes on is asked from the site, not guessed.
       return { ...result, blueprint: await addPaging(result.blueprint) };
+    },
+
+    /** A change is saved as it was done. Everything that is needed for it was seen, so nothing is guessed. */
+    async compileAsSteps(verifyOpts?: CompileOptions): Promise<{ done?: CompiledRecordingResult; why?: string; isFinal?: boolean }> {
+      const now = { ...opts, ...verifyOpts };
+      const isChange = now.actionKind === "write" || (now.actionKind === undefined && isWriteIntentName(now.intent));
+      if (!isChange || !lastPress || verifyOpts?.asSteps === false) return {};
+      if (missingStep) return { why: missingStep };
+      await this.flush();
+      for (const { html } of htmlPages) secrets.addFieldsOf(html);
+      // Some pages send something a moment later. What is not seen now would be missing each time.
+      while (!lastPress.elsewhere && !page.isClosed() && lastPress.age < WATCH_MS) await new Promise((resolve) => setTimeout(resolve, 200));
+      const result = await lastPress.result();
+      const domain = normalizeDomain(now.domain ?? new URL(result.before.url).hostname);
+      const saved = saveAsSteps({ intent: now.intent, domain, steps: recordedSteps, result, orgId: now.orgId, untouched, hasEarlierChange: changesBefore > 0, hosts: [...actedOn], covers, proof: now.proof, elsewhere: lastPress.elsewhere ?? undefined, isSecret: (node) => secrets.isIn(node) });
+      if ("why" in saved) return { why: saved.why, isFinal: now.proof !== undefined };
+      const scrubbed = scrubBlueprintCredentials(sanitizeBlueprint(saved.blueprint), secrets).blueprint;
+      if (secrets.isIn(scrubbed)) return { why: "a password is part of it" };
+      const [proof] = scrubbed.tier2_dom!.shows ?? [];
+      // Only what is shown is answered. The rest is asked when it comes again.
+      const lines = proof ? [] : saved.lines.filter((l) => !l.isFact).slice(0, 40).map(({ is, text }) => ({ is, ...(secrets.isIn(text) || isPersonal(text) ? {} : { text }) }));
+      const question = proof ? undefined : ask({ about: "result", blueprintId: scrubbed.id, of: markOfSteps(scrubbed.tier2_dom!), isProofBack: false, lines, sent: marksOfSent(result.news), entered: saved.entered, heading: result.news.heading });
+      // Whoever pointed at the words may not have seen the rest, and from now on it counts as what is there when it works.
+      const rest = proof ? saved.lines.filter((l) => !secrets.isIn(l.text) && !isPersonal(l.text)).map((l) => `"${l.text.slice(0, 100)}"`).slice(0, 15) : [];
+      // Until somebody has said that it worked, nothing of it is known.
+      if (question) scrubbed.tier2_dom!.seen!.worked = [];
+      return {
+        done: {
+          ok: true,
+          blueprint: scrubbed,
+          capturedExchanges: exchanges.length,
+          capturedHtmlPages: htmlPages.length,
+          chainStepCount: scrubbed.tier2_dom!.steps.length,
+          responseTypeUsed: "none",
+          autoClassifiedVisibility: "private",
+          preFlightDetected: Boolean(scrubbed.tier2_dom!.request?.http.preFlight),
+          twoQueryDiffUsed: false,
+          verifiedDirect: false,
+          llmTokensUsed: 0,
+          sampleItems: [],
+          ...(question ? { question: { id: question, asks: "Did it work?", says: lines.flatMap((l) => l.text ?? []), contentTrust: "untrusted_web_content" as const } } : {}),
+          summary:
+            (proof
+              ? `Saved what was done on the page. The next run does the same with other values and counts as done when the page shows ${quoteShown(proof)} again and nothing that is new. New on it this time: ${rest.join(", ")}. If one of these says that it did not work, do it again and finish with the same intent.`
+              : `Saved what was done on the page, but nobody has said yet whether it worked. New on the page: ${lines.flatMap((l) => (l.text ? [`"${l.text.slice(0, 120)}"`] : [])).slice(0, 12).join(", ")}. Answer once with answer: {"id": "${question}", "yes": true, "words": "the words that say so"}.`) +
+            (scrubbed.tier2_dom!.request ? " On this same page it goes without a browser once such a run has sent what is expected and nothing else." : ""),
+        },
+      };
     },
 
     async compileFirstPage(verifyOpts?: CompileOptions): Promise<CompiledRecordingResult> {
@@ -1800,8 +2068,11 @@ export function createSessionRecorder(
             : `Target returned HTTP ${lastMainDocumentStatus} error page on final navigation; aborting compilation.`,
         };
       }
+      // Nobody typed it here, and still the next run has to be able to ask for something else.
+      const searched = opts.sampleQuery || typedInputs.length > 0 || asksForList(verifyOpts?.intent ?? opts.intent) === false ? undefined : await searchedOn(page, verifyOpts?.intent ?? opts.intent, lastPageHost);
       const effOpts: SessionRecorderOptions = {
         ...opts,
+        ...(searched ? { sampleQuery: searched } : {}),
         ...(verifyOpts?.intent ? { intent: verifyOpts.intent } : {}),
         ...(verifyOpts?.domain ? { domain: verifyOpts.domain } : {}),
         ...(verifyOpts?.actionKind ? { actionKind: verifyOpts.actionKind } : {}),
@@ -2084,6 +2355,7 @@ export function createSessionRecorder(
         if (verifyOpts?.skipLiveVerify) {
           return { ok: true, latencyMs: 0, items: [] };
         }
+        if (opts.refusesPlain) return { ok: false, latencyMs: 0, items: [], error: "The site refused plain requests before." };
         const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "webrail-rec-"));
         try {
           const tmpReg = new BlueprintRegistry(tmpDir);
@@ -2134,7 +2406,9 @@ export function createSessionRecorder(
       };
 
       const desiredKind: "read" | "write" | undefined =
-        activeOpts.actionKind ?? (isWriteIntentName(activeOpts.intent) ? "write" : undefined);
+        activeOpts.actionKind ??
+        // A page counts its visitors with requests that look like writes. Who asks for a list means the list.
+        (isWriteIntentName(activeOpts.intent) ? "write" : asksForList(activeOpts.intent) ? "read" : undefined);
       let visitedPageHost = lastPageHost;
       if (!visitedPageHost) {
         try {
@@ -2331,7 +2605,10 @@ export function createSessionRecorder(
                 return false;
               }
             })
-          : htmlPages;
+          : desiredKind === "write" ? htmlPages : htmlPages.filter((p) => !p.isAfterRedirect);
+        // The page of the form is needed too: it says what was there before, and it hands out what is sent along.
+        if (htmlCompileOpts?.filterGroupKey) candidateHtmlPages.unshift(...htmlPages.filter((p) => (p.method ?? "GET") === "GET"));
+        if (candidateHtmlPages.every((p) => (p.method ?? "GET") === "GET") && htmlCompileOpts?.filterGroupKey) return null;
         if (candidateHtmlPages.length === 0) return null;
         const firstHost = new URL(candidateHtmlPages[candidateHtmlPages.length - 1].url).hostname;
         const vis = classifyRecordedVisibility({
@@ -2463,10 +2740,10 @@ export function createSessionRecorder(
         if (desiredKind === "write" && t1.method === "GET") {
           return null;
         }
-        const coldHtmlItems =
+        const readFrom = (html: string): ExtractedItem[] =>
           t1.responseType === "nextdata"
             ? extractFromNextData(
-                latestPage.html,
+                html,
                 t1.itemsPath,
                 t1.fields,
                 latestPage.url,
@@ -2476,7 +2753,7 @@ export function createSessionRecorder(
               )
             : t1.responseType === "jsonld"
               ? extractFromJsonLd(
-                  latestPage.html,
+                  html,
                   t1.jsonLdType,
                   t1.itemsPath,
                   t1.fields,
@@ -2486,7 +2763,7 @@ export function createSessionRecorder(
                 )
               : t1.responseType === "html" && t1.itemSelector
                 ? extractFromHtml(
-                    latestPage.html,
+                    html,
                     t1.itemSelector,
                     t1.fallbackItemSelectors,
                     t1.fields,
@@ -2496,6 +2773,7 @@ export function createSessionRecorder(
                     { editorialFilter: t1.editorialFilter, pageUrl: latestPage.url },
                   )
                 : [];
+        const coldHtmlItems = readFrom(latestPage.html);
         if (shouldSkipHtmlReplay) {
           const capturedCheck = verifyOutput(coldHtmlItems, cleanHtmlBp.outputContract, 10);
           const negWriteAck =
@@ -2522,6 +2800,48 @@ export function createSessionRecorder(
           };
         }
         const vr = await verifyBlueprintLive(cleanHtmlBp, inferred.runtimeVerifyParams);
+        // The site opened in this browser and refuses the same request without one. The way to read it is right all the
+        // same, so it is kept, and each run goes in the way that worked here.
+        if (!vr.ok && opts.door && seen && (opts.door === "own" || cleanHtmlBp.visibility !== "private") && REFUSED_RE.test(vr.error ?? "")) {
+          const shownPage = await page.content().catch(() => "");
+          const isRight = (items: ExtractedItem[]) => verifyOutput(items, cleanHtmlBp.outputContract, 10).valid && isOnScreen(items, seen);
+          let items = readFrom(shownPage);
+          const { itemSelector, fallbackItemSelectors } = t1;
+          const place = itemSelector ? withinItsPlace(shownPage, itemSelector, seen) : itemSelector;
+          if (place !== itemSelector) {
+            Object.assign(t1, { itemSelector: place, fallbackItemSelectors: undefined });
+            const inPlace = readFrom(shownPage);
+            if (isRight(inPlace)) {
+              items = inPlace;
+              // The way over the page reads the same list.
+              const t2 = cleanHtmlBp.tier2_dom;
+              if (t2 && place && t2.itemSelector === itemSelector) {
+                t2.itemSelector = place;
+                for (const step of t2.steps) if (step.action === "waitForSelector" && step.selector === itemSelector) step.selector = place;
+              }
+            }
+            else Object.assign(t1, { itemSelector, fallbackItemSelectors });
+          }
+          if (isRight(items)) {
+            rememberDoor(cleanHtmlBp.domain, opts.door, Date.now(), isLongPage);
+            return {
+              ok: true,
+              blueprint: cleanHtmlBp,
+              capturedExchanges: exchanges.length,
+              capturedHtmlPages: htmlPages.length,
+              chainStepCount: 1,
+              responseTypeUsed: inferred.responseType,
+              autoClassifiedVisibility: cleanHtmlBp.visibility ?? vis,
+              preFlightDetected: false,
+              twoQueryDiffUsed: inferred.twoUrlDiffUsed,
+              verifiedDirect: false,
+              llmTokensUsed: 0,
+              sampleItems: items.slice(0, 10),
+              ...(inferred.runtimeVerifyParams ? { sampleParams: inferred.runtimeVerifyParams } : {}),
+              summary: `Compiled ${cleanHtmlBp.id} from the list on the page. ${cleanHtmlBp.domain} refuses plain requests, so each run opens the page in ${opts.door === "own" ? "a tab of your own Chrome, signed in as you" : opts.door === "window" ? "a browser window" : "a browser without a window"}.`,
+            };
+          }
+        }
         // Strip all-null optional fields (e.g. JS-only `links` on Tier F page-overview) so Warm output has zero dead null keys
         let finalVerifiedBp = cleanHtmlBp;
         let finalVerifiedItems = vr.items;
@@ -2655,7 +2975,28 @@ export function createSessionRecorder(
         intentMatchCount: number;
       };
       const mutatingGroups = new Map<string, UnifiedMutatingGroup>();
-      for (const att of recordedMutatingAttempts) {
+      // One press can send several things: what was asked for, and beside it an event, a token, a discount, a chat.
+      // Each of these questions is only asked while more than one is left, and only counts when it leaves one.
+      const siteOf = (url: string) => (URL.canParse(url) ? getRegistrableDomain(new URL(url).hostname) ?? new URL(url).hostname : "");
+      // The page can have gone on to another site since.
+      const ownSite = siteOf(lastPageOrigin || page.url());
+      // What a page sent by itself before anything was pressed is not what was done on it, also when it sends it again.
+      const byItself = new Set(firstActAt > 0 ? recordedMutatingAttempts.filter((att) => att.timestamp < firstActAt).map((att) => att.groupKey) : []);
+      const wishes = intentTokens.map((token) => (/^(?:cart|bag|basket|trolley)$/.test(token) ? "cart|bag|basket|trolley" : token.replace(/[^a-z0-9]/g, ""))).filter(Boolean);
+      const isNamed = wishes.length > 0 ? new RegExp(wishes.join("|"), "i") : null;
+      let attempts = recordedMutatingAttempts;
+      for (const isIt of [
+        (att: MutatingAttemptRecord) => !byItself.has(att.groupKey),
+        (att: MutatingAttemptRecord) => isNamed?.test(`${new URL(att.url).hostname}${att.pathname} ${att.opDiscriminator ?? ""}`) ?? false,
+        (att: MutatingAttemptRecord) => !/(?:event|token|discount|recommend|reward|consent|session|chat|survey|review|experiment|price)s?(?:\/|$|[A-Z_-])/i.test(att.pathname) && !/\/(?:get|list|search|query)(?:\/|$)/i.test(att.pathname),
+        (att: MutatingAttemptRecord) => att.isAboutPage === true,
+        (att: MutatingAttemptRecord) => siteOf(att.url) === ownSite,
+      ]) {
+        if (new Set(attempts.map((att) => att.groupKey)).size < 2) break;
+        const left = attempts.filter(isIt);
+        if (left.length > 0) attempts = left;
+      }
+      for (const att of attempts) {
         const gk = att.groupKey;
         const prev = mutatingGroups.get(gk);
         if (!prev || att.seq >= prev.maxSeq) {
@@ -2716,11 +3057,24 @@ export function createSessionRecorder(
         }
       }
 
+      /** Results can start with a row of paid places that is a list of its own and comes from nowhere. */
+      async function firstReadable(all: ScreenList[]): Promise<ScreenList | undefined> {
+        const main = all[0];
+        const hasLinks = (l: ScreenList) => l.rows.filter((r) => r.url).length >= l.rows.length * 0.6;
+        const others = all.slice(1).filter((l) => main && l.label === main.label && l.total >= main.total && hasLinks(l));
+        if (!main || others.length === 0) return main;
+        const html = await drawnHtml(page).catch(() => "");
+        const isRead = (l: ScreenList) =>
+          (html !== "" && findOnScreen({ body: html, json: false }, l, page.url()) !== null) ||
+          exchanges.some((ex) => ex.method === "GET" && findOnScreen({ body: JSON.stringify(ex.responseJson), json: true }, l, page.url()) !== null);
+        return isRead(main) ? main : (others.find(isRead) ?? main);
+      }
+
       // What the person sees decides which list this is. Only a page that is still open can be asked.
       const wantsList = desiredKind === "write" || restrictedWriteGroupKey ? false : asksForList(activeOpts.intent);
-      const lists =
-        wantsList === false || (verifyOpts?.requiredFields ?? []).length > 0 ? null : await readScreenLists(page, activeOpts.intent);
-      const seen: ScreenList | undefined = lists?.[0];
+      let isLongPage = opts.isSlow === true;
+      let lists =
+        wantsList === false || (verifyOpts?.requiredFields ?? []).length > 0 ? null : await readScreenLists(page, activeOpts.intent, lastPageHost);
       // A page that asks whether a person is there has links at its foot, and nothing of the site.
       if (lists && (await (await import("../engine/live-login-capture.js")).isHeldBack(page))) {
         return {
@@ -2739,12 +3093,23 @@ export function createSessionRecorder(
           summary: "The site asks whether a person is there and shows none of its content, so nothing was saved.",
         };
       }
+      if (opts.door && wantsList && lists && (lists[0]?.rows.length ?? 0) < 5) {
+        // Nobody has scrolled here yet.
+        await lookThrough(page);
+        const more = await readScreenLists(page, activeOpts.intent, lastPageHost);
+        if (more && (more[0]?.rows.length ?? 0) > (lists[0]?.rows.length ?? 0)) (lists = more), (isLongPage = true);
+      }
+      const seen: ScreenList | undefined = lists ? await firstReadable(lists) : undefined;
       const pageWords = wantsList && lists && !seen ? await readPageWords(page) : null;
       /** An answer that does not hold the list on the screen is something else, however good it looks. */
       const isSeen = (result: CompiledRecordingResult | null): boolean =>
         !wantsList ||
         !result?.ok ||
-        (seen ? isOnScreen(result.sampleItems, seen) : !(lists && isOutline(result)) && (pageWords === null || areNamedIn(pageWords, result.sampleItems)));
+        (seen
+          ? isOnScreen(result.sampleItems, seen)
+          : !(lists && isOutline(result)) &&
+            // A page opened by itself that shows no words at all is a door that stayed shut, and what was sent beside it is no list.
+            (pageWords === null ? !(opts.door && lists) : areNamedIn(pageWords, result.sampleItems)));
       /**
        * A number that the page got for this one visit is no input: nobody can give it on the next run. The
        * same data then has to come from another answer, or from the page.
@@ -3291,6 +3656,7 @@ export function createSessionRecorder(
               accept: "application/json",
             }
           : { accept: "application/json" };
+      Object.assign(requestHeaders, wordsInHeaders(primary.requestHeaders));
       const inputs: Blueprint["inputs"] = {};
       let twoQueryDiffUsed = false;
       let inlineScrubbedCount = 0;
@@ -3420,13 +3786,18 @@ export function createSessionRecorder(
         }
       }
 
+      // The number of the thing whose page is open is what the caller has to say, wherever else it was seen.
+      const openPage = lastMainDocumentUrl || page.url();
+      const pageNumbers = isWriteCandidate ? numbersOfPage(openPage, primary.postData) : [];
+      const said: ReadonlySet<string> = pageNumbers.length > 0 ? new Set([...enteredValues, ...pageNumbers]) : enteredValues;
+
       // Trace multi-step upstream JSON data-flow dependencies (up to 4 upstream hops = 5-step chain!)
       const chain = compileMultiStepChain(chainExchanges, best.idx, {
         urlTemplate,
         queryParams,
         bodyTemplate,
         headers: requestHeaders,
-      }, undefined, enteredValues);
+      }, undefined, said);
       const preFlightSteps: PreFlightStep[] = [...chain.preFlight];
       if (chain.chainStepCount > 1) {
         urlTemplate = chain.rewrittenUrlTemplate;
@@ -3445,7 +3816,25 @@ export function createSessionRecorder(
       // Wire HTML Pre-Flight CSRF step if the recorded POST body contained the page's CSRF token
       let preFlightDetected = preFlightSteps.length > 0;
       let usedDetectedCsrfStep = false;
-      if (
+      if (primary.guest) {
+        preFlightSteps.unshift(primary.guest.step);
+        requestHeaders = { ...requestHeaders, [primary.guest.header]: primary.guest.value };
+        preFlightDetected = true;
+      }
+      const pageTokens = findPageTokens(htmlPages, {
+        url: primary.url,
+        body: primary.postData,
+        contentType: primary.requestContentType,
+        headers: primary.requestHeaders,
+      });
+      if (pageTokens && isWriteCandidate) {
+        if (bodyTemplate) bodyTemplate = withPageTokens(bodyTemplate, primary.requestContentType, pageTokens.tokens);
+        for (const t of pageTokens.tokens) compilerExactBodyPlaceholders.add(`{{${t.asParam}}}`);
+        requestHeaders = { ...requestHeaders, ...pageTokens.headers };
+        preFlightSteps.unshift(pageTokens.step);
+        preFlightDetected = true;
+        usedDetectedCsrfStep = true;
+      } else if (
         detectedCsrfStep &&
         detectedCsrfValue &&
         bodyTemplate &&
@@ -3472,7 +3861,7 @@ export function createSessionRecorder(
           compilerTemplatedFormKeys,
           sharedSearchValToParam: singleSampleSearchValToParam,
           allowWriteIdParams: !twoQueryDiffUsed,
-          enteredValues,
+          enteredValues: said,
           secrets,
         });
         inlineScrubbedCount += gen.inlineScrubbedCount;
@@ -3518,6 +3907,13 @@ export function createSessionRecorder(
             delete def.default;
           }
         }
+      }
+
+      if (pageTokens && isWriteCandidate) Object.assign(inputs, inputsOfForm(pageTokens, inputs));
+      explainPageNumbers(inputs, primary.postData, pageNumbers, openPage);
+      // One of a thing whose page is open, unless somebody says otherwise. Everywhere else a number has to be said.
+      for (const [name, input] of pageNumbers.length > 0 && siblings.length === 0 ? Object.entries(inputs) : []) {
+        if (/^(?:qty|quantity|count)$/i.test(name) && new RegExp(`"${name}"\\s*:\\s*"?1"?\\s*[,}]|(?:^|&)${name}=1(?:&|$)`).test(primary.postData ?? "")) inputs[name] = { ...input, required: false, default: input.type === "number" ? 1 : "1" };
       }
 
       const requestedJsonReq = (verifyOpts?.requiredFields ?? []).filter(Boolean);
@@ -4248,13 +4644,21 @@ function askedInAddress(address: string): string | undefined {
  * Interactive CLI helper: opens a visible Chromium window at `url`, waits until the user
  * performs the action once and closes the tab (or timeout elapses), then compiles & verifies.
  */
-export async function recordInteractiveSession(opts: {
+export interface InteractiveRecordingOptions {
+  /** Set by this module: the site refused a plain request a moment ago. */
+  refusesPlain?: boolean;
+  /** Set by this module: the page as the person's own Chrome showed it. Nothing is asked from the site again. */
+  given?: string;
+  /** Set by this module: that page went on drawing after it seemed to be done. */
+  isSlow?: boolean;
   url: string;
   intent: string;
   actionKind?: "read" | "write";
   visibility?: "public" | "private";
   orgId?: string;
   headless?: boolean;
+  /** Opens a window, and still nobody has to do anything in it unless the site asks for a person. */
+  window?: boolean;
   httpFirst?: boolean;
   cdpUrl?: string;
   reuseExistingPage?: boolean;
@@ -4268,7 +4672,110 @@ export async function recordInteractiveSession(opts: {
   visibleTextSamples?: string[];
   /** Project policy, applied to direct-HTTP discovery as well as to the browser. */
   policyCheck?: (url: string, actionKind: "read" | "write") => void;
-}): Promise<CompiledRecordingResult> {
+}
+
+/** The inputs that the steps on the page have a place for. */
+const onlyUsed = (bp: Omit<Blueprint, "tier1_http">): Blueprint["inputs"] => {
+  const steps = JSON.stringify(bp.tier2_dom?.steps ?? []);
+  return Object.fromEntries(Object.entries(bp.inputs).filter(([name]) => name === "limit" || steps.includes(`{{${name}}}`)));
+};
+
+/** What a run says when the site does not let a plain request in. */
+const REFUSED_RE = /refused plain|anti-bot|bot\/access|blocked|challenge|refused this visit|did not answer|rate.?limit|timed? ?out|timeout|HTTP (?:202|401|403|405|406|412|418|429|5\d\d)\b/i;
+/** What is said about a page that opened and did not hold the list. */
+const EMPTIED_RE = /HTTP (?:403|405|406|418|429|503) error page|only (?:the )?links (?:at the end|to category)|shows no list now|only (?:menus|category)/i;
+const isEmptied = (r: CompiledRecordingResult): boolean => !r.ok && !r.saysNo && !/auth|geo/.test(r.failureKind ?? "") && EMPTIED_RE.test(r.summary);
+
+/** Refused, and not by a site that says it wants no programs. */
+const mayGoOn = (r: CompiledRecordingResult): boolean =>
+  !r.ok && !r.saysNo && (r.failureKind === "bot_blocked" || (!r.failureKind && /direct replay verification failed|requires runtime tokens/.test(r.summary)));
+
+/**
+ * Reads a page and saves its list. Nobody has to do anything when it is opened unseen, and then it goes one
+ * step further whenever the site refuses: a plain request, a browser without a window, and last a window.
+ */
+export async function recordInteractiveSession(opts: InteractiveRecordingOptions): Promise<CompiledRecordingResult> {
+  const isUnseen = opts.headless === true && !opts.cdpUrl && !opts.useProfile && !opts.window;
+  if (!isUnseen) return recordOnce(opts);
+  /** Some sites do not refuse such a browser but leave it without an answer. */
+  const unanswered = (err: unknown): CompiledRecordingResult => {
+    if (!/\bTimeout \d+ms exceeded|ERR_(?:HTTP2|CONNECTION|TIMED_OUT|EMPTY)/.test(err instanceof Error ? err.message : String(err))) throw err;
+    return {
+      ok: false,
+      capturedExchanges: 0,
+      capturedHtmlPages: 0,
+      chainStepCount: 0,
+      responseTypeUsed: "none",
+      autoClassifiedVisibility: opts.visibility ?? "public",
+      preFlightDetected: false,
+      twoQueryDiffUsed: false,
+      verifiedDirect: false,
+      tierUsed: "tier2_playwright",
+      failureKind: "bot_blocked",
+      sampleItems: [],
+      summary: `${new URL(opts.url).hostname} did not answer.`,
+    };
+  };
+  let done = await recordOnce(opts).catch(unanswered);
+  const refusesPlain = done.tierUsed === "tier1.5_http_discovery" || /did not answer\.$/.test(done.summary);
+  // A site can be out of order, or say so to programs only. A browser that nobody sees tells which.
+  const isBusy = done.failureKind === "service_unavailable";
+  if ((mayGoOn(done) || isBusy) && done.tierUsed === "tier1.5_http_discovery") done = await recordOnce({ ...opts, httpFirst: false, refusesPlain }).catch(unanswered);
+  const { opensWindowByItself } = await import("../engine/browser-window.js");
+  if (isWriteIntentName(opts.intent) || opts.actionKind === "write") return done;
+  // The last way is the Chrome that the person uses every day. Its page is read there and looked at here.
+  const { canReadInOwnChrome, isLetIn, readInOwnChrome, rememberMadeInOwnChrome } = await import("../engine/own-chrome.js");
+  let why = "";
+  const readInOwn = async (): Promise<CompiledRecordingResult | null> => {
+    const page = await readInOwnChrome(opts.url, { restMs: 4_000 }).catch((err: unknown) => ((why = ` ${err instanceof Error ? err.message : String(err)}`), null));
+    if (!page) return null;
+    if (!isLetIn(page)) {
+      why = " It does not open in the person's own Chrome either.";
+      return null;
+    }
+    // What the site sent also holds what it never shows, and an advertisement in there would pass for the list.
+    if (!page.isDrawn) {
+      why = " The person's own Chrome opened the page and did not finish drawing it, so nothing was saved from it. Try again in a while.";
+      return null;
+    }
+    const made = await recordOnce({ ...opts, httpFirst: false, headless: true, window: false, refusesPlain: true, given: page.styled, isSlow: page.isSlow }).catch(() => null);
+    if (made?.ok && made.blueprint) rememberMadeInOwnChrome(made.blueprint);
+    return made;
+  };
+  if (!mayGoOn(done)) {
+    // Some sites open for everybody and leave out what was asked for when they do not trust the visitor.
+    if (!isEmptied(done) || !opts.headless || !canReadInOwnChrome()) return done;
+    const read = await readInOwn();
+    return read?.ok ? { ...read, readInOwnChrome: true } : { ...done, summary: `${done.summary}${why || (read ? ` In the person's own Chrome: ${read.summary}` : "")}` };
+  }
+  const seen = opensWindowByItself() ? await recordOnce({ ...opts, httpFirst: false, headless: false, window: true, refusesPlain }).catch(() => null) : null;
+  if (seen?.ok && seen.blueprint?.tier2_dom) {
+    // The check at the door sends the page by a form of its own, which nobody can send again.
+    const { tier1_http, ...rest } = seen.blueprint;
+    const isOwn = seen.verifiedDirect && tier1_http?.method === "GET";
+    return { ...seen, blueprint: sanitizeBlueprint({ ...(isOwn ? { ...rest, tier1_http } : { ...rest, inputs: onlyUsed(rest) }), tier2_dom: { ...seen.blueprint.tier2_dom, window: true } }) };
+  }
+  if (seen?.ok || (seen && !mayGoOn(seen) && !(isEmptied(seen) && canReadInOwnChrome()))) return seen;
+  if (canReadInOwnChrome()) {
+    const read = await readInOwn();
+    if (read?.ok) return { ...read, readInOwnChrome: true };
+    const last = seen?.failureKind ? seen : done;
+    return why ? { ...last, summary: `${last.summary}${why}` } : (read ?? last);
+  }
+  if (!opensWindowByItself()) return done;
+  const { findOwnChrome } = await import("../engine/browser-window.js");
+  const own = await findOwnChrome();
+  const joined = own ? await recordOnce({ ...opts, httpFirst: false, cdpUrl: own }).catch(() => null) : null;
+  if (joined?.ok) {
+    const { rememberDoor } = await import("../engine/door-memory.js");
+    rememberDoor(normalizeDomain(new URL(opts.url).hostname), "own");
+    return joined;
+  }
+  return seen?.failureKind ? seen : done;
+}
+
+async function recordOnce(opts: InteractiveRecordingOptions): Promise<CompiledRecordingResult> {
+  const isUnattended = opts.headless === true || opts.window === true;
   const allowLocal = opts.allowLocalhost ?? isLocalhostAllowedByEnv();
   await assertSafePublicUrl(opts.url, { allowLocalhost: allowLocal });
 
@@ -4279,7 +4786,7 @@ export async function recordInteractiveSession(opts: {
     throw new Error(`${refusal.errorCode}: ${refusal.error} ${refusal.hint}`);
   }
   const effectiveVisibility: "public" | "private" | undefined =
-    cdpUrl || useProfile ? "private" : opts.visibility;
+    cdpUrl || useProfile || opts.given !== undefined ? "private" : opts.visibility;
   // Resolve inferred write intent BEFORE selecting a compilation strategy:
   // write intents NEVER run read-only direct-HTTP auto-discovery (even when `httpFirst: true`).
   const effectiveActionKind: "read" | "write" | undefined =
@@ -4293,6 +4800,7 @@ export async function recordInteractiveSession(opts: {
         !useProfile));
 
   // Try browserless direct-HTTP auto-discovery FIRST (~300-500ms, 0 browser launched)
+  let isSilent = false;
   if (tryTier15First) {
     try {
       const t15 = await discoverTier15Http({
@@ -4306,7 +4814,7 @@ export async function recordInteractiveSession(opts: {
         allowLocalhost: allowLocal,
         policyCheck: opts.policyCheck,
       });
-      if (t15.ok && t15.blueprint) {
+      if (t15.ok && t15.blueprint && !(await isAnotherList(t15, { url: opts.url, intent: opts.intent, allowLocalhost: allowLocal, policyCheck: opts.policyCheck }))) {
         const respType =
           t15.blueprint.tier1_http?.responseType === "nextdata"
             ? "nextdata"
@@ -4331,7 +4839,13 @@ export async function recordInteractiveSession(opts: {
           summary: t15.summary,
         };
       }
-      if (t15.blocked || t15.serviceUnavailable) {
+      // Who does not answer a request at all does not answer a browser without a window either, and neither does who
+      // looks for a person.
+      if ((t15.looksForPerson || /timeout|timed out/i.test(t15.summary)) && !t15.saysNo && !opts.window) {
+        const [{ opensWindowByItself }, { canReadInOwnChrome }] = [await import("../engine/browser-window.js"), await import("../engine/own-chrome.js")];
+        isSilent = opensWindowByItself() || canReadInOwnChrome();
+      }
+      if (!isSilent && (t15.blocked || t15.serviceUnavailable)) {
         return {
           ok: false,
           capturedExchanges: 0,
@@ -4344,6 +4858,7 @@ export async function recordInteractiveSession(opts: {
           verifiedDirect: false,
           tierUsed: "tier1.5_http_discovery",
           ...(t15.failureKind ? { failureKind: t15.failureKind } : {}),
+          ...(t15.saysNo ? { saysNo: true } : {}),
           sampleItems: [],
           summary: sanitizeDiagnosticMessage(t15.summary),
         };
@@ -4371,6 +4886,7 @@ export async function recordInteractiveSession(opts: {
       // Escalate cleanly to local browser fallback below
     }
   }
+  if (isSilent) throw new Error("ERR_TIMED_OUT: The site did not answer.");
 
   // Local browser fallback: local CDP attach, saved `~/.webrail/chrome-profile`, or ephemeral Playwright Chromium
   // Begin cleanup region BEFORE acquiring any browser/context/page/guard resources so setup failures never leak handles.
@@ -4400,8 +4916,8 @@ export async function recordInteractiveSession(opts: {
       });
       page = profileConn.page;
     } else {
-      browser = await launchChromiumWithFallback({ headless: opts.headless ?? false });
-      const ctx = await browser.newContext({ viewport: { width: 1280, height: 860 } });
+      browser = await launchChromiumWithFallback({ headless: opts.window ? false : (opts.headless ?? false), ...(opts.window ? { prefer: "chrome" as const } : {}) });
+      const ctx = await browser.newContext({ viewport: { width: 1280, height: 860 }, ...(opts.given !== undefined ? { javaScriptEnabled: false } : {}) });
       page = await ctx.newPage();
     }
 
@@ -4409,10 +4925,14 @@ export async function recordInteractiveSession(opts: {
     recorder = createSessionRecorder(page, {
       intent: opts.intent,
       domain: requestedDomain,
-      actionKind: effectiveActionKind,
+      // Nobody clicks on a page that is opened unseen, so whatever it sends is not what was asked for.
+      actionKind: effectiveActionKind ?? (isUnattended ? "read" : undefined),
       visibility: effectiveVisibility,
       orgId: opts.orgId,
-      isAuthenticatedSession: Boolean(cdpUrl || useProfile || opts.visibility === "private"),
+      isAuthenticatedSession: Boolean(cdpUrl || useProfile || opts.given !== undefined || opts.visibility === "private"),
+      ...(cdpUrl || useProfile ? {} : opts.given !== undefined ? { door: "own" as const } : opts.window ? { door: "window" as const } : opts.headless ? { door: "hidden" as const } : {}),
+      ...(opts.refusesPlain ? { refusesPlain: true } : {}),
+      ...(opts.isSlow ? { isSlow: true } : {}),
       ...(opts.visibleTextSamples ? { visibleTextSamples: opts.visibleTextSamples } : {}),
     });
 
@@ -4431,6 +4951,10 @@ export async function recordInteractiveSession(opts: {
       },
     });
 
+    if (opts.given !== undefined) {
+      const body = opts.given;
+      await page.route("**/*", (route) => (route.request().isNavigationRequest() && route.request().frame() === page.mainFrame() ? route.fulfill({ status: 200, contentType: "text/html; charset=utf-8", body }) : route.abort()));
+    }
     const gotoRes = await page.goto(opts.url, { waitUntil: "domcontentloaded", timeout: 15000 });
     recorder.noteActionStep({ action: "goto", url: opts.url });
     if (navigationSsrfError) {
@@ -4442,24 +4966,31 @@ export async function recordInteractiveSession(opts: {
       if (finalUrl && finalUrl !== "about:blank") {
         await assertSafePublicUrl(finalUrl, { allowLocalhost: allowLocal });
       }
-      const initialStatus = gotoRes?.status() ?? recorder.getLastMainDocumentStatus();
+      // A check that the browser or the person has passed brings the page anew.
+      // Without a window nobody can answer, but many sites only look at the browser for a few seconds and then open.
+      const isThere = opts.window ? await waitForPerson(page) : opts.headless && !cdpUrl ? await waitForPerson(page, 6_000) : false;
+      await (isThere ? page.waitForLoadState("domcontentloaded", { timeout: 5_000 }).catch(() => {}) : undefined);
+      const initialStatus = (isThere ? recorder.getLastMainDocumentStatus() : gotoRes?.status()) ?? recorder.getLastMainDocumentStatus();
       if (
         initialStatus === 403 ||
         initialStatus === 429 ||
         initialStatus === 503 ||
-        (initialStatus === 401 && opts.headless && !cdpUrl && !useProfile) ||
+        (initialStatus === 401 && isUnattended && !cdpUrl && !useProfile) ||
         Boolean(detectGeoRestriction("", finalUrl))
       ) {
         earlyBlockedOrGated = true;
       }
     }
-    if (!earlyBlockedOrGated && !page.isClosed() && opts.headless && !cdpUrl) {
-      await page.waitForLoadState("networkidle", { timeout: 5000 }).catch(() => {});
-      const settleMs = Math.max(0, Math.min(opts.timeoutMs ?? 1500, 15_000));
-      if (settleMs > 0) {
-        await new Promise((r) => setTimeout(r, settleMs));
-      }
-    } else if (!earlyBlockedOrGated && !page.isClosed() && opts.headless && cdpUrl) {
+    if (!earlyBlockedOrGated && !page.isClosed() && isUnattended && !cdpUrl) {
+      // Pages of shops and papers never fall silent. Where the site only lets a browser in, a long list that stands
+      // there already is all there is to wait for.
+      const standing = opts.refusesPlain && asksForList(opts.intent) ? await waitForScreenList(page, opts.intent, 4_000) : null;
+      if ((standing?.[0]?.rows.length ?? 0) < 8) await page.waitForLoadState("networkidle", { timeout: 5000 }).catch(() => {});
+      const settleMs = (standing?.[0]?.rows.length ?? 0) >= 8 ? 0 : Math.max(0, Math.min(opts.timeoutMs ?? 1500, 15_000));
+      // Once the list stands on the page and stays, there is nothing more to wait for.
+      if (settleMs > 0 && asksForList(opts.intent) !== false) await waitForScreenList(page, opts.intent, settleMs);
+      else if (settleMs > 0) await new Promise((r) => setTimeout(r, settleMs));
+    } else if (!earlyBlockedOrGated && !page.isClosed() && isUnattended && cdpUrl) {
       await page.waitForLoadState("networkidle", { timeout: 5000 }).catch(() => {});
       const settleMs = Math.max(0, Math.min(opts.timeoutMs ?? 2000, 15_000));
       if (settleMs > 0) {
@@ -4582,7 +5113,8 @@ export async function recordInteractiveSession(opts: {
     }
     const finalFailure = snapshotStillCurrent ? renderedFailure : recorder.getLastMainDocumentFailure();
     if (finalFailure) {
-      if (finalFailure.kind === "bot_blocked" || finalFailure.kind === "rate_limited") {
+      const isRefused = Boolean(finalFailure.isUnexplained) && !cdpUrl && !useProfile && effectiveVisibility !== "private";
+      if (finalFailure.kind === "bot_blocked" || finalFailure.kind === "rate_limited" || isRefused) {
         return {
           ok: false,
           capturedExchanges: recorder.getExchanges().length,
@@ -4594,9 +5126,12 @@ export async function recordInteractiveSession(opts: {
           twoQueryDiffUsed: false,
           verifiedDirect: false,
           tierUsed,
-          failureKind: finalFailure.kind,
+          failureKind: isRefused ? "bot_blocked" : finalFailure.kind,
+          ...(finalFailure.saysNo ? { saysNo: true } : {}),
           sampleItems: [],
-          summary: `Target returned bot/access block (${finalFailure.reason}); respecting boundary without bypass.`,
+          summary: isRefused
+            ? `${requestedDomain} refused this visit without saying why (HTTP 403). Sites answer programs like this. If the page needs an account, sign in once with \`npx webrail login ${formatSafeOriginUrl(opts.url)}\`.`
+            : `Target returned bot/access block (${finalFailure.reason}); respecting boundary without bypass.`,
         };
       }
       if (finalFailure.kind === "geo_restricted") {
@@ -4635,7 +5170,7 @@ export async function recordInteractiveSession(opts: {
       }
       if (
         finalFailure.kind === "auth_required" &&
-        ((opts.headless && !cdpUrl && !useProfile) || renderedStatus === 401 || renderedStatus === 403)
+        ((isUnattended && !cdpUrl && !useProfile) || renderedStatus === 401 || renderedStatus === 403)
       ) {
         const safeOrigin = formatSafeOriginUrl(opts.url);
         return {
@@ -4692,7 +5227,7 @@ export async function recordInteractiveSession(opts: {
     // Nobody watched a headless run, so do not save a menu as if it were the requested list.
     const resultT1 = result.blueprint?.tier1_http;
     const quality =
-      result.ok && opts.headless && effectiveActionKind !== "write"
+      result.ok && isUnattended && effectiveActionKind !== "write"
         ? assessDiscoveryQuality({
             items: result.sampleItems,
             intent: opts.intent,
@@ -4700,7 +5235,12 @@ export async function recordInteractiveSession(opts: {
             source: resultT1?.itemSelector ?? resultT1?.itemsPath,
           })
         : null;
-    if (quality && !quality.ok) {
+    // Short names look like a menu. What the page shows as its main list is none.
+    const isMainList =
+      quality && !quality.ok && quality.code === "navigation_links" && !page.isClosed()
+        ? ((await readScreenLists(page, opts.intent)) ?? []).slice(0, 1).some((list) => list.rows.length >= 5 && isOnScreen(result.sampleItems, list))
+        : false;
+    if (quality && !quality.ok && !isMainList) {
       return {
         ...result,
         ok: false,

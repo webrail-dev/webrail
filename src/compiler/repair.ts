@@ -1,6 +1,7 @@
+import { isStillRight, lostInputs } from "./replace-action.js";
 import crypto from "node:crypto";
 import type { BrowserContext, Page } from "playwright";
-import { loadPage } from "../engine/bounded-dom.js";
+import { loadPage, type CheerioAnyNode } from "../engine/bounded-dom.js";
 import {
   applyTransform,
   buildRequestUrl,
@@ -19,7 +20,7 @@ import { checkRobotsAllowed } from "../engine/public-fetch.js";
 import { isReplaySafeHttpRequest, isStateChangingGetUrl } from "../engine/safety-policy.js";
 import { scrubBlueprintCredentials } from "../schema/blueprint.js";
 import type { SessionManager } from "../engine/session-manager.js";
-import { sanitizeBlueprint, type Blueprint, type Tier1Http } from "../schema/blueprint.js";
+import { isSafeRegex, sanitizeBlueprint, type Blueprint, type Tier1Http } from "../schema/blueprint.js";
 import {
   isHarmlessForVisitor,
   isPlainBody,
@@ -37,6 +38,7 @@ import {
   isWrittenByVisitors,
   leadsToComments,
   listsComments,
+  sitesRows,
   withoutDoubtfulRows,
   withoutRows,
   withoutVisitorsText,
@@ -45,6 +47,7 @@ import {
 import {
   countKnown,
   findKnownList,
+  holdsMore,
   isSameList,
   printRecords,
   printValue,
@@ -72,6 +75,10 @@ export interface KnownRun {
   records: RecordPrint[];
   /** How large the numbers in them were, in the same order. Memories from before 1.4.4 have none. */
   sizes?: RecordSizes[];
+  /** How many entries the list had. `records` are the first ones of them. */
+  total?: number;
+  /** Only a part of the list was asked for, so nobody knows how long it was. */
+  isCut?: boolean;
 }
 
 export interface RepairSession {
@@ -106,6 +113,8 @@ export interface RepairOptions {
   forEveryone?: boolean;
   /** Nobody has approved the address the action has now. */
   isNew?: boolean;
+  /** Only the action's own address is read. */
+  onlyHere?: boolean;
   /** An address somebody named. It is only read earlier than others, and only if the site's own menu has it. */
   hint?: string;
 }
@@ -124,7 +133,16 @@ export type RepairOutcome =
       isPartial?: boolean;
       tokensUsed: number;
     }
-  | { ok: false; reason: string; signedOut?: boolean; noAnswer?: boolean; forgotten?: string[]; tokensUsed: number };
+  | {
+      ok: false;
+      reason: string;
+      signedOut?: boolean;
+      noAnswer?: boolean;
+      /** The saved action is not what is broken, so nothing takes its place. */
+      isNotBroken?: boolean;
+      forgotten?: string[];
+      tokensUsed: number;
+    };
 
 /** One answer of the site that may hold the list. */
 interface Answer {
@@ -254,6 +272,9 @@ class Repairer {
     });
   }
 
+  /** Addresses where the site says that it has no such page. */
+  private readonly missing = new Set<string>();
+
   async read(url: string, request?: { method: "GET" | "POST"; body?: string; headers?: Record<string, string>; isMissing?: boolean }): Promise<Answer | null> {
     if (this.left() < 500 || !this.isOurs(url)) return null;
     this.check(url, "read");
@@ -292,7 +313,10 @@ class Repairer {
     const contentType = Object.entries(res.headers ?? {}).find(([k]) => k.toLowerCase() === "content-type")?.[1] ?? "";
     const finalUrl = res.finalUrl || url;
     if (session && (res.status === 401 || detectLoginWall(res.body, finalUrl, contentType))) throw new SignedOut();
-    if ((res.status === 404 || res.status === 410) && !request?.isMissing) return null;
+    if ((res.status === 404 || res.status === 410) && !request?.isMissing) {
+      this.missing.add(url);
+      return null;
+    }
     if (request?.isMissing) return (res.status === 404 || res.status === 200) && new URL(finalUrl).pathname.length > 1 && this.isOurs(finalUrl) ? { url: finalUrl, body: res.body, contentType: String(contentType), method: "GET" } : null;
     if (res.status >= 400 || detectBlock(res.status, res.body, this.broken.tier1_http?.blockIndicators ?? [])) throw new NoAnswer(`${new URL(url).hostname} did not answer normally (HTTP ${res.status}).`);
     if (!this.isOurs(finalUrl)) return null;
@@ -322,6 +346,13 @@ class Repairer {
     accept: (items: ExtractedItem[]) => boolean,
   ): Promise<{ blueprint: Blueprint; items: ExtractedItem[] } | null> {
     const old = this.broken.tier1_http;
+    if (this.opts.forEveryone && found.itemSelector && !isFeed(answer.body)) {
+      const own = sitesRows(answer.body, { itemSelector: found.itemSelector, fields: found.fields });
+      if (!own) return null;
+      const { title } = found.fields;
+      const fields = own.titleSelector && title ? { ...found.fields, title: { ...title, selector: own.titleSelector, fallbackSelectors: undefined } } : found.fields;
+      found = { ...found, itemSelector: own.itemSelector, fields };
+    }
     if (answer.rendered) return this.confirmRendered(answer, found, params, accept);
     const sameAddress = answer.isOwnPost || Boolean(old && old.method === answer.method && this.savedAddresses(params)[0] === answer.url && !answer.postData);
     let t1: Tier1Http;
@@ -363,6 +394,7 @@ class Repairer {
     if (!again) return null;
     const items = readFoundList(found, again.body, again.url, 50);
     if (!accept(items) || !this.isFitForEveryone(found, again, items, this.opts.known?.records ?? [])) return null;
+    if (this.opts.forEveryone && found.itemSelector) t1 = this.withOwnLinks(t1, again, items);
     // The browser steps were written for the old page as well; keep them only where the page stayed.
     const steps = sameAddress ? this.broken.tier2_dom : undefined;
     const tier2 = steps && found.itemSelector ? { ...steps, itemSelector: found.itemSelector, fields: found.fields } : steps;
@@ -494,6 +526,19 @@ class Repairer {
     });
   }
 
+  /** A list whose links all stay on the site keeps to that, whatever its rows say tomorrow. */
+  private withOwnLinks(t1: Tier1Http, page: Answer, items: ExtractedItem[]): Tier1Http {
+    const { url } = t1.fields;
+    const hosts = new Set(items.flatMap((i) => (typeof i.url === "string" && URL.canParse(i.url) ? [new URL(i.url).hostname] : [])));
+    const [host] = [...hosts].map((h) => h.replace(/^www\./, ""));
+    if (!url || url.regex || url.transform !== "url" || !host || ![...hosts].every((h) => h.replace(/^www\./, "") === host) || !this.isOurs(`https://${host}/`)) return t1;
+    const regex = `^((?:https?://(?:www\\.)?${host.replace(/\./g, "\\.")}/|/[^/\\\\]).*)$`;
+    if (!isSafeRegex(regex)) return t1;
+    const kept = { ...t1, fields: { ...t1.fields, url: { ...url, regex, regexGroup: 1 } } };
+    const again = readFoundList({ responseType: "html", itemSelector: t1.itemSelector!, fields: kept.fields, matched: 0, missing: [] }, page.body, page.url, 50);
+    return again.length === items.length && again.every((item, i) => item.url === items[i]!.url) ? kept : t1;
+  }
+
   private searchedMs = 0;
 
   private async find(answer: Answer, records: RecordPrint[], oldFields = this.fields): Promise<FoundList | null> {
@@ -503,7 +548,7 @@ class Repairer {
     if (budgetMs <= 0) return null;
     const start = Date.now();
     const mayBeComments = listsComments(this.broken.intent);
-    const isHtml = !/^\s*[[{]/.test(answer.body) && !/^\s*<(?:rss|feed|\?xml)\b/i.test(answer.body);
+    const isHtml = !/^\s*[[{]/.test(answer.body) && !isFeed(answer.body);
     let found: FoundList | null = null;
     // A comment may hold the same records as the list of the site, so it is left out before and after the search.
     let body: string | null = this.opts.forEveryone && isHtml && !mayBeComments ? withoutVisitorsText(answer.body) : answer.body;
@@ -533,10 +578,9 @@ class Repairer {
   /** For everybody a new version may read nothing that visitors wrote, and every field has to say what it said. */
   private isFitForEveryone(found: FoundList, page: Answer, items: ExtractedItem[], records: RecordPrint[]): boolean {
     if (!this.opts.forEveryone) return true;
-    const isFeed = /^\s*<(?:rss|feed|\?xml)\b/i.test(page.body);
-    if (found.itemSelector && !isFeed) {
+    if (found.itemSelector && !isFeed(page.body)) {
       const mayBeComments = listsComments(this.broken.intent);
-      if (isWrittenByVisitors(page.body, { itemSelector: found.itemSelector }, mayBeComments)) return false;
+      if (isWrittenByVisitors(page.body, { itemSelector: found.itemSelector, fields: found.fields }, mayBeComments)) return false;
       if (records.length >= 3 && !mayBeComments && this.standsTwice(found.itemSelector, page, records)) return false;
     }
     const now = { records: printRecords(items, items.length), sizes: sizeRecords(items, items.length) };
@@ -565,12 +609,13 @@ class Repairer {
     if (!this.isOurs(url) || WRITTEN_BY_PEOPLE.test(new URL(url).pathname)) return false;
     const wanted = placeOf(url);
     const roots = await this.readRoots();
+    if (roots.some((root) => placeOf(root.url) === wanted)) return true;
+    if (this.opts.forEveryone || this.opts.isNew) return isSection(url) && (await this.placesOnEveryPage(roots)).has(wanted);
     const inMenu = (root: Answer) => {
       const $ = loadPage(root.body);
       return placesOf(siteMenuLinks($).filter((_i, a) => !isVisitorsLink($, a)), root.url).has(wanted);
     };
-    if (roots.some((root) => placeOf(root.url) === wanted || inMenu(root))) return true;
-    return (await this.placesOnEveryPage(roots)).has(wanted);
+    return roots.some(inMenu) || (await this.placesOnEveryPage(roots)).has(wanted);
   }
 
   private everywhere?: Promise<Set<string>>;
@@ -590,7 +635,9 @@ class Repairer {
       if (!missing) return new Set<string>();
       const inFrame = (page: Answer) => {
         const $ = loadPage(page.body);
-        return placesOf(frameLinks($), page.url);
+        // The end of a page often shows what visitors made last. The menu at its top does not.
+        const links = frameLinks($);
+        return placesOf(this.opts.forEveryone || this.opts.isNew ? links.filter((_i, a) => $(a).closest('footer, [role="contentinfo"], aside, [class*="footer" i], [id*="footer" i]').length === 0) : links, page.url);
       };
       const there = inFrame(missing);
       return new Set([...inFrame(root)].filter((place) => there.has(place)));
@@ -601,11 +648,38 @@ class Repairer {
   async fromPage(page: Answer, known: KnownRun): Promise<Extract<RepairOutcome, { ok: true }> | null> {
     const found = await this.find(page, known.records);
     if (!found || found.missing.length > 0) return null;
-    const good = await this.confirm(page, found, known.params, (items) => isSameList(known.records, items, 0.4) && verifyOutput(items, this.broken.outputContract).valid);
+    const good = await this.confirm(page, found, known.params, (items) => isSameList(known.records, items, 0.4) && !holdsMore(known, items) && verifyOutput(items, this.broken.outputContract).valid);
     return good ? { ok: true, ...good, way: "examples", missing: [], tokensUsed: this.tokensUsed } : null;
   }
 
   /** Without a model: the first answer that holds the known records, with every field if possible. */
+  /**
+   * What has become of the page that was right the last time. The saved action is tried on it once more, before anything
+   * takes its place: a page that is missing for one input, or looks otherwise for it, says nothing about all others.
+   * "gone": the site has no such page any more. "right": the action still does there what it did.
+   */
+  async stateOf(known: KnownRun): Promise<"right" | "gone" | "changed"> {
+    const { tier1_http: t1, tier2_dom: t2 } = this.broken;
+    const isRight = (items: ExtractedItem[]): boolean => isStillRight(known, items, this.broken.outputContract);
+    const [address] = this.savedAddresses(known.params);
+    const answer = t1?.method === "POST" ? await this.askOwnPost(known.params) : address ? await this.read(address, { method: "GET", headers: t1?.headers }) : null;
+    if (!answer) return this.missing.size > 0 ? "gone" : "changed";
+    if (t1) {
+      if (t1.responseType !== "json" && t1.responseType !== "html") return "changed";
+      const rules = { responseType: t1.responseType, itemsPath: t1.itemsPath, itemSelector: t1.itemSelector, fields: t1.fields, matched: 0, missing: [] };
+      return isRight(readFoundList(rules, answer.body, answer.url, 50)) ? "right" : "changed";
+    }
+    // An action that needs a browser is looked at in one.
+    if (!t2?.itemSelector || this.opts.browser === false || t2.steps.some((s) => /^(?:fill|click|select|press)$/.test(s.action))) return "changed";
+    let state: "right" | "changed" = "changed";
+    const rules = { responseType: "html" as const, itemSelector: t2.itemSelector, fields: t2.fields, matched: 0, missing: [] };
+    await this.inBrowser([address!], async (answers) => {
+      if (answers.some((a) => a.rendered && isRight(readFoundList(rules, a.body, a.url, 50)))) state = "right";
+      return true;
+    }, undefined);
+    return state;
+  }
+
   async withoutModel(known: KnownRun): Promise<Extract<RepairOutcome, { ok: true }> | null> {
     let partial: Extract<RepairOutcome, { ok: true }> | null = null;
     let answered = false;
@@ -615,11 +689,12 @@ class Repairer {
       // Elsewhere on the site the proof has to be stronger than on the page the action always used.
       const same = (items: ExtractedItem[]) =>
         isSameList(known.records, items, way === "same_page" ? 0.15 : 0.4) &&
+        !holdsMore(known, items) &&
         (way === "same_page" || !this.opts.forEveryone || countKnown(known.records, items) >= MOVED_SHARE * known.records.length) &&
         verifyOutput(items, { ...this.broken.outputContract, requiredFields: this.broken.outputContract.requiredFields.filter((f) => found?.fields[f]) }).valid;
       if (partial && found.missing.length >= partial.missing.length) return false;
       const good = await this.confirm(answer, found, known.params, same);
-      if (!good) return false;
+      if (!good || lostInputs(this.broken, good.blueprint).length > 0) return false;
       partial = { ok: true, ...good, way, missing: found.missing, tokensUsed: 0 };
       return found.missing.length === 0;
     };
@@ -631,7 +706,7 @@ class Repairer {
       if (answer) answered = true;
       if (await consider(answer, "same_page")) return partial;
     }
-    if (partial) return partial;
+    if (partial || this.opts.onlyHere) return partial;
     const roots = await this.readRoots();
     // A front page rarely holds the results of a search, and reading it costs the time the search page needs.
     const isSearch = Object.keys(this.broken.inputs).some((n) => n !== "limit" && known.params[n] !== undefined);
@@ -719,6 +794,8 @@ class Repairer {
     const answer = await this.tryRead(buildRequestUrl(t1.urlTemplate, t1.queryParams, { limit: 10, ...known.params }));
     const list = answer && (await this.find(answer, known.records));
     if (!answer || !list || list.missing.length > 0) return false;
+    // For everybody only what the software itself answers with: its own address, and data instead of a page.
+    if (this.opts.forEveryone && (list.itemSelector !== undefined || !PLATFORM_ANSWER.test(new URL(answer.url).pathname))) return false;
     const items = readFoundList(list, answer.body, answer.url, 50);
     if (!isSameList(known.records, items, 0.4)) return false;
     if (this.opts.forEveryone && countKnown(known.records, items) < MOVED_SHARE * known.records.length) return false;
@@ -792,13 +869,16 @@ class Repairer {
         for (const path of ["/search?q=", "/search?query=", "/?s="]) add(new URL(`${path}${encodeURIComponent(searched)}`, root.url).toString(), 4);
       } else if (inputs.length === 0) {
         // The site's own menus. What stands in the middle of a page can be written by anybody.
+        const leadsTo = (a: CheerioAnyNode) => {
+          const href = $(a).attr("href")!;
+          return URL.canParse(href, root.url) ? new URL(href, root.url).toString() : "";
+        };
         const own = this.opts.forEveryone
-          ? siteMenuLinks($).filter((_i, a) => !isVisitorsLink($, a))
+          ? frameLinks($).filter((_i, a) => leadsTo(a) !== "" && isSection(leadsTo(a)) && everywhere.has(placeOf(leadsTo(a))))
           : this.opts.session
             ? siteMenuLinks($)
             : menuLinks($);
-        const alsoOwn = frameLinks($).filter((_i, a) => URL.canParse($(a).attr("href")!, root.url) && everywhere.has(placeOf(new URL($(a).attr("href")!, root.url).toString())));
-        own.add(alsoOwn).each((_i, a) => {
+        own.each((_i, a) => {
           const href = $(a).attr("href")!;
           const text = $(a).text().slice(0, 120);
           if (NEVER_FOLLOW.test(`${href} ${text}`) || namesOperation(text)) return;
@@ -1145,6 +1225,19 @@ function menuLinks($: ReturnType<typeof loadPage>) {
   });
 }
 
+/** Where shop and blog software answers with its data on every site that runs it. */
+const PLATFORM_ANSWER = /^\/(?:[a-z]{2}(?:-[a-z]{2})?\/)?(?:(?:products|collections|collections\/all\/products|search\/suggest)\.json$|wp-json\/)/i;
+
+/** Declarations of XHTML pages begin like those of feeds. */
+const isFeed = (body: string): boolean => /^\s*<(?:rss|feed|\?xml)\b/i.test(body) && !/<!doctype\s+html|<html[\s>]/i.test(body.slice(0, 4_000));
+
+/** "/jobs" or "/en/papers". Whatever stands deeper may be one of many that anybody can add. */
+function isSection(raw: string): boolean {
+  const parts = new URL(raw).pathname.split("/").filter(Boolean);
+  if (parts.length > 1 && /^[a-z]{2}(?:-[a-z]{2})?$/i.test(parts[0]!)) parts.shift();
+  return parts.length === 1 && placeOf(raw).endsWith("?");
+}
+
 /** The places that links lead to. */
 /** Links of the menu, header and footer that lead to pages, and not to what visitors did last. */
 const frameLinks = ($: ReturnType<typeof loadPage>) =>
@@ -1313,6 +1406,10 @@ export async function repairAction(broken: Blueprint, params: Params, opts: Repa
   const work = new Repairer(broken, opts);
   try {
     const known = opts.known?.records.length ? { ...opts.known, params: withDefaults(broken, opts.known.params) } : undefined;
+    const state = known ? await work.stateOf(known) : "changed";
+    if (state !== "changed") {
+      return { ok: false, isNotBroken: true, reason: state === "right" ? "The saved action still works for what it was right for before, so it stays as it is." : "The site has no such page any more. That is no change of the page, so the saved action stays as it is.", tokensUsed: 0 };
+    }
     const plain = known ? await work.withoutModel(known) : null;
     if (plain && plain.missing.length === 0) return plain;
     if (opts.askModel) {
@@ -1391,8 +1488,7 @@ export async function askSiteAbout(
     const [isInMenu, page] = await Promise.all([work.isInMenu(url), itemSelector ? work.read(url) : null]);
     if (!itemSelector) return { isInMenu };
     if (!page) return null;
-    const isFeed = /^\s*<(?:rss|feed|\?xml)\b/i.test(page.body);
-    return { isInMenu, isByVisitors: !isFeed && isWrittenByVisitors(page.body, { itemSelector, fields }, listsComments(bp.intent)) };
+    return { isInMenu, isByVisitors: !isFeed(page.body) && isWrittenByVisitors(page.body, { itemSelector, fields }, listsComments(bp.intent)) };
   } catch {
     return null;
   }

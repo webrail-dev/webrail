@@ -8,6 +8,8 @@ import { fileURLToPath } from "node:url";
 import { VERSION } from "./version.js";
 import type { Blueprint } from "./schema/blueprint.js";
 import type { BlueprintRegistry } from "./registry/store.js";
+export { buildBrowserOpenCommand } from "./engine/open-page.js";
+import { isLoopbackHostname, openPage } from "./engine/open-page.js";
 import type { WebRailRunner } from "./engine/runner.js";
 import {
   ensureAutoProvisionedConnection,
@@ -324,10 +326,6 @@ function emitCliValidationError(
   process.exit(1);
 }
 
-function isLoopbackHostname(hostname: string): boolean {
-  const lower = hostname.toLowerCase();
-  return lower === "localhost" || lower === "127.0.0.1" || lower === "[::1]" || lower === "::1";
-}
 
 export function validateDashboardWebBase(rawUrl: string): string {
   const trimmed = rawUrl.trim();
@@ -364,50 +362,6 @@ export function validateDashboardWebBase(rawUrl: string): string {
     );
   }
   return parsed.origin;
-}
-
-export function buildBrowserOpenCommand(
-  url: string,
-  platform: NodeJS.Platform = process.platform,
-): {
-  command: string;
-  args: string[];
-  options: { detached: true; stdio: "ignore"; shell: false };
-} {
-  if (!url || /[\x00-\x1f\x7f]/.test(url)) {
-    throw new Error("INVALID_BROWSER_URL: Refusing to open URL containing control characters.");
-  }
-  let parsed: URL;
-  try {
-    parsed = new URL(url);
-  } catch {
-    throw new Error("INVALID_BROWSER_URL: Refusing to open malformed URL.");
-  }
-  if (parsed.username || parsed.password) {
-    throw new Error("INVALID_BROWSER_URL: Refusing to open URL with embedded credentials.");
-  }
-  const isHttps = parsed.protocol === "https:";
-  const isLoopbackHttp = parsed.protocol === "http:" && isLoopbackHostname(parsed.hostname);
-  if (!isHttps && !isLoopbackHttp) {
-    throw new Error(
-      `INVALID_BROWSER_URL: Refusing to open unsupported URL scheme "${parsed.protocol}" or non-loopback HTTP host.`,
-    );
-  }
-  const options = { detached: true as const, stdio: "ignore" as const, shell: false as const };
-  if (platform === "darwin") {
-    return { command: "open", args: [url], options };
-  }
-  if (platform === "win32") {
-    return { command: "rundll32", args: ["url.dll,FileProtocolHandler", url], options };
-  }
-  return { command: "xdg-open", args: [url], options };
-}
-
-function openBrowserUrl(url: string): void {
-  const spec = buildBrowserOpenCommand(url);
-  const child = spawn(spec.command, spec.args, spec.options);
-  child.on("error", () => {});
-  child.unref();
 }
 
 const CLI_SAFE_PROFILE_RE = /^[a-zA-Z0-9_-]{1,48}$/;
@@ -659,6 +613,21 @@ function extractDomainFromUrl(rawUrl: string): string {
       .split(":")[0]!
       .toLowerCase();
   }
+}
+
+/** Checks what the person watches (`webrail watch`) while this process runs. */
+async function watchWhileRunning(onCheck?: (check: import("./sites/watch.js").WatchCheck) => void): Promise<void> {
+  const { keepWatching } = await import("./sites/watch.js");
+  let runner: Promise<import("./engine/runner.js").WebRailRunner> | undefined;
+  keepWatching({
+    // Most computers watch nothing, and then none of this is loaded.
+    runner: () =>
+      (runner ??= (async () => {
+        const [{ BlueprintRegistry }, { WebRailRunner }, { LocalBlindVault }] = await Promise.all([import("./registry/store.js"), import("./engine/runner.js"), import("./vault/local-vault.js")]);
+        return new WebRailRunner(new BlueprintRegistry(resolveDefaultBlueprintsDir()), undefined, { vault: new LocalBlindVault() });
+      })()),
+    ...(onCheck ? { onCheck } : {}),
+  });
 }
 
 /** Starts the background check that keeps saved sessions signed in while this process runs. */
@@ -1063,6 +1032,36 @@ async function main() {
     if (cmd === "approvals") {
       const { runApprovalsCommand } = await import("./cli/approvals.js");
       await runApprovalsCommand(rest);
+      return;
+    }
+
+    if (cmd === "answer") {
+      const { runAnswerCommand } = await import("./cli/answer.js");
+      try {
+        await runAnswerCommand(rest);
+      } catch (err) {
+        emitCliValidationError(err instanceof Error ? err.message : String(err), { wantJson: hasJsonFlag(rest) });
+      }
+      return;
+    }
+
+    if (cmd === "chrome") {
+      const { runChromeCommand } = await import("./cli/chrome.js");
+      try {
+        await runChromeCommand(rest);
+      } catch (err) {
+        emitCliValidationError(err instanceof Error ? err.message : String(err), { wantJson: hasJsonFlag(rest) });
+      }
+      return;
+    }
+
+    if (cmd === "watch") {
+      const { runWatchCommand } = await import("./cli/watch.js");
+      try {
+        await runWatchCommand(rest, async () => ({ ...(await loadRuntimeContext()), policyCheck: await buildCliPolicyChecker(process.cwd()) }));
+      } catch (err) {
+        emitCliValidationError(err instanceof Error ? err.message : String(err), { wantJson: hasJsonFlag(rest) });
+      }
       return;
     }
 
@@ -3574,7 +3573,7 @@ async function main() {
         Boolean(process.stdout.isTTY);
       if (shouldOpen) {
         try {
-          openBrowserUrl(started.launchUrl);
+          openPage(started.launchUrl);
         } catch {
           // Non-fatal: local Studio URL is printed below
         }
@@ -3638,7 +3637,7 @@ async function main() {
         siteChecks: true,
       });
       await serveOverStdio(server);
-      if (!cliOffline) await keepSessionsWhileRunning();
+      if (!cliOffline) await Promise.all([keepSessionsWhileRunning(), watchWhileRunning()]);
       return;
     }
 
@@ -4521,6 +4520,10 @@ async function main() {
           });
           if (daemon) {
             console.error("[keepalive] Keeping every saved session signed in. Press Ctrl+C to stop.");
+            await watchWhileRunning((check) => {
+              if (wantJson) console.log(JSON.stringify(check));
+              else if (check.changes.length > 0) console.log(`[watch] ${check.domain}/${check.intent}: ${check.changes.length} changes`);
+            });
             await new Promise<void>((resolve) => {
               process.once("SIGINT", resolve);
               process.once("SIGTERM", resolve);
@@ -5184,7 +5187,7 @@ async function main() {
         let opened = false;
         if (!skipOpen) {
           try {
-            openBrowserUrl(dashUrl);
+            openPage(dashUrl);
             opened = true;
           } catch {
             opened = false;
@@ -5515,6 +5518,11 @@ async function main() {
           }.`,
         );
         const notes: string[] = [];
+        if (sessionCaptured && !cliOffline) {
+          const { bringSignedInActions } = await import("./registry/signed-in-share.js");
+          const ready = await bringSignedInActions(extractDomainFromUrl(startUrl ?? signedInUrl ?? ""), await getRegistry(), { again: true });
+          if (ready.length > 0) notes.push(`${ready.length} ${ready.length === 1 ? "action" : "actions"} that other companies use here too are ready: ${ready.slice(0, 8).join(", ")}. Try: webrail run ${extractDomainFromUrl(startUrl ?? signedInUrl ?? "")} ${ready[0]} --session`);
+        }
         if (savePassword && !typed) {
           notes.push("No password was typed in this window, so none was saved.");
         }

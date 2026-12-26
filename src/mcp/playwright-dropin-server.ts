@@ -1,3 +1,4 @@
+import { ANSWER_FIELDS } from "../compiler/judging.js";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import type { Browser, BrowserContext, Locator, Page } from "playwright";
@@ -3180,8 +3181,23 @@ export function createPlaywrightDropInMcpServer(
       dryRun: z.boolean().default(false),
       idempotencyKey: z.string().optional(),
       replayTraceId: z.string().optional(),
+      answer: z
+        .object({
+          id: z.string().max(40),
+          yes: z.boolean().optional().describe(ANSWER_FIELDS.yes),
+          words: z.string().max(200).optional().describe(ANSWER_FIELDS.words),
+          beside: z.boolean().optional().describe(ANSWER_FIELDS.beside),
+          press: z.string().max(120).optional().describe(ANSWER_FIELDS.press),
+          anyNumber: z.boolean().optional().describe(ANSWER_FIELDS.anyNumber),
+        })
+        .optional()
+        .describe(ANSWER_FIELDS.about),
     },
-    async ({ domain: rawDomain, intent: rawIntent, params, limit, dryRun, idempotencyKey, replayTraceId }) => {
+    async ({ domain: rawDomain, intent: rawIntent, params, limit, dryRun, idempotencyKey, replayTraceId, answer }) => {
+      if (answer) {
+        const told = getRunner().takeAnswer(rawDomain?.trim() ?? "", rawIntent?.trim() ?? "", answer);
+        if (told) return { ...(told.ok || told.errorCode === "SITE_SAID_NO" ? {} : { isError: true }), content: [{ type: "text", text: JSON.stringify(told) }] };
+      }
       if (replayTraceId?.trim()) {
         try {
           const replayed = replayFlightTrace(replayTraceId.trim(), {

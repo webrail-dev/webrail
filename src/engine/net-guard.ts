@@ -318,11 +318,8 @@ export function pinnedLookup(
 ): NonNullable<http.RequestOptions["lookup"]> {
   const addresses = checked.map(({ address, family }) => ({ address, family }));
   return (_hostname, options, callback) => {
-    if (typeof options === "object" && options?.all) {
-      (callback as unknown as (err: null, all: typeof addresses) => void)(null, addresses);
-    } else {
-      const [first] = addresses;
-      (callback as (err: null, address: string, family: number) => void)(null, first!.address, first!.family);
-    }
+    // Never in the same tick: when no address can be reached, the error would come before anybody listens for it.
+    if (typeof options === "object" && options?.all) process.nextTick(callback as unknown as (err: null, all: typeof addresses) => void, null, addresses);
+    else process.nextTick(callback as (err: null, address: string, family: number) => void, null, addresses[0]!.address, addresses[0]!.family);
   };
 }

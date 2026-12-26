@@ -1,3 +1,7 @@
+import { feedFor, interfaceNamedIn, sectionOf } from "./official-ways.js";
+import { addressFor, descriptionsNamedOn } from "./api-description.js";
+import { getRegistrableDomain } from "../engine/public-suffix.js";
+import { findJobBoards, isListOfJobs, linksToOpenPositions } from "./job-boards.js";
 import net from "node:net";
 import { loadPage } from "../engine/bounded-dom.js";
 import { executeHttp } from "../engine/http-client.js";
@@ -11,6 +15,7 @@ import { isHostBoundToDomain } from "../engine/host-binding.js";
 import {
   buildRequestUrl,
   classifyHttpResponseFailure,
+  looksForPerson,
   detectLoginWall,
   encodeJsonKeySegment,
   extractFromHtml,
@@ -58,6 +63,7 @@ import {
 
 export type Tier15Strategy =
   | "site_owner_file"
+  | "job_board"
   | "direct_json"
   | "shopify_suggest"
   | "shopify_products"
@@ -97,6 +103,10 @@ export interface Tier15DiscoveryResult {
   latencyMs: number;
   blocked?: boolean;
   loginRequired?: boolean;
+  /** The site says that it wants no programs. */
+  saysNo?: boolean;
+  /** It answered with a check for people. */
+  looksForPerson?: boolean;
   serviceUnavailable?: boolean;
   failureKind?: PageFailureKind;
   /** Set when the page was readable but only held menus, category tiles, headings or an unrelated feed. */
@@ -264,8 +274,9 @@ function findPrimaryJsonArray(obj: unknown): PrimaryJsonArrayResult {
   return aux ? { kind: "array", ...aux } : null;
 }
 
+/** Also inside brackets, as in `conditions[term]`. */
 const SEMANTIC_SEARCH_PARAM_RE =
-  /^(?:q|query|search|search_?query|search_?term|search_?text|s|k|kw|keyword|keywords|term|terms|text|find|prompt)$/i;
+  /^(?:\w{1,30}\[)?(?:q|query|search|search_?query|search_?term|search_?text|s|k|kw|keyword|keywords|term|terms|text|find|prompt)\]?$/i;
 const WP_PAGINATION_ALIAS_RE =
   /^(?:per_?page|limit|page_?size|count|size|max_?results|max_?items|num)$/i;
 
@@ -604,11 +615,105 @@ async function tryOfficialAction(
  * __NEXT_DATA__, JSON-LD, RSS/Atom, Semantic SSR HTML) in ~300-500ms with ZERO browser launched.
  * Respects bot/CAPTCHA walls (never bypasses) and enforces strict SSRF protection.
  */
+/** Looks up the address of a list in the description that the site gives of its interface, when a page names one. */
+async function addressFromDescription(opts: Tier15DiscoveryOptions): Promise<string | null> {
+  const allowLocal = opts.allowLocalhost ?? isLocalhostAllowedByEnv();
+  const ask = (url: string) =>
+    executeHttp({ url, method: "GET", headers: { accept: "application/json,text/html,*/*" }, timeoutMs: 6_000, maxResponseBytes: 8 * 1024 * 1024, enforcePublicHost: !allowLocal, offline: opts.offline, actionKind: "read", policyCheck: opts.policyCheck }).then((r) => (r.status === 200 ? r : null)).catch(() => null);
+  const page = await ask(opts.url);
+  if (!page) return null;
+  const at = page.finalUrl ?? opts.url;
+  const site = getRegistrableDomain(new URL(at).hostname);
+  const isOwn = (url: string) => new URL(url).hostname === new URL(at).hostname || (site !== null && getRegistrableDomain(new URL(url).hostname) === site);
+  const named = descriptionsNamedOn(page.body, at).filter(isOwn);
+  for (const url of named.slice(0, 3)) {
+    const file = await ask(url);
+    if (!file) continue;
+    if (url.endsWith(".js")) {
+      named.push(...descriptionsNamedOn(file.body, url).filter((u) => isOwn(u) && !named.includes(u)));
+      const next = named.at(-1);
+      const inside = next && next !== url ? await ask(next) : null;
+      const address = inside ? addressFor(parsed(inside.body), next!, opts.intent) : null;
+      if (address && isOwn(address)) return address;
+      continue;
+    }
+    const address = addressFor(parsed(file.body), url, opts.intent);
+    if (address && isOwn(address)) return address;
+  }
+  return null;
+}
+const parsed = (text: string): unknown => {
+  try {
+    return JSON.parse(text) as unknown;
+  } catch {
+    return null;
+  }
+};
+
+interface SeenPage {
+  page?: PageResponse;
+  /** What the site said when it refused. */
+  refusal?: string;
+}
+
+/** The way a site keeps for programs, when it does not want them on its pages and says where to go instead. */
+async function officialWay(opts: Tier15DiscoveryOptions, refusal: string): Promise<Tier15DiscoveryResult | null> {
+  const allowLocal = opts.allowLocalhost ?? isLocalhostAllowedByEnv();
+  const { origin, hostname } = new URL(opts.url);
+  const domain = normalizeDomain(hostname);
+  const read = async (url: string, summary: string): Promise<Tier15DiscoveryResult | null> => {
+    const listed = await discoverFirstPage({ ...opts, url }, {}).catch(() => null);
+    if (!listed?.ok || !listed.blueprint || listed.items.length < 2) return null;
+    return { ...listed, blueprint: sanitizeBlueprint({ ...listed.blueprint, id: `${domain}/${opts.intent}`, domain }), summary };
+  };
+  for (const url of interfaceNamedIn(refusal, opts)) {
+    const found = await read(url, `${domain} keeps its pages for people and names an interface for programs, so that is used.`);
+    if (found) return found;
+  }
+  const section = sectionOf(opts.url);
+  if (section !== null && /news|article|headline|stor(?:y|ies)|post|blog/i.test(opts.intent) && !opts.query && !new URL(opts.url).search) {
+    const lists = await Promise.all(["/rss", "/feeds"].map((path) =>
+      executeHttp({ url: `${origin}${path}`, method: "GET", headers: { accept: "text/html" }, impersonate: "chrome", timeoutMs: 5_000, enforcePublicHost: !allowLocal, offline: opts.offline, actionKind: "read", policyCheck: opts.policyCheck }).then((r) => (r.status === 200 ? r : null)).catch(() => null)));
+    for (const list of lists) {
+      const feed = list && feedFor(list.body, list.finalUrl ?? origin, section);
+      const found = feed ? await read(feed, `${domain} refuses programs on its pages and offers this as a feed, so the feed is used.`) : null;
+      if (found) return found;
+    }
+  }
+  return null;
+}
+
+/**
+ * The same list from the feed of the site, for one answer of an action that reads a page which now refuses. Some sites open their
+ * pages to programs one time and not the next. Null when the site offers none, or it lacks what the action promises.
+ */
+export async function officialVersionOf(bp: Blueprint, opts: Pick<Tier15DiscoveryOptions, "policyCheck" | "offline" | "allowLocalhost" | "timeoutMs"> = {}): Promise<Blueprint | null> {
+  const t1 = bp.tier1_http;
+  if (!t1 || t1.method !== "GET" || t1.responseType === "json" || bp.visibility !== "public" || bp.actionKind === "write") return null;
+  if (/\{\{/.test(t1.urlTemplate) || Object.keys(t1.queryParams ?? {}).length > 0 || Object.keys(bp.inputs).some((name) => name !== "limit") || !URL.canParse(t1.urlTemplate)) return null;
+  const found = await officialWay({ ...opts, url: t1.urlTemplate, intent: bp.intent }, "").catch(() => null);
+  const next = found?.ok ? found.blueprint?.tier1_http : undefined;
+  if (!next || next.urlTemplate === t1.urlTemplate) return null;
+  const isWhole = bp.outputContract.requiredFields.every((name) => found!.items.filter((item) => item[name] !== undefined && item[name] !== "").length >= found!.items.length * 0.8);
+  return isWhole ? sanitizeBlueprint({ ...bp, tier1_http: next }) : null;
+}
+
 export async function discoverTier15Http(
   opts: Tier15DiscoveryOptions,
 ): Promise<Tier15DiscoveryResult> {
-  const seen: { page?: PageResponse } = {};
-  const found = await discoverFirstPage(opts, seen);
+  const seen: SeenPage = {};
+  let found = await discoverFirstPage(opts, seen);
+  if (!found.ok && !found.blocked && !found.loginRequired && !opts.query) {
+    const address = await addressFromDescription(opts).catch(() => null);
+    const listed = address ? await discoverFirstPage({ ...opts, url: address }, seen).catch(() => null) : null;
+    // The action belongs to the site that was asked for, also when its interface has a host of its own.
+    if (listed?.ok && listed.blueprint) {
+      const domain = normalizeDomain(new URL(opts.url).hostname);
+      found = { ...listed, blueprint: sanitizeBlueprint({ ...listed.blueprint, id: `${domain}/${opts.intent}`, domain }), summary: `Found the address in the description that ${domain} gives of its interface.` };
+    }
+  }
+  if (found.blocked && opts.visibility !== "private") found = (await officialWay(opts, seen.refusal ?? "").catch(() => null)) ?? found;
+  if (!found.ok && looksForPerson(seen.refusal ?? "")) found = { ...found, looksForPerson: true };
   if (!found.ok || !found.blueprint) return found;
   return {
     ...found,
@@ -623,7 +728,7 @@ export async function discoverTier15Http(
 
 async function discoverFirstPage(
   opts: Tier15DiscoveryOptions,
-  seen: { page?: PageResponse },
+  seen: SeenPage,
 ): Promise<Tier15DiscoveryResult> {
   const start = performance.now();
   if (isOfflineMode(opts.offline)) {
@@ -766,6 +871,9 @@ async function discoverFirstPage(
       },
       impersonate,
       timeoutMs,
+      // Some pages carry megabytes of data after everything that is shown.
+      maxResponseBytes: 8 * 1024 * 1024,
+      cutLongAnswer: true,
       enforcePublicHost: !allowLocal,
       offline: opts.offline,
       actionKind: "read",
@@ -876,6 +984,7 @@ async function discoverFirstPage(
   const contentType = String(primaryRes.headers["content-type"] ?? "").toLowerCase();
 
   // Unified typed HTTP & HTML page failure classification (shared identically with Warm replay)
+  if (primaryRes.status >= 400) seen.refusal = primaryRes.body;
   const pageFailure = classifyHttpResponseFailure({
     status: primaryRes.status,
     body: primaryRes.body,
@@ -884,7 +993,22 @@ async function discoverFirstPage(
     blockIndicators: DEFAULT_BLOCK_INDICATORS,
   });
   if (pageFailure) {
+    seen.refusal = primaryRes.body;
     const latencyMs = Math.round(performance.now() - start);
+    // Nobody is signed in here. A public site that refuses such a visit wants no programs, and a sign-in changes nothing.
+    if (pageFailure.isUnexplained && opts.visibility !== "private") {
+      return {
+        ok: false,
+        tier: "tier1.5_http_discovery",
+        strategy: "none",
+        latencyMs,
+        blocked: true,
+        failureKind: "bot_blocked",
+        needsBrowser: false,
+        items: [],
+        summary: `${domain} refused this visit without saying why (HTTP 403). Sites answer programs like this. If the page needs an account, sign in once with \`npx webrail login ${safeLoginOrigin}\`.`,
+      };
+    }
     if (pageFailure.kind === "auth_required") {
       return {
         ok: false,
@@ -918,6 +1042,7 @@ async function discoverFirstPage(
       latencyMs,
       blocked: true,
       failureKind: pageFailure.kind,
+      ...(pageFailure.saysNo ? { saysNo: true } : {}),
       needsBrowser: false,
       items: [],
       summary:
@@ -970,6 +1095,47 @@ async function discoverFirstPage(
     return quality.ok;
   };
 
+  // A careers page shows pictures and sentences; the positions themselves stand at the service that keeps them.
+  if (!queryInfo.value && isListOfJobs(opts.intent) && /^\s*(?:<!|<html|<head|<body)/i.test(primaryRes.body)) {
+    const ask = async (url: string, accept: string) =>
+      executeHttp({ url, method: "GET", headers: { accept }, impersonate, timeoutMs: Math.min(timeoutMs, 8_000), enforcePublicHost: !allowLocal, offline: opts.offline, actionKind: "read", policyCheck: opts.policyCheck }).catch(() => null);
+    const page = primaryRes.finalUrl ?? urlObj.toString();
+    let looked = primaryRes.body;
+    let boards = findJobBoards(looked, page, domain, opts.intent);
+    if (!boards.some((b) => !b.isGuess)) {
+      const $ = loadPage(primaryRes.body);
+      const links = $("a[href]").toArray().slice(0, 600).flatMap((el) => {
+        const href = $(el).attr("href") ?? "";
+        return URL.canParse(href, page) ? [{ text: $(el).text(), url: new URL(href, page).toString() }] : [];
+      });
+      for (const next of await Promise.all(linksToOpenPositions(links, page).map((url) => ask(url, "text/html")))) {
+        if (!next || next.status !== 200) continue;
+        const there = findJobBoards(next.body, next.finalUrl ?? page, domain, opts.intent);
+        looked += next.body;
+        if (there.some((b) => !b.isGuess) || boards.length === 0) boards = there;
+      }
+    }
+    let most: { count: number; result: Tier15DiscoveryResult } | null = null;
+    for (const { service, board, blueprint, isGuess } of boards) {
+      if (isGuess && most) break;
+      const t1 = blueprint.tier1_http!;
+      const answer = await ask(buildRequestUrl(t1.urlTemplate, t1.queryParams, {}), "application/json");
+      if (!answer || answer.status !== 200) continue;
+      const items = extractFromJson(answer.body, t1.itemsPath, t1.fields, answer.finalUrl ?? t1.urlTemplate, limit, t1.dedupeBy, { allowAutoEnrich: false });
+      if (items.length === 0) continue;
+      // Another company can have the same name there.
+      const isTheirs = !isGuess || items.slice(0, 10).some((item) => looked.includes(String(item.title)) || (typeof item.url === "string" && getRegistrableDomain(new URL(item.url).hostname) === getRegistrableDomain(domain)));
+      if (!isTheirs) continue;
+      const named = applyCallerRequiredFields(sanitizeBlueprint({ ...blueprint, visibility: effectiveVisibility, orgId: opts.orgId }), items, items, limit);
+      if (!named) continue;
+      // Beside the real one a company can have a small one, for people it might want later.
+      const count = extractFromJson(answer.body, t1.itemsPath, t1.fields, undefined, 1_000, t1.dedupeBy, { allowAutoEnrich: false }).length;
+      if (most && most.count >= count) continue;
+      most = { count, result: { ok: true, tier: "tier1.5_http_discovery", strategy: "job_board", latencyMs: Math.round(performance.now() - start), needsBrowser: false, blueprint: named, items, summary: `Found the open positions of ${domain} at ${service} (${board}).` } };
+    }
+    if (most) return most.result;
+  }
+
   // Strategy 1: Direct JSON endpoint
   if (
     primaryRes.status >= 200 &&
@@ -996,6 +1162,7 @@ async function discoverFirstPage(
         // Omit persisted `urlPrefix` so runtime `resp.finalUrl` resolves document-relative URLs without storing query tokens
         const fields = alignSemanticFields(sampleRec, undefined, {
           preserveScalarFields: isRootObj,
+          intent: opts.intent,
         });
         if (fields.title || Object.keys(fields).length >= 2) {
           const qp: Record<string, string> = {};
@@ -2287,7 +2454,7 @@ async function discoverFirstPage(
           finalBp = undefined;
         }
       }
-      if (finalBp && !passesQuality(sampledItems, { path: t1.itemSelector ?? t1.itemsPath })) {
+      if (finalBp && !passesQuality(sampledItems, { path: t1.itemSelector ?? t1.itemsPath ?? (inferred.responseType === "jsonld" ? "html" : undefined) })) {
         finalBp = undefined;
       }
       if (finalBp) {

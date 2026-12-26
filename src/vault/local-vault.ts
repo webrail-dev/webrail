@@ -239,7 +239,10 @@ export function isLikelyPaymentCard(value: string): boolean {
   const withoutUuids = normalized.replace(
     /\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi,
     " ",
-  );
+  )
+    // The same for the fingerprints that sites hand out with their forms (MD5, SHA-1, SHA-256): one in two hundred
+    // would pass for a card with letters in it. Four letters at least, so that a card with a few is still found.
+    .replace(/\b(?=(?:\d*[a-f]){4})(?:[0-9a-f]{32}|[0-9a-f]{40}|[0-9a-f]{64})\b/gi, " ");
   const candidates = withoutUuids.match(/(?:\d(?:[\s.\-/_]|(?<=\d)[a-zA-Z](?=\d))?){13,19}/g);
   if (candidates) {
     for (const raw of candidates) {

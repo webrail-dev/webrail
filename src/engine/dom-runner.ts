@@ -1,9 +1,14 @@
 import crypto from "node:crypto";
+import { isSameSiteHost } from "./public-suffix.js";
+import { isPageAskedFor, mayBeSamePage, standsIn, toItem } from "../compiler/action-path.js";
+import { bothSay, enteredFrom, StepQuestion, hasSent, hasSentAll, isKnownFact, judge, type Verdict } from "../compiler/judging.js";
+import { findControl, noteTyped, pressControl, pressKey, type FoundControl } from "./named-control.js";
+import { ChangeWatch, followSockets, PressWatch, WATCH_MS, type PressResult, type SentPage } from "./press-watch.js";
 import { drawnHtml, trackPageActivity, type PageActivity } from "./page-settle.js";
 import fs from "node:fs";
 import net from "node:net";
 import path from "node:path";
-import { chromium, type Browser, type BrowserContext, type CDPSession, type Frame, type Page } from "playwright";
+import { chromium, type Browser, type BrowserContext, type CDPSession, type ElementHandle, type Frame, type Locator, type Page } from "playwright";
 import {
   DEFAULT_BLOCK_INDICATORS,
   isSafeCssSelector,
@@ -44,6 +49,7 @@ import {
   assertZeroPciRenderedRequest,
   isEffectiveWriteBlueprint,
   isOfflineMode,
+  isStateChangingGetUrl,
   carriesWords,
   mayPressAChange,
   MAX_EXTRACTION_LIMIT,
@@ -90,13 +96,18 @@ let sharedBrowserEpoch = 0;
 const CHROME_UA =
   "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36";
 
+/** Whether a browser stays off the screen. The tests of this program never put one there, whoever sits in front of it. */
+export const isUnseen = (headless = true): boolean => headless || process.env.WEBRAIL_TEST_UNSEEN === "1";
+
 export async function launchChromiumWithFallback(opts: {
   headless?: boolean;
   args?: string[];
+  /** The browser people have on their computer first, for windows that they are to see. */
+  prefer?: "chrome";
 } = {}): Promise<Browser> {
   const egress = await startEgressProxy();
   const launchOpts = {
-    headless: opts.headless ?? true,
+    headless: isUnseen(opts.headless),
     args: [...(opts.args ?? []), ...(egress?.args ?? [])],
     ...(egress ? { proxy: egress.proxy } : {}),
   };
@@ -105,6 +116,10 @@ export async function launchChromiumWithFallback(opts: {
     egress?.bindTo(browser);
     return browser;
   };
+  if (opts.prefer) {
+    const installed = await launch(opts.prefer).catch(() => null);
+    if (installed) return installed;
+  }
   try {
     return await launch();
   } catch (firstErr) {
@@ -165,6 +180,28 @@ export async function getSharedBrowser(): Promise<Browser> {
  * IndexedDB, and session state are NEVER shared across sequential runs or tenants.
  * Only the Chromium process itself is reused for speed.
  */
+/**
+ * Waits for the rows themselves. An empty row that is filled later is already there when the page is, and rows
+ * further down often say "Loading..." until somebody scrolls to them.
+ */
+async function bringInRows(page: Page, itemSelector: string, looks: number): Promise<void> {
+  if (typeof page.evaluate !== "function") return;
+  let before = -1;
+  for (let i = 0; i < looks; i++) {
+    const seen = await page
+      .evaluate((selector) => {
+        const texts = Array.from(document.querySelectorAll(selector)).slice(0, 20).map((row) => ({ row, text: ((row as HTMLElement).innerText ?? "").trim() }));
+        const waits = texts.find(({ text }) => /^(?:loading|please wait)\W*$/i.test(text));
+        waits?.row.scrollIntoView({ block: "center" });
+        return { filled: texts.filter(({ text }) => text.length >= 3).length, isWaiting: waits !== undefined };
+      }, itemSelector)
+      .catch(() => null);
+    if (!seen || (!seen.isWaiting && (seen.filled >= 3 || (seen.filled > 0 && seen.filled === before && i >= 2)))) return;
+    before = seen.filled;
+    if (i + 1 < looks) await page.waitForTimeout(400);
+  }
+}
+
 async function createIsolatedContext(
   opts: { allowImages?: boolean; fingerprint?: PinnedDeviceFingerprint } = {},
 ): Promise<BrowserContext> {
@@ -222,6 +259,14 @@ export interface DomRunResult {
   axSnapshot?: CompactAxSnapshot;
   /** Session revision after optional post-execution cookie capture (for guarded markVerified). */
   sessionRevision?: number;
+  /** What came of the last press of an action. */
+  press?: PressResult;
+  /** Whether the page is as it was when this had worked. */
+  verdict?: Verdict;
+  /** Steps whose button or field stands somewhere else now. */
+  moved?: Array<{ index: number; selector: string }>;
+  /** The page that it was done on, when that is another one than it was saved on, and the heading over it. */
+  pressedOn?: { page: string; heading: string; beside: string };
 }
 
 export interface ExecuteTier2DomOptions {
@@ -231,6 +276,8 @@ export interface ExecuteTier2DomOptions {
   /** Opt-in to reuse the local `~/.webrail/chrome-profile` created by `webrail login` (headless). */
   useProfile?: boolean;
   captureAxSnapshot?: boolean;
+  /** Opens a window that the person sees, for a site that answers nothing else. */
+  window?: boolean;
   /**
    * Must be explicitly true (after write-policy verification) before executing mutating DOM steps
    * (`click`, `fill`, `press`) inside a logged-in `--cdp` Chrome or `--profile` session.
@@ -1027,7 +1074,6 @@ const SIGNED_OUT_PATIENCE_MS = 4_000;
 async function watchForSignOut(page: Page, host: string): Promise<() => number | undefined> {
   if (typeof page.on !== "function") return () => undefined;
   const { isLoginAddress } = await import("./live-login-capture.js");
-  const { isSameSiteHost } = await import("./public-suffix.js");
   let since: number | undefined;
   page.on("framenavigated", (frame) => {
     if (frame === page.mainFrame() && isLoginAddress(frame.url())) since = Date.now();
@@ -1102,6 +1148,18 @@ async function rowsHaveSettled(page: Page, selector: string, until: number, acti
   }
 }
 
+/** The page that an action begins on: the one it was saved for, or another one of the same site that was asked for. */
+export function startPageOf(step: Extract<DomStep, { action: "goto" }>, params: Record<string, string | number | boolean>): string {
+  const own = interpolateTemplate(step.urlTemplate, params, true);
+  const asked = step.pageInput ? String(params[step.pageInput] ?? "").trim() : "";
+  if (!asked) return own;
+  const url = URL.canParse(asked, own) ? new URL(asked, own) : null;
+  if (!url || url.origin !== new URL(own).origin || url.username || url.password) {
+    throw new Error(`OFF_SITE_PAGE: ${step.pageInput} has to be a page of ${new URL(own).origin}.`);
+  }
+  return url.toString();
+}
+
 export async function executeTier2Dom(
   tier2: Tier2Dom,
   params: Record<string, string | number | boolean>,
@@ -1119,6 +1177,7 @@ export async function executeTier2Dom(
   let cdpConn: Awaited<ReturnType<typeof connectToLocalCdp>> | null = null;
   let profileConn: PersistentProfileConnection | null = null;
   let isolatedContext: BrowserContext | null = null;
+  let closeWindow: (() => Promise<void>) | undefined;
   let ssrfGuard: { dispose: () => void } | null = null;
   let page: import("playwright").Page | null = null;
   let onNavResponse: ((res: import("playwright").Response) => void) | null = null;
@@ -1147,6 +1206,17 @@ export async function executeTier2Dom(
   /** What was typed last, and what the list was before that. */
   let search: { text: string; rows: string[] | null; held?: string } | undefined;
   let rowsAtFirst = 0;
+  let watch = null as PressWatch | null;
+  let pressedOn: DomRunResult["pressedOn"];
+  /** The first page as the site sent it, and the same once it is known that it says all that stands with the button. */
+  let firstPage: { url: string; html: string } | undefined;
+  let sentPage: SentPage | undefined;
+  let changes: ChangeWatch | null = null;
+  let changedOnTheWay: string | undefined;
+  /** A box over the page was answered in this run. What came of it is not part of the last request. */
+  let hasAnsweredBox = false;
+  /** What the page that is opened to see it said before anything was done. Null when it could not be read. */
+  let checkBefore: Awaited<ReturnType<typeof PressWatch.open>> | null = null;
   let beforeStep: BeforeStep | undefined;
   let rowsUntil: number | undefined;
   let pageBlockReason: string | null = null;
@@ -1202,10 +1272,17 @@ export async function executeTier2Dom(
         opts.sessionManager && opts.sessionDomain
           ? opts.sessionManager.getStatus(opts.sessionDomain, opts.sessionProfile)
           : null;
-      isolatedContext = await createIsolatedContext({
-        allowImages: hasDownloadStep,
-        fingerprint: sessStatus?.config.fingerprint,
-      });
+      if (opts.window) {
+        const { openWindow } = await import("./browser-window.js");
+        const own = await openWindow({ withSignIn: Boolean(opts.sessionManager && opts.sessionDomain) });
+        isolatedContext = own.context;
+        closeWindow = own.close;
+      } else {
+        isolatedContext = await createIsolatedContext({
+          allowImages: hasDownloadStep,
+          fingerprint: sessStatus?.config.fingerprint,
+        });
+      }
       if (opts.sessionManager && opts.sessionDomain) {
         const injected = await opts.sessionManager.injectIntoPlaywrightContext(
           isolatedContext,
@@ -1222,9 +1299,17 @@ export async function executeTier2Dom(
 
     // Nothing of the person is in this browser, so the page opens as it does for anybody.
     const isVisitor = isolatedContext !== null && observedSessionRevision === undefined && !injectedSessionCookieKeys?.length;
+    let lastPageStatus = 200;
+    let isAsking = false;
+    let isLookedAt = false;
+    const opened = page;
+    opened.on("response", (r) => {
+      if (r.request().isNavigationRequest() && r.frame() === opened.mainFrame()) lastPageStatus = r.status();
+    });
     // Install unified page/context SSRF & popup guards on ALL DOM execution paths
     ssrfGuard = await installPageSsrfGuards(page, {
       isolatedContext: browserMode !== "cdp",
+      ...(closeWindow ? { isShared: true } : {}),
       allowSafePopups: false,
       allowLocalhost: allowLocal,
       preservePageGlobals: Boolean(cdpConn && !cdpConn.createdPage),
@@ -1234,7 +1319,20 @@ export async function executeTier2Dom(
       skipPolicy: opts.skipPolicy,
       actionKind: opts.actionKind,
       blockStateChanges: isReadOnlyRun,
-      ...(opts.isOwnPage || isVisitor ? { ownVisit: () => (isOnlyOpened ? new URL(baseOrigin).hostname : undefined) } : {}),
+      // The check at the door of a site is a form that the page sends by itself. Behind it the window only reads:
+      // the person may have signed in there.
+      isAtCheck: () => opts.window === true && isVisitor && (isAsking || (!isLookedAt && [202, 403, 405, 429, 503].includes(lastPageStatus))),
+      ...(opts.isOwnPage || (isVisitor && !opts.window) ? { ownVisit: () => (isOnlyOpened ? new URL(baseOrigin).hostname : undefined) } : {}),
+      // Only for reading. A run that changes something sends nothing that it was not told to.
+      ...(isVisitor && isReadOnlyRun
+        ? {
+            atDoor: () => {
+              if (!isOnlyOpened || ![202, 403, 429, 503].includes(lastPageStatus) || !page || !URL.canParse(page.url())) return undefined;
+              const { host, pathname } = new URL(page.url());
+              return `${host}${pathname}`;
+            },
+          }
+        : {}),
       hasPressed: () => hasPressed,
       onHeld: (reason, isNamed, body) => {
         if (isNamed) held ??= reason;
@@ -1357,7 +1455,10 @@ export async function executeTier2Dom(
     // Persist durable ledger SENT marker strictly on the FIRST dispatch-capable step (NEVER during
     // browser launch or leading local `waitMs` steps).
     let persistNotified = false;
+    /** The last press is what does it. A run that stops before it has done nothing. */
+    let isBeforeLastPress = false;
     const notifyPersistSent = () => {
+      if (isBeforeLastPress) return;
       if (!persistNotified) {
         persistNotified = true;
         opts.onBeforeSteps?.();
@@ -1365,6 +1466,7 @@ export async function executeTier2Dom(
     };
     let transmitNotified = false;
     const notifyBeforeStep = () => {
+      if (isBeforeLastPress) return;
       didTransmitDomStep = true;
       if (!transmitNotified) {
         transmitNotified = true;
@@ -1381,10 +1483,96 @@ export async function executeTier2Dom(
       signal: opts.signal,
     };
 
+    if (tier2.shows) followSockets(page);
     const activity = (opts.isOwnPage || hasMutatingStep) && typeof page.on === "function" ? trackPageActivity(page) : null;
+    // An action that knows what the page shows afterwards needs no rows.
+    const { shows } = tier2;
+    const lastPressAt = shows ? tier2.steps.map((s) => s.action === "click" || s.action === "press").lastIndexOf(true) : -1;
+    const moved: NonNullable<DomRunResult["moved"]> = [];
     const settleRows = (selector: string) => rowsHaveSettled(activePage, selector, (rowsUntil ??= Date.now() + ROWS_SETTLE_MS), activity, beforeStep);
+    /** What the site answered with can be another site, and what was entered is not meant for that one. */
+    const stayOnSite = () => {
+      const start = tier2.steps[0];
+      if (!shows || start?.action !== "goto") return;
+      const home = new URL(start.urlTemplate).hostname;
+      const { hostname } = new URL(activePage.url());
+      if (!isSameSiteHost(hostname, home) && !tier2.hosts?.includes(hostname)) throw new Error(`LEFT_SITE: The page led to ${hostname}, so nothing was typed or pressed there.`);
+    };
+    /** Anything that was changed on the way counts as sent, also when the last press never comes. */
+    const noteChange = (what: string) => {
+      if (hasPressedLast) return;
+      changedOnTheWay ??= what;
+      const before = isBeforeLastPress;
+      isBeforeLastPress = false;
+      notifyPersistSent();
+      notifyBeforeStep();
+      isBeforeLastPress = before;
+    };
+    let hasPressedLast = false;
+    /** From the first press on, the page may lead on to others. */
+    let hasPressedAny = false;
+    /** How much was asked of the site by what came before the last press. */
+    let askedBefore = 0;
+    const onPress = () => {
+      hasPressedAny = true;
+      hasPressedLast = !isBeforeLastPress;
+      if (hasPressedLast) askedBefore = changes?.asked.length ?? 0;
+      if (isBeforeLastPress) changes?.notePress();
+      notifyPersistSent();
+      notifyBeforeStep();
+    };
+    const startWatch = async (control?: Pick<FoundControl, "says"> | null) => {
+      // Pressed now, nobody would see any more what the site answers.
+      if (opts.deadlineAt !== undefined && opts.deadlineAt - Date.now() < 4_000) throw new Error("TOO_LITTLE_TIME: The page took so long that no time was left to see what the site answers. Give it more time.");
+      watch = await PressWatch.start(activePage, tier2.seen?.hosts);
+      sentPage = undefined;
+      if (isElsewhere) pressedOn = { page: activePage.url(), heading: await headingNow(), beside: ((await control?.says())?.beside.join(" · ") ?? "").slice(0, 300) };
+      const withoutHash = (url: string) => url.split("#")[0]!;
+      if (isElsewhere || !tier2.request || !firstPage || withoutHash(firstPage.url) !== withoutHash(activePage.url())) return;
+      const said = await control?.says();
+      if (!said || !standsIn(firstPage.html, [...said.heading.split("\n"), ...said.beside, ...said.around].filter(Boolean))) return;
+      const asked = await activePage.evaluate(() => performance.getEntriesByType("resource").flatMap((e) => (/^(?:xmlhttprequest|fetch|beacon)$/.test((e as PerformanceResourceTiming).initiatorType) ? [e.name] : []))).catch(() => null);
+      const { hostname } = new URL(firstPage.url);
+      sentPage = { html: firstPage.html, hasAsked: asked === null || asked.some((url) => URL.canParse(url) && isSameSiteHost(new URL(url).hostname, hostname)) };
+    };
+    const [begin] = tier2.steps;
+    // The address of the page it was saved on is no other page.
+    const [askedFor, savedOn] = begin?.action === "goto" && begin.pageInput !== undefined ? [startPageOf(begin, params), startPageOf(begin, { ...params, [begin.pageInput]: "" })] : [];
+    const isElsewhere = askedFor !== undefined && savedOn !== undefined && !mayBeSamePage(askedFor, savedOn);
+    const headingNow = () => activePage.evaluate(() => [...document.querySelectorAll<HTMLElement>("h1")].find((h) => h.checkVisibility())?.innerText || document.title).then((says) => says.replace(/\s+/g, " ").trim().slice(0, 200), () => "");
+    /** A site can lead to another page than the one that was asked for: another person, or its front page. */
+    const stayOnPage = async () => {
+      if (!shows || !isElsewhere || hasPressedAny) return;
+      const [url, status] = [activePage.url(), navState.committedStatus];
+      const isIt = isPageAskedFor(askedFor, url, savedOn);
+      if (isIt && status < 400) return;
+      const says = (await headingNow()).slice(0, 80);
+      const named = says ? ` ("${says}")` : "";
+      const { pathname, search } = new URL(url);
+      throw new Error(isIt ? `OTHER_PAGE: The page that was asked for answers with status ${status}${named}, so nothing was typed or pressed there.` : `OTHER_PAGE: The page that was asked for led to ${`${pathname}${search}`.slice(0, 200)}${named}, so nothing was typed or pressed there. If that is the page that is meant, ask for its own address.`);
+    };
+    /** The control of a step that knows what it is called, also where it moved to. */
+    const controlOf = async (step: Extract<DomStep, { action: "fill" | "select" | "click" | "press" }>, index: number, waitMs?: number) => {
+      if (!shows && !step.control) return null;
+      stayOnSite();
+      await stayOnPage();
+      const name = step.control && interpolateTemplate(step.control.name, params, false);
+      const found = await findControl(activePage, { index, isElsewhere, ...step, ...(name ? { control: { ...step.control!, name } } : { control: undefined }) }, waitMs);
+      if (found.movedTo) moved.push({ index, selector: found.movedTo });
+      return found;
+    };
+    if (shows && tier2.check && lastPressAt >= 0) {
+      const url = new URL(tier2.check);
+      if (!isSameSiteHost(url.hostname, new URL(baseOrigin).hostname)) throw new Error("OFF_SITE_PAGE: The page to look at belongs to another site.");
+      if (isStateChangingGetUrl(url.href)) throw new Error("UNSAFE_PAGE: The page to look at may change something when it is opened.");
+      opts.policyCheck?.(url.href, "read");
+      await assertSafePublicUrl(url.href, { allowLocalhost: allowLocal });
+      // What stands in the cart already tells nothing about this time.
+      checkBefore = await PressWatch.open(activePage, url.href).catch(() => null);
+    }
     const signedOutSince = opts.isOwnPage ? await watchForSignOut(page, new URL(baseOrigin).hostname) : () => undefined;
     for (const [index, step] of tier2.steps.entries()) {
+      isBeforeLastPress = index < lastPressAt;
       throwIfAborted(opts.signal);
       throwIfPageBlocked();
       if (isOnlyOpened && isMutatingDomStep(step)) {
@@ -1396,24 +1584,31 @@ export async function executeTier2Dom(
           await activity.settle({ minMs: 200, maxMs: 5_000 });
         }
         isOnlyOpened = false;
-        rowsAtFirst = tier2.itemSelector ? await countRows(activePage, tier2.itemSelector) : 0;
+        rowsAtFirst = tier2.itemSelector && !shows ? await countRows(activePage, tier2.itemSelector) : 0;
       }
-      if (tier2.itemSelector && isMutatingDomStep(step)) {
+      if (shows && isMutatingDomStep(step)) {
+        // A button that is there already may do nothing before the page has loaded all of its scripts.
+        await activePage.waitForLoadState("load", { timeout: 10_000 }).catch(() => {});
+        await activity?.settle({ minMs: 300, maxMs: 4_000 });
+        // What the page sends before anything was done on it is its own affair.
+        if (index < lastPressAt) changes ??= new ChangeWatch(activePage, noteChange);
+      }
+      if (tier2.itemSelector && !shows && isMutatingDomStep(step)) {
         beforeStep = {
           rows: await readRows(activePage, tier2.itemSelector),
           ...(step.action === "fill" ? { typed: interpolateTemplate(step.valueTemplate, params, false) } : beforeStep?.typed ? { typed: beforeStep.typed } : {}),
         };
       }
-      if (step.action === "fill") {
+      if (step.action === "fill" && !shows) {
         search = { text: interpolateTemplate(step.valueTemplate, params, false), rows: tier2.itemSelector ? await readRows(activePage, tier2.itemSelector) : null };
       }
       if (!hasPressed && mayPressAChange(tier2.steps, index)) {
-        rowsBeforePress = tier2.itemSelector ? await readRows(activePage, tier2.itemSelector) : null;
+        rowsBeforePress = tier2.itemSelector && !shows ? await readRows(activePage, tier2.itemSelector) : null;
         hasPressed = true;
       }
       switch (step.action) {
         case "goto": {
-          const url = interpolateTemplate(step.urlTemplate, params, true);
+          const url = startPageOf(step, params);
           assertZeroPciRenderedRequest(url);
           assertSafePublicUrlSync(url, { allowLocalhost: allowLocal });
           opts.policyCheck?.(url, opts.actionKind ?? "read");
@@ -1425,8 +1620,12 @@ export async function executeTier2Dom(
           const beforeGotoSeq = navState.navSeq;
           const gotoRes = await activePage.goto(url, {
             waitUntil: step.waitUntil,
-            timeout: 20000,
+            timeout: shows ? 40_000 : 20_000,
           });
+          if (shows && tier2.request && index === 0 && gotoRes) {
+            const html = await gotoRes.text().catch(() => "");
+            if (html && html.length <= 3_000_000) firstPage = { url: gotoRes.url(), html };
+          }
           if (gotoRes) {
             // Commit `pendingNav` STRICTLY by response identity (`pendingNav.res === gotoRes`) so an older
             // overlapping `goto` resolving for `/form` can NEVER commit a newer same-URL response.
@@ -1436,6 +1635,14 @@ export async function executeTier2Dom(
             } else if (navState.navSeq === beforeGotoSeq && !navState.pendingNav) {
               navState.committedStatus = gotoRes.status();
             }
+          }
+          if (opts.window) {
+            const { asksForPerson, waitForPerson } = await import("./browser-window.js");
+            isAsking = await asksForPerson(activePage);
+            await waitForPerson(activePage).finally(() => {
+              isAsking = false;
+              isLookedAt = true;
+            });
           }
           break;
         }
@@ -1459,31 +1666,100 @@ export async function executeTier2Dom(
         case "fill": {
           const val = interpolateTemplate(step.valueTemplate, params, false);
           assertZeroPciDomStep(step, val);
+          if (step.asIs !== undefined && step.asIs === val) {
+            await noteTyped(activePage.locator(step.selector).first());
+            break;
+          }
+          const field = (await controlOf(step, index))?.at;
           notifyPersistSent();
           notifyBeforeStep();
-          await activePage.fill(step.selector, val, { timeout: 8000 });
+          await (field ? field.fill(val, { timeout: 8000 }) : activePage.fill(step.selector, val, { timeout: 8000 }));
+          if (field) await noteTyped(field);
           break;
         }
         case "select": {
           const val = interpolateTemplate(step.valueTemplate, params, false);
           assertZeroPciDomStep(step, val);
+          const list = (await controlOf(step, index))?.at;
           notifyPersistSent();
           notifyBeforeStep();
-          await activePage.selectOption(step.selector, val, { timeout: 8000 });
+          await (list ? list.selectOption(val, { timeout: 8000 }) : activePage.selectOption(step.selector, val, { timeout: 8000 }));
+          if (list) await noteTyped(list);
           break;
         }
         case "click": {
           assertZeroPciDomStep(step);
-          notifyPersistSent();
-          notifyBeforeStep();
-          await activePage.click(step.selector, { timeout: 8000 });
+          const { checkPaymentClick } = await import("./act-session.js");
+          const beforeCover = async (el: ElementHandle<Element>) => {
+            const asksForMoney = await checkPaymentClick(activePage, el);
+            if (asksForMoney) return `${asksForMoney.errorCode}: ${asksForMoney.error}`;
+            // What the box sends has changed something, also when the last press never comes.
+            hasAnsweredBox = true;
+            changes ??= new ChangeWatch(activePage, noteChange);
+            changes.notePress();
+            return null;
+          };
+          for (let tries = 1; ; tries++) {
+            // It may not be there this time, and whether it can be left out is not for a program to say.
+            const button = await controlOf(step, index, step.maybe && shows ? 4_000 : undefined).catch(async (err: unknown) => {
+              // That it asks for money now is more important than what else has changed beside it.
+              const pays = err instanceof StepQuestion && err.only ? await checkPaymentClick(activePage, err.only) : null;
+              throw pays?.errorCode === "PAYMENT_HANDOFF_REQUIRED" ? new Error(`${pays.errorCode}: ${pays.error}`) : err;
+            });
+            if (!button || !shows) {
+              if (index === lastPressAt) await startWatch();
+              onPress();
+              await (button ? pressControl(activePage, button.at) : activePage.click(step.selector, { timeout: 8000 }));
+              break;
+            }
+            // The page may ask for money today where it did not before.
+            const pays = await checkPaymentClick(activePage, button.at);
+            if (pays) throw new Error(`${pays.errorCode}: ${pays.error}`);
+            let isPressing = false;
+            let hasChanged = false;
+            const before = async () => {
+              if (index === lastPressAt) await startWatch(button);
+              await stayOnPage();
+              // The last look before the press: a page can fill the same row with somebody else at any moment.
+              if (!(await button.isStill())) {
+                hasChanged = true;
+                throw new Error("STEP_NOT_FOUND: What stands beside the button changes all the time, so it is not clear what would be pressed.");
+              }
+              isPressing = true;
+              // It counts as sent from the press on, and not when something lies over the button.
+              onPress();
+            };
+            try {
+              await pressControl(activePage, button.at, { onPress: before, beforeCover, covers: tier2.seen?.covers });
+              // Something else stood there when the press arrived, so it did not reach the page.
+              if (!(await button.wasHeld())) break;
+              [hasChanged, isPressing] = [true, false];
+              throw new Error("STEP_NOT_FOUND: What stands beside the button changes all the time, so it is not clear what would be pressed.");
+            } catch (err) {
+              // Some pages are built anew while they load. Then the button is another element with the same name.
+              const isGone = !isPressing && !(err instanceof StepQuestion) && (hasChanged || (await button.at.count().catch(() => 1)) === 0);
+              if (!isGone || tries >= 3) throw err;
+              watch?.stop();
+              watch = null;
+            }
+          }
           break;
         }
         case "press": {
           assertZeroPciDomStep(step);
-          notifyPersistSent();
-          notifyBeforeStep();
-          await activePage.press(step.selector, step.key, { timeout: 8000 });
+          const field = await controlOf(step, index);
+          const at = field?.at;
+          if (at && shows) {
+            await at.focus({ timeout: 4_000 });
+            const pays = await (await import("./act-session.js")).checkPaymentKeyPress(activePage, step.key);
+            if (pays) throw new Error(`${pays.errorCode}: ${pays.error}`);
+          }
+          if (index === lastPressAt) await startWatch(field);
+          await stayOnPage();
+          if (field && !(await field.isStill())) throw new Error("STEP_NOT_FOUND: What stands beside the field changes all the time, so it is not clear what would be sent.");
+          onPress();
+          await (at ? pressKey(activePage, at, step.key) : activePage.press(step.selector, step.key, { timeout: 8000 }));
+          if (await field?.wasHeld()) throw new Error("STEP_NOT_FOUND: What stands beside the field changes all the time, so it is not clear what would be sent.");
           break;
         }
         case "waitMs": {
@@ -1523,9 +1799,54 @@ export async function executeTier2Dom(
 
     // The rows from before the last step still stand there for a moment. Read too early, they would be
     // returned as the answer to a search that they do not belong to.
-    if (!isOnlyOpened && tier2.itemSelector) await settleRows(tier2.itemSelector);
+    if (!isOnlyOpened && tier2.itemSelector && !shows) await settleRows(tier2.itemSelector);
+    let worked: Record<string, string> | null = null;
+    let verdict: Verdict | undefined;
+    const entered = enteredFrom(params);
+    if (shows && watch && tier2.check) {
+      // The page itself says nothing. As a person does, the page is opened where it can be seen.
+      stayOnSite();
+      // It leaves the page only when nothing more is asked for. What is sent a moment after the press would be cut off.
+      await watch.settle(35_000, { minMs: 2_500, backgroundMs: 35_000 });
+      const said = await watch.look({ isLast: true });
+      verdict = judge(tier2, bothSay(said, await watch.lookAt(tier2.check, checkBefore)), entered);
+      if (verdict.is === "worked") worked = toItem(verdict.said);
+    } else if (shows && watch) {
+      const start = Date.now();
+      const until = Math.min(start + 10_000, (opts.deadlineAt ?? Infinity) - 1_500);
+      const latest = Math.min(until + 25_000, (opts.deadlineAt ?? Infinity) - 1_500);
+      let [before, since] = ["", start];
+      for (;;) {
+        // Many pages say "added" at once and take it back when the site has said no.
+        const news = await watch.look();
+        const isOpen = watch.openChanges().some((what) => !isKnownFact(tier2, what));
+        verdict = judge(tier2, news, entered);
+        if (verdict.is === "failed") break;
+        const now = Date.now();
+        if (verdict.is === "worked") {
+          const answered = watch.answeredAt || start;
+          // A page that is closed too soon cannot send what it sends a moment later. And whether the last request was
+          // the only one can only be said after watching for a while.
+          const hasAll = watch.age >= WATCH_MS || (!tier2.request && !watch.mayGoOn && hasSentAll(tier2, news));
+          if (!isOpen && hasAll && now - answered >= 500 && (!watch.isWaiting() || now - answered >= 3_000)) break;
+        } else {
+          const says = `${verdict.isProofBack} ${verdict.lines.join("\n")}`;
+          if (says !== before) [before, since] = [says, now];
+          // It says something new, and goes on saying it. A slow site gets longer, as long as it has not answered.
+          if (!isOpen && !watch.isWaiting() && hasSent(tier2, news) && now - since > (verdict.isProofBack ? 1_500 : 3_500) && verdict.lines.length > 0) break;
+        }
+        if (now >= (isOpen || watch.isWaiting() ? latest : until)) {
+          verdict = judge(tier2, await watch.look({ isLast: true }), entered);
+          break;
+        }
+        await activePage.waitForTimeout(250);
+      }
+      if (verdict.is === "worked") worked = toItem(verdict.said);
+    }
+    const seenPress = await watch?.result();
+    const press = seenPress && { ...seenPress, hasEarlier: hasAnsweredBox || askedBefore > 0, ...(sentPage ? { sentPage } : {}) };
     // What the button asked for was held back, and the page shows what it showed before. That is no answer.
-    if (tier2.itemSelector && (held || search?.held)) {
+    if (tier2.itemSelector && !shows && (held || search?.held)) {
       const now = await readRows(activePage, tier2.itemSelector);
       const isAsBefore = (rows: string[] | null) => JSON.stringify(now) === JSON.stringify(rows);
       if (held && hasPressed && isAsBefore(rowsBeforePress)) throw new Error(held);
@@ -1563,6 +1884,9 @@ export async function executeTier2Dom(
       const statusBefore = navState.committedStatus;
       const urlBefore = activePage.url();
       try {
+        // After a click the rows are there or something stopped it, which has to be told at once.
+        const isJustOpened = tier2.steps.every((s) => s.action === "goto" || s.action === "waitForSelector");
+        if (tier2.itemSelector) await bringInRows(activePage, tier2.itemSelector, isJustOpened ? 12 : 2);
         html = await drawnHtml(activePage);
         finalUrl = activePage.url();
       } catch (err) {
@@ -1642,8 +1966,11 @@ export async function executeTier2Dom(
       committedAllStaged = true;
     }
 
-    const items =
-      domItems.length > 0
+    const items = shows
+      ? worked
+        ? [worked]
+        : []
+      : domItems.length > 0
         ? domItems
         : downloads.length > 0
           ? downloads.map(toDownloadItem)
@@ -1667,6 +1994,10 @@ export async function executeTier2Dom(
       latencyMs: Math.round(performance.now() - start),
       browserMode,
       ...(rowsAtFirst > 0 && items.length === 0 ? { nothingMatched: true } : {}),
+      ...(press ? { press } : {}),
+      ...(verdict ? { verdict } : {}),
+      ...(moved.length > 0 ? { moved } : {}),
+      ...(pressedOn ? { pressedOn } : {}),
       ...(axSnapshot ? { axSnapshot } : {}),
       ...(effectiveSessionRevision !== undefined
         ? { sessionRevision: effectiveSessionRevision }
@@ -1675,8 +2006,12 @@ export async function executeTier2Dom(
   } catch (err) {
     // The step itself only fails with a generic network error; report the reason behind it.
     throwIfPageBlocked();
+    const earlier = changedOnTheWay ?? changes?.asked[0];
+    if (earlier && err instanceof Error) err.message = `${err.message.split("\n")[0]} Before that the page had already sent ${earlier}.`;
     throw err;
   } finally {
+    watch?.stop();
+    changes?.stop();
     if (!handOffStagedToCaller && !committedAllStaged) {
       for (const s of stagedDownloads) {
         s.abort();
@@ -1713,9 +2048,9 @@ export async function executeTier2Dom(
       if (page) {
         await page.close().catch(() => {});
       }
-      if (isolatedContext) {
-        await isolatedContext.close().catch(() => {});
-      }
+      // The window is shared with whatever else runs now, so it is handed back and not closed.
+      if (closeWindow) await closeWindow();
+      else await isolatedContext?.close().catch(() => {});
     }
   }
 }

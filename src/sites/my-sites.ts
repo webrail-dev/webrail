@@ -1,3 +1,4 @@
+import { lostInputs, whyNotReplaced } from "../compiler/replace-action.js";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -281,7 +282,7 @@ async function findRepair(
     if (!res.ok) return undefined;
     const filled = filledFields(res.items);
     const complete = (before?.fields ?? []).every((name) => filled.includes(name));
-    if (before?.known?.length && complete && returnsSameList(before.known, hashed(res.items))) return candidate;
+    if (before?.known?.length && complete && lostInputs(broken, candidate).length === 0 && returnsSameList(before.known, hashed(res.items))) return candidate;
     sawAnotherList = true;
     return undefined;
   };
@@ -310,7 +311,7 @@ async function findRepair(
   const known = recallRun(broken.id);
   if (known) {
     const done = await repairFromMemory(broken, known, deps, allowBrowser).catch(() => null);
-    if (done?.ok && !done.isPartial) return { next: { ...done.blueprint, version: broken.version + 1 }, sawAnotherList, isPointedAt: done.way === "model" };
+    if (done?.ok && !done.isPartial && !whyNotReplaced(broken, done.blueprint, known, done.items, { isAlone: true })) return { next: { ...done.blueprint, version: broken.version + 1 }, sawAnotherList, isPointedAt: done.way === "model" };
     if (done && !done.ok && (done.signedOut || done.noAnswer)) return { sawAnotherList, later: done.signedOut ? "sign_in" : "unreachable" };
   }
   if (!broken.sessionRequired) {
@@ -386,13 +387,13 @@ async function checkSite(
     if (next?.tier1_http && isStillCurrent(bp, deps)) return keep(next, false, isPointedAt, `${lost.join(", ")} moved on the page`);
   }
   if (res.ok) {
-    if (lost.length === 0) rememberRun(bp.id, savedParams(bp) ?? {}, res.items);
+    if (lost.length === 0) rememberRun(bp.id, savedParams(bp) ?? {}, res.items, { limit: RECORDS_READ });
     const keys = hashed(res.items);
     return {
       ...base,
       state: "ok",
       ...(keys.length ? { known: keys.slice(0, RECORDS_REMEMBERED), fields: filledFields(res.items) } : {}),
-      ...(before?.known?.length && keys.length && !returnsSameList(before.known, keys) ? { fast: true } : {}),
+      ...(before?.known?.length && keys.length && !returnsSameList(before.known, keys, true) ? { fast: true } : {}),
       // A repair the person has not heard about yet is still worth telling.
       ...(before?.unread && before.fixedAt && before.state !== "sign_in" ? { unread: true, note: before.note } : {}),
     };

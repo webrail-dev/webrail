@@ -56,6 +56,7 @@ import {
   type LlmTransportFn,
 } from "./llm-synthesizer.js";
 import { createSessionRecorder } from "./recorder.js";
+import { isAnotherList } from "./page-check.js";
 import { asksForList, isOnScreen, readScreenLists, type ScreenList } from "./screen-list.js";
 import { inferHtmlBlueprintFromPages } from "./html-infer.js";
 import type {
@@ -457,7 +458,7 @@ export async function learnFromUrl(opts: LearnOptions): Promise<LearnResult> {
       allowLocalhost: opts.allowLocalhost,
       offline: opts.offline,
     }).catch(() => null);
-    if (found?.ok && found.blueprint) {
+    if (found?.ok && found.blueprint && !(await isAnotherList(found, { url: opts.url, intent: opts.intent, allowLocalhost: opts.allowLocalhost, policyCheck: opts.policyCheck }))) {
       return {
         ok: true,
         blueprint: found.blueprint,
@@ -1284,6 +1285,7 @@ export async function healBlueprint(
         ok: true,
         repairedBlueprint: done.blueprint,
         items: done.items.slice(0, limit),
+        ...(opts.known ? { proof: done.items } : {}),
         itemsAreForKnownRun: opts.known !== undefined && !isDeepStrictEqual(withoutLimit(opts.known.params), withoutLimit(params)),
         ...(done.isPartial ? { notFoundAgain: done.missing } : {}),
         ...(done.way === "model" || done.way === "examples" ? { isPointedAt: true } : {}),
@@ -1291,18 +1293,25 @@ export async function healBlueprint(
         llmTokensUsed: done.tokensUsed,
       };
     }
-    const stop = done.signedOut || done.noAnswer;
+    const stop = done.signedOut || done.noAnswer || done.isNotBroken;
     // Browser steps that were recorded can lead to the list even when its records are new.
     const hasSteps = broken.tier2_dom?.steps.some((s) => /^(?:fill|click|select|press)$/.test(s.action)) ?? false;
     if (stop || opts.session || opts.browser === false || (opts.known && !hasSteps)) {
-      return { ok: false, items: [], summary: done.reason, llmTokensUsed: done.tokensUsed, signedOut: done.signedOut, noAnswer: done.noAnswer };
+      return { ok: false, items: [], summary: done.reason, llmTokensUsed: done.tokensUsed, signedOut: done.signedOut, noAnswer: done.noAnswer, isNotBroken: done.isNotBroken };
     }
   }
   if (opts.session || broken.sessionRequired) {
     // A visitor sees another page than the person who is signed in, so nothing there can stand in for it.
     return { ok: false, items: [], summary: "What this action returned is not known yet, so another list cannot take its place.", llmTokensUsed: 0 };
   }
-  const healed = await healBlueprintUnchecked(...args);
+  // It is made on the page that was right before, and only what gives the same there takes the place of the saved action.
+  const known = opts.known?.records.length ? opts.known : undefined;
+  const found = await healBlueprintUnchecked(broken, known ? { ...params, ...known.params } : params, known ? Math.max(limit, 10) : limit, opts);
+  const healed: HealResult = {
+    ...found,
+    ...(known ? { proof: found.items } : {}),
+    ...(known && !isDeepStrictEqual(withoutLimit(known.params), withoutLimit(params)) ? { itemsAreForKnownRun: true } : {}),
+  };
   if (healed.ok && healed.repairedBlueprint) {
     // Another list of the page may look just as good. The old one had these fields, so this one has them too.
     const old = Object.keys(broken.tier1_http?.fields ?? broken.tier2_dom?.fields ?? {});

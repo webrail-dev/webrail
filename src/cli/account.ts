@@ -3,7 +3,8 @@ import { plainText } from "../engine/plain-text.js";
 import { BlueprintRegistry } from "../registry/store.js";
 import { countQueuedWriteReports, discardQueuedWriteReports, writeReportTarget } from "../registry/write-reports.js";
 import { CliError, connectAccount, formatWhen, runAccountCommand } from "./account-client.js";
-import { ACCOUNT_HELP, REPAIRS_HELP, REPORT_WRITES_HELP } from "./help.js";
+import { previewShape, sharingTarget } from "../registry/signed-in-share.js";
+import { ACCOUNT_HELP, REPAIRS_HELP, REPORT_WRITES_HELP, SHARE_SIGNED_IN_HELP } from "./help.js";
 
 interface Repair {
   blueprintId: string;
@@ -110,10 +111,53 @@ async function runReportWrites(args: string[]): Promise<void> {
   });
 }
 
+async function runShareSignedIn(args: string[]): Promise<void> {
+  await runAccountCommand(args, SHARE_SIGNED_IN_HELP, {}, async ({ positionals, json }) => {
+    const [action = "status", site, name, extra] = positionals;
+    if (action === "preview") {
+      if (!site || !name || extra !== undefined) throw new CliError("Say which one: webrail account share-signed-in preview <site> <action>.", "INVALID_ARGS");
+      const saved = new BlueprintRegistry(resolveDefaultBlueprintsDir()).get(site, name);
+      if (!saved) throw new CliError(`There is no saved action "${plainText(name)}" for ${plainText(site)}.`, "NOT_FOUND");
+      const preview = previewShape(saved);
+      if (!json) {
+        console.log(
+          preview.shared
+            ? `First these fingerprints:\n${preview.fingerprints.map((f) => `  ${f}`).join("\n")}\nOnly if five companies have the same one, the shape behind it. The most general of them:\n${JSON.stringify(preview.shape, null, 2).split("\n").map((line) => `${/^ */.exec(line)![0]}${plainText(line)}`).join("\n")}`
+            : `Nothing is sent for this action: ${preview.reason}.`,
+        );
+      }
+      return preview;
+    }
+    if (site !== undefined || !["on", "off", "status"].includes(action)) throw new CliError("Use on, off, status or preview.", "INVALID_ARGS");
+    if (action === "on") {
+      const account = connectAccount();
+      const { orgId } = await account.request("GET", "/v1/keys/me");
+      // Agreeing to something the server does not do would only look as if it worked.
+      await account.request("GET", "/v1/signed-in/templates?domain=example.com").catch((err: CliError) => {
+        throw /^(?:HTTP_404|NOT_FOUND|NOT_ENABLED)$/.test(err.code) || /not found/i.test(err.message)
+          ? new CliError("The server of this account does not collect actions of signed-in sites. Nothing was changed.", "NOT_ENABLED")
+          : err;
+      });
+      saveUserConfig({ shareSignedIn: { registry: account.registry, orgId } });
+    } else if (action === "off") saveUserConfig({ shareSignedIn: undefined });
+    const agreed = loadUserConfig().shareSignedIn;
+    const active = sharingTarget() !== undefined;
+    if (!json) {
+      console.log(
+        !agreed ? "Off. Nothing about sites you sign in to leaves this machine."
+        : active ? `On, with ${agreed.registry}. See what is sent for an action: webrail account share-signed-in preview <site> <action>`
+        : `On for ${agreed.orgId} on ${agreed.registry}, but this machine is offline or connected to another account, so nothing is sent.`,
+      );
+    }
+    return { shareSignedIn: Boolean(agreed), active, ...(agreed ?? {}) };
+  });
+}
+
 export async function runAccountGroup(args: string[]): Promise<void> {
   const [command, ...rest] = args;
   if (command === "repairs") return runRepairs(rest);
   if (command === "report-writes") return runReportWrites(rest);
+  if (command === "share-signed-in") return runShareSignedIn(rest);
   if (!command || command === "--help" || command === "-h") {
     console.log(ACCOUNT_HELP);
     return;

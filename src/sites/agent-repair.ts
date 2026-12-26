@@ -1,3 +1,4 @@
+import { whyNotReplaced } from "../compiler/replace-action.js";
 import { z } from "zod";
 import { scrubTextForLlm } from "../compiler/llm-synthesizer.js";
 import { movedTo } from "../compiler/repair-proposal.js";
@@ -92,7 +93,7 @@ type Repaired = { blueprint: Blueprint; items: ExtractedItem[]; missing: string[
 async function keepRepair(before: Blueprint, done: Repaired, params: KnownRun["params"], deps: AgentRepairDeps, tellPerson = false): Promise<Blueprint> {
   const moved = movedTo(before, done.blueprint);
   const saved = await saveRepair(done.blueprint, { registry: deps.registry(), sync: deps.sync?.() }, { movedByAgent: moved !== undefined });
-  rememberRun(saved.id, params, done.items, { afterRepair: true });
+  rememberRun(saved.id, params, done.items, { afterRepair: true, limit: 50 });
   updateSiteLog((log) => {
     const now = new Date().toISOString();
     const { unread: _u, known: _k, ...old } = log.sites[saved.id] ?? ({} as SiteRecord);
@@ -140,7 +141,7 @@ export function repairFromVisits(deps: AgentRepairDeps): (page: PublicPage) => v
         tried.add(`${id} ${page.url}`);
         const { policyCheck, offline } = optionsFor(bp, known, deps);
         const done = await repairFromVisit(bp, page, known, { ...(policyCheck ? { policyCheck } : {}), offline });
-        if (done) await keepRepair(bp, done, known.params, deps, true);
+        if (done && !whyNotReplaced(bp, done.blueprint, known, done.items, { isAlone: true })) await keepRepair(bp, done, known.params, deps, true);
       }
     })().catch(() => {});
   };

@@ -27,13 +27,20 @@ const PASTED_CLASS =
 /** Boxes that hold the text of a post, whatever is in it. */
 const TEXT_BODY =
   /^(?:message-?_?(?:body|content|text)|cooked|markdown(?:-body)?|usertext(?:-body)?|bbWrapper|post-?_?(?:body|message)|user-?content|ugc|md|mce-content-body|ck-content|ql-editor|trix-content|spoiler|footnotes)$/i;
-/** Many themes wrap whole pages of the site in these as well. There a row needs a name of its own. */
-const TEXT_OR_PAGE = /^(?:prose|post-?_?(?:content|text)|rich-?text|entry-?content)$/i;
 const QUOTE = /^(?:quotes?|quoted|blockquote|quotebox|bbCodeBlock(?:--quote)?)$/i;
-/** Attributes that programs give to entries. Forums use others for lists and quotes. */
-const ENTRY_ATTRIBUTE = /^data-(?:test|qa|cy|product|item|sku|asin|component|card|key|index|variant|handle|job|event|listing|result|track|analytics|gtm|ga|hook)/i;
-/** Names a piece of an entry has. Links and pictures in people's text get names as well, but not these. */
-const PIECE = words("title name product card item price heading headline job event company date");
+/**
+ * Everything a text can be made of. An editor turns "- [a](b)" into these, and the site hangs its own class names on
+ * them, so no name on one of them says who wrote it.
+ */
+const TEXT_TAGS = words(
+  "ul ol li dl dt dd menu p a strong b em i u s del ins code pre kbd samp var br hr img picture blockquote q table thead tbody tfoot tr td th caption colgroup col h1 h2 h3 h4 h5 h6 sub sup small big mark span font abbr cite details summary figure figcaption input label center",
+);
+/** Boxes that a site puts around pictures, code, tables and links in a text. */
+const TEXT_BOX =
+  /^(?:light-?box|one-?box|highlight|code|table|scroll|overflow-(?:x-)?auto|embed|video|player|youtube|vimeo|o-?embed|tweet|twitter|attachments?|poll|images?|img|media|gallery|meta|informations|filename|math|katex|mermaid|callout|admonition|alert|notice|spoiler|source|copy|link-?(?:card|preview)|preview|unfurl)(?:$|[-_])/i;
+/** What only the program behind a list gives to its entries: a number of their own. */
+const ENTRY_NUMBER = /^data-(?:product|item|sku|asin|job|event|listing|variant|handle|story|slug)(?:-?id)?$/i;
+const TEXT_ID = /^(?:fn|footnote|user-content|heading|h-|cite|ref|note|toc|poll|option|section|p-|para)/i;
 
 const tagOf = (node: Node): string => (node as { tagName?: string }).tagName ?? "";
 const attributesOf = (node: Node): Record<string, string> => (node as { attribs?: Record<string, string> }).attribs ?? {};
@@ -61,48 +68,85 @@ function isComment(node: Node): boolean {
   );
 }
 
-/** An element that the code of the site has given a name. What people write mostly comes without. */
-function isNamed(node: Node): boolean {
-  const attributes = attributesOf(node);
-  if (/\bugc\b/i.test(attributes.rel ?? "") || /^h[1-6]$/.test(tagOf(node))) return false;
-  return (
-    (Boolean(attributes.id) && !/^(?:fn|footnote|user-content|heading|h-|cite|ref)/i.test(attributes.id!)) ||
-    Object.keys(attributes).some((name) => ENTRY_ATTRIBUTE.test(name)) ||
-    Boolean(attributes.itemtype) ||
-    classesOf(node).some((name) => !PASTED_CLASS.test(name))
-  );
+/** An element that no text turns into: the site's own program put it there. */
+function isSitesPiece(node: Node): boolean {
+  const tag = tagOf(node);
+  if (TEXT_TAGS.has(tag) || tag === "") return false;
+  if (tag.includes("-")) return true;
+  const names = classesOf(node);
+  return names.some((name) => !PASTED_CLASS.test(name)) && !names.some((name) => TEXT_BOX.test(name));
 }
 
-/** Pieces with the same name in nearly every row: `<li><div class="card">`, `<tr><td class="title">`. */
-function haveSamePieces($: Page, rows: Node[]): boolean {
-  if (rows.length < 3) return false;
-  const count = new Map<string, number>();
-  for (const row of rows) {
-    const names = new Set<string>();
-    for (const piece of $(row).find("*").toArray().slice(0, 60)) {
-      if (!isNamed(piece)) continue;
-      const isBox = /^(?:div|td|section|article|figure)$/.test(tagOf(piece));
-      for (const name of classesOf(piece)) if (!PASTED_CLASS.test(name) && (isBox || splitWords(name).some((w) => PIECE.has(w)))) names.add(name);
-    }
-    for (const name of names) count.set(name, (count.get(name) ?? 0) + 1);
-  }
-  return [...count.values()].some((n) => n >= rows.length * 0.8);
+const firstWords = (names: string[]): string[] => names.filter((name) => /^[a-z][\w-]{0,60}$/i.test(name));
+
+/** The attribute that numbers the rows, each with another value. */
+function numberOf(rows: Node[]): string | undefined {
+  if (rows.length < 3) return undefined;
+  const names = new Set(rows.flatMap((row) => Object.keys(attributesOf(row)).filter((name) => (name === "id" ? !TEXT_ID.test(attributesOf(row).id!) : ENTRY_NUMBER.test(name)))));
+  return [...names].find((name) => {
+    const values = rows.map((row) => attributesOf(row)[name]).filter(Boolean);
+    return values.length >= rows.length * 0.8 && new Set(values).size === values.length;
+  });
 }
 
-const standsInText = ($: Page, row: Node): boolean =>
-  $(row).parents().toArray().some((box) => classesOf(box).some((name) => TEXT_OR_PAGE.test(name)));
+/** `.card` also catches `<li class="card">`, which a text can turn into; `div.card` does not. */
+function withTag(itemSelector: string, tag: string): string | undefined {
+  const at = Math.max(...[" ", ">", "+", "~"].map((c) => itemSelector.lastIndexOf(c))) + 1;
+  const last = itemSelector.slice(at);
+  if (last.startsWith(tag) && !/[\w-]/.test(last[tag.length] ?? "")) return itemSelector;
+  return /^[.#[]/.test(last) ? `${itemSelector.slice(0, at)}${tag}${last}` : undefined;
+}
 
 /**
- * True for a row that the site itself put together: the row has a name, or stands in a list or table that has
- * one. A name further out does not count, because a comment stands in a box of the site as well.
+ * The selector, made so narrow that it only catches what the program of the site puts out. A list that anybody can
+ * type looks the same whoever typed it, today or tomorrow, so there is no such selector for it: undefined.
  */
-function isBuiltBySite($: Page, row: Node): boolean {
-  if (isNamed(row)) return true;
-  if (standsInText($, row)) return false;
-  for (let list = $(row).parent().get(0); list && /^(?:ul|ol|dl|table|tbody|thead|menu)$/.test(tagOf(list)); list = $(list).parent().get(0)) {
-    if (isNamed(list)) return true;
+export function sitesRows(html: string, { itemSelector, fields }: Reading): { itemSelector: string; titleSelector?: string } | undefined {
+  if (itemSelector.includes(",")) return undefined;
+  const $ = loadPage(html);
+  const own = narrowed($, itemSelector);
+  if (own) return { itemSelector: own };
+  // A row without a name is no row that anybody could use, so it is enough when the name comes from such a box.
+  const title = fields?.title?.selector;
+  const box = title && !title.includes(",") && !title.startsWith("@") ? boxAroundNames($, $(itemSelector).toArray().slice(0, 300), title) : undefined;
+  return box ? { itemSelector, titleSelector: box } : undefined;
+}
+
+/** The selector of the names, by way of a box that the site put around them in every row. */
+function boxAroundNames($: Page, rows: Node[], title: string): string | undefined {
+  if (rows.length < 3) return undefined;
+  const count = new Map<string, number>();
+  let named = 0;
+  for (const row of rows) {
+    const name = $(row).find(title).get(0);
+    if (!name) continue;
+    named++;
+    const above = $(name).parents().toArray();
+    for (const box of above.slice(0, above.findIndex((e) => e === row))) {
+      const [first] = isSitesPiece(box) ? firstWords(classesOf(box)) : [];
+      const selector = first && `${tagOf(box)}.${first}`;
+      if (selector) count.set(selector, (count.get(selector) ?? 0) + 1);
+    }
   }
-  return false;
+  const all = [...count].find(([, n]) => n >= named)?.[0];
+  if (!all || named < rows.length * 0.8) return undefined;
+  const through = title.startsWith(all) ? title : `${all} ${title}`;
+  return rows.every((row) => $(row).find(title).get(0) === $(row).find(through).get(0)) ? through : undefined;
+}
+
+function narrowed($: Page, itemSelector: string): string | undefined {
+  const rows = $(itemSelector).toArray().slice(0, 300);
+  if (rows.length === 0) return undefined;
+  const pieces = rows.filter(isSitesPiece);
+  const tag = tagOf(pieces[0] ?? rows[0]!);
+  if (pieces.length > 0) {
+    const own = pieces.every((row) => tagOf(row) === tag) ? withTag(itemSelector, tag) : undefined;
+    // The name has to be in the selector, or a plain box beside the rows would do as well.
+    return own && $(own).toArray().slice(0, 300).every(isSitesPiece) && /[.[-]/.test(own.slice(own.lastIndexOf(tag))) ? own : undefined;
+  }
+  if (new Set(rows.map(tagOf)).size > 1) return undefined;
+  const number = numberOf(rows);
+  return number && `${itemSelector}[${number}]`;
 }
 
 export const listsComments = (intent: string): boolean => splitWords(intent.replace(/_/g, " ")).some((w) => COMMENT_WORDS.has(w) || QUOTE.test(w));
@@ -112,27 +156,40 @@ export const leadsToComments = (path: string): boolean =>
   /^(?:Review|Comment|UserComments|Answer|SocialMediaPosting|DiscussionForumPosting)$/.test(path) ||
   path.split(".").some((part) => splitWords(part).some((w) => COMMENT_WORDS.has(w)) && !splitWords(part).some((w) => ABOUT_COMMENTS.has(w)));
 
+/** A box of the site around a link of the row, or inside of it. */
+function holdsPieceByLink($: Page, row: Node): boolean {
+  return $(row)
+    .find("a[href]")
+    .toArray()
+    .slice(0, 5)
+    .some((link) => {
+      const above = $(link).parents().toArray();
+      return [...above.slice(0, above.findIndex((e) => e === row)), ...$(link).find("*").toArray()].some(isSitesPiece);
+    });
+}
+
 /** The boxes that hold rows nobody but a visitor vouches for. */
-function doubtfulBoxes($: Page, itemSelector: string, mayBeComments: boolean): Node[] {
+function doubtfulBoxes($: Page, itemSelector: string, mayBeComments: boolean, fields?: Reading["fields"]): Node[] {
   const boxes = new Set<Node>();
   const rows = $(itemSelector).toArray().slice(0, 300);
-  const bare = new Map<Node, Node[]>();
+  const title = fields?.title?.selector;
+  const isOwn =
+    !itemSelector.includes(",") &&
+    (narrowed($, itemSelector) !== undefined ||
+      // Before the fields are known, a box of the site in every row is enough to go on looking.
+      (title && !title.startsWith("@") && !title.includes(",") ? boxAroundNames($, rows, title) === title : rows.length >= 3 && rows.filter((row) => holdsPieceByLink($, row)).length >= rows.length * 0.8));
   for (const row of rows) {
     const around = [row, ...$(row).parents().not("body, html").toArray()];
     const typed = mayBeComments ? undefined : around.filter((box) => isComment(box) || isTyped(box)).pop();
     if (typed) boxes.add(typed);
-    else if (!isBuiltBySite($, row)) {
-      const parent = $(row).parent().not("body, html").get(0) ?? row;
-      bare.set(parent, [...(bare.get(parent) ?? []), row]);
-    }
+    else if (!isOwn) boxes.add($(row).parent().not("body, html").get(0) ?? row);
   }
-  for (const [parent, group] of bare) if (standsInText($, group[0]!) || !haveSamePieces($, group)) boxes.add(parent);
   return [...boxes];
 }
 
 export interface Reading {
   itemSelector: string;
-  fields?: Record<string, { selector?: string }>;
+  fields?: Record<string, { selector?: string } | undefined>;
 }
 
 /**
@@ -141,14 +198,16 @@ export interface Reading {
  */
 export function isWrittenByVisitors(html: string, { itemSelector, fields = {} }: Reading, mayBeComments = false): boolean {
   const $ = loadPage(html);
-  if (doubtfulBoxes($, itemSelector, mayBeComments).length > 0) return true;
+  if ($(itemSelector).length === 0 || doubtfulBoxes($, itemSelector, mayBeComments, fields).length > 0) return true;
   if (mayBeComments) return false;
   // The rows may be products of the shop, and the title be read from the review inside of each.
   return $(itemSelector)
     .toArray()
     .slice(0, 5)
     .some((row) =>
-      Object.values(fields).some(({ selector }) => {
+      Object.values(fields).some((rule) => {
+        // "@self" is the row, and that has been looked at.
+        const selector = rule?.selector?.startsWith("@") ? undefined : rule?.selector;
         const value = selector ? $(row).find(selector).get(0) : undefined;
         if (value === undefined) return false;
         const above = $(value).parents().toArray();
@@ -166,7 +225,8 @@ export function withoutVisitorsText(html: string): string {
   });
   $("ul, ol, dl, table").each((_i, list) => {
     const rows = $(list).find("li, tr, dt").toArray();
-    if (rows.length > 0 && !rows.some((row) => isBuiltBySite($, row)) && !haveSamePieces($, rows)) $(list).remove();
+    // A few cells inside of an entry are no list that could be taken for another.
+    if (rows.length >= 3 && $(list).find("a[href]").length >= 3 && !$(list).find("*").toArray().slice(0, 2_000).some(isSitesPiece) && numberOf(rows.filter((row) => Object.keys(attributesOf(row)).length > 0)) === undefined) $(list).remove();
   });
   return $.html();
 }
@@ -244,7 +304,10 @@ const MOVES = /age|time|date|ago|updated|posted|published|score|points|votes|cou
 export function fieldsThatDiffer(from: Remembered, to: Remembered, names: string[]): string[] {
   const before = from.records;
   const now = to.records;
-  const identity = ["url", "title", ...names].filter((name) => new Set(before.flatMap((r) => (r[name] ? [r[name]] : []))).size >= Math.min(2, before.length));
+  const identity = ["url", "title", ...names].filter((name) => {
+    const values = before.flatMap((r) => (r[name] ? [r[name]] : []));
+    return new Set(values).size >= Math.max(Math.min(2, before.length), Math.ceil(values.length * 0.7));
+  });
   const pairs = before.flatMap((old, index) => {
     const name = identity.find((n) => old[n] && now.some((r) => r[n] === old[n]));
     const at = name ? now.findIndex((r) => r[name] === old[name]) : before.length === 1 && now[0] ? 0 : -1;

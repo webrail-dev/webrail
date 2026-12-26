@@ -1,4 +1,6 @@
 import type { BrowserContext, Locator, Page, Request } from "playwright";
+import { renameQuestion } from "../compiler/judging.js";
+import { describeControl, boxOf, isInBox, noteTyped, numbersBeside } from "../engine/named-control.js";
 import { createSessionRecorder, NOISE_PATH_REGEX, type RecordedActionStep } from "../compiler/recorder.js";
 import {
   ActSessionManager,
@@ -110,6 +112,8 @@ function writeIntent(url: string): string {
 /** Two recordings of the same request, whatever values they were made with. */
 function requestKey(bp: Blueprint): string {
   const t1 = bp.tier1_http;
+  const { steps, shows } = bp.tier2_dom ?? {};
+  if (shows) return JSON.stringify([steps?.map((s) => ("control" in s && s.control?.name) || ("selector" in s && s.selector) || ("urlTemplate" in s && s.urlTemplate)), Object.keys(bp.inputs).sort()]);
   return JSON.stringify([t1?.method, t1?.urlTemplate, Object.keys(t1?.queryParams ?? {}).sort(), t1?.bodyTemplate]);
 }
 
@@ -246,6 +250,7 @@ export class DropInLearner {
         // After a pause the last task has ended, and this action starts a new one.
         if (!task) await look();
         const current = task as Task | null;
+        current?.recorder.beforeStep();
         await current?.recorder.notePasswordFields();
         at.isSensitive ||= current?.recorder.isPasswordField(at.names) ?? false;
         for (const step of steps) {
@@ -255,15 +260,27 @@ export class DropInLearner {
           if (!at.isSensitive) current?.recorder.noteTypedInput(step.value);
           else current?.recorder.noteSecret(step.value);
         }
+        const isPress = steps.some((s) => s.action === "click" || (s.action === "press" && /^(?:Enter|Space| )$/.test(s.key)));
+        const numbers = target && isPress ? await numbersBeside(target) : [];
+        if (target && steps.some((s) => s.action === "fill" || s.action === "select")) await noteTyped(target);
+        const { control, path, choice } = target ? await describeControl(target) : {};
+        const cover = target && isPress && !current?.recorder.hasPressed() ? await boxOf(target) : null;
+        const maybe = !cover && target && isPress && !current?.recorder.hasPressed() ? await isInBox(target) : false;
+        if (cover) current?.recorder.beforeCover();
+        if (isPress && !cover) await current?.recorder.beforePress(numbers);
         acting = true;
         try {
           const res = await run();
-          if (current && !res.refusal) {
+          if (current && !res.refusal && cover) current.recorder.noteCover(cover);
+          else if (current && !res.refusal) {
             current.acted = true;
-            const { selector, label } = at;
-            for (const step of selector && !at.isSensitive ? steps : []) {
-              current.recorder.noteActionStep({ ...step, selector, label } as RecordedActionStep);
+            const selector = at.isSensitive ? null : (at.selector ?? path);
+            if (!selector && steps.length > 0) current.recorder.noteMissingStep(at.isSensitive ? "something secret was typed" : "a control cannot be told from the others");
+            for (const step of selector ? steps : []) {
+              current.recorder.noteActionStep({ ...step, selector, label: at.label, control, ...(step.action === "click" && maybe ? { maybe } : step.action === "click" && choice ? { choice } : {}) } as RecordedActionStep);
             }
+            if (isPress && !maybe) current.recorder.noteOwnPress();
+            if (isPress) await current.recorder.afterPress();
           }
           return res;
         } finally {
@@ -334,6 +351,13 @@ export class DropInLearner {
       allowLlmAssist: false,
     });
     const t1 = compiled.blueprint?.tier1_http;
+    if (lastWrite && compiled.ok && compiled.blueprint?.tier2_dom?.shows) {
+      const saved = this.saveSteps(compiled.blueprint, lastWrite, task, signedIn);
+      // Asked about the name it was saved under.
+      const last = this.saved.at(-1);
+      if (saved && last && compiled.question && renameQuestion(compiled.question.id, saved.id)) Object.assign(last, { question: compiled.question });
+      return;
+    }
     if (!compiled.ok || !compiled.blueprint || !t1) return;
     const intent = lastWrite
       ? compiled.blueprint.intent
@@ -372,6 +396,22 @@ export class DropInLearner {
     this.save(bp, task);
   }
 
+  /** A change that was done on the page is saved the way it was done, unless something in it is private. */
+  private saveSteps(learned: Blueprint, changed: string, task: Task, signedIn: boolean): Blueprint | null {
+    const bp = sanitizeBlueprint({ ...learned, ...(signedIn ? { sessionRequired: true } : {}) });
+    const text = JSON.stringify(bp).toLowerCase();
+    if (
+      NEVER_LEARN_PATH_RE.test(new URL(changed).pathname) ||
+      Object.keys(bp.inputs).some(isSensitiveParamKey) ||
+      scrubBlueprintCredentials(bp).scrubbedCount > 0 ||
+      detectPlaintextSecretOrCard(bp) !== null ||
+      task.typed.some((typed) => typed.length > 2 && text.includes(typed))
+    ) {
+      return null;
+    }
+    return this.store(bp, true);
+  }
+
   private save(learned: Blueprint, task: Task): Blueprint | null {
     const t1 = learned.tier1_http;
     if (!t1) return null;
@@ -398,7 +438,10 @@ export class DropInLearner {
       ),
       tier2_dom: typed.some((text) => steps.includes(text)) ? undefined : learned.tier2_dom,
     };
+    return this.store(bp, isWrite);
+  }
 
+  private store(bp: Blueprint, isWrite: boolean): Blueprint | null {
     const registry = this.opts.registry();
     const domain = normalizeDomain(bp.domain);
     const known = registry.list({ domain }).filter((other) => normalizeDomain(other.domain) === domain);

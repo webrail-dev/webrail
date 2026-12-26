@@ -71,20 +71,20 @@ Head-to-head across 5 public, non-gated sites from WebVoyager's 15-site suite (1
 | **BBC News** | Latest technology headlines | 1,299 ms · 20,667 tok · 861 MB | **91 ms** · $0.00 · 0 MB | **14.3x** |
 | **Apple** | App Store search `"spotify"` | 1,300 ms · 8,508 tok · 768 MB | **26 ms** · $0.00 · 0 MB | **50.0x** |
 
-*WebVoyager sites behind personal logins, geo-locks, or anti-bot walls (e.g. Google Flights, Booking, Coursera) are excluded because webrail never bypasses CAPTCHAs or WAFs. WebVoyager ran 3 `webrail` runs per site checking returned extracted items vs 1 fresh isolated `@playwright/mcp` browser per site checking snapshot length (`> 5,000 chars` on 4 of 5 sites). `Est. input tokens` uses `Math.ceil(chars / 4)` on live captured MCP snapshots and schemas (not provider-billed tokenizer counts), priced at $3/$15 per 1M input/output tokens combining those single-pass input estimates with modeled `@playwright/mcp` output token assumptions: `/demo/ap402` 450 out ($0.0916 -> $0.09), `fellowproducts.com` 764 out ($0.2835 -> $0.28), `safer.fmcsa.dot.gov` 264 out ($0.0889 -> $0.09), 3-store comparison 351 out ($0.2084 -> $0.21), and WebVoyager 5-site total 760 out (GitHub 148, Hugging Face 152, arXiv 155, BBC News 151, Apple 154; $0.2872 -> $0.29). On the 3-store comparison, `webrail` queries all 3 stores concurrently via `Promise.all` while `@playwright/mcp` executes 3 tabs sequentially over stdio. Memory sums the full Chromium process tree RSS.*
+*WebVoyager sites that need a personal login, depend on the country or ask whether you are a person (e.g. Google Flights, Booking, Coursera) were left out of this measurement. WebVoyager ran 3 `webrail` runs per site checking returned extracted items vs 1 fresh isolated `@playwright/mcp` browser per site checking snapshot length (`> 5,000 chars` on 4 of 5 sites). `Est. input tokens` uses `Math.ceil(chars / 4)` on live captured MCP snapshots and schemas (not provider-billed tokenizer counts), priced at $3/$15 per 1M input/output tokens combining those single-pass input estimates with modeled `@playwright/mcp` output token assumptions: `/demo/ap402` 450 out ($0.0916 -> $0.09), `fellowproducts.com` 764 out ($0.2835 -> $0.28), `safer.fmcsa.dot.gov` 264 out ($0.0889 -> $0.09), 3-store comparison 351 out ($0.2084 -> $0.21), and WebVoyager 5-site total 760 out (GitHub 148, Hugging Face 152, arXiv 155, BBC News 151, Apple 154; $0.2872 -> $0.29). On the 3-store comparison, `webrail` queries all 3 stores concurrently via `Promise.all` while `@playwright/mcp` executes 3 tabs sequentially over stdio. Memory sums the full Chromium process tree RSS.*
 
 ## Connect to your agent (MCP)
 
-### Option A: `@playwright/mcp` 1-line drop-in (`webrail playwright-mcp`, 14 tools)
+### Option A: `@playwright/mcp` 1-line drop-in (`webrail playwright-mcp`, 15 tools)
 
-Exposes 10 compatible `browser_*` tools (`browser_navigate`, `browser_snapshot`, `browser_click`, `browser_type`, `browser_press_key`, `browser_select_option`, `browser_navigate_back`, `browser_wait_for`, `browser_take_screenshot`, `browser_close`) plus 4 native tools (`webrail_run`, `webrail_fanout`, `webrail_page_state`, `webrail_scan_site`). Direct HTTPS runs first; a local browser launches only when a page needs JavaScript or login, including pages whose HTML still shows a placeholder such as `--` or "Loading". Cookies carry over from direct reads into the browser, and controls inside iframes get refs like any other. What your agent does in the browser is saved as an action when it closes the page or moves on, so the next time needs no browser (`WEBRAIL_LEARN=off` turns this off). Add `--session` to browse with sign-ins you saved with `webrail login`.
+Exposes 10 compatible `browser_*` tools (`browser_navigate`, `browser_snapshot`, `browser_click`, `browser_type`, `browser_press_key`, `browser_select_option`, `browser_navigate_back`, `browser_wait_for`, `browser_take_screenshot`, `browser_close`) plus 5 native tools (`webrail_run`, `webrail_fanout`, `webrail_page_state`, `webrail_scan_site`, `webrail_repair`). Direct HTTPS runs first; a local browser launches only when a page needs JavaScript or login, including pages whose HTML still shows a placeholder such as `--` or "Loading". Cookies carry over from direct reads into the browser, and controls inside iframes get refs like any other. What your agent does in the browser is saved as an action when it closes the page or moves on, so the next time needs no browser (`WEBRAIL_LEARN=off` turns this off). Add `--session` to browse with sign-ins you saved with `webrail login`.
 
 ```bash
 # Claude Code
 claude mcp add webrail -- npx -y webrail playwright-mcp
 ```
 
-### Option B: Native MCP (`webrail mcp`, 7 tools) & other clients
+### Option B: Native MCP (`webrail mcp`, 10 tools) & other clients
 
 ```bash
 # Codex CLI
@@ -100,7 +100,7 @@ npx -y webrail discover
 # https://api.webrail.dev/mcp  (Authorization: Bearer <your-api-key>)
 ```
 
-Native tools: `webrail_discover`, `webrail_run`, `webrail_fanout`, `webrail_page_state`, `webrail_scan_site`, `webrail_learn`, and `webrail_act`. See [docs/MCP_SETUP.md](./docs/MCP_SETUP.md) for full client configs.
+Native tools: `webrail_discover`, `webrail_run`, `webrail_fanout`, `webrail_page_state`, `webrail_scan_site`, `webrail_checkout`, `webrail_watch`, `webrail_learn`, `webrail_act`, and `webrail_repair`. See [docs/MCP_SETUP.md](./docs/MCP_SETUP.md) for full client configs.
 
 `npx -y webrail --help` lists every command by task. Add `--help` to any command for its options and examples.
 
@@ -137,6 +137,32 @@ It tries direct HTTPS first. If the page needs a browser, a window opens: do the
 | `--profile` | The page needs the sign-in you saved with `webrail login <url>` |
 | `--llm` | The built-in rules cannot find the data. Set `ANTHROPIC_API_KEY`, `OPENAI_API_KEY` or `GEMINI_API_KEY`. The model is used once, to write the action. Cookies, tokens, emails and phone numbers are removed from what it reads |
 
+## Do it once, repeat it with other values
+
+Let your agent do something on a page with `webrail_act`: put a product into the cart, fill in a form. When it is done, it finishes with the words on the page that say so, and the steps are saved:
+
+```json
+{ "action": "finish", "sessionId": "act_…", "intent": "add_to_cart", "actionKind": "write", "proof": "Added to your cart" }
+```
+
+From then on `webrail_run` does the same on another page of the site, or with other values, in a hidden browser and without a model:
+
+```json
+{ "domain": "shop.example.com", "intent": "add_to_cart", "params": { "page_url": "https://shop.example.com/products/oak-lamp" } }
+```
+
+With `webrail playwright-mcp` the steps are saved by themselves when the page is closed, and the agent is asked once whether it worked.
+
+- **It counts as done only when the page shows it again.** The site has to have answered, and new words in the main part of the page are asked about first. Anything else comes back as `ok: false`.
+- **What is new is asked once.** New words after the last press, a box over the page or a button that changed come back as a `question`. The agent reads it and passes `answer`, or you use `webrail answer`. The answer is remembered with the action.
+- **It looks before it presses.** A button is known by its name and by what stands around it, such as the row of a table or the heading over it. When that has changed on the page the action was saved on, nothing is pressed and you are asked. Another page (`page_url`) says other things, so there the button has to stand in the same place, seen from the heading of the page. Any other place is asked about once, even when it is the only button of that name, because it can belong to something that the page only recommends.
+- **It stays on the page you asked for.** When the site leads somewhere else or says that the page is gone, nothing is pressed. The result tells in `doneOn` which page it was, which heading stood over it and what stood beside the button.
+- **It does not compare which tab is highlighted or which entry is chosen.** Where only that says whose list it is, save the action at an address that belongs to that list.
+- **The last button is pressed once in a run**, however long the site takes. Give an `idempotencyKey`, and a second run with the same key does not send it again.
+- **Paying stays with a person.** Buttons and pages that take a payment are left to them.
+
+When a site asks whether you are a person, a repeat that changes something stops and says so.
+
 ## Search many stores or job boards at once
 
 Run `npx -y webrail init` once first: it connects the shared catalog.
@@ -163,9 +189,22 @@ The SDK has the same search and the steps after it, on `accelerate(page)` or, wi
 | `fast.commerce.getProduct(domain, handle)` | Price, stock and `variantId` of one product. Stores that limit requests answer `ok: false` (HTTP 429) |
 | `fast.commerce.addToCart(domain, variantId, 1, { dryRun: true })` | A preview of the cart request. Leave out `dryRun` to send it |
 | `fast.commerce.checkoutHandoff(domain, variantId)` | The same, plus `checkoutUrl` for a person to open and pay |
+| `fast.commerce.checkout.prepare({ domain, items, buyer, maxTotal })` | The final price with shipping and tax, the shipping choices, and `payUrl`, the store's own page to pay on. Orders nothing |
+| `fast.commerce.checkout.open(domain, checkoutId)` | Shows that page to the person in their browser and tells you when it is paid, with the order. `status` and `cancel` take the same two arguments |
 | `fast.jobs.search({ query, domains, remoteOnly, limitPerBoard })` | One job list from all companies |
 
 Agents get this as one tool call: `webrail_fanout` with `{ "category": "commerce", "domains": [...], "query": "bottle" }`, up to 50 sites.
+
+## Hear about changes
+
+```bash
+npx -y webrail watch allbirds.com search_products --query "wool runner" --on price-drop,back-in-stock
+npx -y webrail watch app.example.com list_invoices --session --every 1d --webhook https://hooks.slack.com/services/...
+npx -y webrail watch check          # look now and print only what is different
+npx -y webrail watch background on  # keep checking whenever you are logged in to this computer
+```
+
+webrail remembers how a list looks and tells you what is different: a lower price, back in stock, a new entry, another status. It works with every saved action that reads, also on sites you are signed in to. Agents do the same with `webrail_watch`. What was seen stays on your computer, encrypted. A site that does not answer is never reported as empty.
 
 ## Share signed-in workflows with a team
 
@@ -232,6 +271,20 @@ try {
   await browser.close();
 }
 ```
+
+### Code you already have gets faster by itself
+
+After `accelerate(page)`, use `page` as before. On the first run webrail checks which of the values your code reads already stand in what the server sends. From the second run those pages load without scripts and pictures, in the same browser and with the same results:
+
+```ts
+const page = await browser.newPage();
+accelerate(page);                                   // the only new line
+
+await page.goto("https://example.com/products");
+const names = await page.locator(".product h2").allTextContents();
+```
+
+A page is loaded in full, as always, when a script writes one of the values, when a value is missing, when your code clicks or types there, and when it listens to requests. Each page is compared again after a day. `accelerate(page, { fastPages: false })` turns it off. It works with Chromium that Playwright started.
 
 More on the same object:
 
@@ -414,6 +467,12 @@ npx -y webrail session keepalive --all --daemon
 # Use a Chrome window that is already open
 npx -y webrail run example.com fill_form --cdp http://127.0.0.1:9222 --reuse-tab
 
+# On a Mac, sites that block webrail are read in a new tab of the Chrome you use every day, signed in as you.
+# It only reads and asks you before the first page. You can turn it off. Some features may be limited then because
+# some sites can only be read this way.
+npx -y webrail chrome off
+npx -y webrail chrome status
+
 # Local HTTP server (127.0.0.1:8787) for Python Playwright or other languages
 # Prints a token for this run; set WEBRAIL_SIDECAR_TOKEN to keep the same one
 # POST /v1/read and /v1/scan take {"url": "..."}. POST /v1/run accepts "options": {"useSession": true}
@@ -435,14 +494,15 @@ Good to know:
 
 ## Safe by default
 
-- **Zero-PCI (policy guardrail, not PCI DSS certification)**: Card numbers are refused in parameters, forms, and stored data, and the final payment button is always left to a person.
+- **Zero-PCI (policy guardrail, not PCI DSS certification)**: Card numbers are refused in parameters, forms, and stored data, and the final payment button is always left to a person. For stores with a checkout for agents, `webrail_checkout` gets the final price and opens the store's page for them; on other sites `webrail_act` with `action: "pay"` shows them the page as it stands, in a window. Either way they pay there themselves and your agent learns the result.
 - **Local only**: Cookies, sessions, credentials, and traces stay on your machine (`0 bytes uploaded` in local mode). The one exception is a switch you turn on yourself: `webrail account report-writes on` adds the writes you make locally to your organisation's audit log (action name, time, result, amount and policy decision; never parameters, page content, cookies or addresses of internal sites). It is off by default. Local config (`~/.webrail/config.json`), encrypted credentials (`~/.webrail/vault.enc.json`, AES-256-GCM), encrypted portal sessions (`~/.webrail/sessions/`, AES-256-GCM, mode 0600), and optional browser profile state (`~/.webrail/chrome-profile`, mode 0700) are stored locally under `~/.webrail/`. Flight traces are stored locally in project-local `.webrail/traces/` when running inside a project (detected via `webrail.lock`, `webrail.policy.json`, `.webrail`, or `package.json`) and in `~/.webrail/traces/` outside a project (or overridden via `WEBRAIL_TRACES_DIR`).
 - **Your logins stay on their own site**: A vault secret is sent only to the hosts you saved it for, a saved session only to its own site, and the `webrail login` browser profile is used only on sites you signed in to. Tool files in a project need `--session` before they can use a saved login.
 - **Write guardrails**: Supports `--dry-run`, `--idempotency-key` duplicate protection, per-run spend and write caps, and post-action receipt checks.
 - **Approval for hosted writes**: Set an amount in your account and every hosted write at or above it, or whose amount cannot be read, waits for a person. The agent gets the ID of the request and repeats the same call once it is approved. Approvers, admins and owners decide in the account page or with `webrail approvals list`, `approve <id>` and `deny <id>`; a Slack, Discord or JSON webhook can announce each request.
 - **Watch in browser**: Flip `--show-browser` (or the Studio toggle) anytime to watch or take over live in your own browser; stops before final submit unless `--auto-submit` is explicitly set.
 - **Zero-Eval & Strict SSRF Guard**: Saved workflows are declarative JSON only (no untrusted code execution). Private/LAN IPs, cloud metadata hosts (`169.254.169.254`, `metadata.google.internal`), and plaintext external `http://` pages are blocked (addresses on the default port are opened over `https://` instead), and browsers launched by webrail connect only to the address that was checked.
-- **Honest Identity & `robots.txt`**: Identifies honestly as `WebrailAgent/1.0 (+https://webrail.dev/bot)` on public page fetches/scans (`public-fetch.ts`) and `WebrailAgent/1.0 (+https://webrail.dev/site/<domain>)` (where `/site/*` 301-redirects to `/bot`) on direct endpoint discovery (`tier15-discovery.ts`) and compiled HTTP execution (`runner.ts`). Requests that carry your own saved sign-in name the browser you signed in with instead, so the site keeps seeing one device and does not end the session. Scans and discovery also ask for `/.well-known/webrail.json`, the file in which a site publishes its own actions (at most once every 10 minutes per site, under the same `robots.txt` rules). Public page fetches and site scans (`public-fetch.ts`) enforce RFC 9309 `robots.txt` (`WebrailAgent` group precedence over `*`, 10-minute cache TTL) and re-check `robots.txt` on 3xx redirect hops when `respectRobotsOnRedirect` is active; direct endpoint discovery (`tier15-discovery.ts`) and compiled workflows (`runner.ts`) run via `http-client.ts` with SSRF and policy checks on redirects without `public-fetch.ts` `robots.txt` preflight checks. Standard IP-pinned native direct HTTP does not impersonate browser TLS/header fingerprints by default (optional browser-profile TLS applies only when unpinned transport is explicitly enabled). On HTTP 429/503 for idempotent `GET` requests: numeric `Retry-After <= 2s` is honored for one bounded retry; longer `Retry-After` values (`> 2s`) or HTTP-date headers stop immediately without retrying; responses omitting `Retry-After` perform at most one short jittered retry (350-600 ms) before stopping cleanly, and `webrail` never bypasses CAPTCHAs or anti-bot walls. Non-bypassed boundaries include Amazon `/product-reviews` (login-gated), Best Buy `/product/*` (WAF block; search works), and Reddit search (human verification challenge).
+- **Honest Identity & `robots.txt`**: Identifies honestly as `WebrailAgent/1.0 (+https://webrail.dev/bot)` on public page fetches/scans (`public-fetch.ts`) and `WebrailAgent/1.0 (+https://webrail.dev/site/<domain>)` (where `/site/*` 301-redirects to `/bot`) on direct endpoint discovery (`tier15-discovery.ts`) and compiled HTTP execution (`runner.ts`). Requests that carry your own saved sign-in name the browser you signed in with instead, so the site keeps seeing one device and does not end the session. Scans and discovery also ask for `/.well-known/webrail.json`, the file in which a site publishes its own actions (at most once every 10 minutes per site, under the same `robots.txt` rules). Public page fetches and site scans (`public-fetch.ts`) enforce RFC 9309 `robots.txt` (`WebrailAgent` group precedence over `*`, 10-minute cache TTL) and re-check `robots.txt` on 3xx redirect hops when `respectRobotsOnRedirect` is active; direct endpoint discovery (`tier15-discovery.ts`) and compiled workflows (`runner.ts`) run via `http-client.ts` with SSRF and policy checks on redirects without `public-fetch.ts` `robots.txt` preflight checks. Standard IP-pinned native direct HTTP does not impersonate browser TLS/header fingerprints by default (optional browser-profile TLS applies only when unpinned transport is explicitly enabled). On HTTP 429/503 for idempotent `GET` requests: numeric `Retry-After <= 2s` is honored for one bounded retry; longer `Retry-After` values (`> 2s`) or HTTP-date headers stop immediately without retrying; responses omitting `Retry-After` perform at most one short jittered retry (350-600 ms) before stopping cleanly.
+- **Checks for people**: webrail never solves a CAPTCHA and never answers a check that asks whether you are a person. When a site refuses direct requests, a read goes on in a browser on your computer that is not on your screen, and on a Mac, once you have agreed, in a new tab behind the others of your own Chrome. When that is refused too, it stops and says so. No window comes up by itself, unless you set `WEBRAIL_WINDOW=1` for such sites. Some pages stay closed without you: Amazon `/product-reviews` asks for a sign-in, and Reddit closes its search to programs in its `robots.txt`.
 - **Offline & Privacy Controls**: Set `WEBRAIL_NO_AUTO_INIT=1` to opt out of auto-init, `WEBRAIL_OFFLINE=1` or `--offline` to block outbound traffic, and `WEBRAIL_DISABLE_SHARE=1` to disable public schema sharing. Internal addresses (private networks, names such as `intranet` or `vpn`, and subdomains your public site does not mention) are never sent to the registry, not even for a lookup. List your own in `WEBRAIL_PRIVATE_DOMAINS=acme.com,acme-tools.com`; use `WEBRAIL_TEAM_DOMAINS` for internal sites your team should share in its private space.
 - **Shared catalog**: After `webrail init`, public actions webrail builds or repairs for you are offered to the shared catalog. webrail sends the site, the request URL pattern (with fixed filters such as a category or a sort order), and the rules for reading the answer; search terms, descriptions, cookies, and results stay on your machine. An action whose address contains fixed values it cannot remove is not sent at all. The registry checks each action, and a maintainer reviews anything beyond a plain public read. A working action is never overwritten automatically: a broken one is replaced only by a version that takes the same inputs and returns the same fields and records. Your copy picks up the fix the next time it fails, `webrail account repairs` lists what was repaired for you, and a Slack, Discord or JSON webhook can tell your team. For this the registry keeps which actions your organisation fetched or ran on the hosted service, by day, for 180 days. Actions from a single contributor are labelled `community`. Use `--no-share` with `compile` or `run` to keep what it learns to yourself.
 

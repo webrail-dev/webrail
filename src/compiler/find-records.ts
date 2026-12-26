@@ -180,6 +180,29 @@ export function isSameList(records: RecordPrint[], items: ExtractedItem[], minDe
     });
 }
 
+/**
+ * Whether a list holds more than the one that is known. The rules of a repair can be wider than they should be: they give
+ * all known entries and rows of something else after them. `total` is how many there were. A memory from before 1.4.5 has
+ * none, and there one with room left tells it. A list can have grown since then. With `isAlone` there is no answer for other
+ * inputs to compare it with, so nobody can tell a new entry from one of another list, and none may be more.
+ */
+export function holdsMore(known: { records: RecordPrint[]; total?: number; isCut?: boolean }, items: ExtractedItem[], isAlone = false): boolean {
+  const was = known.total ?? (!known.isCut && known.records.length < MAX_RECORDS ? known.records.length : undefined);
+  return was !== undefined && items.length > (isAlone ? was : Math.ceil(was * 1.5) + 1);
+}
+
+/**
+ * Rows that are not what was asked for: they stand there for two different inputs, and they were not in the answer that was
+ * right before. A box with things that sell well can look like the list itself.
+ */
+export function strangersIn(known: { records: RecordPrint[] }, forKnown: ExtractedItem[], forOthers: ExtractedItem[]): number {
+  const names = identityFields(known.records).slice(0, 4);
+  const mark = (item: ExtractedItem): string => JSON.stringify(names.map((name) => printValue(item[name]) ?? ""));
+  const were = new Set(known.records.map((r) => JSON.stringify(names.map((name) => r[name] ?? ""))));
+  const others = new Set(forOthers.map(mark));
+  return forKnown.map(mark).filter((is) => others.has(is) && !were.has(is)).length;
+}
+
 function share(part: number, whole: number): number {
   return whole === 0 ? 0 : part / whole;
 }

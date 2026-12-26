@@ -2,8 +2,8 @@ import { buildRequestUrl } from "../engine/extractor.js";
 import { isStateChangingGetUrl, namesSideEffect } from "../engine/safety-policy.js";
 import { isSensitiveParamKey, isSensitiveSecretValue, sanitizeBlueprint, type Blueprint } from "../schema/blueprint.js";
 
-/** The page answered, but the saved action no longer matches it. Blocks, outages and logins are not that. */
-export const PAGE_CHANGED_RE = /Schema verification failed|\bHTTP\s*(?:404|410)\b/i;
+/** The page answered, but the saved action no longer matches it. Missing pages, blocks, outages and logins are not that. */
+export const PAGE_CHANGED_RE = /Schema verification failed/i;
 
 function rootHost(raw: string): string {
   try {
@@ -108,8 +108,10 @@ export function buildRepairedBlueprint(
  * A page often holds several lists that all look right. The replacement is the same list only if it still
  * returns at least half of the records the action returned when it last worked.
  */
-export function returnsSameList(before: string[], after: string[]): boolean {
+export function returnsSameList(before: string[], after: string[], mayHaveGrown = false): boolean {
   if (before.length === 0 || after.length === 0) return false;
+  // A short list was a whole one. Nobody can tell whether more beside it is new or belongs to another list.
+  if (!mayHaveGrown && before.length < 10 && after.length > before.length) return false;
   const known = new Set(before);
   const shared = new Set(after.filter((key) => known.has(key))).size;
   return shared / known.size >= 0.5;

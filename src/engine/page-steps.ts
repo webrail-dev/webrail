@@ -45,12 +45,14 @@ export function callPageStep(step: PageStepName, args: readonly unknown[]): unkn
 export const runPageStepHere = (async (step: PageStepName, ...args: unknown[]) =>
   callPageStep(step, args)) as PageStepRunner;
 
-/** Below this length no page is slow, and handing it to another process would cost more than reading it. */
+/** Below this length no page without scripts is slow, and handing it to another process would cost more than reading it. */
 const SMALL_PAGE_CHARS = 16_000;
 /** JSON is quick to read, but a large answer takes many times its size in memory. */
 const SMALL_JSON_CHARS = 500_000;
 
 export function isHeavyPageStep(step: PageStepName, args: readonly unknown[]): boolean {
+  // What stands in a script is read in a form of its own, in which a few letters can stand for a lot of data.
+  if (step === "extractFromNextData" || ((step === "extractFromHtml" || step === "extractFromJsonLd") && /<script/i.test(args[0] as string))) return true;
   if (step === "classifyHttpResponseFailure") {
     const { body, contentType } = args[0] as Parameters<typeof classifyHttpResponseFailure>[0];
     return body.length > SMALL_PAGE_CHARS && isHtmlLikeDocument(body, contentType);

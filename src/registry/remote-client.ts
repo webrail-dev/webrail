@@ -172,6 +172,7 @@ export type PreparedShare = { ok: true; blueprint: Blueprint } | { ok: false; re
 export function prepareShare(bp: Blueprint): PreparedShare {
   const t1 = bp.tier1_http;
   if (!t1) return { ok: false, reason: "It only works through browser steps, which are not shared." };
+  if (t1.answer) return { ok: false, reason: "It was saved from what was done on a page, and what the page says can be about one person." };
   if (
     bp.sessionRequired ||
     (t1.vaultBindings?.length ?? 0) > 0 ||

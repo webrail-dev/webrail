@@ -1,3 +1,4 @@
+import { listsByKind, readFrameworkData } from "./page-data.js";
 import type * as cheerio from "cheerio";
 import {
   findTemplatePlaceholders,
@@ -2818,6 +2819,18 @@ export function extractEmbeddedStateObjects(
     return undefined;
   });
 
+  // After the others, so that the names of those stay what saved actions know them by.
+  const scripts = $("script")
+    .toArray()
+    .slice(0, 400)
+    .map((el) => ({ text: $(el).html() ?? "", type: ($(el).attr("type") ?? "").toLowerCase().trim(), id: ($(el).attr("id") ?? "").trim(), ...($(el).attr("data-sveltekit-fetched") !== undefined ? { fetchedFrom: $(el).attr("data-url") ?? "" } : {}) }))
+    .filter(({ text }) => text.length >= 100 && text.length <= 1_500_000);
+  for (const { name, data } of readFrameworkData(scripts)) results.push({ sourceId: registerUniqueSourceId(compactSourceKey("app", name)), label: name, data });
+  for (const entry of [...results]) {
+    const lists = listsByKind(entry.data);
+    if (lists) results.push({ sourceId: registerUniqueSourceId(compactSourceKey("kinds", entry.sourceId)), label: `${entry.label} by kind`, data: lists });
+  }
+
   return results;
 }
 
@@ -3128,6 +3141,10 @@ export interface HttpFailureClassification {
   kind: PageFailureKind;
   reason: string;
   isTransient?: boolean;
+  /** Refused without a word about signing in, so it can be a missing sign-in or a site that wants no programs. */
+  isUnexplained?: boolean;
+  /** The site says that it wants no programs. Then nothing else is tried. */
+  saysNo?: boolean;
 }
 
 const SOFT_WAF_TITLE_RE =
@@ -3140,7 +3157,10 @@ const TECHNICAL_WAF_MARKUP_RE =
 
 // Visible interstitial text markers (scanned ONLY against visible stripped text on short interstitials)
 const VISIBLE_WAF_INTERSTITIAL_RE =
-  /(?:your\s+support\s+id\s+is:\s*\d|you\s+don['’]t\s+have\s+permission\s+to\s+access\b[\s\S]{0,160}reference\s*#|access\s+to\s+[a-z0-9.-]+\s+is\s+forbidden|please\s+enable\s+js\s+and\s+disable\s+any\s+ad\s+blocker|complete\s+the\s+security\s+check\s+to\s+access|checking\s+if\s+the\s+site\s+connection\s+is\s+secure|access\s+to\s+this\s+page\s+has\s+been\s+denied)/i;
+  /(?:your\s+support\s+id\s+is:\s*\d|you\s+don['’]t\s+have\s+permission\s+to\s+access\b[\s\S]{0,160}reference\s*#|access\s+to\s+[a-z0-9.-]+\s+is\s+forbidden|please\s+enable\s+js\s+and\s+disable\s+any\s+ad\s+blocker|complete\s+the\s+security\s+check\s+to\s+access|checking\s+if\s+the\s+site\s+connection\s+is\s+secure|access\s+to\s+this\s+page\s+has\s+been\s+denied|we\s+need\s+to\s+verify\s+that\s+you(?:['’]|\s+a)re\s+not\s+a\s+robot)/i;
+
+/** A page that says in so many words that programs are not wanted, however long it explains itself. */
+const REFUSES_PROGRAMS_RE = /due\s+to\s+aggressive\s+automated\s+scraping|your\s+request\s+has\s+been\s+(?:flagged|identified)\s+as\s+(?:potentially\s+|part\s+of\s+)?(?:a\s+network\s+of\s+)?automated/i;
 
 // On HTTP 403/503, match unambiguous WAF/bot-challenge signals WITHOUT misclassifying ordinary CDN 503 maintenance/origin outages
 const CONFIRMED_WAF_503_RE =
@@ -3451,6 +3471,18 @@ function matchesContextualBlockIndicator(
 }
 
 /**
+ * A check that looks for a person and not only for a browser. A browser without a window never passes one, and to ask
+ * once more only makes the site more careful.
+ */
+export const looksForPerson = (body: string): boolean => body.length < 60_000 && /px-captcha|"blockScript"\s*:\s*"[^"]*captcha|captcha-delivery\.com|geo\.captcha|hcaptcha|g-recaptcha|funcaptcha|arkoselabs|press (?:&amp;|&|and) hold|robot or human|let(?:'|&#39;|’)s confirm you are human/i.test(body);
+
+/** The title is the site's word. The same sentence further down can be somebody's comment. */
+function saysNoPrograms(info: { title: string; visibleText: string }): HttpFailureClassification | null {
+  const said = /\b(?:request access|access denied|blocked|automated|robots?)\b/i.test(info.title) ? REFUSES_PROGRAMS_RE.exec(info.visibleText) : null;
+  return said && { kind: "bot_blocked", saysNo: true, reason: `The site says it does not want programs ("${said[0].slice(0, 60)}")` };
+}
+
+/**
  * Shared typed HTTP & HTML response failure classifier used identically by direct-HTTP discovery,
  * local browser recording, and saved workflow replay (`WebRailRunner`).
  * Distinguishes authentication walls, confirmed WAF/bot challenges, rate limits, geo-restrictions,
@@ -3470,6 +3502,8 @@ export function classifyHttpResponseFailure(opts: {
     return { kind: "auth_required", reason: "HTTP 401 authentication required" };
   }
   if (status === 429) {
+    // Some sites answer so to every program, on its first visit as well, and say it in the title.
+    if (/<title[^>]*>[^<]{0,80}\brobots?\b/i.test(body.slice(0, 16_000))) return { kind: "bot_blocked", reason: "HTTP 429 with a page that asks for a person" };
     return { kind: "rate_limited", reason: "HTTP 429 rate-limited", isTransient: true };
   }
   if (status === 502 || status === 504) {
@@ -3506,7 +3540,13 @@ export function classifyHttpResponseFailure(opts: {
     const hasAuthCue = /\b(?:sign\s*in|log\s*in|authenticate|authorization|invalid\s+token|api\s*key|credentials?)\b/i.test(
       visibleSample,
     );
-    if (hasConfirmedWaf && !hasAuthCue) {
+    const refusal = info ? saysNoPrograms(info) : null;
+    if (refusal) return refusal;
+    if (body.length < 500 && /\b(?:crawlers?|bots?|robots?|scrap(?:ers?|ing))\b.{0,40}\bnot (?:allowed|permitted|welcome)\b/i.test(visibleSample)) {
+      return { kind: "bot_blocked", saysNo: true, reason: `The site says it does not want programs ("${visibleSample.trim().slice(0, 60)}")` };
+    }
+    // Such a title is no page of an app that asks for a sign-in, whatever its menu says.
+    if ((hasConfirmedWaf && !hasAuthCue) || /^(?:blocked|just a moment|attention required)\b/i.test(info?.title ?? "")) {
       return { kind: "bot_blocked", reason: "HTTP 403 anti-bot/WAF block" };
     }
     if (
@@ -3519,7 +3559,7 @@ export function classifyHttpResponseFailure(opts: {
     ) {
       return { kind: "bot_blocked", reason: "HTTP 403 anti-bot/WAF block" };
     }
-    return { kind: "auth_required", reason: "HTTP 403 authentication or permission required" };
+    return { kind: "auth_required", reason: "HTTP 403 authentication or permission required", ...(info && !hasAuthCue ? { isUnexplained: true } : {}) };
   }
   if (status >= 400) {
     return null;
@@ -3538,6 +3578,11 @@ export function classifyHttpResponseFailure(opts: {
     if (matchesContextualBlockIndicator(info, indicator)) {
       return { kind: "bot_blocked", reason: `Blocked by page indicator: "${indicator}"` };
     }
+  }
+
+  if (info.visibleText.length < 4000 && info.publicLinkCount <= 8) {
+    const refusal = saysNoPrograms(info);
+    if (refusal) return refusal;
   }
 
   // Soft-WAF / JS-challenge detection on HTTP 200 HTML interstitials

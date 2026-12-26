@@ -1,3 +1,4 @@
+import { isListOfJobs, looksLikeJobs } from "./job-boards.js";
 import type { ExtractedItem } from "../engine/extractor.js";
 import { judgeSubject, type RecordKind } from "./intent-subject.js";
 
@@ -45,6 +46,9 @@ const ASKS_FOR_SEVERAL_RE = /^(?:list|top|latest|recent|newest|trending|popular|
 const TAXONOMY_INTENT_RE =
   /(?:categor|collection|department|section|topic|tag|genre|menu|navigation|nav_|link|sitemap|director|state|countr|cit(?:y|ies)|location|brand)/i;
 
+/** What stands at the end of every page of a site, and nowhere else. */
+const LEGAL_TITLE_RE = /^(?:terms\b.{0,30}|.{0,20}privacy\b.{0,30}|cookies?\b.{0,20}|do not (?:sell|share)\b.*|accessibility.{0,15}|legal.{0,15}|imprint|impressum|이용약관|개인정보.{0,12})$/i;
+
 const FEED_INTENT_RE = /(?:blog|post|news|article|stor(?:y|ies)|feed|rss|announcement|update|press|release|changelog|headline)/i;
 
 const NAV_TITLE_RE =
@@ -58,7 +62,7 @@ const NAV_PATH_TOKENS = new Set([
 const CATEGORY_SEGMENT_RE =
   /^(?:c|cat|cats|category|categories|cls(?:_[a-z0-9]+)*|collections?|departments?|dept|shop|browse|b|topics?|tags?|genres?|sections?|help)$/i;
 
-const HEADING_SELECTOR_RE = /^h[1-6]$/i;
+const HEADING_SELECTOR_RE = /^(?:main |body )?h[1-6](?:\s*,\s*(?:main |body )?h[1-6])*$/i;
 
 function text(v: unknown): string {
   return typeof v === "string" ? v.replace(/\s+/g, " ").trim() : "";
@@ -113,6 +117,11 @@ function ratio(count: number, total: number): number {
 /** The part of the check that also applies to search results: is this the kind of record that was asked for? */
 export function assessSubject(input: DiscoveryQualityInput): DiscoveryQuality {
   const subject = judgeSubject(input);
+  if (subject.verdict !== "different" && isListOfJobs(input.intent) && input.items.length > 0 && !looksLikeJobs(input.items)) {
+    // In another language only the links can say it: each position has a page of its own.
+    const pages = new Set(input.items.map((it) => (typeof it.url === "string" ? it.url.replace(/[?#].*$/, "") : "")).filter((u) => u.split("/").length > 4));
+    if (subject.verdict !== "match" || pages.size < input.items.length * 0.8) return { ok: false, code: "different_subject", reason: "what the page lists are not open positions" };
+  }
   if (subject.verdict !== "different") return OK;
   return {
     ok: false,
@@ -130,6 +139,9 @@ export function assessDiscoveryQuality(input: DiscoveryQualityInput): DiscoveryQ
   const intent = input.intent.trim();
   const subject = assessSubject(input);
   if (!subject.ok) return subject;
+  if (items.slice(0, 6).filter((it) => LEGAL_TITLE_RE.test(text(it.title).trim())).length >= 2) {
+    return { ok: false, code: "navigation_links", reason: "only the links at the end of the page were found" };
+  }
   if (!RECORD_LIST_INTENT_RE.test(intent)) return OK;
 
   let requested: URL;
@@ -176,6 +188,12 @@ export function assessDiscoveryQuality(input: DiscoveryQualityInput): DiscoveryQ
   const medianTitle = median(titles.map((t) => t.length));
   const detailed = ratio(items.filter(hasRecordDetail).length, items.length);
   const priced = items.some((it) => it.price !== null && it.price !== undefined && it.price !== "");
+
+  // "Over 1,000 homes" stands above the list, and the list itself was not there yet.
+  const isHeadline = (t: string) => /^(?:search )?results\b|\b\d[\d,.]*\+?\s+(?:results?|matches|homes|stays|hotels|places|properties|listings|items|products|jobs|events)\b/i.test(t);
+  if (/^[^,]*\bh[1-6](?:\s*,[^,]*\bh[1-6])*$/i.test(source) && !priced && items.length < 6 && titles.some(isHeadline)) {
+    return { ok: false, code: "page_sections", reason: "only the headline above a list was found, not the list" };
+  }
 
   // 2) Headings of one page ("Plan for your trip", "Explore by state") are its outline, not records.
   if (HEADING_SELECTOR_RE.test(source) && !priced) {

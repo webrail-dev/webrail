@@ -260,7 +260,7 @@ export function buildInspectRecovery(pageState: PageState): StudioRecoveryInfo |
       title: "Bot or WAF challenge detected",
       message:
         pageState.blocked?.reason ||
-        "This site returned an anti-bot or WAF challenge. Webrail never solves CAPTCHAs or bypasses bot walls.",
+        "This site returned an anti-bot or WAF challenge. Webrail never solves CAPTCHAs.",
       hint: "Complete verification manually in your own browser or use an official API endpoint.",
       canEscalateBrowser: false,
     };

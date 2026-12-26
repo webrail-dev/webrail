@@ -1,6 +1,7 @@
 import type { Page } from "playwright";
 import { loadPage } from "../engine/bounded-dom.js";
 import { extractEmbeddedStateObjects, extractFromNextData, getByPath, type ExtractedItem } from "../engine/extractor.js";
+import { normalizeDomain } from "../registry/store.js";
 import { findKnownList, leavesOf, listsOf, printRecords, printValue, readFoundList, type FieldRules, type FoundList } from "./find-records.js";
 
 /**
@@ -25,11 +26,15 @@ export interface ScreenList {
   label: string;
   /** The page calls it what the action is called, or the name of the action says nothing about it. */
   isNamed: boolean;
+  /** The page calls it by every word of the action. */
+  isExact?: boolean;
 }
 
 const MIN_ROWS = 2;
 const MAX_ROWS = 20;
-const READ_MS = 2_500;
+const READ_MS = 9_000;
+/** A page is searched once, when it is saved, and some are a megabyte. */
+const LOOK_MS = 5_000;
 
 /** Words of an action name that say what is done and not with what. */
 const DOING = /^(?:get|list|search|find|read|show|fetch|view|browse|open|all|my|the|new|newest|latest|recent|top|for|of|in|by|and|pages?|results?|items?|entries)$/;
@@ -43,7 +48,22 @@ function nounsOf(intent: string): string[] {
 }
 
 /** Runs in the page. Finds groups of elements that are drawn like the rows of a list and rates them. */
-function collectLists({ nouns, maxRows }: { nouns: string[]; maxRows: number }) {
+function collectLists({ nouns, maxRows, isSearch, onlyTerm = false }: { nouns: string[]; maxRows: number; isSearch: boolean; onlyTerm?: boolean }) {
+  // What was searched for stands in the address, whatever its place there is called, and the page says it again: in its
+  // search field, or, when the action is a search, in its title or its heading. It is read together with the lists,
+  // because a moment later the page can be another one.
+  const lower = (t: string | null | undefined) => (t ?? "").replace(/\s+/g, " ").trim().toLowerCase();
+  const inField = Array.from(document.querySelectorAll("input")).slice(0, 60).filter((i) => /^(?:search|text)$/.test(i.type)).flatMap((i) => [lower(i.value), lower(i.getAttribute("value"))]);
+  const above = isSearch ? [document.title, ...Array.from(document.querySelectorAll("h1")).slice(0, 5).map((h) => h.textContent)].map(lower) : [];
+  const isWhole = (text: string, part: string) => ` ${text.replace(/[^\p{L}\p{N}]+/gu, " ")} `.includes(` ${part.replace(/[^\p{L}\p{N}]+/gu, " ").trim()} `);
+  const term = [...new URLSearchParams(location.search).values()]
+    .map((v) => v.trim())
+    .filter((v) => v.length >= 2 && v.length <= 80 && /\p{L}/u.test(v) && (inField.includes(lower(v)) || above.some((text) => isWhole(text, lower(v)))))
+    .sort((a, b) => b.length - a.length)[0];
+  const at = location.hostname;
+  if (onlyTerm) return { at, term, lists: [] };
+  /** Its words, to look for in the names of a list, without the ending of more than one. */
+  const searched = (term ?? "").toLowerCase().split(/[^\p{L}\p{N}]+/u).filter((w) => w.length >= (/[a-z]/.test(w) ? 3 : 2)).map((w) => w.replace(/(?<=[a-z]{3})s$/, ""));
   const pageWidth = window.innerWidth || 1280;
   const drawn = (el: Element): DOMRect | null => {
     const r = el.getBoundingClientRect();
@@ -52,7 +72,12 @@ function collectLists({ nouns, maxRows }: { nouns: string[]; maxRows: number }) 
     return s.visibility === "hidden" || s.display === "none" || parseFloat(s.opacity || "1") === 0 ? null : r;
   };
   const tidy = (t: string | null | undefined) => (t ?? "").replace(/\s+/g, " ").trim();
-  const inPlace = (el: Element, selector: string) => el.closest(selector) !== null;
+  /** What a tab opens is content, also when the page puts it inside the row of tabs. */
+  const inPlace = (el: Element, selector: string) => {
+    const place = el.closest(selector);
+    const panel = el.closest("[role=tabpanel]");
+    return place !== null && !(panel !== null && panel !== place && place.contains(panel));
+  };
   const here = location.href.replace(/#.*$/, "");
   const hrefOf = (e: Element | null | undefined) => {
     const href = (e as HTMLAnchorElement | null | undefined)?.href;
@@ -64,6 +89,22 @@ function collectLists({ nouns, maxRows }: { nouns: string[]; maxRows: number }) 
     row.matches("[aria-current]:not([aria-current=false])") ||
     row.querySelector("[aria-current]:not([aria-current=false])") !== null ||
     [row, ...Array.from(row.querySelectorAll("a[href]")).slice(0, 5)].some((a) => a.matches("a[href]") && !/^#/.test(a.getAttribute("href")!) && (a as HTMLAnchorElement).href === location.href);
+  /** Words for programs that read a page aloud, such as "opens in a new tab". They take no room, so nobody sees them. */
+  const isClipped = (e: Element): boolean => {
+    const s = getComputedStyle(e);
+    if (s.position !== "absolute" && s.position !== "fixed") return false;
+    const r = e.getBoundingClientRect();
+    return ((r.width <= 1.5 || r.height <= 1.5) && s.overflow !== "visible") || /^rect\((?:[01]px,? ?){4}\)$/.test(s.clip) || /^inset\((?:50|100)%/.test(s.clipPath);
+  };
+  const textOf = (e: Element): string => {
+    const whole = tidy((e as HTMLElement).innerText ?? e.textContent);
+    const clipped = Array.from(e.querySelectorAll("*")).slice(0, 40).filter(isClipped);
+    if (clipped.length === 0) return whole;
+    const walker = document.createTreeWalker(e, NodeFilter.SHOW_TEXT);
+    let text = "";
+    while (walker.nextNode()) if (!clipped.some((c) => c.contains(walker.currentNode))) text += walker.currentNode.nodeValue;
+    return tidy(text) || whole;
+  };
   const BLOCKS = "div,p,h1,h2,h3,h4,h5,h6,ul,ol,li,img,picture,section,article,table,br";
   type Name = { title: string; el: Element; rank: number };
   /** The words of a row, the most prominent first. */
@@ -89,7 +130,7 @@ function collectLists({ nouns, maxRows }: { nouns: string[]; maxRows: number }) 
       seen.add(holder);
       const box = holder.getBoundingClientRect();
       if (box.width < 2 || box.height < 2) continue;
-      const text = tidy((holder as HTMLElement).innerText ?? holder.textContent);
+      const text = isClipped(holder) ? "" : textOf(holder);
       if (!text) continue;
       words += text.length;
       if (text.length < 2 || text.length > 300 || !/\p{L}/u.test(text)) continue;
@@ -107,8 +148,8 @@ function collectLists({ nouns, maxRows }: { nouns: string[]; maxRows: number }) 
     return { names: names.sort((a, b) => b.rank - a.rank), words };
   };
   /** What a row is called, and where it leads. A date or an owner that many rows share is not the name. */
-  const nameOf = (row: Element, names: Name[], rowsWith: Map<string, number>) => {
-    let best = names.find((n) => rowsWith.get(n.title) === 1) ?? names[0];
+  const nameOf = (row: Element, names: Name[], isShared: (title: string) => boolean) => {
+    let best = names.find((n) => !isShared(n.title)) ?? names[0];
     if (!best) return null;
     // Of two names that stand out alike, the one that leads deeper is the entry and the other its owner.
     const owner = hrefOf(best.el.closest("a[href]"));
@@ -141,6 +182,8 @@ function collectLists({ nouns, maxRows }: { nouns: string[]; maxRows: number }) 
       const named = by ? document.getElementById(by.split(/\s+/)[0]!) : null;
       if (named) return tidy(named.textContent).slice(0, 120);
       for (let p = e.previousElementSibling, n = 0; p && n < 3; p = p.previousElementSibling, n++) {
+        // The part before it can be the line before, and what stands there is the name of an entry.
+        if (p.tagName === e.tagName && p.className && p.className === e.className) continue;
         const h = p.matches("h1,h2,h3,h4,h5,[role=heading]") ? p : p.querySelector("h1,h2,h3,h4,h5,[role=heading]");
         if (h && tidy(h.textContent)) return tidy(h.textContent).slice(0, 120);
       }
@@ -148,7 +191,12 @@ function collectLists({ nouns, maxRows }: { nouns: string[]; maxRows: number }) 
     return "";
   };
   /** What stands below the main part of a page is its foot, whatever the page calls it. */
-  const mainPart = Array.from(document.querySelectorAll("main,[role=main]"), (m) => m.getBoundingClientRect()).find((r) => r.height >= 200 && r.width >= pageWidth * 0.3);
+  // Some pages call a strip above the content their main part. Then most of the words stand elsewhere.
+  const wordsIn = (e: Element | null) => tidy((e as HTMLElement | null)?.innerText).length;
+  const mainPart = Array.from(document.querySelectorAll("main,[role=main]"))
+    .filter((m) => wordsIn(m) >= wordsIn(document.body) * 0.25)
+    .map((m) => m.getBoundingClientRect())
+    .find((r) => r.height >= 200 && r.width >= pageWidth * 0.3);
   const isFoot = (box: Element) =>
     inPlace(box, "footer,[role=contentinfo]") || (mainPart !== undefined && !inPlace(box, "main,[role=main]") && box.getBoundingClientRect().top >= mainPart.bottom - 1);
   const pageName = tidy(document.querySelector("h1")?.textContent ?? document.title).slice(0, 120);
@@ -160,7 +208,7 @@ function collectLists({ nouns, maxRows }: { nouns: string[]; maxRows: number }) 
     return (2 * both) / (a.size + b.size);
   };
 
-  const lists: Array<{ rows: Array<{ title: string; url?: string; also?: string[] }>; total: number; label: string; score: number }> = [];
+  const lists: Array<{ rows: Array<{ title: string; url?: string; also?: string[] }>; total: number; label: string; isAsked?: boolean; score: number; box: Element; parts: Element[] }> = [];
   const parents = document.body ? [document.body, ...Array.from(document.body.querySelectorAll("*")).slice(0, 25_000)] : [];
   for (const box of parents) {
     if (box.childElementCount < 2 || /^(?:SELECT|SVG|DATALIST|HEAD|TR|P|PRE|CODE)$/i.test(box.tagName)) continue;
@@ -198,14 +246,25 @@ function collectLists({ nouns, maxRows }: { nouns: string[]; maxRows: number }) 
         const read = members.slice(0, maxRows * 2);
         const worded = read.map(({ el, r }) => ({ el, r, ...namesOf(el) }));
         const rowsWith = new Map<string, number>();
+        const placesOf = new Map<string, Set<string>>();
         for (const w of worded) for (const t of new Set(w.names.map((n) => n.title))) rowsWith.set(t, (rowsWith.get(t) ?? 0) + 1);
+        for (const n of worded.flatMap((w) => w.names)) if (rowsWith.get(n.title)! > 1) placesOf.set(n.title, (placesOf.get(n.title) ?? new Set()).add(hrefOf(n.el.closest("a[href]")) ?? ""));
+        // Two sellers can call their goods the same, and then each name leads to a place of its own. An owner leads to one.
+        const isShared = (title: string) => {
+          const many = rowsWith.get(title) ?? 1;
+          return many > 1 && many > worded.length * 0.05 && !(many <= worded.length * 0.25 && (placesOf.get(title)?.size ?? 0) > 1);
+        };
         const named = worded.flatMap(({ el, r, names, words }): Array<{ title: string; url?: string; near?: string; also?: string[]; words: number; el: Element; r: DOMRect }> => {
-          const n = nameOf(el, names, rowsWith);
+          const n = nameOf(el, names, isShared);
           return n ? [{ ...n, words, el, r }] : [];
         });
+        // Places that somebody paid for look like entries on many pages.
+        if (read.filter(({ el }) => el.matches("a[rel~=sponsored]") || el.querySelector("a[rel~=sponsored]") !== null).length > read.length / 2) continue;
         // An empty row between the others is no row, but most of a list has names, and different ones.
         if (named.length < 2 || named.length < read.length * 0.5) continue;
-        if (named.slice(0, 12).some((n) => isWayAround(n.el))) continue;
+        // A menu marks one place. Questions that all carry the tag of this page are no menu.
+        const marked = named.slice(0, 12).filter((n) => isWayAround(n.el)).length;
+        if (marked > 0 && marked <= Math.max(1, named.length * 0.2)) continue;
         // The one link beside a name belongs to the entry when all rows have it, else it is something else.
         if (named.filter((n) => n.url ?? n.near).length >= named.length * 0.9) for (const n of named) n.url ??= n.near;
         if (new Set(named.map((n) => n.title.toLowerCase())).size < named.length * 0.7) continue;
@@ -227,30 +286,91 @@ function collectLists({ nouns, maxRows }: { nouns: string[]; maxRows: number }) 
           : 1;
         // A menu or the foot of a page is a list only when that is what was asked for.
         const isAsked = nouns.some((n) => ownLabel.toLowerCase().includes(n));
+        const isLegal = named.filter((n) => /^(?:terms (?:of|and|&)\b.{0,30}|(?:.{0,20} )?privacy (?:policy|rights|notice|choices)\b.*|cookie (?:policy|settings|preferences)|do not sell\b.*|imprint|impressum|이용약관|개인정보.{0,12})$/i.test(n.title)).length >= 2;
+        // The heading of the whole page can stand right before them.
+        if (isLegal && !nouns.some((n) => /^(?:links?|legal|polic|terms|privacy|foot|menu|nav)/.test(n))) continue;
         if ((place === 0.15 || isFoot(box)) && !isAsked) continue;
         const about = `${label} ${named.slice(0, 5).map((n) => { try { return n.url ? new URL(n.url).pathname : ""; } catch { return ""; } }).join(" ")}`.toLowerCase();
-        const fits = nouns.some((n) => about.includes(n)) ? 1.6 : 1;
+        const share = nouns.length > 0 ? nouns.filter((n) => about.includes(n)).length / nouns.length : 0;
+        // A list that is called by every word of the action is the one that was asked for.
+        const isExact = nouns.length > 1 && nouns.every((n) => ownLabel.toLowerCase().includes(n));
+        const fits = isExact ? 3 : share > 0 ? 1.2 + 0.4 * share : 1;
         const linked = named.filter((n) => n.url).length / named.length;
         const words = named.reduce((sum, n) => sum + Math.min(n.words, 400), 0) / named.length;
-        const score = Math.sqrt(area) * Math.pow(likeness, 2) * (1 + Math.log2(members.length)) * (1 + linked) * Math.min(1, words / 15) * place * fits;
+        // An advertisement can be the longer list while the results are still being drawn. A list of other searches says little.
+        const isFound = words >= 30 && named.filter((n) => searched.some((w) => n.title.toLowerCase().includes(w))).length >= named.length * 0.5;
+        const score = Math.sqrt(area) * Math.pow(likeness, 2) * (1 + Math.log2(members.length)) * (1 + linked) * Math.min(1, words / 15) * place * fits * (isFound ? 2.5 : 1);
         lists.push({
           rows: named.slice(0, maxRows).map(({ title, url, also }) => ({ title, ...(url ? { url } : {}), ...(also ? { also } : {}) })),
           total: members.length,
           label,
+          isAsked,
           score,
+          box,
+          parts: named.map((n) => n.el),
         });
       }
     }
   }
-  return lists.sort((a, b) => b.score - a.score).slice(0, 4);
+  // Many shops set their products in lines of three or four, each line a part of its own. Together they are one list.
+  const lines = new Map<string, typeof lists>();
+  for (const list of lists) {
+    if (list.total > 6 || list.rows.filter((r) => r.url).length < list.rows.length) continue;
+    const kind = `${list.label}|${list.box.tagName}|${list.box.getAttribute("class") ?? ""}|${list.parts[0]?.tagName}`;
+    lines.set(kind, [...(lines.get(kind) ?? []), list]);
+  }
+  for (const all of lines.values()) {
+    const own = all.filter((l) => !all.some((other) => other !== l && other.box.contains(l.box)));
+    const boxes = own.map((l) => l.box.getBoundingClientRect());
+    // One below the other and as wide, or they are something else that looks alike.
+    if (own.length < 2 || boxes.some((r) => Math.abs(r.width - boxes[0]!.width) > 8 || Math.abs(r.left - boxes[0]!.left) > 8)) continue;
+    // Entries that all lead to one place are what a page puts there while it has nothing to show.
+    const entries = own.flatMap((l) => l.rows);
+    const rows = entries.filter((r, i) => entries.findIndex((other) => other.title === r.title) === i && entries.filter((other) => other.url === r.url && other.title !== r.title).length === 0);
+    if (rows.length < 5) continue;
+    const best = own.reduce((a, b) => (b.score > a.score ? b : a));
+    const total = own.reduce((sum, l) => sum + l.total, 0);
+    let around: Element = own[0]!.box;
+    while (around.parentElement && !own.every((l) => around.contains(l.box))) around = around.parentElement;
+    // The lines themselves look like the rows of a list as well, each with the name of its first entry.
+    const asRows = lists.filter((l) => l.parts.length <= own.length && l.parts.every((part) => own.some((line) => part === line.box || part.contains(line.box))));
+    lists.push({ ...best, rows: rows.slice(0, maxRows), total, box: around, parts: own.flatMap((l) => l.parts), score: Math.max(best.score * Math.sqrt(own.length) * ((1 + Math.log2(total)) / (1 + Math.log2(best.total))), ...asRows.map((l) => l.score + 1)) });
+  }
+  // Two or three big parts with a list in each, such as the tables of two leagues: the entries are inside. They lead
+  // somewhere and the parts do not, unlike the plans of a price page and what is in them.
+  for (const outer of lists.filter((l) => l.total <= 3 && !l.rows.some((r) => r.url))) {
+    for (const inner of lists) {
+      if (inner.total < 5 || inner.rows.filter((r) => r.url).length < inner.rows.length * 0.8 || !outer.parts.some((part) => part.contains(inner.box))) continue;
+      inner.score = Math.max(inner.score, outer.score + 1);
+      inner.label = outer.label;
+    }
+  }
+  // The headings of a page look like a list as well. Under one of them stands the list that is called what was asked for.
+  for (const inner of lists) {
+    if (!inner.isAsked || inner.total < 5 || inner.rows.filter((r) => r.url).length < inner.rows.length * 0.8) continue;
+    for (const outer of lists) if (!outer.isAsked && outer.parts.some((part) => part.contains(inner.box))) inner.score = Math.max(inner.score, outer.score + 1);
+  }
+  return { at, term, lists: lists.sort((a, b) => b.score - a.score).slice(0, 4).map(({ rows, total, label, score }) => ({ rows, total, label, score })) };
 }
 
-/** The lists a page shows now, the main one first. Null when the page cannot be asked. */
-export async function readScreenLists(page: Page, intent: string): Promise<ScreenList[] | null> {
+const isSearchIntent = (intent: string) => /(?:^|[^a-z])(?:search|find|look_?up)/i.test(intent);
+
+/** By the time a page answers, it can be one of another site. What stands there has nothing to do with this one. */
+const isAt = (found: { at?: string } | undefined, site?: string) => !site || !found?.at || normalizeDomain(found.at) === normalizeDomain(site);
+
+/** What was searched for on this page, when the page says it itself. With `site`, only while the page is still there. */
+export async function searchedOn(page: Page, intent: string, site?: string): Promise<string | undefined> {
+  if (!page || typeof page.evaluate !== "function" || (typeof page.isClosed === "function" && page.isClosed())) return undefined;
+  const found = await page.evaluate(collectLists, { nouns: [], maxRows: 0, isSearch: isSearchIntent(intent), onlyTerm: true }).catch(() => undefined);
+  return isAt(found, site) ? found?.term : undefined;
+}
+
+/** The lists a page shows now, the main one first. Null when the page cannot be asked, or is no longer on `site`. */
+export async function readScreenLists(page: Page, intent: string, site?: string): Promise<ScreenList[] | null> {
   if (!page || typeof page.evaluate !== "function" || (typeof page.isClosed === "function" && page.isClosed())) return null;
   let timer: NodeJS.Timeout | undefined;
   try {
-    const asked = page.evaluate(collectLists, { nouns: nounsOf(intent), maxRows: MAX_ROWS });
+    const asked = page.evaluate(collectLists, { nouns: nounsOf(intent), maxRows: MAX_ROWS, isSearch: isSearchIntent(intent) }).then((found) => (isAt(found, site) ? found?.lists : null));
     asked.catch(() => {});
     const lists = await Promise.race([
       asked,
@@ -263,12 +383,30 @@ export async function readScreenLists(page: Page, intent: string): Promise<Scree
     const nouns = nounsOf(intent);
     return lists
       .filter((l) => Array.isArray(l?.rows) && l.rows.length >= MIN_ROWS)
-      .map(({ rows, total, label }) => ({ rows, total, label, isNamed: nouns.length === 0 || nouns.some((n) => label.toLowerCase().includes(n)) }));
+      .map(({ rows, total, label }) => ({ rows, total, label, isNamed: nouns.length === 0 || nouns.some((n) => label.toLowerCase().includes(n)), isExact: nouns.length > 1 && nouns.every((n) => label.toLowerCase().includes(n)) }));
   } catch {
     return null;
   } finally {
     clearTimeout(timer);
   }
+}
+
+/** Long pages draw their rows only when somebody comes to them. */
+export async function lookThrough(page: Page): Promise<void> {
+  if (!page || typeof page.evaluate !== "function") return;
+  const walked = page
+    .evaluate(async () => {
+      const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+      const end = Math.min(document.documentElement.scrollHeight, window.innerHeight * 12);
+      for (let y = 0; y < end; y += window.innerHeight * 0.8) {
+        window.scrollTo(0, y);
+        await pause(200);
+      }
+      window.scrollTo(0, 0);
+      await pause(300);
+    })
+    .catch(() => {});
+  await Promise.race([walked, new Promise((resolve) => setTimeout(resolve, 5_000).unref?.())]);
 }
 
 /** The words a page shows outside its menus and its foot. Null when it cannot be asked, or says nothing at all. */
@@ -307,6 +445,8 @@ export interface ScreenRules {
   itemsPath?: string;
   itemSelector?: string;
   embeddedSource?: string;
+  /** Set when some places of the list are empty: a run leaves those out. */
+  dedupeBy?: "url";
   fields: FieldRules;
   items: ExtractedItem[];
 }
@@ -405,6 +545,17 @@ function namesWithin(body: string, list: ScreenList): ExtractedItem[] {
 function* recordsOf(list: ScreenList): Generator<ExtractedItem[]> {
   const rows = list.rows.slice(0, 10);
   yield rows.map(({ title, url }): ExtractedItem => (url ? { title, url } : { title }));
+  // Paid places between the entries lead elsewhere and are built differently, so the entries are also looked for alone.
+  const placeOf = (r: ScreenRow) => {
+    if (!r.url || !URL.canParse(r.url)) return "";
+    const { host, pathname } = new URL(r.url);
+    const parts = pathname.split("/").filter(Boolean);
+    return parts.length > 1 ? `${host}/${parts[0]}` : host;
+  };
+  const places = new Map<string, ScreenRow[]>();
+  for (const r of list.rows) if (placeOf(r)) places.set(placeOf(r), [...(places.get(placeOf(r)) ?? []), r]);
+  const own = [...places.values()].sort((a, b) => b.length - a.length)[0] ?? [];
+  if (own.length >= 5 && own.length < list.rows.length) yield own.slice(0, 10).map(({ title, url }) => ({ title, url: url! }));
   for (const at of [0, 1, 2, 3]) {
     const other = rows.flatMap((row) => (row.also?.[at] ? [{ row, title: row.also[at]! }] : []));
     if (other.length < Math.max(2, rows.length / 2) || !areNames(other)) continue;
@@ -475,7 +626,7 @@ function* recordsIn(body: string, list: ScreenList): Generator<ExtractedItem[]> 
 
 function inJson(body: string, list: ScreenList, pageUrl: string, fits: Fit): FoundList | null {
   for (const rows of recordsIn(body, list)) {
-    const found = findKnownList({ body, contentType: "application/json", records: printRecords(rows), oldFields: {}, pageUrl });
+    const found = findKnownList({ body, contentType: "application/json", records: printRecords(rows), oldFields: {}, pageUrl, budgetMs: LOOK_MS });
     if (!found) continue;
     const full = { ...found, fields: { ...found.fields, ...linkFromPart(body, found, list) } };
     const items = readFoundList(full, body, pageUrl, READ_ROWS);
@@ -486,6 +637,75 @@ function inJson(body: string, list: ScreenList, pageUrl: string, fits: Fit): Fou
 }
 
 /** Rules for the rows of the screen in one answer of the site, or nothing when they are not in it. */
+/**
+ * Some pages put empty samples of an entry before the real ones and never show them. They miss a mark that every entry
+ * on the screen has, such as its place in the list.
+ */
+function withoutSamples(body: string, itemSelector: string, list: ScreenList): string {
+  if (list.rows.length < 5 || itemSelector.includes(",")) return itemSelector;
+  const $ = loadPage(body);
+  const names = list.rows.map((row) => tidyWords(row.title));
+  const nodes = $(itemSelector).toArray().slice(0, 40);
+  const isShown = nodes.map((node) => {
+    const words = tidyWords($(node).text());
+    return names.some((name) => name.length > 3 && words.includes(name));
+  });
+  const first = isShown.indexOf(true);
+  if (first < 1 || first > 5) return itemSelector;
+  const marksOf = (node: (typeof nodes)[number]) => ("attribs" in node ? Object.keys(node.attribs).filter((name) => /^(?:id|data-[a-z][a-z-]{1,40})$/.test(name)) : []);
+  const samples = new Set(nodes.slice(0, first).flatMap(marksOf));
+  const shown = nodes.filter((_node, i) => isShown[i]).map(marksOf);
+  const mark = shown[0]?.find((name) => !samples.has(name) && shown.every((marks) => marks.includes(name)));
+  return mark ? `${itemSelector}[${mark}]` : itemSelector;
+}
+
+/**
+ * A rule such as "main li" also fits the other lists of a page, and what is on offer beside it would pass for the
+ * answer on a day when the list itself is missing. So it is bound to the place where the list stands: a class around
+ * its entries, or on them, that nothing else on the page has.
+ */
+export function withinItsPlace(body: string, itemSelector: string, list: ScreenList): string {
+  if (itemSelector.includes(",")) return itemSelector;
+  const $ = loadPage(body);
+  const names = new Set(list.rows.map((row) => tidyWords(row.title)).filter((name) => name.length > 3));
+  const nodes = $(itemSelector).toArray().slice(0, READ_ROWS);
+  type Node = (typeof nodes)[number];
+  const isShown = (node: Node) => {
+    const words = tidyWords($(node).text());
+    return [...names].some((name) => words.includes(name));
+  };
+  const shown = nodes.filter(isShown);
+  if (shown.length < 3) return itemSelector;
+  const placeOf = (node: Node) => `${$(node).prop("tagName")}|${$(node).parent().prop("tagName")}.${$(node).parent().attr("class") ?? ""}`;
+  // What is in the list can be on offer beside it as well. The place is where most of it stands.
+  const perPlace = new Map<string, number>();
+  for (const node of shown) perPlace.set(placeOf(node), (perPlace.get(placeOf(node)) ?? 0) + 1);
+  const most = Math.max(...perPlace.values());
+  const places = new Set([...perPlace].filter(([, n]) => n >= most * 0.5).map(([place]) => place));
+  const inPlace = shown.filter((node) => places.has(placeOf(node)));
+  const others = nodes.filter((node) => !places.has(placeOf(node)) && $(node).find("a[href]").length > 0);
+  // One that names what it means is precise enough while nothing else fits it.
+  if (others.length === 0 && /[.#[]/.test(itemSelector)) return itemSelector;
+  const classesOf = (node: Node) => ($(node).attr("class") ?? "").split(/\s+/).filter((name) => /^[a-z][a-z0-9]*(?:[-_]{1,2}[a-z0-9]+)*$/i.test(name) && name.length >= 5 && name.length <= 60).slice(0, 40);
+  const tag = itemSelector.split(/[\s>]+/).at(-1)!;
+  const all = new Set(nodes.filter((node) => places.has(placeOf(node))));
+  let tried = 0;
+  for (let up = 0; up < 4; up++) {
+    const around = inPlace.map((node) => (up === 0 ? node : $(node).parents().toArray()[up - 1])).filter((node) => node !== undefined);
+    if (around.length < inPlace.length || around.some((node) => /^(?:body|html|main)$/i.test($(node).prop("tagName") ?? ""))) break;
+    const common = classesOf(around[0]!).filter((name) => around.every((node) => $(node).hasClass(name)));
+    for (const name of common) {
+      // Pages exist with thousands of names.
+      if (++tried > 20) return itemSelector;
+      const bound = up === 0 ? `${tag}.${name}` : `.${name} ${tag}`;
+      const found = $(bound).toArray();
+      const isOnlyHere = $(`.${name}`).toArray().every((node) => all.has(node) || $(node).find(tag).toArray().some((inner) => all.has(inner)));
+      if (isOnlyHere && found.length === all.size && found.every((node) => all.has(node))) return bound;
+    }
+  }
+  return itemSelector;
+}
+
 export function findOnScreen(answer: { body: string; json: boolean }, list: ScreenList, pageUrl: string): ScreenRules | null {
   return findFitting(answer, list, pageUrl, inOrder) ?? findFitting(answer, list, pageUrl, inAnyOrder);
 }
@@ -498,8 +718,12 @@ function findFitting(answer: { body: string; json: boolean }, list: ScreenList, 
     }
     let best: ScreenRules | null = null;
     for (const rows of recordsOf(list)) {
-      const found = findKnownList({ body: answer.body, records: printRecords(rows), oldFields: {}, pageUrl });
-      const items = found ? readFoundList(found, answer.body, pageUrl, READ_ROWS) : [];
+      const found = findKnownList({ body: answer.body, records: printRecords(rows), oldFields: {}, pageUrl, budgetMs: LOOK_MS });
+      if (found?.itemSelector) found.itemSelector = withinItsPlace(answer.body, withoutSamples(answer.body, found.itemSelector, list), list);
+      const read = found ? readFoundList(found, answer.body, pageUrl, READ_ROWS) : [];
+      // Places that the page fills only when somebody comes to them have neither a name nor a link.
+      const items = list.rows.every((r) => r.url) ? read.filter((i) => i.title || i.url) : read;
+      const isPartlyDrawn = items.length < read.length;
       if (!found) continue;
       if (!fits(items, list)) {
         if (hasTitles(items, list)) break;
@@ -511,7 +735,8 @@ function findFitting(answer: { body: string; json: boolean }, list: ScreenList, 
         responseType: "html",
         itemSelector: found.itemSelector!,
         fields: { ...fields, text: { selector: "@self", transform: "trim", regexGroup: 1 } },
-        items: link.url ? readFoundList({ ...found, fields }, answer.body, pageUrl, READ_ROWS) : items,
+        items: link.url ? readFoundList({ ...found, fields }, answer.body, pageUrl, READ_ROWS).filter((i) => !isPartlyDrawn || i.title || i.url) : items,
+        ...(isPartlyDrawn && fields.url ? { dedupeBy: "url" as const } : {}),
       };
       break;
     }

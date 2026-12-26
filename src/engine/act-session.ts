@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import type {
   Browser,
   BrowserContext,
+  ElementHandle,
   Frame,
   JSHandle,
   CDPSession,
@@ -10,7 +11,11 @@ import type {
   Request as PwRequest,
   Response as PwResponse,
 } from "playwright";
+import { canOpenWindow, findOwnChrome, opensWindowByItself, waitForPerson, type OpenedWindow } from "./browser-window.js";
+import { asksForPayment, openPayWindow, watchPayment, type PayResult, type PayWindow } from "./pay-window.js";
 import { launchChromiumWithFallback } from "./dom-runner.js";
+import { COUNTER_HOST_RE } from "./press-watch.js";
+import { boxOf, describeControl, isInBox, noteTyped, numbersBeside, pressControl, pressKey } from "./named-control.js";
 import {
   captureCompactAxTree,
   connectToLocalCdp,
@@ -34,7 +39,7 @@ import {
   isStrictReadOnlyLookupPost,
   isWriteIntentName,
 } from "./safety-policy.js";
-import { detectBlock } from "./extractor.js";
+import { classifyHttpResponseFailure, detectBlock } from "./extractor.js";
 import {
   computeWriteRequestFingerprint,
   type ExecutionLedger,
@@ -131,6 +136,9 @@ const PAYMENT_FORM_ACTION_HOST_RE =
 
 const FINAL_PAYMENT_SUBMIT_RE =
   /(?:^(?:pay|purchase|buy|order|checkout|check\s*out|subscribe|donate|payer|kaufen|bezahlen|comprar|pagar|acquista|결제|구매|주문|支払う?|購入する?|注文する?|下单|付款|结算)$|\bpay\s*(?:now|with|by|for|using|via|online|order|total|invoice|balance|card|apple\s*pay|google\s*pay|paypal|usd|eur|gbp|krw|jpy|cad|aud|[$€£¥₩₹]|\d)|\b(?:place\s+(?:your\s+)?order|buy\s+(?:now|with|it\s+now|today)|order\s+now|express\s+checkout|purchase\s+now|confirm\s*(?:&|and|\+)?\s*(?:pay|purchase|order|payment|booking|subscription)|complete\s+(?:your\s+)?(?:purchase|order|payment|checkout|transaction|booking)|finish\s+(?:your\s+)?(?:purchase|order|payment|checkout)|finalize\s+(?:your\s+)?(?:purchase|order|payment|checkout)|submit\s+(?:your\s+)?(?:payment|order|purchase)|authorize\s+(?:payment|card|charge)|send\s+payment|donate(?:\s+now)?|subscribe(?:\s+now)?|charge\s+(?:card|my)|proceed\s+to\s+pay|make\s+payment|process\s+payment|confirm\s+checkout|payer\s+maintenant|passer\s+la\s+commande|confirmer\s+et\s+payer|valider\s+(?:la\s+commande|et\s+payer)|acheter\s+maintenant|jetzt\s+(?:kaufen|bezahlen|bestellen)|zahlungspflichtig\s+bestellen|kostenpflichtig\s+bestellen|bestellung\s+abschließen|comprar\s+ahora|pagar\s+ahora|realizar\s+pedido|finalizar\s+compra|confirmar\s+y\s+pagar|paga\s+ora|conferma\s+e\s+paga)\b|결제\s*(?:하기|진행|완료|확정)|구매\s*(?:하기|확정|완료)|주문\s*(?:하기|완료|확정)|바로\s*(?:구매|결제|주문)|송금\s*하기|후원\s*하기|注文\s*(?:する|を確定|を完了)|購入\s*(?:する|を確定|を完了)|支払\s*(?:う|いを確定|いを完了)|立即购买|立即下单|提交订单|确认支付|立即支付|去付款|去结算|确认下单)/i;
+
+/** Something put into a cart is not paid for yet, also where the page offers other ways to pay. */
+const INTO_CART_RE = /^(?:(?:add|put)\s+(?:\d+\s+)?(?:items?\s+)?(?:in)?to\s+(?:my\s+|your\s+)?(?:shopping\s+)?(?:cart|bag|basket|trolley)|in\s+den\s+(?:warenkorb|einkaufswagen)|ajouter\s+au\s+panier|añadir\s+(?:al\s+carrito|a\s+la\s+cesta)|aggiungi\s+al\s+carrello|adicionar\s+ao\s+carrinho|장바구니(?:에)?\s*(?:담기|추가)|カートに(?:入れる|追加)|加入购物车|加入購物車)$/i;
 
 // Non-committing helper controls explicitly allowed on checkout/payment pages (ONLY when FINAL_PAYMENT_SUBMIT_RE does NOT match)
 const BENIGN_NON_PAYMENT_RE =
@@ -255,8 +263,13 @@ interface PaymentClickContext {
   hasPaymentIframeOnPage: boolean;
   hasPaymentFieldOnPage?: boolean;
   onCheckoutUrl?: boolean;
+  /** False only when the whole page was read and names no price and nothing about paying. */
+  showsPrice?: boolean;
   reasonHint?: string;
 }
+
+/** An order that is not a payment by itself, such as lunch in an office or parts from a store room. */
+const ORDER_ONLY_RE = /^(?:submit|send)\s+(?:your\s+|the\s+|my\s+)?order$/i;
 
 export function isBlockedPaymentAction(ctx: PaymentClickContext): { blocked: boolean; reason?: string } {
   const rawParts = (ctx.labelParts && ctx.labelParts.length > 0 ? ctx.labelParts : [ctx.label])
@@ -268,6 +281,8 @@ export function isBlockedPaymentAction(ctx: PaymentClickContext): { blocked: boo
   // 1) Benign navigation / helper controls (e.g. "Purchase history", "Apply coupon", "Checkout as guest")
   //    ONLY allowed when NO piece matches a final payment-commit phrase!
   const matchedCommit = candidates.some((c) => FINAL_PAYMENT_SUBMIT_RE.test(c));
+  const said = rawParts.length > 0 ? rawParts : candidates;
+  if (!matchedCommit && !ctx.onCheckoutUrl && said.length > 0 && said.every((c) => INTO_CART_RE.test(c))) return { blocked: false };
   const isBenignHelper =
     !matchedCommit &&
     candidates.length > 0 &&
@@ -276,6 +291,14 @@ export function isBlockedPaymentAction(ctx: PaymentClickContext): { blocked: boo
     return { blocked: false };
   }
 
+  const isPlainOrder =
+    ctx.showsPrice === false &&
+    !ctx.onCheckoutUrl &&
+    !ctx.hasPaymentIframeOnPage &&
+    !ctx.hasPaymentFieldOnPage &&
+    !ctx.isPaymentFormControl &&
+    candidates.filter((c) => FINAL_PAYMENT_SUBMIT_RE.test(c)).every((c) => ORDER_ONLY_RE.test(c));
+  if (matchedCommit && isPlainOrder) return { blocked: false };
   if (matchedCommit) {
     return { blocked: true, reason: `final payment button "${ctx.label.slice(0, 60)}"` };
   }
@@ -376,9 +399,12 @@ function readPaymentGuardFacts(
     return !/^(?:radio|checkbox|hidden|submit|button|reset|image|file|range|color)$/.test(it);
   };
   const hasPaymentIframe = (root: ParentNode) =>
-    Array.from(root.querySelectorAll("iframe")).some((f) =>
-      paymentIframeRe.test((f.getAttribute("src") || "") + " " + (f.getAttribute("name") || "")),
-    );
+    Array.from(root.querySelectorAll("iframe")).some((f) => {
+      if (!paymentIframeRe.test((f.getAttribute("src") || "") + " " + (f.getAttribute("name") || ""))) return false;
+      // Payment services put a frame of one pixel on every page of a shop. A field for a card can be seen.
+      const box = f.getBoundingClientRect();
+      return box.width >= 10 && box.height >= 10;
+    });
 
   // `form="id"` links a control to a form it is not nested in, so compare owners.
   const formOf = (node: Element | null): HTMLFormElement | null => {
@@ -462,18 +488,32 @@ function readPaymentGuardFacts(
     formHasPaymentIframe: form ? hasPaymentIframe(form) : false,
     pageHasPaymentIframe: hasPaymentIframe(document),
     pageTextSample: (document.title || "") + " " + (document.body?.innerText || "").slice(0, 3000),
+    // Where something is paid for, the page says how much, or it is not all of the page.
+    showsPrice: ((): boolean => {
+      // Parts of a page can keep their contents to themselves. The open ones are read, and a closed one counts as unknown.
+      let text = "";
+      const read = (root: Document | ShadowRoot): boolean => {
+        if (root.querySelector("iframe, frame, object, embed")) return true;
+        text += ` ${root instanceof Document ? (root.body?.innerText ?? "") : [...root.children].map((e) => (e as HTMLElement).innerText ?? "").join(" ")}`;
+        return [...root.querySelectorAll("*")].some((e) => {
+          if (e.shadowRoot) return read(e.shadowRoot);
+          return e.tagName.includes("-") && !(e as HTMLElement).innerText?.trim() && e.getBoundingClientRect().height > 0;
+        });
+      };
+      return read(document) || /\d[.,]\d{2}(?![\d.,])/.test(text) || /[$€£¥₩₹₽₺₫฿]|\b(?:usd|eur|gbp|jpy|krw|cny|inr|cad|aud|chf|sek|nok|dkk|pln|brl|mxn)\b|\d\s?(?:원|円|元|kr|zł|kč|ft|lei|руб)|\b(?:price|total|amount|cost|fee|payment|paid|card|invoice|billing|preis|summe|prix|montant|precio|importe|prezzo|totale|preço)\b|가격|금액|합계|결제|価格|金額|合計|支払|价格|总计|付款/i.test(text);
+    })(),
   };
 }
 
 /** Refuses a click on a final payment control. Fails closed when the target cannot be inspected. */
 export async function checkPaymentClick(
   page: Page,
-  target: Locator,
+  target: Locator | ElementHandle<Element>,
 ): Promise<PaymentGuardRefusal | null> {
   const checkoutHandoffUrl = page.url();
   let clickCtx: PaymentClickContext;
   try {
-    const facts = await target.evaluate(
+    const facts = await (target as Locator).evaluate(
       readPaymentGuardFacts,
       { mode: "click", paymentIframe: PAYMENT_IFRAME_HOST_RE.source } as const,
       { timeout: PAYMENT_GUARD_READ_TIMEOUT_MS },
@@ -495,6 +535,7 @@ export async function checkPaymentClick(
       hasPaymentIframeOnPage: pay.pageHasPaymentIframe,
       hasPaymentFieldOnPage: pay.pageHasPaymentField,
       onCheckoutUrl: pay.onCheckoutUrl,
+      showsPrice: facts.showsPrice,
     };
   } catch {
     return {
@@ -508,7 +549,7 @@ export async function checkPaymentClick(
   if (!verdict.blocked) return null;
   return {
     errorCode: "PAYMENT_HANDOFF_REQUIRED",
-    error: `Refused to auto-click ${verdict.reason}. Hand off the live checkout URL to the user to complete payment safely.`,
+    error: `Refused to auto-click ${verdict.reason}. Paying is up to the person: tell them what it costs, and when they agree call action='pay' to show them this page in a window.`,
     checkoutHandoffUrl,
   };
 }
@@ -557,7 +598,7 @@ export async function checkPaymentFieldEntry(
   if (!verdict.blocked) return null;
   return {
     errorCode: "PAYMENT_HANDOFF_REQUIRED",
-    error: `Refused to auto-submit ${verdict.reason}. Hand off the live checkout URL to the user to complete payment safely.`,
+    error: `Refused to auto-submit ${verdict.reason}. Paying is up to the person: tell them what it costs, and when they agree call action='pay' to show them this page in a window.`,
     checkoutHandoffUrl,
   };
 }
@@ -647,7 +688,7 @@ export async function checkPaymentKeyPress(
   if (!verdict.blocked) return null;
   return {
     errorCode: "PAYMENT_HANDOFF_REQUIRED",
-    error: `Refused to submit ${verdict.reason} via keyboard (${key}). Hand off the live checkout URL to the user to complete payment safely.`,
+    error: `Refused to submit ${verdict.reason} via keyboard (${key}). Paying is up to the person: tell them what it costs, and when they agree call action='pay' to show them this page in a window.`,
     checkoutHandoffUrl,
   };
 }
@@ -674,8 +715,6 @@ export interface InteractiveWriteScope {
 /** Requests that follow an action with a delay (debounced saves) still belong to it. */
 const LATE_WRITE_WINDOW_MS = 10_000;
 
-const THIRD_PARTY_TELEMETRY_HOST_RE =
-  /(?:^|\.)(?:google-analytics\.com|analytics\.google\.com|googletagmanager\.com|doubleclick\.net|segment\.(?:io|com)|sentry\.io|datadoghq\.(?:com|eu)|hotjar\.(?:com|io)|clarity\.ms|amplitude\.com|mixpanel\.com|fullstory\.com|nr-data\.net)$/i;
 
 interface PausedBrowserRequest {
   requestId: string;
@@ -691,7 +730,7 @@ function isStateChangingBrowserRequest(ev: PausedBrowserRequest, pageHost: strin
     return /^(?:Document|XHR|Fetch)$/.test(ev.resourceType) && isStateChangingGetUrl(url);
   }
   const host = hostnameOf(url);
-  if (THIRD_PARTY_TELEMETRY_HOST_RE.test(host) && !isSameSiteHost(host, pageHost)) return false;
+  if (COUNTER_HOST_RE.test(host) && !isSameSiteHost(host, pageHost)) return false;
   return !isStrictReadOnlyLookupPost({ method, url, bodyTemplate: postData });
 }
 
@@ -1583,9 +1622,47 @@ interface ActiveActSession extends Omit<AutoCompileSession, "cookies" | "look"> 
   closeRequested: boolean;
   closingPromise: Promise<ActCloseResult> | null;
   closed: boolean;
+  /** Where the person pays. */
+  payWindow?: PayWindow;
+  isPaid?: boolean;
+}
+
+export interface ActPayResult extends Partial<PayResult> {
+  ok: boolean;
+  sessionId: string;
+  errorCode?: string;
+  error?: string;
+  checkoutHandoffUrl?: string;
+}
+
+export interface ActOpenOptions {
+  url: string;
+  intent?: string;
+  cdpUrl?: string;
+  reuseExistingPage?: boolean;
+  useProfile?: boolean;
+  ephemeral?: boolean;
+  headless?: boolean;
+  visibility?: "public" | "private";
+  actionKind?: "read" | "write";
+  maxNodes?: number;
+  allowLocalhost?: boolean;
+  offline?: boolean;
+  /** Optional policy hook enforced BEFORE navigation and on all guarded browser requests. */
+  policyCheck?: (url: string, actionKind: "read" | "write") => void;
+  /** Optional project directory for `webrail.policy.json` loading inside browser guards. */
+  cwd?: string;
+  /** Optional explicit policy file path override. */
+  policyPath?: string;
+  /** Skip automatic policy file loading inside browser guards (hosted mode). */
+  skipPolicy?: boolean;
 }
 
 export interface ActOpenResult {
+  /** The page is open in a window that the person sees, because the site refuses anything else. */
+  isWindow?: boolean;
+  /** The site says that it wants no programs. */
+  saysNo?: boolean;
   ok: boolean;
   sessionId?: string;
   tierUsed?: "tier2_cdp" | "tier2_profile" | "tier2_playwright";
@@ -1769,6 +1846,7 @@ export class ActSessionManager {
     page: Page,
     allowLocal: boolean,
     tierUsed: "tier2_cdp" | "tier2_profile" | "tier2_playwright" = "tier2_playwright",
+    refusal?: string,
   ): Promise<
     | { safe: true }
     | {
@@ -1799,7 +1877,7 @@ export class ActSessionManager {
     const htmlHead = await page
       .evaluate(() => (document.title + "\n" + (document.body?.innerText || "").slice(0, 4000)))
       .catch(() => "");
-    const blockReason = detectBlock(200, htmlHead, [
+    const blockReason = refusal ?? detectBlock(200, htmlHead, [
       "Just a moment...",
       "Checking your browser before accessing",
       "Verify you are human",
@@ -1847,28 +1925,22 @@ export class ActSessionManager {
     return { safe: true };
   }
 
-  async open(opts: {
-    url: string;
-    intent?: string;
-    cdpUrl?: string;
-    reuseExistingPage?: boolean;
-    useProfile?: boolean;
-    ephemeral?: boolean;
-    headless?: boolean;
-    visibility?: "public" | "private";
-    actionKind?: "read" | "write";
-    maxNodes?: number;
-    allowLocalhost?: boolean;
-    offline?: boolean;
-    /** Optional policy hook enforced BEFORE navigation and on all guarded browser requests. */
-    policyCheck?: (url: string, actionKind: "read" | "write") => void;
-    /** Optional project directory for `webrail.policy.json` loading inside browser guards. */
-    cwd?: string;
-    /** Optional explicit policy file path override. */
-    policyPath?: string;
-    /** Skip automatic policy file loading inside browser guards (hosted mode). */
-    skipPolicy?: boolean;
-  }): Promise<ActOpenResult> {
+  /**
+   * Opens a page for an agent. A site that refuses a browser without a window gets an ordinary one only where the
+   * person has allowed windows to come up, and only the person answers what it asks there.
+   */
+  async open(opts: ActOpenOptions): Promise<ActOpenResult> {
+    const unseen = await this.openOnce(opts);
+    if (unseen.ok || unseen.errorCode !== "BLOCKED" || unseen.saysNo || opts.headless === false || unseen.tierUsed === "tier2_cdp" || !opensWindowByItself()) return unseen;
+    const seen = await this.openOnce({ ...opts, headless: false, isWindow: true });
+    if (seen.ok) return { ...seen, isWindow: true };
+    // The last way is the Chrome that the person has open, if they let programs in and say yes to this one.
+    const own = seen.errorCode === "BLOCKED" && !seen.saysNo ? await findOwnChrome() : null;
+    const joined = own ? await this.openOnce({ ...opts, cdpUrl: own }) : null;
+    return joined?.ok ? { ...joined, isWindow: true } : unseen;
+  }
+
+  private async openOnce(opts: ActOpenOptions & { isWindow?: boolean }): Promise<ActOpenResult> {
     if (isOfflineMode(opts.offline)) {
       return {
         ok: false,
@@ -1987,6 +2059,7 @@ export class ActSessionManager {
         } else {
           browser = await launchChromiumWithFallback({
             headless: opts.headless ?? true,
+            ...(opts.isWindow ? { prefer: "chrome" as const } : {}),
           });
           context = await browser.newContext({ viewport: { width: 1280, height: 860 } });
           page = await context.newPage();
@@ -2017,6 +2090,7 @@ export class ActSessionManager {
         intent: "__pending_act__",
         visibility: effectiveVisibility,
         actionKind: opts.actionKind,
+        isVisitor: tierUsed === "tier2_playwright",
       });
 
       const audit = auditPageAuth(page, opts.url);
@@ -2058,6 +2132,7 @@ export class ActSessionManager {
       activity = trackPageActivity(page);
       try {
         await page.goto(opts.url, { waitUntil: "domcontentloaded", timeout: 20_000 });
+        if (opts.isWindow) await waitForPerson(page);
         recorder.noteActionStep({ action: "goto", url: opts.url });
         if (navBlockState.error) {
           throw new Error(navBlockState.error);
@@ -2078,9 +2153,16 @@ export class ActSessionManager {
         };
       }
 
-      const safety = await this.checkPageSafety(page, allowLocal, tierUsed);
+      // "Access denied" with status 403 is a page as well, and an agent takes it for the site.
+      const status = recorder.getLastMainDocumentStatus();
+      const why = status >= 400 && status !== 401 && status !== 404 ? classifyHttpResponseFailure({ status, body: await page.content().catch(() => ""), finalUrl: page.url(), contentType: "text/html", blockIndicators: [] }) : null;
+      // And an error with nothing on it at all is no page.
+      const isBlank = status >= 400 && status !== 401 && status !== 404 && (await page.evaluate(() => document.body?.innerText.trim().length ?? 0).catch(() => 1)) === 0;
+      const isRefused = why !== null && (why.kind === "bot_blocked" || why.isUnexplained === true);
+      const safety = await this.checkPageSafety(page, allowLocal, tierUsed, isRefused ? why.reason : isBlank ? `HTTP ${status} with an empty page` : undefined);
       if (!safety.safe) {
         return {
+          ...(why?.saysNo ? { saysNo: true } : {}),
           ok: false,
           errorCode: safety.errorCode,
           error: safety.error,
@@ -2199,6 +2281,8 @@ export class ActSessionManager {
     submit?: boolean;
     direction?: "down" | "up";
     maxNodes?: number;
+    /** Of a snapshot: only what has these words. */
+    find?: string;
     allowLocalhost?: boolean;
     /** Internal: skip re-stamping `[data-wr-ref]` mid-batch so remaining batch refs stay valid. */
     skipSnapshot?: boolean;
@@ -2256,6 +2340,8 @@ export class ActSessionManager {
       submit?: boolean;
       direction?: "down" | "up";
       maxNodes?: number;
+      /** Of a snapshot: only what has these words. */
+      find?: string;
       allowLocalhost?: boolean;
       skipSnapshot?: boolean;
     },
@@ -2275,6 +2361,8 @@ export class ActSessionManager {
     let domActionExecuted = false;
 
     try {
+      session.recorder.noteActing();
+      if (opts.action !== "snapshot" && opts.action !== "scroll") recorder.beforeStep();
       // A person can have typed a password in the window since the last step.
       if (opts.action !== "scroll") await recorder.notePasswordFields();
       if (opts.action === "click" || opts.action === "type" || opts.action === "select") {
@@ -2320,28 +2408,36 @@ export class ActSessionManager {
           }
           const selInfo = await extractStableElementSelector(loc);
           selInfo.isSensitive ||= recorder.isPasswordField(selInfo.names);
+          if (selInfo.isSensitive) recorder.noteSigningIn();
           if (selInfo.isSensitive) recorder.noteSecret(text, await page.content().catch(() => ""));
+          const field = await describeControl(loc);
+          const fieldSelector = selInfo.isSensitive ? null : (selInfo.selector ?? field.path);
           await loc.fill(text, { timeout: 8000 });
+          await noteTyped(loc);
           if (!isLikelyPaymentCard(text) && !selInfo.isSensitive) {
             session.recorder.noteTypedInput(text);
-            if (selInfo.selector) {
+            if (fieldSelector) {
               session.recorder.noteActionStep({
                 action: "fill",
-                selector: selInfo.selector,
+                selector: fieldSelector,
                 value: text,
                 label: selInfo.label,
+                control: field.control,
               });
             }
           }
+          if (!fieldSelector) recorder.noteMissingStep(selInfo.isSensitive ? "something secret was typed" : "a field cannot be told from the others");
           domActionExecuted = true;
           if (opts.submit) {
-            await loc.press("Enter", { timeout: 4000 });
-            if (selInfo.selector && !selInfo.isSensitive) {
+            await recorder.beforePress();
+            await pressKey(page, loc, "Enter");
+            if (fieldSelector) {
               session.recorder.noteActionStep({
                 action: "press",
-                selector: selInfo.selector,
+                selector: fieldSelector,
                 key: "Enter",
                 label: selInfo.label,
+                control: field.control,
               });
             }
           }
@@ -2351,14 +2447,28 @@ export class ActSessionManager {
             return { ok: false, sessionId: session.id, ...clickRefusal };
           }
           const clickSelInfo = await extractStableElementSelector(loc);
-          await loc.click({ timeout: 8000 });
-          if (clickSelInfo.selector && !clickSelInfo.isSensitive) {
+          const numbers = await numbersBeside(loc);
+          const button = await describeControl(loc);
+          const buttonSelector = clickSelInfo.selector ?? button.path;
+          const cover = recorder.hasPressed() ? null : await boxOf(loc);
+          // Answering a box is not the press that did it.
+          const maybe = !cover && !recorder.hasPressed() && (await isInBox(loc));
+          if (cover) recorder.beforeCover();
+          else await recorder.beforePress(numbers);
+          await pressControl(page, loc);
+          if (!cover && !maybe) recorder.noteOwnPress();
+          if (cover) {
+            recorder.noteCover(cover);
+          } else if (buttonSelector) {
             session.recorder.noteActionStep({
               action: "click",
-              selector: clickSelInfo.selector,
+              selector: buttonSelector,
               label: clickSelInfo.label,
+              control: button.control,
+              ...(button.choice && !maybe ? { choice: button.choice } : {}),
+              ...(maybe ? { maybe } : {}),
             });
-          }
+          } else recorder.noteMissingStep("a button cannot be told from the others");
           domActionExecuted = true;
         } else if (opts.action === "select") {
           const selectRefusal = await checkPaymentSelect(page, loc);
@@ -2368,15 +2478,19 @@ export class ActSessionManager {
           const selectSelInfo = await extractStableElementSelector(loc);
           const val = opts.value ?? opts.text ?? "";
           if (selectSelInfo.isSensitive) recorder.noteSecret(val, await page.content().catch(() => ""));
+          const list = await describeControl(loc);
+          const listSelector = selectSelInfo.isSensitive ? null : (selectSelInfo.selector ?? list.path);
           await loc.selectOption(val, { timeout: 8000 });
-          if (selectSelInfo.selector && !selectSelInfo.isSensitive) {
+          await noteTyped(loc);
+          if (listSelector) {
             session.recorder.noteActionStep({
               action: "select",
-              selector: selectSelInfo.selector,
+              selector: listSelector,
               value: val,
               label: selectSelInfo.label,
+              control: list.control,
             });
-          }
+          } else recorder.noteMissingStep("a list cannot be told from the others");
           domActionExecuted = true;
         }
       } else if (opts.action === "press") {
@@ -2396,6 +2510,8 @@ export class ActSessionManager {
           }
         }
         const activeSel = await focusedElementSelector(page);
+        const isPress = key === "Enter" || key === "Space";
+        if (isPress) await recorder.beforePress();
         await page.keyboard.press(key);
         if (isSafeCssSelector(activeSel)) {
           session.recorder.noteActionStep({
@@ -2403,7 +2519,7 @@ export class ActSessionManager {
             selector: activeSel,
             key,
           });
-        }
+        } else if (isPress) recorder.noteMissingStep("a key was pressed where no field is known");
         domActionExecuted = true;
       } else if (opts.action === "scroll") {
         const delta = opts.direction === "up" ? -640 : 640;
@@ -2413,6 +2529,7 @@ export class ActSessionManager {
 
       if (opts.action !== "snapshot") {
         await session.activity.settle({ minMs: 300, maxMs: 4_000 });
+        await recorder.afterPress();
       }
       await recorder.flush();
 
@@ -2466,7 +2583,7 @@ export class ActSessionManager {
         };
       }
 
-      const axSnapshot = await captureCompactAxTree(page, { maxNodes: opts.maxNodes ?? 80 });
+      const axSnapshot = await captureCompactAxTree(page, { maxNodes: opts.maxNodes ?? 80, ...(opts.find ? { find: opts.find } : {}) });
       return {
         ok: true,
         sessionId: session.id,
@@ -2811,6 +2928,10 @@ export class ActSessionManager {
     skipCompile?: boolean;
     allowLlmAssist?: boolean;
     llmCall?: LlmTransportFn;
+    /** Words that are new on the page and say that the change was made. */
+    proof?: string;
+    /** False keeps only the request that was sent, and not what was done on the page. */
+    asSteps?: boolean;
   }): Promise<ActFinishResult> {
     const session = this.sessions.get(opts.sessionId);
     if (!session || session.closed || session.closeRequested) {
@@ -2831,6 +2952,8 @@ export class ActSessionManager {
           error: "Interactive session not found or already closed.",
         };
       }
+      const wrong = opts.proof && opts.asSteps !== false && !opts.skipCompile ? await session.recorder.checkProof(opts.proof) : null;
+      if (wrong) return { ok: false, sessionId: opts.sessionId, errorCode: "PROOF_NOT_FOUND", error: wrong };
       const finalUrl = session.page.url();
       const titleOutcome = await withTimeout(
         session.page.title().catch(() => ""),
@@ -2857,6 +2980,9 @@ export class ActSessionManager {
               orgId: opts.orgId,
               allowLlmAssist: opts.allowLlmAssist,
               llmCall: opts.llmCall,
+              ...(opts.proof ? { proof: opts.proof } : {}),
+              // What was done in the person's own open Chrome cannot be done there again without them.
+              asSteps: tierUsed !== "tier2_cdp" && opts.asSteps !== false,
             }),
             20_000,
           );
@@ -3251,6 +3377,8 @@ export class ActSessionManager {
         await pop.close().catch(() => {});
       }
       session.popups.clear();
+      // Somebody may be paying in it right now. Then it stays until they close it.
+      if (session.payWindow && (session.isPaid || session.payWindow.page.isClosed())) await session.payWindow.close();
       if (session.cdpConn) {
         await session.cdpConn.release().catch(() => {});
       } else if (session.profileConn) {
@@ -3324,6 +3452,61 @@ export class ActSessionManager {
     };
     void runClose.then(cleanup, cleanup);
     return runClose;
+  }
+
+  /**
+   * Hands the page as it stands to the person, in a window, and waits until the site says that it was paid.
+   * Called again it goes on waiting at the same window.
+   */
+  async pay(sessionId: string, opts: { seconds?: number; launch?: () => Promise<OpenedWindow>; everyMs?: number } = {}): Promise<ActPayResult> {
+    const session = this.sessions.get(sessionId);
+    if (!session || session.closed || session.closeRequested) {
+      return { ok: false, sessionId, errorCode: "SESSION_NOT_FOUND", error: "Interactive session not found or already closed. Call open first." };
+    }
+    return this.withSessionLock(session, async () => {
+      session.lastUsedAt = Date.now();
+      const checkoutHandoffUrl = session.page.url();
+      if (!session.payWindow && !opts.launch && !canOpenWindow()) {
+        return { ok: false, sessionId, errorCode: "NO_WINDOW", error: "No window can be opened here. Ask the person to pay on the site themselves.", checkoutHandoffUrl };
+      }
+      if (!session.payWindow && !(await asksForPayment(session.page))) {
+        return { ok: false, sessionId, errorCode: "NOTHING_TO_PAY", error: "This page asks for no payment. Go on to the page with the total or the card fields first." };
+      }
+      try {
+        session.payWindow ??= await openPayWindow(session.page, opts.launch);
+      } catch (err) {
+        return { ok: false, sessionId, errorCode: "WINDOW_FAILED", error: `The page could not be shown: ${(err instanceof Error ? err.message : String(err)).split("\n")[0]!.slice(0, 200)}`, checkoutHandoffUrl };
+      }
+      const result = await watchPayment(session.payWindow, opts.seconds ?? 45, opts.everyMs);
+      session.lastUsedAt = Date.now();
+      session.isPaid = result.status === "confirmed";
+      return { ok: true, sessionId, ...result };
+    });
+  }
+
+  /** Whether something was pressed in this session that belongs to an action. */
+  hasActed(sessionId: string): boolean {
+    return this.sessions.get(sessionId)?.recorder.hasPressed() ?? false;
+  }
+
+  /** Opens another page of the site in the same session, to see what was done: the cart after something was put into it. */
+  async look(opts: { sessionId: string; url: string; allowLocalhost?: boolean; policyCheck?: (url: string, actionKind: "read" | "write") => void }): Promise<ActStepResult> {
+    const session = this.sessions.get(opts.sessionId);
+    if (!session || session.closed || session.closeRequested) return { ok: false, sessionId: opts.sessionId, errorCode: "SESSION_NOT_FOUND", error: "Interactive session not found or already closed." };
+    return this.withSessionLock(session, async () => {
+      try {
+        const now = session.page.url();
+        if (URL.canParse(now) && !isSameSiteHost(new URL(opts.url).hostname, new URL(now).hostname)) return { ok: false, sessionId: session.id, errorCode: "INVALID_REQUEST", error: "Only another page of the same site can be opened in this session. Finish it first." };
+        await assertSafePublicUrl(opts.url, { allowLocalhost: opts.allowLocalhost ?? allowLocalhostInEnv() });
+        opts.policyCheck?.(opts.url, "read");
+        await session.recorder.lookAt(opts.url);
+        await session.activity.settle({ minMs: 300, maxMs: 4_000 });
+        const axSnapshot = await captureCompactAxTree(session.page, { maxNodes: 80 });
+        return { ok: true, sessionId: session.id, url: axSnapshot.url, title: axSnapshot.title, axSnapshot, message: "Finish with words from here when only this page shows that it was done. Then it is opened after every run to see it." };
+      } catch (err) {
+        return { ok: false, sessionId: session.id, errorCode: "NAVIGATION_FAILED", error: err instanceof Error ? err.message.split("\n")[0]! : String(err) };
+      }
+    });
   }
 
   async close(sessionId: string, opts?: ActCloseOptions): Promise<boolean> {

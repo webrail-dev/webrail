@@ -1,3 +1,4 @@
+import { subjectWords } from "./intent-subject.js";
 import crypto from "node:crypto";
 import { loadPage } from "../engine/bounded-dom.js";
 import { encodeJsonKeySegment, parseLocalePriceNumber } from "../engine/extractor.js";
@@ -2110,8 +2111,11 @@ export function alignSemanticFields(
     visibleTextSamples?: readonly string[];
     visibleDomCues?: readonly DomTextCue[];
     sampleItems?: readonly Record<string, unknown>[];
+    /** What was asked for: in a list of breeds, "breed" is the name of each. */
+    intent?: string;
   },
 ): Record<string, FieldExtractRule> {
+  const asked = subjectWords(opts?.intent ?? "");
   const fields: Record<string, FieldExtractRule> = {};
   const fieldPriorities: Record<string, number> = {};
   const fieldSourceKeys: Record<string, string> = {};
@@ -2212,6 +2216,9 @@ export function alignSemanticFields(
       GENERIC_RATING_KEY_RE.test(normKey)
     ) {
       mapped = { canonical: "rating", transform: "number", priority: 5 };
+    }
+    if (!mapped && typeof rawVal === "string" && asked.has(normKey.replace(/_?name$/, ""))) {
+      mapped = { canonical: "title", transform: "trim", priority: 7 };
     }
     if (!mapped) continue;
     if (rawVal === undefined || rawVal === null) continue;

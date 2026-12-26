@@ -85,4 +85,8 @@ export interface HealResult {
   notFoundAgain?: string[];
   /** The site is busy or refuses; the action itself may be fine. */
   noAnswer?: boolean;
+  /** The saved action still works where it was right before, or the page is gone. Nothing takes its place. */
+  isNotBroken?: boolean;
+  /** All that the new version returned for the remembered inputs. By that it is decided whether it takes the place of the old one. */
+  proof?: ExtractedItem[];
 }
