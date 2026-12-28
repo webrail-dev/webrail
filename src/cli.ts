@@ -3905,6 +3905,8 @@ async function main() {
       const sessions = new SessionManager();
       const sessionsDeleted = sessions.deleteAll();
       const loginSecretsDeleted = sessions.forgetSignInSecrets();
+      const [{ forgetAddress }, { LocalBlindVault }] = await Promise.all([import("./sites/address-parts.js"), import("./vault/local-vault.js")]);
+      const addressesForgotten = forgetAddress(new LocalBlindVault());
       const { clearProfileDomains } = await import("./engine/profile-domains.js");
       clearProfileDomains();
       const res = await whenBrowserIsFree(() => wipeSavedChromeProfile());
@@ -3917,12 +3919,13 @@ async function main() {
           ? [`${sessionsDeleted} encrypted session${sessionsDeleted === 1 ? "" : "s"}`]
           : []),
         ...(loginSecretsDeleted > 0 ? ["the passwords and passkeys saved by `webrail login`"] : []),
+        ...(addressesForgotten > 0 ? ["the numbers kept from addresses of pages"] : []),
       ];
       console.log(
         JSON.stringify(
           {
             ok: true,
-            wiped: res.wiped || sessionsDeleted > 0 || loginSecretsDeleted > 0,
+            wiped: res.wiped || sessionsDeleted > 0 || loginSecretsDeleted > 0 || addressesForgotten > 0,
             profileWiped: res.wiped,
             sessionsDeleted,
             profileDir: res.profileDir,
@@ -5418,7 +5421,7 @@ async function main() {
         const { SessionManager } = await import("./engine/session-manager.js");
         const { observeLogin } = await import("./engine/login-observer.js");
         const sessMgr = new SessionManager();
-        const conn = await whenBrowserIsFree(() => launchPersistentProfilePage({ headless: false, profileDir }));
+        const conn = await whenBrowserIsFree(() => launchPersistentProfilePage({ headless: false, profileDir, endsItself: true }));
         if (startUrl && !savePassword) {
           // Someone who is still signed in finds the window signed in. To save a password it has to be
           // typed, so that starts signed out.
@@ -5719,7 +5722,7 @@ async function main() {
         );
         const { SessionManager } = await import("./engine/session-manager.js");
         const sessMgr = new SessionManager();
-        const conn = await whenBrowserIsFree(() => launchPersistentProfilePage({ headless: false, profileDir }));
+        const conn = await whenBrowserIsFree(() => launchPersistentProfilePage({ headless: false, profileDir, endsItself: true }));
         let ssrfBlockReason: string | null = null;
         let gotoFailed = false;
         let gotoError: string | undefined;

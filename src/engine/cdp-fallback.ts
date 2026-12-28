@@ -2,7 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { chromium, type Browser, type BrowserContext, type CDPSession, type Page } from "playwright";
+import { chromium, type Browser, type BrowserContext, type CDPSession, type Frame, type Page } from "playwright";
 import { getEgressProxy, introduceProxy, startEgressProxy, type EgressProxy } from "./egress-proxy.js";
 import {
   assertSafePublicUrl,
@@ -12,6 +12,7 @@ import {
   requireTlsForPublicUrl,
 } from "./net-guard.js";
 import { redactUrlForLog } from "./handoff-store.js";
+import { HELD_ELEMENTS, knowHeldElements, SAFE_REF_RE, type HeldElements } from "./held-elements.js";
 import {
   addressNamesChange,
   bodyNamesChange,
@@ -42,6 +43,8 @@ export interface CompactAxNode {
   ref: string;
   role: string;
   name: string;
+  /** For a control without a name: what its picture is made of and what stands beside it. */
+  hint?: string;
   href?: string;
   inputType?: string;
   valuePreview?: string;
@@ -358,6 +361,8 @@ export async function launchPersistentProfilePage(opts: {
   requireExisting?: boolean;
   /** For a check of a few seconds: whoever needs the browser meanwhile waits for it instead of failing. */
   brief?: boolean;
+  /** Whoever opens it waits for Ctrl+C and still has something to save and to say. Otherwise the browser ends the program. */
+  endsItself?: boolean;
 } = {}): Promise<PersistentProfileConnection> {
   const profileDir = opts.profileDir ? path.resolve(opts.profileDir) : getDefaultChromeProfileDir();
   if (opts.requireExisting && !hasSavedChromeProfile(profileDir)) {
@@ -446,6 +451,7 @@ export async function launchPersistentProfilePage(opts: {
           ...baseLaunchOpts,
           args: [...args, ...(egress?.args ?? [])],
           ...(egress ? { proxy: egress.proxy } : {}),
+          ...(opts.endsItself ? { handleSIGINT: false, handleSIGTERM: false } : {}),
           channel,
         });
         egress?.bindTo(context);
@@ -874,6 +880,7 @@ export async function connectToLocalCdp(
       if (!connectEndpoint.startsWith("ws://")) throw new Error("unexpected protocol");
     }
     browser = await chromium.connectOverCDP(connectEndpoint, { timeout: timeoutMs });
+    await knowHeldElements().catch(() => {});
   } catch {
     throw new Error(CDP_CONNECT_FAILED_MESSAGE);
   }
@@ -985,20 +992,17 @@ function collectAxNodes({
   /** A control keeps its number for as long as it is there, so that an older view of the page stays right. */
   keep?: boolean;
 }) {
-  // Clear stale webrail ref markers before stamping fresh [e1]..[eN] refs
-  const given = new Set<string>();
-  let next = firstRef;
-  const clear = (root: Document | ShadowRoot): void => {
-    root.querySelectorAll("[data-wr-ref]").forEach((node) => {
-      const ref = node.getAttribute("data-wr-ref")!;
-      // A copy of a control carries the number of the first one.
-      if (!keep || given.has(ref)) return node.removeAttribute("data-wr-ref");
-      given.add(ref);
-      next = Math.max(next, Number(ref.slice(1)) + 1 || next);
-    });
-    root.querySelectorAll("*").forEach((node) => node.shadowRoot && clear(node.shadowRoot));
-  };
-  clear(document);
+  // The list of HeldElements: a mark on the element can be taken away by the page, and a copy would carry it too.
+  const place = Symbol.for("held-elements");
+  const kept = keep ? ((window as never)[place] as HeldElements | undefined) : undefined;
+  const held: HeldElements = kept ?? { byRef: new Map(), next: firstRef };
+  Object.defineProperty(window, place, { value: held, configurable: true, enumerable: false });
+  const refOf = new Map<Element, string>();
+  for (const [ref, at] of held.byRef) {
+    const el = at.deref();
+    if (el?.isConnected) refOf.set(el, ref);
+    else held.byRef.delete(ref);
+  }
 
   const selector = [
     "h1",
@@ -1032,6 +1036,7 @@ function collectAxNodes({
     role: string;
     name: string;
     visibleText?: string;
+    hint?: string;
     href?: string;
     inputType?: string;
     valuePreview?: string;
@@ -1136,7 +1141,16 @@ function collectAxNodes({
     if (!labelText && tag !== "label") labelText = ((el as HTMLInputElement).labels?.[0]?.textContent || "").replace(/\s+/g, " ").trim();
     // Shops hide the round button itself and show a color or a picture in its place. What it is called stands on the hidden one.
     const behind = tag === "label" ? (el as HTMLLabelElement).control : null;
-    const ariaLabel = el.getAttribute("aria-label") || behind?.getAttribute("aria-label") || "";
+    // Words that stand somewhere else can be the name of a control, and for the browser they go before all others.
+    const tree = el.getRootNode() as Document | ShadowRoot;
+    const elsewhere = (el.getAttribute("aria-labelledby") ?? "")
+      .split(/\s+/)
+      .map((id) => (id ? tree.getElementById?.(id) : null))
+      .map((at) => (at ? at.getAttribute("aria-label") || at.textContent || "" : ""))
+      .join(" ")
+      .replace(/\s+/g, " ")
+      .trim();
+    const ariaLabel = elsewhere || el.getAttribute("aria-label") || behind?.getAttribute("aria-label") || "";
     const placeholder = el.getAttribute("placeholder") || "";
     const inner = (el.innerText || el.textContent || "").replace(/\s+/g, " ").trim();
     const inputValueLabel =
@@ -1163,7 +1177,16 @@ function collectAxNodes({
       .replace(/\s+/g, " ")
       .trim()
       .slice(0, 100);
-    if (!name && role !== "textbox" && role !== "searchbox" && role !== "combobox") continue;
+    // A picture without any words is a button for a person all the same. What can be said about it goes along.
+    let hint = "";
+    if (!name && role !== "textbox" && role !== "searchbox" && role !== "combobox") {
+      if (role === "heading") continue;
+      const picture = [el, ...el.querySelectorAll("i, span, svg, use, img")].slice(0, 6).flatMap((at) => [at.id, at.getAttribute("class"), at.getAttribute("data-icon"), ...[at.getAttribute("href") ?? at.getAttribute("xlink:href"), at.getAttribute("src")].map((address) => address?.replace(/^data:.*$|[?].*$/s, "").split("/").pop())]).filter(Boolean).join(" ").replace(/\s+/g, " ").trim();
+      let box = el.parentElement;
+      while (box && box !== document.body && !(box.innerText ?? "").trim()) box = box.parentElement;
+      const beside = box && box !== document.body ? (box.innerText ?? "").replace(/\s+/g, " ").trim() : "";
+      hint = ["no name", picture && `made of "${picture.slice(0, 80)}"`, beside && `beside "${beside.slice(0, 80)}"`].filter(Boolean).join(", ");
+    }
 
     const fieldMeta = [
       el.getAttribute("autocomplete") || "",
@@ -1215,13 +1238,15 @@ function collectAxNodes({
     const visibleText =
       isInteractive && ariaLabel && !isFormField ? (inner || inputValueLabel).slice(0, 100) : "";
 
-    const ref = keep ? (el.getAttribute("data-wr-ref") ?? `e${next++}`) : `e${firstRef + results.length}`;
+    const ref = refOf.get(el) ?? `e${held.next++}`;
+    held.byRef.set(ref, new WeakRef(el));
     el.setAttribute("data-wr-ref", ref);
 
     results.push({
       ref,
       role,
       name: name || `[${inputType ?? role}]`,
+      ...(hint ? { hint } : {}),
       ...(visibleText ? { visibleText } : {}),
       ...(href ? { href } : {}),
       ...(inputType ? { inputType } : {}),
@@ -1239,6 +1264,18 @@ function collectAxNodes({
   return { nodes: results, visibleTextSnippet, more: Math.max(0, total - els.length) };
 }
 
+/** What a picture is made of can carry a key, as an address of it or as the name of a button that copies one. */
+const withoutSecrets = (text: string): string => text.split(/(\s+|["/?=&])/).map((word) => (isSensitiveSecretValue(word) ? "..." : word)).join("");
+
+/** The page has a hand in this list, and could write lines of its own into it or give two controls one number. */
+function cleanAxNodes(nodes: Array<CompactAxNode & { visibleText?: string }>, given = new Set<string>()): CompactAxNode[] {
+  return nodes.flatMap((node) => {
+    if (typeof node?.ref !== "string" || !SAFE_REF_RE.test(node.ref) || given.has(node.ref)) return [];
+    given.add(node.ref);
+    return [cleanAxNode(node)];
+  });
+}
+
 function cleanAxNode({ visibleText, ...n }: CompactAxNode & { visibleText?: string }): CompactAxNode {
   const value = n.valuePreview ? cleanAxText(n.valuePreview) : undefined;
   const role = cleanAxText(n.role).slice(0, 40) || "element";
@@ -1246,6 +1283,7 @@ function cleanAxNode({ visibleText, ...n }: CompactAxNode & { visibleText?: stri
     ...n,
     role,
     name: describeAxName(cleanAxText(n.name), cleanAxText(visibleText ?? "")) || `[${role}]`,
+    ...(n.hint ? { hint: withoutSecrets(cleanAxText(n.hint)).slice(0, 220) } : {}),
     ...(n.inputType ? { inputType: cleanAxText(n.inputType).slice(0, 40) } : {}),
     ...(n.href ? { href: scrubUrlForAxSnapshot(n.href) } : {}),
     valuePreview: value && isSensitiveSecretValue(value) ? undefined : value,
@@ -1255,10 +1293,46 @@ function cleanAxNode({ visibleText, ...n }: CompactAxNode & { visibleText?: stri
 function formatAxNode(n: CompactAxNode): string {
   const extra = n.href ? ` (${n.href})` : n.inputType ? ` [${n.inputType}]` : "";
   const val = n.valuePreview ? ` = "${n.valuePreview}"` : "";
-  return `[${n.ref}] ${n.role}: ${n.name}${extra}${val}${n.disabled ? " [disabled]" : ""}`;
+  return `[${n.ref}] ${n.role}: ${n.hint ? `(${n.hint})` : n.name}${extra}${val}${n.disabled ? " [disabled]" : ""}`;
 }
 
-async function captureAxFrames(page: Page, limit: number, firstRef: number): Promise<CompactAxFrame[]> {
+/** The frames that a person sees, as far as they have an address of their own. */
+async function visibleFrames(page: Page, given: Set<string>): Promise<Array<{ ref: string; url: string }>> {
+  const all = page.frames().filter((frame) => frame !== page.mainFrame() && frame.parentFrame() === page.mainFrame() && /^https?:/i.test(frame.url())).slice(0, 30);
+  const sized = await Promise.race([
+    Promise.all(all.map(async (frame) => ({ frame, box: await frame.frameElement().then((el) => el.boundingBox()).catch(() => null) }))),
+    new Promise<[]>((resolve) => setTimeout(() => resolve([]), 1_000).unref()),
+  ]);
+  const shown = sized
+    .filter(({ frame, box }) => box && box.width >= 20 && box.height >= 20 && !PAYMENT_IFRAME_HOST_RE.test(frame.url()))
+    .sort((a, b) => b.box!.width * b.box!.height - a.box!.width * a.box!.height)
+    .slice(0, MAX_SNAPSHOT_FRAMES);
+  const refs = await Promise.all(
+    shown.map(({ frame }) =>
+      frame
+        .frameElement()
+        .then((el) =>
+          el.evaluate((node, place) => {
+            const held = (window as never as Record<symbol, HeldElements | undefined>)[Symbol.for(place)];
+            if (!held) return "";
+            const known = [...held.byRef].find(([, at]) => at.deref() === node)?.[0];
+            const ref = known ?? `e${held.next++}`;
+            held.byRef.set(ref, new WeakRef(node as Element));
+            return ref;
+          }, HELD_ELEMENTS),
+        )
+        .catch(() => ""),
+    ),
+  );
+  return shown.flatMap(({ frame }, i) => {
+    const ref = refs[i]!;
+    if (typeof ref !== "string" || !SAFE_REF_RE.test(ref) || given.has(ref)) return [];
+    given.add(ref);
+    return [{ ref, url: scrubUrlForAxSnapshot(frame.url()) }];
+  });
+}
+
+async function captureAxFrames(page: Page, limit: number, firstRef: number, given: Set<string>): Promise<CompactAxFrame[]> {
   // Refs left over from an earlier snapshot would point at the wrong control.
   await Promise.race([
     Promise.allSettled(
@@ -1266,9 +1340,7 @@ async function captureAxFrames(page: Page, limit: number, firstRef: number): Pro
         .frames()
         .slice(1)
         .map((f) =>
-          f.evaluate(() =>
-            document.querySelectorAll("[data-wr-ref]").forEach((el) => el.removeAttribute("data-wr-ref")),
-          ),
+          f.evaluate((place) => void ((window as never as Record<symbol, HeldElements | undefined>)[Symbol.for(place)]?.byRef.clear()), HELD_ELEMENTS),
         ),
     ),
     new Promise((resolve) => setTimeout(resolve, 1_000).unref()),
@@ -1300,7 +1372,7 @@ async function captureAxFrames(page: Page, limit: number, firstRef: number): Pro
     out.push({
       url,
       ...(data.visibleTextSnippet ? { text: cleanAxText(data.visibleTextSnippet) } : {}),
-      nodes: data.nodes.map(cleanAxNode),
+      nodes: cleanAxNodes(data.nodes, given),
     });
   }
   return out;
@@ -1323,12 +1395,14 @@ export async function captureCompactAxTree(
     .evaluate(collectAxNodes, { limit: maxNodes, firstRef: 1, textChars: 280, keep: !opts.includeFrames, ...(opts.find ? { find: opts.find } : {}) })
     .catch(() => ({ nodes: [] as CompactAxNode[], visibleTextSnippet: "", more: 0 }));
 
-  const nodes: CompactAxNode[] = rawData.nodes.map(cleanAxNode);
+  const given = new Set<string>();
+  const nodes: CompactAxNode[] = cleanAxNodes(rawData.nodes, given);
   const visibleTextSnippet = cleanAxText(rawData.visibleTextSnippet) || undefined;
   // Refs are numbered up to 999, and a long page still leaves room for the controls in its frames.
   const frames = opts.includeFrames
-    ? await captureAxFrames(page, Math.max(30, maxNodes - nodes.length), nodes.length + 1)
+    ? await captureAxFrames(page, Math.max(30, maxNodes - nodes.length), nodes.length + 1, given)
     : [];
+  const unread = opts.includeFrames ? [] : await visibleFrames(page, given);
 
   const lines = [
     `# ${title || url}`,
@@ -1341,6 +1415,8 @@ export async function captureCompactAxTree(
       ...(f.text ? [`text: ${f.text}`] : []),
       ...f.nodes.map(formatAxNode),
     ]),
+    // Without this an agent looks for a form that a person has before their eyes, and is never told where it is.
+    ...unread.map(({ ref, url }) => `[${ref}] iframe: ${url} (a page inside this page; its content is not listed here. To work in it, open it with action='open', this sessionId and this ref)`),
   ];
   const compactText = lines.join("\n");
   const estimatedTokens = Math.max(1, Math.ceil(compactText.length / 4));

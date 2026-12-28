@@ -63,7 +63,7 @@ import {
   normalizeBlueprintProvidedParams,
 } from "../engine/safety-policy.js";
 import { sanitizeDiagnosticMessage } from "../engine/extractor.js";
-import { isLikelyPaymentCard } from "../vault/local-vault.js";
+import { isLikelyPaymentCard, LocalBlindVault } from "../vault/local-vault.js";
 import { redactUrlForLog } from "../engine/handoff-store.js";
 import {
   fetchPageState,
@@ -79,6 +79,7 @@ import {
 } from "../compiler/action-bot.js";
 import { isWriteIntentName } from "../compiler/recorder.js";
 import { firstRun, type FirstRun } from "../sites/first-run.js";
+import { addressBefore, asSaved, forgetAddress, keepAddress, numbersIn } from "../sites/address-parts.js";
 import { keepSeenBy, learnSeenBy, seenByOf, type SeenBy } from "../sites/read-back.js";
 import { withinHosted } from "./answer-size.js";
 import { replayFlightTrace, type FlightReplayResult } from "../engine/flight-recorder.js";
@@ -896,6 +897,7 @@ export function createWebRailMcpServer(
           source: "project_tool",
           slug: tool.slug,
           pinned: tool.pinned,
+          ...(tool.blueprint.sessionRequired ? { usesSavedSignIn: true } : {}),
         });
       }
 
@@ -914,6 +916,7 @@ export function createWebRailMcpServer(
               preferredMode: bp.telemetry.preferredMode,
               avgDirectMs: bp.telemetry.avgTier1Ms,
               ...(bp.verifiedPublisher ? { official: true } : {}),
+              ...(bp.sessionRequired ? { usesSavedSignIn: true } : {}),
             });
           }
         }
@@ -1151,6 +1154,7 @@ export function createWebRailMcpServer(
         .boolean()
         .default(false)
         .describe("Preview a write action without mutating remote state"),
+      onlyReads: z.boolean().optional().describe("Refuse the run when it would change something on the site, also when the action was saved as a reading one"),
       idempotencyKey: z
         .string()
         .optional()
@@ -1213,6 +1217,7 @@ export function createWebRailMcpServer(
       filter,
       sortBy,
       dryRun,
+      onlyReads,
       answer,
       idempotencyKey,
       approvalId,
@@ -1774,6 +1779,7 @@ export function createWebRailMcpServer(
                   : effectiveDisplayLimit,
               limitIsDisplayOnly: true,
               dryRun,
+              onlyReads,
               idempotencyKey,
               estimatedSpendUsd: sbSpendUsd,
               tenantScope,
@@ -2073,6 +2079,7 @@ export function createWebRailMcpServer(
           ...(needsFullScan ? { maxPages } : {}),
           limitIsDisplayOnly: true,
           dryRun,
+          onlyReads,
           idempotencyKey,
           estimatedSpendUsd,
           showBrowser: false,
@@ -2220,7 +2227,16 @@ export function createWebRailMcpServer(
   });
 
   /** Actions that nobody has confirmed yet, and what they took the place of. */
-  const guesses = new Map<string, { before: Blueprint | undefined; url: string }>();
+  const guesses = new Map<string, { before: Blueprint | undefined; url: string; bringBack: () => void }>();
+  /** Saves an action, with what this computer keeps for the address of its page. */
+  const saveHere = (bp: Blueprint, openedAt: string | undefined, alsoTaken: string[] = []): { saved: Blueprint; bringBack: () => void } => {
+    if (isHosted) return { saved: registry.save(asSaved(bp)), bringBack: () => {} };
+    const vault = new LocalBlindVault();
+    const bringBack = addressBefore(vault, { registryDir: registry.dir, id: bp.id });
+    // What was kept for the action before is of another page, unless it is kept anew.
+    forgetAddress(vault, { registryDir: registry.dir, id: bp.id });
+    return { saved: registry.save(keepAddress(bp, openedAt ? [openedAt] : [], { vault, registryDir: registry.dir }, alsoTaken)), bringBack };
+  };
   server.tool(
     "webrail_learn",
     "Compile a brand-new website URL into a reusable declarative blueprint. Tries direct-HTTP discovery (~350ms, 0 browser) first, escalating headlessly to local Chrome CDP, the saved login profile (only for sites signed in to with `webrail login <url>`), or ephemeral Playwright only for client-side JS apps or logged-in apps. Never pops up a visible browser window.",
@@ -2364,7 +2380,9 @@ export function createWebRailMcpServer(
       const { tidyAnother, tidyExample } = await import("../compiler/from-example.js");
       const said = inferredWriteIntent ? null : tidyExample(example);
       if (example !== undefined && !said && !inferredWriteIntent) return refuseLearn({ errorCode: "EXAMPLE_EMPTY", error: 'example says nothing. Give facts as the page shows them, e.g. [{"title":"Emma"},{"title":"Persuasion"}].' });
-      const answersTo = { ...(querySampleValue ? { query: querySampleValue } : {}), ...(given ?? {}) };
+      // A number in the address is not saved. Here it can be kept, so it is something that was given like everything else.
+      const numbers = isHosted || inferredWriteIntent || !said ? {} : Object.fromEntries(Object.entries(numbersIn(url)).filter(([name, number]) => !(name in (given ?? {})) && !Object.values(given ?? {}).some((value) => String(value) === number)));
+      const answersTo = { ...numbers, ...(querySampleValue ? { query: querySampleValue } : {}), ...(given ?? {}) };
       /**
        * A guess goes when its page was read again and does not say what was meant, and what stood there before comes back. A page
        * that was not read proves nothing, and neither does a slip in the example once somebody has used the guess.
@@ -2372,7 +2390,7 @@ export function createWebRailMcpServer(
       const takeBackGuess = (): { firstGuess?: string } => {
         const id = `${normalizeDomain(extractMcpDomain(url))}/${intent}`;
         if (!said || !guesses.has(id)) return {};
-        const { before, url: guessedAt } = guesses.get(id)!;
+        const { before, url: guessedAt, bringBack } = guesses.get(id)!;
         if (guessedAt !== url) return {};
         const now = registry.get(normalizeDomain(extractMcpDomain(url)), intent);
         // Used or not, it took the place of something that somebody had saved before.
@@ -2380,13 +2398,14 @@ export function createWebRailMcpServer(
         guesses.delete(id);
         if (before) registry.save(before);
         else registry.delete(extractMcpDomain(url), intent);
+        bringBack();
         return { firstGuess: `The first guess was not what was meant, so it is no longer saved.${before ? " What was saved under this name before it is back." : ""}` };
       };
       const saveGuess = (bp: Blueprint, isConfirmed: boolean): Blueprint => {
         const before = registry.get(bp.domain, bp.intent) ?? undefined;
-        const kept = registry.save(bp);
+        const { saved: kept, bringBack } = saveHere(bp, url, Object.keys(numbers));
         if (isConfirmed) guesses.delete(kept.id);
-        else if (!guesses.has(kept.id)) guesses.set(kept.id, { before, url });
+        else if (!guesses.has(kept.id)) guesses.set(kept.id, { before, url, bringBack });
         return kept;
       };
       /** For the one who asked: what to look at before the action is used, and what the page has besides. */
@@ -2595,10 +2614,13 @@ export function createWebRailMcpServer(
         }
       }
 
+      // Where the person signed in, a page is looked at signed in. Another visitor may get a sign-in page, or one without
+      // the list, and neither says that something else was meant.
+      if (!effectiveUseProfile && !effectiveCdpUrl && useProfile !== false && hasSavedChromeProfile() && isProfileDomain(url)) effectiveUseProfile = true;
       // Local browser fallback: escalate cleanly to local CDP, saved `~/.webrail/chrome-profile`, or headless Playwright
       let compiled: Awaited<ReturnType<typeof recordInteractiveSession>>;
-      try {
-        compiled = await recordInteractiveSession({
+      const record = () =>
+        recordInteractiveSession({
           url,
           intent,
           actionKind: inferredWriteIntent ? "write" : undefined,
@@ -2615,6 +2637,25 @@ export function createWebRailMcpServer(
           httpFirst: false,
           timeoutMs: 25_000,
         });
+      try {
+        const until = Date.now() + 15_000;
+        for (;;) {
+          try {
+            compiled = await record();
+            break;
+          } catch (err) {
+            // Nobody asked for the sign-in, so an open window or another session is waited for, and at last done without.
+            if (useProfile === true || !effectiveUseProfile || !/PROFILE_IN_USE/i.test(String(err))) throw err;
+            if (Date.now() < until) {
+              await new Promise((resolve) => setTimeout(resolve, 700));
+              continue;
+            }
+            effectiveUseProfile = false;
+            compiled = await record();
+            if (!compiled.ok) throw err;
+            break;
+          }
+        }
       } catch (err) {
         const rawMsg = err instanceof Error ? err.message : String(err);
         const msg = sanitizeDiagnosticMessage(rawMsg.split(/\r?\nCall log:/)[0].trim());
@@ -2777,7 +2818,7 @@ export function createWebRailMcpServer(
         .optional()
         .describe("Optional: true requires the saved login profile (only for sites signed in to with `webrail login <url>`), false for a clean ephemeral session"),
       browser: z.boolean().optional().describe("For action='open': true opens a browser at once. Give it when something has to be pressed or typed. Without it the page that the site sends to a plain request is shown, when there is one, and no browser is opened. Give it as well for a link that works only once, such as one from a mail: whoever opens it first uses it up"),
-      ref: z.string().optional().describe("Element ref from the latest snapshot for click/type/select"),
+      ref: z.string().optional().describe("Element ref from the latest snapshot for click/type/select, or for action='open' with a sessionId: an iframe in the list, to work in the page inside it"),
       text: z.string().optional().describe("Text to fill for action='type' (credit card numbers are blocked by Zero-PCI)"),
       value: z.string().optional().describe("Option value/label for action='select'"),
       key: z.string().optional().describe("Keyboard key for action='press' (Enter, Tab, Escape, ArrowDown, ArrowUp, Backspace)"),
@@ -2835,7 +2876,7 @@ export function createWebRailMcpServer(
       where,
       another,
       find,
-      url,
+      url: givenUrl,
       cdpUrl,
       useProfile,
       browser,
@@ -2884,6 +2925,8 @@ export function createWebRailMcpServer(
             ],
           };
         }
+        // A page inside the page has an address that is not told in full, so it is named by its number in the list.
+        const url = ref && sessionId && !givenUrl ? await actSessions.frameAt(sessionId, ref) : givenUrl;
         if (!url) {
           return {
             content: [
@@ -2892,7 +2935,7 @@ export function createWebRailMcpServer(
                 text: JSON.stringify({
                   ok: false,
                   errorCode: "MISSING_URL",
-                  error: "action='open' requires a valid url.",
+                  error: ref && sessionId ? "There is no page inside the page under this ref." : "action='open' requires a valid url.",
                 }),
               },
             ],
@@ -3174,13 +3217,14 @@ export function createWebRailMcpServer(
           /** What stood under this name before. It comes back when nobody can tell whether the new one works. */
           const earlier = registry.get(compiled.blueprint.domain, compiled.blueprint.intent) ?? undefined;
           const earlierSeenBy = earlier && !isHosted ? seenByOf(registry.dir, earlier) : null;
-          let saved = registry.save(compiled.blueprint);
+          const here = saveHere(compiled.blueprint, compiled.openedAt);
+          let saved = here.saved;
           let readBack: SeenBy | null = null;
           let notSeenBy: string | undefined;
           if (seenBy && saved.actionKind === "write" && !isHosted) {
             const reading = registry.get(saved.domain, seenBy.intent);
             const learned = compiled.entered
-              ? await learnSeenBy(seenBy, { entered: compiled.entered.values, page: compiled.entered.page }, reading && reading.actionKind === "read" && !isEffectiveWriteBlueprint(reading, seenBy.params ?? {}) ? reading : null, (name, params) => runner.run(saved.domain, name, params, { noCache: true, autoHeal: false, noShare: true, limit: 50 }))
+              ? await learnSeenBy(seenBy, { entered: compiled.entered.values, page: compiled.openedAt ?? compiled.entered.page }, reading && reading.actionKind === "read" && !isEffectiveWriteBlueprint(reading, seenBy.params ?? {}) ? reading : null, (name, params) => runner.run(saved.domain, name, params, { noCache: true, autoHeal: false, noShare: true, limit: 50 }))
               : { why: "it was not saved as what was done on the page" };
             if ("seenBy" in learned) {
               readBack = learned.seenBy;
@@ -3194,6 +3238,7 @@ export function createWebRailMcpServer(
               // Neither the page nor an action tells whether it worked, so a later run could not know it either.
               if (earlier) registry.save(earlier);
               else registry.delete(saved.domain, saved.intent);
+              here.bringBack();
               if (earlier) keepSeenBy(registry.dir, earlier, earlierSeenBy);
               return { content: [{ type: "text", text: JSON.stringify({ ok: false, sessionId, errorCode: "NOT_SEEN", error: `It was done once and not saved: ${notSeenBy}, and the page itself said nothing new.${earlier ? " What was saved under this name before is still there." : ""} Do not do it again for this. Name an action that shows it the next time it is done.` }) }] };
             }

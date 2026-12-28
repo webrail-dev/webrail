@@ -34,6 +34,7 @@ import {
 } from "../engine/cdp-fallback.js";
 import { closeSharedBrowser, getSharedBrowser, launchChromiumWithFallback } from "../engine/dom-runner.js";
 import { replayFlightTrace, type FlightReplayResult } from "../engine/flight-recorder.js";
+import { heldAt, SAFE_REF_RE } from "../engine/held-elements.js";
 import { assertSafePublicUrl, isLocalhostAllowedByEnv } from "../engine/net-guard.js";
 import {
   extractPageState,
@@ -87,7 +88,6 @@ import { startSiteChecks, withSiteNotices } from "../sites/my-sites.js";
 import { isSafeCssSelector, sanitizeBlueprint, type Blueprint } from "../schema/blueprint.js";
 import { isLikelyPaymentCard } from "../vault/local-vault.js";
 
-const SAFE_REF_RE = /^e\d{1,3}$/;
 const ALLOWED_KEYS = new Set([
   "Enter",
   "NumpadEnter",
@@ -1094,11 +1094,10 @@ export function createPlaywrightDropInMcpServer(
   ) => {
     const ref = args.ref?.trim();
     if (ref && SAFE_REF_RE.test(ref)) {
-      const css = `[data-wr-ref="${ref}"]`;
-      const inPage = page.locator(css).first();
+      const inPage = await heldAt(page, ref);
       if (typeof page.frames !== "function" || (await inPage.count().catch(() => 1)) > 0) return inPage;
       for (const frame of page.frames().slice(1)) {
-        const inFrame = frame.locator(css).first();
+        const inFrame = await heldAt(frame, ref);
         if ((await inFrame.count().catch(() => 0)) > 0) return inFrame;
       }
       return inPage;

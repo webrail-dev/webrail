@@ -171,10 +171,13 @@ function partsOf(url: string, body: string | undefined, contentType: string | un
     } catch {
       return null;
     }
-  } else for (const [name, value] of new URLSearchParams(body)) add(`form:${name}`, value);
+  } else if (isForm(body, contentType)) for (const [name, value] of new URLSearchParams(body)) add(`form:${name}`, value);
+  else add("body", body);
   return parts;
 }
 
+/** Plain text that a page sends is no form, and all of it is one value: "approve bill 8". */
+const isForm = (body: string, contentType?: string) => (contentType ? /form-urlencoded/i.test(contentType) : body.includes("="));
 const isJson = (body: string, contentType?: string) => /json/i.test(contentType ?? "") || /^\s*[[{]/.test(body);
 const typeOf = (r: SentRequest) => r.headers["content-type"];
 
@@ -208,7 +211,7 @@ function saysWhatItIsAbout(parts: Map<string, string>, isEntered: (value: string
 export function requestOf(result: PressResult, entered: Entered[], isSecret: (node: unknown) => boolean): PredictedRequest | undefined {
   const site = new URL(result.before.url).hostname;
   const isPlain = (r: SentRequest) =>
-    isSameSiteHost(new URL(r.url).hostname, site) && !/multipart/i.test(typeOf(r) ?? "") && (r.body?.length ?? 0) <= 16_000 && r.url.length <= 2_000 && r.status !== undefined && r.status < 400;
+    isSameSiteHost(new URL(r.url).hostname, site) && !/multipart/i.test(typeOf(r) ?? "") && (!r.body || isJson(r.body, typeOf(r)) || isForm(r.body, typeOf(r))) && (r.body?.length ?? 0) <= 16_000 && r.url.length <= 2_000 && r.status !== undefined && r.status < 400;
   const values = entered.filter((e) => !e.isUntouched).map((e) => e.value.trim()).filter(Boolean);
   const carries = result.sent.filter(isPlain).flatMap((sent) => {
     const parts = partsOf(sent.url, sent.body, typeOf(sent));
@@ -392,7 +395,11 @@ export function saveAsSteps(opts: PathOptions): { blueprint: Blueprint; lines: M
     }
     if (step.action === "press") return { action: "press", selector: step.selector, key: step.key, ...control };
     const choice = chosenBy.get(step);
-    if (choice) return { action: "click", selector: step.selector, choice, control: { ...step.control!, name: step.control!.name.replace((step as { choice: Choice }).choice.picked, `{{${choice}}}`) } };
+    if (choice) {
+      const { picked, control: asChosen } = (step as { choice: Choice }).choice;
+      const is = asChosen ?? step.control!;
+      return { action: "click", selector: step.selector, choice, control: { ...is, name: is.name.replace(picked, `{{${choice}}}`) } };
+    }
     return { action: "click", selector: step.selector, ...control, ...("maybe" in step && step.maybe && i < done.length - 1 ? { maybe: true } : {}) };
   });
   const called = new Map(done.flatMap((s) => (s.action === "fill" || s.action === "select" ? [[fieldOf(s), s.control?.name ?? s.label ?? fieldOf(s)] as const] : [])));
@@ -522,12 +529,25 @@ export function markOfPage(html: string, keys: readonly PageKey[]): string {
   );
 }
 
-/** Whether a page has all of this in it as the site sent it. What a script puts there later is not in it. */
+/** What can be seen of a page as the site sent it. What it only has at hand, for its scripts or in a hidden list, says nothing. */
+export function visibleHtml(html: string): string {
+  const $ = loadPage(html);
+  $("script, style, template, noscript, [hidden], [style*='display:none'], [style*='display: none'], [style*='visibility:hidden'], [style*='visibility: hidden'], input[type=hidden], dialog:not([open])").remove();
+  $("details:not([open])").children().not("summary").remove();
+  $("select").each((_i, el) => {
+    const options = $(el).find("option");
+    const chosen = options.filter("[selected]");
+    options.not(chosen.length > 0 ? chosen : options.first()).remove();
+  });
+  return $.html();
+}
+/** Whether all of this can be seen in a page as the site sent it. What a script puts there later is not in it. */
 export function standsIn(html: string, said: string[]): boolean {
   const clean = (text: string) => text.replace(/\s+/g, " ");
-  const $ = loadPage(html);
+  const $ = loadPage(visibleHtml(html));
   const all = [clean($.root().text())];
-  $("*").each((_i, el) => void all.push(...Object.values((el as { attribs?: Record<string, string> }).attribs ?? {}).map((value) => clean(value).trim())));
+  // Only what an attribute shows. A name in data-name is for the scripts.
+  $("*").each((_i, el) => void all.push(...Object.entries((el as { attribs?: Record<string, string> }).attribs ?? {}).flatMap(([name, value]) => (/^(?:alt|aria-label|title|value|placeholder|src|srcset|href|xlink:href|poster|data|style)$/.test(name) ? [clean(value).trim()] : []))));
   return said.every((piece) => all.some((text) => text.includes(piece)));
 }
 

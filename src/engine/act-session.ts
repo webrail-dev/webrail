@@ -15,6 +15,7 @@ import { canOpenWindow, findOwnChrome, opensWindowByItself, waitForPerson, type 
 import { asksForPayment, openPayWindow, watchPayment, type PayResult, type PayWindow } from "./pay-window.js";
 import { launchChromiumWithFallback } from "./dom-runner.js";
 import { COUNTER_HOST_RE } from "./press-watch.js";
+import { heldAt, SAFE_REF_RE } from "./held-elements.js";
 import { boxOf, describeControl, isInBox, noteTyped, numbersBeside, pressControl, pressKey } from "./named-control.js";
 import {
   captureCompactAxTree,
@@ -78,7 +79,6 @@ import { lookThrough } from "../compiler/screen-list.js";
 const MAX_CONCURRENT_ACT_SESSIONS = 3;
 const MAX_BATCH_STEPS = 12;
 const DEFAULT_IDLE_TIMEOUT_MS = 5 * 60 * 1000; // 5 minutes
-const SAFE_REF_RE = /^e\d{1,3}$/;
 
 const ZERO_WIDTH_OR_BIDI_RE = /[\u200B-\u200F\u202A-\u202E\u2060\uFEFF\u00AD]/g;
 
@@ -2402,6 +2402,7 @@ export class ActSessionManager {
 
     try {
       session.recorder.noteActing();
+      if (opts.action === "click" || opts.action === "press") await recorder.settleFilling();
       if (opts.action !== "snapshot" && opts.action !== "scroll") recorder.beforeStep();
       // A person can have typed a password in the window since the last step.
       if (opts.action !== "scroll") await recorder.notePasswordFields();
@@ -2415,7 +2416,7 @@ export class ActSessionManager {
             error: `Invalid element ref "${ref}". Pass a ref from the latest AX-Tree snapshot such as "e1".`,
           };
         }
-        const loc = page.locator(`[data-wr-ref="${ref}"]`).first();
+        const loc = await heldAt(page, ref);
         const count = await loc.count();
         if (count === 0) {
           const freshSnap = await captureCompactAxTree(page, { maxNodes: opts.maxNodes ?? 80 });
@@ -2450,7 +2451,7 @@ export class ActSessionManager {
           selInfo.isSensitive ||= recorder.isPasswordField(selInfo.names);
           if (selInfo.isSensitive) recorder.noteSigningIn();
           if (selInfo.isSensitive) recorder.noteSecret(text, await page.content().catch(() => ""));
-          const field = await describeControl(loc);
+          const field = await describeControl(loc, recorder.filledIn());
           const fieldSelector = selInfo.isSensitive ? null : (selInfo.selector ?? field.path);
           await loc.fill(text, { timeout: 8000 });
           await noteTyped(loc);
@@ -2463,12 +2464,17 @@ export class ActSessionManager {
                 value: text,
                 label: selInfo.label,
                 control: field.control,
+                sent: field.sent,
               });
             }
           }
           if (!fieldSelector) recorder.noteMissingStep(selInfo.isSensitive ? "something secret was typed" : "a field cannot be told from the others");
           domActionExecuted = true;
           if (opts.submit) {
+            await page.waitForTimeout(80);
+            recorder.countChanges();
+            // A preview can show by now what was typed.
+            const { sent } = await describeControl(loc, recorder.filledIn());
             await recorder.beforePress();
             await pressKey(page, loc, "Enter");
             if (fieldSelector) {
@@ -2477,7 +2483,7 @@ export class ActSessionManager {
                 selector: fieldSelector,
                 key: "Enter",
                 label: selInfo.label,
-                control: field.control,
+                control: sent ?? field.sent,
               });
             }
           }
@@ -2488,7 +2494,7 @@ export class ActSessionManager {
           }
           const clickSelInfo = await extractStableElementSelector(loc);
           const numbers = await numbersBeside(loc);
-          const button = await describeControl(loc);
+          const button = await describeControl(loc, recorder.filledIn());
           const buttonSelector = clickSelInfo.selector ?? button.path;
           const cover = recorder.hasPressed() ? null : await boxOf(loc);
           // Answering a box is not the press that did it.
@@ -2504,7 +2510,7 @@ export class ActSessionManager {
               action: "click",
               selector: buttonSelector,
               label: clickSelInfo.label,
-              control: button.control,
+              control: button.sent,
               ...(button.choice && !maybe ? { choice: button.choice } : {}),
               ...(maybe ? { maybe } : {}),
             });
@@ -2518,7 +2524,7 @@ export class ActSessionManager {
           const selectSelInfo = await extractStableElementSelector(loc);
           const val = opts.value ?? opts.text ?? "";
           if (selectSelInfo.isSensitive) recorder.noteSecret(val, await page.content().catch(() => ""));
-          const list = await describeControl(loc);
+          const list = await describeControl(loc, recorder.filledIn());
           const listSelector = selectSelInfo.isSensitive ? null : (selectSelInfo.selector ?? list.path);
           await loc.selectOption(val, { timeout: 8000 });
           await noteTyped(loc);
@@ -2529,6 +2535,7 @@ export class ActSessionManager {
               value: val,
               label: selectSelInfo.label,
               control: list.control,
+              sent: list.sent,
             });
           } else recorder.noteMissingStep("a list cannot be told from the others");
           domActionExecuted = true;
@@ -2551,13 +2558,18 @@ export class ActSessionManager {
         }
         const activeSel = await focusedElementSelector(page);
         const isPress = key === "Enter" || key === "Space";
+        // Where the key goes, and what stands beside that. A key that goes to no field is one for the page as a whole.
+        const inFocus = page.locator("*:focus").first();
+        const focused = (await inFocus.count().catch(() => 0)) > 0 ? await describeControl(inFocus, recorder.filledIn()) : {};
+        const pressedSel = activeSel !== "body" ? activeSel : (focused.path ?? activeSel);
         if (isPress) await recorder.beforePress();
         await page.keyboard.press(key);
-        if (isSafeCssSelector(activeSel)) {
+        if (isSafeCssSelector(pressedSel) && (!isPress || focused.sent)) {
           session.recorder.noteActionStep({
             action: "press",
-            selector: activeSel,
+            selector: pressedSel,
             key,
+            ...(focused.sent ? { control: focused.sent } : {}),
           });
         } else if (isPress) recorder.noteMissingStep("a key was pressed where no field is known");
         domActionExecuted = true;
@@ -3542,6 +3554,16 @@ export class ActSessionManager {
       session.isPaid = result.status === "confirmed";
       return { ok: true, sessionId, ...result };
     });
+  }
+
+  /** The address of the page inside the page that has this number in the list. */
+  async frameAt(sessionId: string, ref: string): Promise<string | undefined> {
+    const page = this.sessions.get(sessionId)?.page;
+    if (!page || !SAFE_REF_RE.test(ref)) return undefined;
+    const at = await heldAt(page, ref);
+    if ((await at.count().catch(() => 0)) !== 1) return undefined;
+    const address = await at.elementHandle({ timeout: 2_000 }).then((el) => el?.contentFrame()).then((frame) => frame?.url(), () => undefined);
+    return address && /^https?:/i.test(address) && !PAYMENT_IFRAME_HOST_RE.test(address) ? address : undefined;
   }
 
   /** Whether something was pressed in this session that belongs to an action. */

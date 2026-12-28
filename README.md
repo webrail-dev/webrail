@@ -526,6 +526,7 @@ Good to know:
 - **Servers and containers**: by default, except on a Mac, the encryption key is a file next to the encrypted data. Set `WEBRAIL_VAULT_PASSPHRASE` and `WEBRAIL_SESSION_PASSPHRASE` before you store anything to use your own passphrase and no key file. Without a terminal, pipe the secret in: `printf %s "$PASSWORD" | npx -y webrail vault set app_portal.password --host app.example.com --stdin`.
 - **Mac keychain**: a key made by an earlier version moves to the keychain the first time it is used, and a folder with the name of the key file takes its place. Leave it there, and restart other programs that still run an earlier version: they stop with an error until then. A backup made before the move still holds the old key file. Over SSH the keychain is locked until you run `security unlock-keychain`. To keep the keys in files instead, set `WEBRAIL_KEYCHAIN=off` everywhere webrail runs, also in the settings of your MCP clients, and run `webrail session list` and `webrail vault list` once in Terminal on the Mac itself.
 - **Python**: [examples/python_sidecar.py](./examples/python_sidecar.py) lists actions, reads a page and runs an action with `useSession`, using only the standard library.
+- **Browser Use and Python programs**: [python/](./python/README.md) holds a small helper. It needs webrail 1.4.8 or later.
 - **Scope**: cookies go only to the hosts they were issued for. Saved access tokens go only to the site that stored them and its own API hosts.
 
 ## Safe by default

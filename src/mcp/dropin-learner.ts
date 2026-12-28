@@ -1,6 +1,6 @@
 import type { BrowserContext, Locator, Page, Request } from "playwright";
 import { renameQuestion } from "../compiler/judging.js";
-import { describeControl, boxOf, isInBox, noteTyped, numbersBeside } from "../engine/named-control.js";
+import { describeControl, boxOf, isInBox, noteChoice, noteTyped, numbersBeside } from "../engine/named-control.js";
 import { createSessionRecorder, NOISE_PATH_REGEX, type RecordedActionStep } from "../compiler/recorder.js";
 import {
   ActSessionManager,
@@ -263,11 +263,12 @@ export class DropInLearner {
         const isPress = steps.some((s) => s.action === "click" || (s.action === "press" && /^(?:Enter|Space| )$/.test(s.key)));
         const numbers = target && isPress ? await numbersBeside(target) : [];
         if (target && steps.some((s) => s.action === "fill" || s.action === "select")) await noteTyped(target);
-        const { control, path, choice } = target ? await describeControl(target) : {};
+        const { control, sent, path, choice } = target ? await describeControl(target, current?.recorder.filledIn()) : {};
         const cover = target && isPress && !current?.recorder.hasPressed() ? await boxOf(target) : null;
         const maybe = !cover && target && isPress && !current?.recorder.hasPressed() ? await isInBox(target) : false;
         if (cover) current?.recorder.beforeCover();
         if (isPress && !cover) await current?.recorder.beforePress(numbers);
+        if (target && isPress) await noteChoice(target);
         acting = true;
         try {
           const res = await run();
@@ -277,7 +278,7 @@ export class DropInLearner {
             const selector = at.isSensitive ? null : (at.selector ?? path);
             if (!selector && steps.length > 0) current.recorder.noteMissingStep(at.isSensitive ? "something secret was typed" : "a control cannot be told from the others");
             for (const step of selector ? steps : []) {
-              current.recorder.noteActionStep({ ...step, selector, label: at.label, control, ...(step.action === "click" && maybe ? { maybe } : step.action === "click" && choice ? { choice } : {}) } as RecordedActionStep);
+              current.recorder.noteActionStep({ ...step, selector, label: at.label, control: step.action === "click" || step.action === "press" ? sent : control, ...(step.action === "fill" || step.action === "select" ? { sent } : {}), ...(step.action === "click" && maybe ? { maybe } : step.action === "click" && choice ? { choice } : {}) } as RecordedActionStep);
             }
             if (isPress && !maybe) current.recorder.noteOwnPress();
             if (isPress) await current.recorder.afterPress();

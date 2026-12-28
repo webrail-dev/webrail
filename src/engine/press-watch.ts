@@ -668,6 +668,7 @@ export class ChangeWatch {
   /** Everything that was asked of a site after a press. What a press asks for by a plain address can be the change itself. */
   readonly asked: string[] = [];
   private isPressed = false;
+  private isFilling = false;
 
   constructor(
     private readonly page: Page,
@@ -680,12 +681,19 @@ export class ChangeWatch {
     if (req.redirectedFrom() || !URL.canParse(req.url())) return;
     const url = new URL(req.url());
     const what = `${req.method()} ${url.pathname}`.slice(0, 120);
-    const isChange = mayBeChange(req);
+    // A page reports with a beacon that somebody was there. While a field is filled in, it can be what was typed.
+    const isKept = this.isFilling && req.resourceType() === "ping" && req.method() === "POST" && URL.canParse(this.page.url()) && isSameSiteHost(url.hostname, new URL(this.page.url()).hostname) && !COUNTER_HOST_RE.test(url.hostname);
+    const isChange = isKept || mayBeChange(req);
     if (isChange || (this.isPressed && /^(?:document|fetch|xhr)$/.test(req.resourceType()) && !COUNTER_HOST_RE.test(url.hostname))) this.asked.push(what);
     if (!isChange) return;
     this.changes.push(what);
     this.onChange?.(what);
   };
+
+  /** Something is typed or chosen from now on, until something is pressed. */
+  noteFilling(isOn: boolean): void {
+    this.isFilling = isOn;
+  }
 
   /** Something is pressed now that is not the last press. */
   notePress(): void {

@@ -1,0 +1,22 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "webrail"
+version = "0.1.0"
+description = "Run saved web actions from Python and from Browser Use agents, through the local webrail server."
+readme = "README.md"
+requires-python = ">=3.10"
+license = "MIT"
+dependencies = []
+
+[project.optional-dependencies]
+browser-use = ["browser-use>=1.0; python_version >= '3.11'"]
+
+[project.urls]
+Homepage = "https://webrail.dev"
+Source = "https://github.com/webrail-dev/webrail"
+
+[tool.hatch.build.targets.wheel]
+packages = ["webrail"]

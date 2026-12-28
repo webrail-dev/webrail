@@ -545,7 +545,7 @@ export const Tier1HttpSchema = z.object({
 });
 
 /** What a button or a field is called, so that it is found again where it moved to. */
-const NamedControlSchema = z.object({ role: z.string().max(20), name: z.string().min(1).max(80), near: z.string().max(80).optional(), /** Mark of what stands in the box around it. */ row: z.string().max(24).optional(), /** Mark of what stands around that. */ around: z.string().max(24).optional(), entry: z.boolean().optional(), freely: z.boolean().optional(), /** Mark of the kinds of boxes around it. */ place: z.string().max(24).optional(), /** Marks of where it stands, seen from the heading of the page. */ spots: z.array(z.string().max(24)).max(20).optional(), /** Marks of rows on other pages that somebody has said yes to. */ rows: z.array(z.string().max(24)).max(50).optional(), /** Any number may stand in the name. */ anyNumber: z.boolean().optional(), /** No other had this name when it was saved. */ alone: z.boolean().optional() });
+const NamedControlSchema = z.object({ role: z.string().max(20), name: z.string().min(1).max(80), near: z.string().max(80).optional(), /** Mark of what stands in the box around it. */ row: z.string().max(24).optional(), /** Mark of what stands around that. */ around: z.string().max(24).optional(), /** Short marks of what the page says apart from that. */ rest: z.string().max(60_000).optional(), entry: z.boolean().optional(), freely: z.boolean().optional(), /** Mark of the kinds of boxes around it. */ place: z.string().max(24).optional(), /** Marks of where it stands, seen from the heading of the page. */ spots: z.array(z.string().max(24)).max(20).optional(), /** Marks of rows on other pages that somebody has said yes to. */ rows: z.array(z.string().max(24)).max(50).optional(), /** Any number may stand in the name. */ anyNumber: z.boolean().optional(), /** No other had this name when it was saved. */ alone: z.boolean().optional() });
 
 export const DomStepSchema = z.discriminatedUnion("action", [
   z.object({
@@ -1224,6 +1224,15 @@ export function scrubUrlPathTokens(urlTemplate: string, typed?: SecretParts): {
   }
 
   const segments = pathPart.split("/");
+  // Two numbers in one address are two inputs. Under one name neither page could ever be opened again.
+  const named = new Map<string, string>([...pathPart.matchAll(/\{\{(\w+)\}\}/g)].map(([slot, name]) => [name!, slot]));
+  const nameFor = (wanted: string, value: string): string => {
+    for (let n = 1; ; n++) {
+      const name = n === 1 ? wanted : `${wanted}_${n}`;
+      if (!named.has(name)) named.set(name, value);
+      if (named.get(name) === value) return name;
+    }
+  };
   const nextSegments = segments.map((seg, idx) => {
     if (!seg || seg.includes("{{")) return seg;
     const decoded = decodeMultiSafe(seg, 5);
@@ -1249,10 +1258,7 @@ export function scrubUrlPathTokens(urlTemplate: string, typed?: SecretParts): {
       }
     }
     if (precededBySensitive || (isSensitiveSecretValue(decoded) && !isNameOfPage(decoded)) || typed?.isSecretPath(decoded)) {
-      const name = toSafeTemplateParamName(
-        precededBySensitive ? `${prevSeg}_token` : "path_token",
-        "path_token",
-      );
+      const name = nameFor(toSafeTemplateParamName(precededBySensitive ? `${prevSeg}_token` : "path_token", "path_token"), decoded);
       scrubbed.push(name);
       return `{{${name}}}`;
     }
@@ -1538,6 +1544,9 @@ function scrubUrlFragment(
   }
   return { fragment: `#${rawFrag}`, count: 0 };
 }
+
+/** An address with an input in the place of everything that would not be saved. */
+export const scrubAddress = (address: string): string => scrubCredentialsFromUrl(address, () => {}).urlTemplate;
 
 function scrubCredentialsFromUrl(
   urlTemplate: string,

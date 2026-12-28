@@ -1,5 +1,7 @@
 import { backToSteps, describeRun, isAsRecorded, isPersonal, keysAmong, learnFromRun, markOfPage, PAGE_CHANGED, quoteShown, wrongPage, withDefaults } from "../compiler/action-path.js";
 import { boxesOf, isToldNotAsked, noteAnswered, noteBox } from "./asked-once.js";
+import { fillAddress, sameAddress, withAddressInputs } from "../sites/address-parts.js";
+import { isWithoutRest } from "./rest-of-page.js";
 import { askedWith, seenByOf, showing, takeTurn, waitUntilShown } from "../sites/read-back.js";
 import { applyAnswer, ask, bothSay, boxFrom, closeQuestion, enteredFrom, markLines, markOfSteps, marksOfSent, newInAnswer, NOT_SENT, pageSays, readQuestion, saidInAnswer, StepQuestion, type Answer } from "../compiler/judging.js";
 import { bringSignedInActions, offerShape } from "../registry/signed-in-share.js";
@@ -793,6 +795,28 @@ function assertOnOwnSite(url: string, bp: Blueprint): void {
 /** The site answered with a page, and what the action reads was not on it. */
 const isPageOtherwiseIn = (res: { reason: string; status?: number }): boolean => PAGE_CHANGED_RE.test(res.reason) && !((res.status ?? 200) >= 400);
 
+/** How a run begins to say that the last press never came. */
+const STOPPED = "Stopped before the last press";
+
+/** The answer of a run that may only read, for an action that would change something. Nothing was sent. */
+function refusedToChange(bp: Blueprint, mode: "direct" | "browser", start: number): RunResult {
+  return {
+    ok: false,
+    blueprintId: bp.id,
+    version: bp.version,
+    actionKind: "write",
+    mode,
+    healed: false,
+    latencyMs: Math.round(performance.now() - start),
+    llmTokensUsed: 0,
+    estimatedCostUsd: 0,
+    items: [],
+    errorCode: "WRITE_NOT_ALLOWED",
+    error: "This action changes something on the site. This run may only read.",
+    remoteRequestSent: false,
+  };
+}
+
 export class WebRailRunner {
   private readonly registry: BlueprintRegistry;
   private sync?: RemoteSyncHooks;
@@ -1544,6 +1568,7 @@ export class WebRailRunner {
       }
 
       const plan = prepared.plan;
+      if (opts.onlyReads && plan.isEffectiveWrite) return { ...refusedToChange(bp, "browser", start), stepsExecuted: 0, filesAttached: 0, submitted: false };
       // Always evaluate active policy & writePolicyBridge AFTER resolveParams (plan.resolvedParams)
       const inTabSkipPolicy = opts.skipPolicy ?? this.skipPolicy;
       const inTabCallerCtx = getPolicyContextFromChecker(opts.policyCheck);
@@ -2087,7 +2112,7 @@ export class WebRailRunner {
     const inUse = (name: string) => this.getBlueprintWithProjectOverlay(site, name, { orgId: this.registry.getScopeOrgId(), cwd: opts.cwd, disableProjectOverlay: opts.disableProjectOverlay });
     // An action of the project with the same name is another one.
     if (!seenBy || JSON.stringify(inUse(intent)?.tier2_dom?.steps) !== JSON.stringify(bp.tier2_dom?.steps)) return act(opts);
-    const params = withDefaults(bp, given);
+    const params = { ...withDefaults(bp, given), ...this.addressOf(bp, given, opts).params };
     const [begin] = bp.tier2_dom?.steps ?? [];
     let page: string | undefined;
     try {
@@ -2099,8 +2124,11 @@ export class WebRailRunner {
       const res = await act(opts);
       return res.check || res.dryRun || res.fromCache || res.idempotentReplay ? res : { ...res, check: `${why}, so nobody has looked whether it was done now.` };
     };
-    const asked = askedWith(seenBy, params, page);
-    if (!asked) return without(`It is not certain what ${seenBy.intent} has to be asked with for this page`);
+    const askedFor = askedWith(seenBy, params, page);
+    const lookedAt = askedFor && inUse(seenBy.intent);
+    const there = lookedAt ? sameAddress(bp, page, lookedAt, askedFor, { vault: opts.vault ?? this.defaultVault, registryDir: this.registry.dir }) : {};
+    if (!askedFor || !there) return without(`It is not certain what ${seenBy.intent} has to be asked with for this page`);
+    const asked = { ...askedFor, ...there };
     /** What stands under that name can have become something else since. It is only ever read, and gets no approval of this change. */
     const onlyReads = () => {
       const reading = inUse(seenBy.intent);
@@ -2125,6 +2153,8 @@ export class WebRailRunner {
       if (before > 0 && first.items.length <= 1) return await without(`${seenBy.intent} showed the same before this`);
       const { newWords, ...res } = await act({ ...opts, isReadBack: true });
       if (res.dryRun || res.fromCache || res.idempotentReplay || res.fromVcrReplay || res.remoteRequestSent === false || (!res.ok && res.errorCode !== "WRITE_OUTCOME_UNCERTAIN")) return res;
+      // The last press never came. What a step before it has changed already does not make it done.
+      if (!res.ok && res.error?.startsWith(STOPPED)) return res;
       const seen = await waitUntilShown(seenBy, params, asked, before, Math.max(Date.now() + 4_000, Math.min(end, Date.now() + 15_000)), read);
       const storageKey = opts.idempotencyKey ? this.reservedAs.get(`${bp.id}\0${opts.idempotencyKey}`) : undefined;
       if (seen.shown) {
@@ -2206,7 +2236,9 @@ export class WebRailRunner {
       return { ...base, ok: false, items: [], errorCode: "INVALID_PARAMS", error: `${next} Nothing was sent.` };
     }
     closeQuestion(question.id);
-    this.registry.save({ ...bp, tier2_dom: next });
+    // A request that was learned before anybody had looked at the rest of the page is learned again.
+    const { tier1_http: _unseen, ...through } = bp;
+    this.registry.save({ ...(isWithoutRest(bp) ? through : bp), tier2_dom: next } as Blueprint);
     // It was asked about the site, so the other actions of the site do not ask it again.
     if (question.about === "cover" && question.isAtStart) noteBox(bp.domain, boxFrom(question, answer));
     if (question.about === "result" && answer.yes) noteAnswered(bp.domain);
@@ -2233,6 +2265,15 @@ export class WebRailRunner {
     } catch {
       return null;
     }
+  }
+
+  /** What belongs into the address of the page and is kept on this computer. Never for a shared action or for somebody else's. */
+  private addressOf(bp: Blueprint, given: ParamsMap, opts: RunOptions) {
+    const own = this.registry.get(bp.domain, bp.intent);
+    // A folder that somebody else wrote can hold an action of the same name that goes elsewhere.
+    const isSame = own !== null && own !== undefined && JSON.stringify([own.id, own.tier1_http, own.tier2_dom?.steps]) === JSON.stringify([bp.id, bp.tier1_http, bp.tier2_dom?.steps]);
+    const isOwn = isSame && !bp.catalogTrust && !opts.tenantScope && !this.disableVault && !this.disableSessionStore;
+    return fillAddress(bp, given, isOwn ? { vault: opts.vault ?? this.defaultVault, registryDir: this.registry.dir } : null);
   }
 
   private refuseUnusedInputs(bp: Blueprint, given: ParamsMap, isWrite: boolean, opts: RunOptions): RunResult | null {
@@ -2808,10 +2849,13 @@ export class WebRailRunner {
     // Normalize `q <-> query` aliases and materialize explicit read-only `opts.limit` into declared
     // `limit` inputs BEFORE required-param validation and write classification. Write blueprints
     // NEVER inherit `opts.limit` / implicit CLI or MCP defaults / MCP `INTERNAL_SCAN_LIMIT`.
+    bp = withAddressInputs(bp);
     const effectiveProvidedParams: ParamsMap = normalizeBlueprintProvidedParams(bp, providedParams, {
       limit: opts.limit,
       limitIsDisplayOnly: opts.limitIsDisplayOnly,
     });
+    const address = this.addressOf(bp, effectiveProvidedParams, opts);
+    Object.assign(effectiveProvidedParams, address.params);
 
     // Determine unified write/mutation classification BEFORE parameter resolution (with caller params!)
     // so required write inputs NEVER fall back to defaults and dynamic mutating params trigger write guardrails!
@@ -2887,6 +2931,7 @@ export class WebRailRunner {
         missingRequired.push(key);
       }
     }
+    for (const name of address.missing) if (!missingRequired.includes(name)) missingRequired.push(name);
     if (missingRequired.length > 0) {
       const missingKey = missingRequired[0];
       const getProd = this.registry.get(bp.domain, "get_product", { orgId: effectiveTenant });
@@ -3015,23 +3060,7 @@ export class WebRailRunner {
     if (!isEffectiveWrite && isEffectiveWriteBlueprint(bp, params)) {
       isEffectiveWrite = true;
     }
-    if (opts.onlyReads && isEffectiveWrite) {
-      return {
-        ok: false,
-        blueprintId: bp.id,
-        version: bp.version,
-        actionKind: "write",
-        mode: "direct",
-        healed: false,
-        latencyMs: Math.round(performance.now() - start),
-        llmTokensUsed: 0,
-        estimatedCostUsd: 0,
-        items: [],
-        errorCode: "WRITE_NOT_ALLOWED",
-        error: "This action changes something on the site. Only actions that read can be watched.",
-        remoteRequestSent: false,
-      };
-    }
+    if (opts.onlyReads && isEffectiveWrite) return refusedToChange(bp, "direct", start);
     const rawLimit =
       opts.limit ??
       (typeof params.limit === "number"
@@ -3905,6 +3934,8 @@ export class WebRailRunner {
       skipNonBinaryTier1ForDownload ||
       // The request was proven for one product and one size. Another one has other numbers.
       !isAsRecorded(bp, params) ||
+      // Nobody has looked at what else stood on the page. Once through the page it is asked about.
+      isWithoutRest(bp) ||
       (!opts.forceDirect &&
         Boolean(bp.tier2_dom) &&
         bp.telemetry.preferredMode === "browser" &&
@@ -4020,6 +4051,7 @@ export class WebRailRunner {
             policyPath: opts.policyPath,
             skipPolicy: effectiveSkipPolicy,
             actionKind: "read",
+            contract: healed.repairedBlueprint.outputContract,
             isOwnPage: Boolean(bp.sessionRequired) && bp.visibility === "private" && !fromProjectOverlay,
             deadlineAt: Date.now() + timeoutMs,
             ...(sessionActive && activeSessionMgr ? { sessionManager: activeSessionMgr, sessionDomain, sessionProfile: effectiveSessionProfile } : {}),
@@ -5081,6 +5113,7 @@ export class WebRailRunner {
             policyPath: opts.policyPath,
             skipPolicy: effectiveSkipPolicy,
             actionKind: isEffectiveWrite ? "write" : "read",
+            ...(isEffectiveWrite ? {} : { contract: bp.outputContract }),
             ...(activeSessionMgr
               ? {
                   sessionManager: activeSessionMgr,
@@ -5607,6 +5640,9 @@ export class WebRailRunner {
             open?.asked.about === "cover"
               ? ', or "yes": true to go on without answering the box, with "anyNumber": true when only a number in it changes, such as the time that is left'
               : `, with "anyNumber": true when only a number in its name changes from time to time, ${open?.asked.about === "control" && (open.asked.isOnly || open.asked.isMoved) ? `or "yes": true when it is the right one${open.asked.isElsewhere ? "" : " whatever stands beside it"}, ` : ""}or "yes": false when this step is not needed any more`;
+          // What stands beside the only one is often what the action itself changes. With "press" only what stands there now is right.
+          const isOnlyOne = open?.asked.about === "control" && open.asked.isOnly && !open.asked.isElsewhere;
+          const isRest = open?.asked.about === "control" && open.asked.isRest;
           return {
             ok: false,
             blueprintId: bp.id,
@@ -5619,11 +5655,15 @@ export class WebRailRunner {
             estimatedCostUsd: 0,
             items: [],
             errorCode: isBegun ? "WRITE_OUTCOME_UNCERTAIN" : /^PAYMENT_/.test(msg) ? "PAYMENT_HANDOFF_REQUIRED" : "EXECUTION_FAILED",
-            error: `Stopped before the last press${isBegun ? "" : ", so it was not done"}. ${msg.split("\n")[0]!.replace(/^[A-Z_]+: /, "")}`,
+            error: `${STOPPED}${isBegun ? ", and a step before it may have changed something already" : ", so it was not done"}. ${msg.split("\n")[0]!.replace(/^[A-Z_]+: /, "")}`,
             remoteRequestSent: isBegun,
             ...(question ? { question } : {}),
             recoveryHint: question
-              ? `Run it again with the same values and answer: {"id": "${question.id}", "press": "one of the choices"}${how}. It is remembered. If more has changed, do the task once more with webrail_act and finish with the same intent.`
+              ? isRest
+                ? `Read says, which is new on the page. When it is about the right one, and such words may change from time to time, run it again with the same values and answer: {"id": "${question.id}", "yes": true}. What stands beside the button is compared as before. Answer "press": "${question.choices[0]?.replaceAll('"', '\\"') ?? ""}" when it is right only while exactly this stands there. It is remembered.`
+              : isOnlyOne
+                ? `Look at what stands beside it. When this is the right page, and the words there may change from time to time, run it again with the same values and answer: {"id": "${question.id}", "yes": true}. It counts for this button only. Answer "press": "one of the choices" when it is right only while exactly this stands there, or "yes": false when this step is not needed any more. It is remembered. If more has changed, do the task once more with webrail_act and finish with the same intent.`
+                : `Run it again with the same values and answer: {"id": "${question.id}", "press": "one of the choices"}${how}. It is remembered. If more has changed, do the task once more with webrail_act and finish with the same intent.`
               : msg.startsWith("OTHER_PAGE:")
                 ? "The address may be wrong, or the page is gone. Look at it, and ask again with the address of the page that is meant."
               : "Open the page with webrail_act and look at it. If it changed, do the task there once more and finish with the same intent: that replaces the saved steps.",
@@ -5736,6 +5776,7 @@ export class WebRailRunner {
                         policyPath: opts.policyPath,
                         skipPolicy: effectiveSkipPolicy,
                         actionKind: "read",
+                        contract: saved.outputContract,
                         isOwnPage: Boolean(saved.sessionRequired) && saved.visibility === "private" && !fromProjectOverlay,
                         deadlineAt: Date.now() + remainingBudgetMs(),
                         ...(mustSessionRerun

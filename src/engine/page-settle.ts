@@ -16,8 +16,8 @@ export interface SettleOptions {
 
 export interface PageActivity {
   settle: (opts?: SettleOptions) => Promise<void>;
-  /** For how long the page has asked for nothing. 0 while an answer is still to come. */
-  quietFor: () => number;
+  /** For how long the page has asked for nothing. 0 while an answer is still to come, for up to `openForMs`. */
+  quietFor: (openForMs?: number) => number;
   dispose: () => void;
 }
 
@@ -74,9 +74,9 @@ export function trackPageActivity(page: Page): PageActivity {
         await page.waitForTimeout(POLL_MS);
       }
     },
-    quietFor: () => {
+    quietFor: (openForMs = LONG_POLL_MS) => {
       const now = Date.now();
-      return [...open.values()].some((since) => now - since < LONG_POLL_MS) ? 0 : now - lastChange;
+      return [...open.values()].some((since) => now - since < openForMs) ? 0 : now - lastChange;
     },
     dispose: () => {
       page.off("request", onRequest);

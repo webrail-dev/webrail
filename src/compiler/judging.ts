@@ -1,3 +1,4 @@
+import type { NamedControl } from "../engine/named-control.js";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -496,13 +497,17 @@ interface AskedControl {
   about: "control";
   step: number;
   /** Each one with that name is told by what it stands with. */
-  same?: Array<{ says: string; row?: string; around?: string; near?: string; place?: string; spot?: string }>;
+  same?: Array<{ says: string; row?: string; around?: string; near?: string; place?: string; spot?: string; /** What else the page says: when it is right only with that, and when such words may change. */ rest?: string; restIfAny?: string }>;
   /** It was asked on another page than the one it was saved on, so only where it stands can be the same. */
   isElsewhere?: boolean;
   /** There is only one, and it stands with something else than before. */
   isOnly?: boolean;
   /** Its row is the same, and something else stands around it. */
   isMoved?: boolean;
+  /** The same stands beside it, and the rest of the page says something else. */
+  isRest?: boolean;
+  /** How it is known, when nothing was kept about it in the action itself. */
+  control?: NamedControl;
 }
 /** The steps that a question is about. When they were changed since, it is about something else. */
 export const markOfSteps = (tier2: Pick<Tier2Dom, "steps">): string =>
@@ -640,37 +645,52 @@ export function applyAnswer(tier2: Tier2Dom, question: Question, answer: Answer)
     return { ...tier2, seen: { ...seen, covers: [...seen.covers.filter((c) => c.is !== question.is && c.is !== question.loose), cover].slice(-20) } };
   }
   const step = tier2.steps[question.step];
-  if (!step || !("control" in step) || !step.control) return "This step is not there any more.";
+  const known = step && step.action !== "goto" && "selector" in step ? ((step as { control?: NamedControl }).control ?? question.control) : undefined;
+  if (!step || !known) return "This step is not there any more.";
   if (answer.yes === false && !answer.press) {
     const isLast = !tier2.steps.slice(question.step + 1).some((s) => s.action === "click" || s.action === "press");
     return isLast ? "The last press is what the action does, so it cannot be left out." : { ...tier2, steps: tier2.steps.filter((_, i) => i !== question.step) };
   }
+  const withControl = (control: NamedControl) => ({ ...tier2, steps: tier2.steps.map((s, i) => (i === question.step ? ({ ...s, control } as typeof s) : s)) });
+  // Only the rest of the page was asked about. What stands beside it stays as it is known, whatever is answered.
+  if (question.isRest && (answer.yes || answer.press)) {
+    const now = question.same?.[0];
+    if (answer.press && now?.says !== answer.press.trim()) return `Say "yes": true, or press: "${now?.says ?? ""}".`;
+    return withControl({ ...known, rest: answer.press ? now?.rest : now?.restIfAny });
+  }
+  // What was new in the rest of the page was shown with the question, so the answer is about that too. What was not shown
+  // stays as it was.
+  const meant = question.isMoved ? question.same?.find((one) => one.row === known.row) : question.same?.find((one) => one.restIfAny !== undefined);
+  const shownRest = meant?.restIfAny;
+  const anyRest = shownRest === undefined ? {} : { rest: shownRest };
   if (question.isElsewhere && (answer.press || answer.yes)) {
     const one = answer.press ? question.same?.find((s) => s.says === answer.press!.trim()) : question.isOnly ? question.same?.[0] : undefined;
     if (!one?.spot && !one?.row) return `Say which one, as it stands among the choices: ${(question.same ?? []).map((s) => `"${s.says}"`).join(", ")}.`;
     // On the page it was saved on, everything stays as it was.
-    const control = one.spot ? { ...step.control, spots: [...new Set([...(step.control.spots ?? []), one.spot])].slice(-20) } : { ...step.control, rows: [...new Set([...(step.control.rows ?? []), one.row!])].slice(-50) };
+    const control = one.spot ? { ...known, spots: [...new Set([...(known.spots ?? []), one.spot])].slice(-20) } : { ...known, rows: [...new Set([...(known.rows ?? []), one.row!])].slice(-50) };
     return { ...tier2, steps: tier2.steps.map((s, i) => (i === question.step ? ({ ...s, control } as typeof s) : s)) };
   }
   if (answer.yes && !answer.press && question.isMoved) {
     // The same row, whatever stands around it.
-    const { around: _around, ...rest } = step.control;
-    return { ...tier2, steps: tier2.steps.map((s, i) => (i === question.step ? ({ ...s, control: rest } as typeof s) : s)) };
+    const { around: _around, ...rest } = known;
+    return withControl({ ...rest, ...anyRest });
   }
   if (answer.yes && !answer.press && question.isOnly) {
-    // Whatever stands beside it, it is this one.
-    const { row: _row, around: _around, near: _near, place: _place, entry: _entry, ...rest } = step.control;
-    return { ...tier2, steps: tier2.steps.map((s, i) => (i === question.step ? ({ ...s, control: { ...rest, freely: true } } as typeof s) : s)) };
+    // Whatever stands beside it, it is this one. That says nothing about the other buttons of the action: what stands beside
+    // them now has not been shown to anybody. The next customer of a queue is there only after the first press.
+    const { row: _row, around: _around, near: _near, place: _place, entry: _entry, ...rest } = known;
+    return withControl({ ...rest, freely: true, ...anyRest });
   }
   if (!answer.press) return "Say which one to press, or yes: false to leave it out.";
   if (question.same) {
     const one = question.same.find((s) => s.says === answer.press!.trim());
     if (!one) return `Say which one, as it stands among the choices: ${question.same.map((s) => `"${s.says}"`).join(", ")}.`;
-    const { near: _near, row: _row, around: _around, place: _place, ...rest } = step.control;
-    const control = { ...rest, ...(one.near ? { near: one.near } : {}), ...(one.row ? { row: one.row } : {}), ...(one.around ? { around: one.around } : {}), ...(one.place && !rest.entry ? { place: one.place } : {}) };
+    // One of several was chosen, so from now on it is not known by being the only one.
+    const { near: _near, row: _row, around: _around, place: _place, alone, ...rest } = known;
+    const control = { ...rest, ...(alone && question.same.length === 1 ? { alone } : {}), ...(one.near ? { near: one.near } : {}), ...(one.row ? { row: one.row } : {}), ...(one.around ? { around: one.around } : {}), ...(one.place && !rest.entry ? { place: one.place } : {}), ...(one.rest ? { rest: one.rest } : {}) };
     return { ...tier2, steps: tier2.steps.map((s, i) => (i === question.step ? ({ ...s, control } as typeof s) : s)) };
   }
-  const control = { ...step.control, name: answer.press.trim().slice(0, 120), ...(answer.anyNumber ? { anyNumber: true } : {}) };
+  const control = { ...known, name: answer.press.trim().slice(0, 120), ...(answer.anyNumber ? { anyNumber: true } : {}) };
   delete control.near;
   delete control.row;
   delete control.around;

@@ -36,6 +36,7 @@ import {
   type PreFlightStep,
   type Tier2Dom,
 } from "../schema/blueprint.js";
+import { partsTakenOut } from "../sites/address-parts.js";
 export { scrubBlueprintForPublicShare };
 import { isLikelyPaymentCard, LocalBlindVault } from "../vault/local-vault.js";
 import { drawnHtml } from "../engine/page-settle.js";
@@ -255,9 +256,9 @@ export interface SessionRecorderOptions {
 
 export type RecordedActionStep =
   | { action: "goto"; url: string }
-  | { action: "fill"; selector: string; value: string; label?: string; control?: NamedControl }
+  | { action: "fill"; selector: string; value: string; label?: string; control?: NamedControl; /** How it is known when filling it in sends something. */ sent?: NamedControl }
   | { action: "click"; selector: string; label?: string; control?: NamedControl; choice?: Choice }
-  | { action: "select"; selector: string; value: string; label?: string; control?: NamedControl }
+  | { action: "select"; selector: string; value: string; label?: string; control?: NamedControl; sent?: NamedControl }
   | { action: "press"; selector: string; key: string; label?: string; control?: NamedControl }
   | { action: "waitMs"; ms: number };
 
@@ -289,6 +290,8 @@ export interface CompiledRecordingResult {
   sampleParams?: Record<string, string>;
   /** What was typed and chosen, and on which page. Only for what is done right after saving; never stored with the action. */
   entered?: { values: Array<{ input: string; value: string }>; page: string; /** Marks of what the page said when it was done. */ said: string[] };
+  /** The page as it was opened. Only for what is kept on this computer right after saving; never stored with the action and never told. */
+  openedAt?: string;
   failureKind?: PageFailureKind;
   /** The browser got 401 for the page itself, and was not led to a sign-in. */
   isBrowserUnknown?: boolean;
@@ -937,6 +940,10 @@ export function createSessionRecorder(
   let untouched: Array<{ selector: string; value: string; control?: NamedControl }> = [];
   /** What was changed on the site since something was done on the page, and how much of it before the last press. */
   let sentChanges: ChangeWatch | null = null;
+  /** How much may have been changed before the step that is done now, and before each one that is kept. */
+  let changesSoFar = 0;
+  let lastFilledAt = 0;
+  const changesAt = new Map<RecordedActionStep, number>();
   let changesBefore = 0;
   let stepsBegun = 0;
   let ownPresses = 0;
@@ -1814,6 +1821,7 @@ export function createSessionRecorder(
       untouched = beside;
       // What the page sent before anything was done on it is its own affair.
       changesBefore = stepsBegun > 1 ? (sentChanges?.asked.length ?? 0) : 0;
+      sentChanges?.noteFilling(false);
       sentChanges?.notePress();
       lastPress?.stop();
       lastPress = await PressWatch.start(page);
@@ -1866,6 +1874,20 @@ export function createSessionRecorder(
       if (URL.canParse(page.url())) actedOn.add(new URL(page.url()).hostname);
       stepsBegun++;
       if (typeof page.on === "function") sentChanges ??= new ChangeWatch(page);
+      sentChanges?.noteFilling(true);
+      this.countChanges();
+    },
+    /** Some fields save a moment after the last letter. What comes in that moment belongs to the field, and not to the next step. */
+    async settleFilling(): Promise<void> {
+      const last = recordedSteps.at(-1);
+      const left = last && (last.action === "fill" || last.action === "select") ? 1_000 - (Date.now() - lastFilledAt) : 0;
+      if (left > 0) await new Promise((resolve) => setTimeout(resolve, left));
+    },
+    /** What was typed and chosen so far. */
+    filledIn: (): string[] => recordedSteps.flatMap((step) => (step.action === "fill" || step.action === "select" ? [step.value] : [])),
+    /** A key follows in the same field. What came before it was sent by typing. */
+    countChanges(): void {
+      changesSoFar = sentChanges?.changes.length ?? 0;
     },
 
     /** Something was done on the page that cannot be repeated from what is known of it. */
@@ -1876,6 +1898,8 @@ export function createSessionRecorder(
     noteActionStep(step: RecordedActionStep): void {
       const before = recordedSteps.length;
       this.keepActionStep(step);
+      if (recordedSteps.length > before) changesAt.set(recordedSteps.at(-1)!, changesSoFar);
+      if (step.action === "fill" || step.action === "select") lastFilledAt = Date.now();
       if (recordedSteps.length === before && step.action !== "goto") missingStep ??= "a field that is not recorded was filled in";
     },
 
@@ -2014,10 +2038,23 @@ export function createSessionRecorder(
       while (!lastPress.elsewhere && !page.isClosed() && lastPress.age < WATCH_MS) await new Promise((resolve) => setTimeout(resolve, 200));
       const result = await lastPress.result();
       const domain = normalizeDomain(now.domain ?? new URL(result.before.url).hostname);
-      const saved = saveAsSteps({ intent: now.intent, domain, steps: recordedSteps, result, orgId: now.orgId, untouched, hasEarlierChange: changesBefore > 0, hosts: [...actedOn], covers, proof: now.proof, isReadBack: now.isReadBack, elsewhere: lastPress.elsewhere ?? undefined, isSecret: (node) => secrets.isIn(node) });
+      // Some fields save while they are filled in. That is asked about like a press, before the first letter.
+      const steps = recordedSteps.map((step, i): RecordedActionStep => {
+        if ((step.action !== "fill" && step.action !== "select") || !step.sent) return step;
+        const next = recordedSteps.slice(i + 1).find((s) => changesAt.has(s));
+        return (next ? changesAt.get(next)! : (sentChanges?.changes.length ?? 0)) > (changesAt.get(step) ?? 0) ? { ...step, control: step.sent } : step;
+      });
+      const saved = saveAsSteps({ intent: now.intent, domain, steps, result, orgId: now.orgId, untouched, hasEarlierChange: changesBefore > 0, hosts: [...actedOn], covers, proof: now.proof, isReadBack: now.isReadBack, elsewhere: lastPress.elsewhere ?? undefined, isSecret: (node) => secrets.isIn(node) });
       if ("why" in saved) return { why: saved.why, isFinal: now.proof !== undefined };
       const scrubbed = scrubBlueprintCredentials(sanitizeBlueprint(saved.blueprint), secrets).blueprint;
       if (secrets.isIn(scrubbed)) return { why: "a password is part of it" };
+      const [opened, begin] = [saved.blueprint.tier2_dom?.steps[0], scrubbed.tier2_dom?.steps[0]];
+      const openedAt = opened?.action === "goto" ? opened.urlTemplate : undefined;
+      // What was taken out of the address must not stand in the words about it either.
+      const taken = openedAt && begin?.action === "goto" ? Object.values(partsTakenOut(begin.urlTemplate, openedAt)) : [];
+      for (const [name, input] of Object.entries(scrubbed.inputs)) {
+        if (input.description) scrubbed.inputs[name] = { ...input, description: taken.reduce((text, value) => text.replaceAll(value, "..."), input.description) };
+      }
       const [proof] = scrubbed.tier2_dom!.shows ?? [];
       // Only what is shown is answered. The rest is asked when it comes again.
       const lines = proof ? [] : saved.lines.filter((l) => !l.isFact).slice(0, 40).map(({ is, text }) => ({ is, ...(secrets.isIn(text) || isPersonal(text) ? {} : { text }) }));
@@ -2040,6 +2077,7 @@ export function createSessionRecorder(
           verifiedDirect: false,
           llmTokensUsed: 0,
           sampleItems: [],
+          ...(openedAt ? { openedAt } : {}),
           entered: { values: saved.entered.filter((e) => !secrets.isIn(e.value)).map(({ input, value }) => ({ input, value })), page: scrubbed.tier2_dom!.steps[0]?.action === "goto" ? scrubbed.tier2_dom!.steps[0].urlTemplate : result.before.url, said: [...new Set(saved.lines.flatMap((l) => (l.isFact ? [] : l.is)))].slice(0, 3_000) },
           ...(question ? { question: { id: question, asks: "Did it work?", says: lines.flatMap((l) => l.text ?? []), contentTrust: "untrusted_web_content" as const } } : {}),
           summary:
@@ -2222,12 +2260,12 @@ export function createSessionRecorder(
               const u = new URL(urlTpl);
               const qParts: string[] = [];
               for (const [k, v] of u.searchParams.entries()) {
-                if (
-                  isPaymentPciParamKey(k) ||
-                  isPaymentCardText(v) ||
-                  isSensitiveParamKey(k) ||
-                  isSensitiveSecretValue(v)
-                ) {
+                if (isPaymentPciParamKey(k) || isPaymentCardText(v)) continue;
+                // Without it the address is that of another page. It is not saved, and has to be known at the run.
+                if (isSensitiveParamKey(k) || isSensitiveSecretValue(v)) {
+                  const name = k.replace(/[^a-zA-Z0-9_]+/g, "_").slice(0, 48) || "auth_token";
+                  qParts.push(`${encodeURIComponent(k)}={{${name}}}`);
+                  extraInputs[name] ??= { type: "string", required: true, description: `Runtime credential/token parameter (${name}); never stored in blueprints.` };
                   continue;
                 }
                 const matched = valueToParam.get(v.trim().toLowerCase());
@@ -3369,7 +3407,7 @@ export function createSessionRecorder(
         } else if (groups.length >= 2) {
           // Reject unresolved competing distinct mutating operations (even if one has a richer response)
           return failWriteCompilation(
-            `Ambiguous multi-write session: multiple distinct mutating operations (${groups.map((g) => (g.opDiscriminator ? `${g.pathname}#${g.opDiscriminator}` : g.pathname)).join(", ")}) were recorded without a uniquely matching intent.`,
+            `Ambiguous multi-write session: multiple distinct mutating operations (${groups.map((g) => (g.opDiscriminator ? `${g.pathname}#${g.opDiscriminator}` : g.pathname)).join(", ")}) were recorded without a uniquely matching intent. If the page has not saved the change yet, do what saves it, such as pressing its button or leaving the field, and finish again.`,
           );
         } else if (groups.length === 1) {
           selectedWriteGroup = groups[0]!;

@@ -71,8 +71,13 @@ export function interpolateTemplate(
   params: Record<string, string | number | boolean>,
   encodeUri = false,
 ): string {
-  return template.replace(/\{\{\s*(json:)?([a-zA-Z0-9_]+)\s*\}\}/g, (_match, isJson, key) => {
+  // A part of a path that nobody knows makes another page of it: /c//notes can be the page of everybody. An action can
+  // say itself that a part may be empty, such as the folder at the top.
+  const path = encodeUri ? /^https?:\/\/[^/?#]*([^?#]*)/i.exec(template) : null;
+  const pathEnd = path ? path[0].length : 0;
+  return template.replace(/\{\{\s*(json:)?([a-zA-Z0-9_]+)\s*\}\}/g, (_match, isJson, key, at: number) => {
     const val = params[key];
+    if (at < pathEnd && (val === undefined || val === null)) throw new Error(`MISSING_REQUIRED_PARAM: the address has no value for ${key}, so it was not opened.`);
     if (isJson) {
       const jsonStr = JSON.stringify(val === undefined || val === null ? "" : val);
       return encodeUri ? encodeURIComponent(jsonStr) : jsonStr;

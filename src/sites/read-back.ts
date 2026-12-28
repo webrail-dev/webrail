@@ -4,6 +4,7 @@ import path from "node:path";
 import { takeFileTurn } from "../config/turns.js";
 import { getUserConfigPath } from "../config/user-config.js";
 import type { Blueprint } from "../schema/blueprint.js";
+import { numbersIn } from "./address-parts.js";
 
 /**
  * How a change is known to be done: whoever did it the first time names a saved reading action that shows it. That action is
@@ -77,6 +78,10 @@ export const takeTurn = (domain: string, profile: string, seenBy: SeenBy, asked:
 /* How it is asked. */
 
 const escaped = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+/** Stands for another number in the address, which is not written down here. */
+const ANOTHER = "\u0001";
+const asPattern = (text: string) => escaped(text).replaceAll(ANOTHER, "[^/?#&=]+");
+const withoutNumbers = (page: string, parts: string[]): string[] => Object.values(numbersIn(page)).reduce((all, number) => all.map((part) => part.replaceAll(number, ANOTHER)), parts);
 
 /** Where a value stands in the address of the page: its parts around it, or why that is not certain. Null when it is not in it. */
 function placesIn(address: string, value: string): { parts: string[] } | "unclear" | null {
@@ -103,7 +108,7 @@ export function askedWith(seenBy: SeenBy, params: Record<string, unknown>, page:
     else {
       const [first = "", ...others] = from.parts;
       // Where it stood more than once it has to be the same everywhere again.
-      const found = new RegExp(`^${escaped(first)}([^/?#&=]+)${others.map(escaped).join("\\1")}$`, "u").exec(page ?? "");
+      const found = new RegExp(`^${asPattern(first)}([^/?#&=]+)${others.map(asPattern).join("\\1")}$`, "u").exec(page ?? "");
       if (!found) return null;
       try {
         asked[name] = decodeURIComponent(found[1]!);
@@ -152,7 +157,7 @@ export async function learnSeenBy(
     if ((inputs.length > 0 && !input) || (input && place !== null && !isNamedAlike(input, name)) || (!input && place === "unclear")) {
       return { why: `it is not certain where ${name} comes from for another one, because "${value.slice(0, 60)}" stands in more than one place. Name a reading that is asked with something else` };
     }
-    params[name] = input ? { input } : place && place !== "unclear" ? place : { is: value };
+    params[name] = input ? { input } : place && place !== "unclear" ? { parts: withoutNumbers(done.page, place.parts) } : { is: value };
   }
   const missing = Object.entries(reading.inputs).filter(([name, def]) => name !== "limit" && def.required && def.default === undefined && !params[name]).map(([name]) => name);
   if (missing.length > 0) return { why: `${said.intent} also needs ${missing.join(", ")}. Give them in params` };

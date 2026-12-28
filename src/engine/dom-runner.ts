@@ -1,6 +1,7 @@
 import crypto from "node:crypto";
 import { isSameSiteHost } from "./public-suffix.js";
-import { isPageAskedFor, mayBeSamePage, standsIn, toItem } from "../compiler/action-path.js";
+import { isPageAskedFor, mayBeSamePage, standsIn, toItem, visibleHtml } from "../compiler/action-path.js";
+import { isWithoutRest, standsInPage } from "./rest-of-page.js";
 import { bothSay, enteredFrom, StepQuestion, hasSent, hasSentAll, isKnownFact, judge, type Verdict } from "../compiler/judging.js";
 import { findControl, noteTyped, pressControl, pressKey, type FoundControl } from "./named-control.js";
 import { ChangeWatch, followSockets, PressWatch, WATCH_MS, type PressResult, type SentPage } from "./press-watch.js";
@@ -15,6 +16,7 @@ import {
   type Blueprint,
   type DomStep,
   type InputParam,
+  type OutputContract,
   type Tier2Dom,
 } from "../schema/blueprint.js";
 import { normalizeDomain } from "../registry/store.js";
@@ -284,6 +286,8 @@ export interface ExecuteTier2DomOptions {
   allowMutatingStepsInCdp?: boolean;
   /** The action was saved from the person's own signed-in browser. See `ownVisit` of the page guard. */
   isOwnPage?: boolean;
+  /** What an answer of this reading action has to have. While the rows have not got it, the list is still to come. */
+  contract?: OutputContract;
   /** Explicit offline flag (defaults to WEBRAIL_OFFLINE env). Blocks all browser egress when true. */
   offline?: boolean;
   /** Explicit output file path or directory for Tier-2 download steps. */
@@ -1489,6 +1493,8 @@ export async function executeTier2Dom(
 
     if (tier2.shows) followSockets(page);
     const activity = (opts.isOwnPage || hasMutatingStep) && typeof page.on === "function" ? trackPageActivity(page) : null;
+    const { contract } = opts;
+    const asks = contract && typeof page.on === "function" ? (activity ?? trackPageActivity(page)) : null;
     // An action that knows what the page shows afterwards needs no rows.
     const { shows } = tier2;
     const lastPressAt = shows ? tier2.steps.map((s) => s.action === "click" || s.action === "press").lastIndexOf(true) : -1;
@@ -1518,6 +1524,7 @@ export async function executeTier2Dom(
     /** How much was asked of the site by what came before the last press. */
     let askedBefore = 0;
     const onPress = () => {
+      changes?.noteFilling(false);
       hasPressedAny = true;
       hasPressedLast = !isBeforeLastPress;
       if (hasPressedLast) askedBefore = changes?.asked.length ?? 0;
@@ -1537,6 +1544,10 @@ export async function executeTier2Dom(
       if (!said || !standsIn(firstPage.html, [...said.heading.split("\n"), ...said.beside, ...said.around].filter(Boolean))) return;
       const asked = await activePage.evaluate(() => performance.getEntriesByType("resource").flatMap((e) => (/^(?:xmlhttprequest|fetch|beacon)$/.test((e as PerformanceResourceTiming).initiatorType) ? [e.name] : []))).catch(() => null);
       const { hostname } = new URL(firstPage.url);
+      // Whatever stands on the page and not in what the site sent for it came another way, and the page that is looked at
+      // alone would be the same for somebody else.
+      const visible = visibleHtml(firstPage.html);
+      if (!said.rest || !standsInPage(said.kept, said.rest, (pieces) => standsIn(firstPage!.html, pieces), (visible.match(/\schecked\b|aria-(?:checked|pressed|selected)="?true|aria-current/gi) ?? []).length)) return;
       sentPage = { html: firstPage.html, hasAsked: asked === null || asked.some((url) => URL.canParse(url) && isSameSiteHost(new URL(url).hostname, hostname)) };
     };
     const [begin] = tier2.steps;
@@ -1555,13 +1566,17 @@ export async function executeTier2Dom(
       const { pathname, search } = new URL(url);
       throw new Error(isIt ? `OTHER_PAGE: The page that was asked for answers with status ${status}${named}, so nothing was typed or pressed there.` : `OTHER_PAGE: The page that was asked for led to ${`${pathname}${search}`.slice(0, 200)}${named}, so nothing was typed or pressed there. If that is the page that is meant, ask for its own address.`);
     };
+    /** What this run has typed and chosen so far, cut like what was kept of it when it was taught. */
+    const filledIn: string[] = [];
+    const firstField = tier2.steps.findIndex((s) => s.action === "fill" || s.action === "select");
+    const firstUnseen = firstField >= 0 && isWithoutRest({ tier2_dom: tier2 }) && !tier2.steps.slice(0, firstField).some((s) => s.action === "click" || s.action === "press") ? firstField : -1;
     /** The control of a step that knows what it is called, also where it moved to. */
     const controlOf = async (step: Extract<DomStep, { action: "fill" | "select" | "click" | "press" }>, index: number, waitMs?: number) => {
       if (!shows && !step.control) return null;
       stayOnSite();
       await stayOnPage();
       const name = step.control && interpolateTemplate(step.control.name, params, false);
-      const found = await findControl(activePage, { index, isElsewhere, ...step, ...(name ? { control: { ...step.control!, name } } : { control: undefined }) }, waitMs);
+      const found = await findControl(activePage, { index, isElsewhere, canAsk: shows !== undefined, entered: filledIn, ...(index === firstUnseen ? { isUnseen: true } : {}), ...step, ...(name ? { control: { ...step.control!, name } } : { control: undefined }) }, waitMs);
       if (found.movedTo) moved.push({ index, selector: found.movedTo });
       return found;
     };
@@ -1674,21 +1689,30 @@ export async function executeTier2Dom(
             await noteTyped(activePage.locator(step.selector).first());
             break;
           }
-          const field = (await controlOf(step, index))?.at;
+          const found = await controlOf(step, index);
+          // This one sends while it is filled in, so it gets the last look that a button gets.
+          changes?.noteFilling(true);
+          if (step.control?.rest !== undefined && found && !(await found.isStill())) throw new Error("STEP_NOT_FOUND: What stands beside the field changes all the time, so it is not clear for whom it would be filled in.");
+          const field = found?.at;
           notifyPersistSent();
           notifyBeforeStep();
           await (field ? field.fill(val, { timeout: 8000 }) : activePage.fill(step.selector, val, { timeout: 8000 }));
           if (field) await noteTyped(field);
+          filledIn.push(val.slice(0, 200));
           break;
         }
         case "select": {
           const val = interpolateTemplate(step.valueTemplate, params, false);
           assertZeroPciDomStep(step, val);
-          const list = (await controlOf(step, index))?.at;
+          const found = await controlOf(step, index);
+          changes?.noteFilling(true);
+          if (step.control?.rest !== undefined && found && !(await found.isStill())) throw new Error("STEP_NOT_FOUND: What stands beside the list changes all the time, so it is not clear for whom it would be chosen.");
+          const list = found?.at;
           notifyPersistSent();
           notifyBeforeStep();
           await (list ? list.selectOption(val, { timeout: 8000 }) : activePage.selectOption(step.selector, val, { timeout: 8000 }));
           if (list) await noteTyped(list);
+          filledIn.push(val.slice(0, 200));
           break;
         }
         case "click": {
@@ -1752,11 +1776,17 @@ export async function executeTier2Dom(
         }
         case "press": {
           assertZeroPciDomStep(step);
-          const field = await controlOf(step, index);
+          const { checkPaymentKeyPress } = await import("./act-session.js");
+          const field = await controlOf(step, index).catch(async (err: unknown) => {
+            // As with a button: that the page asks for money now is more important than what else has changed on it.
+            const only = err instanceof StepQuestion ? err.only : undefined;
+            const pays = only && (await only.focus({ timeout: 2_000 }).then(() => true, () => false)) ? await checkPaymentKeyPress(activePage, step.key) : null;
+            throw pays?.errorCode === "PAYMENT_HANDOFF_REQUIRED" ? new Error(`${pays.errorCode}: ${pays.error}`) : err;
+          });
           const at = field?.at;
           if (at && shows) {
             await at.focus({ timeout: 4_000 });
-            const pays = await (await import("./act-session.js")).checkPaymentKeyPress(activePage, step.key);
+            const pays = await checkPaymentKeyPress(activePage, step.key);
             if (pays) throw new Error(`${pays.errorCode}: ${pays.error}`);
           }
           if (index === lastPressAt) await startWatch(field);
@@ -1862,6 +1892,19 @@ export async function executeTier2Dom(
       if (search?.held && text && isAsBefore(search.rows) && !now?.every((row) => row.toLowerCase().includes(text))) throw new Error(search.held);
     }
 
+    const hasRowsToRead = Boolean(tier2.itemSelector?.trim()) && Object.keys(tier2.fields ?? {}).length > 0;
+    const readList = (from: string, url: string) =>
+      hasRowsToRead ? extractFromHtml(from, tier2.itemSelector, tier2.fallbackItemSelectors, tier2.fields, url, limit, tier2.dedupeBy, { pageUrl: url }) : [];
+    const isAnswer = (from: string) => !contract || !hasRowsToRead || stagedDownloads.length > 0 || verifyOutput(readList(from, activePage.url()), contract, limit).valid;
+
+    const isForThis = async (): Promise<boolean> => {
+      const now = await readRows(activePage, tier2.itemSelector);
+      const isOld = [search?.rows, rowsBeforePress, beforeStep?.rows].some((rows) => rows != null && JSON.stringify(rows) === JSON.stringify(now));
+      const used = JSON.stringify(tier2.steps);
+      const asked = Object.entries(params).filter(([name, value]) => used.includes(`{{${name}`) && String(value).trim() !== "").map(([, value]) => String(value).trim().toLowerCase());
+      return !isOld && (asked.length === 0 || Boolean(now?.some((row) => asked.some((word) => row.toLowerCase().includes(word)))));
+    };
+
     // Re-snapshot content + url + status if a new main-frame navigation response OR document
     // commitment (`framenavigated` / URL change) arrives mid-read, OR while an uncommitted
     // main-frame navigation response (`pendingNav`) has not yet committed to the frame.
@@ -1896,6 +1939,16 @@ export async function executeTier2Dom(
         const isJustOpened = tier2.steps.every((s) => s.action === "goto" || s.action === "waitForSelector");
         if (tier2.itemSelector) await bringInRows(activePage, tier2.itemSelector, isJustOpened ? 12 : 2);
         html = await drawnHtml(activePage);
+        // One line that says something else can stand where the list will be. It goes by what is read and not by such words.
+        const until = Math.min((rowsUntil ??= Date.now() + ROWS_SETTLE_MS), opts.deadlineAt ?? Infinity);
+        const atFirst = html;
+        while (asks && !held && !search?.held && !isAnswer(html) && asks.quietFor(ROWS_SETTLE_MS) < 1_500 && Date.now() < until) {
+          throwIfAborted(opts.signal);
+          await activePage.waitForTimeout(200);
+          html = await drawnHtml(activePage);
+        }
+        // What came later is an answer only when it says so: it is not the list from before the search, and one of what was asked for stands in it.
+        if (html !== atFirst && isAnswer(html) && !(await isForThis())) html = atFirst;
         finalUrl = activePage.url();
       } catch (err) {
         if (snapAttempt < 3) {
@@ -1949,21 +2002,7 @@ export async function executeTier2Dom(
     })();
 
     throwIfAborted(opts.signal);
-    const hasDomExtraction =
-      Boolean(tier2.itemSelector && tier2.itemSelector.trim()) &&
-      Object.keys(tier2.fields ?? {}).length > 0;
-    const domItems = hasDomExtraction
-      ? extractFromHtml(
-          html,
-          tier2.itemSelector,
-          tier2.fallbackItemSelectors,
-          tier2.fields,
-          effectiveDocUrl,
-          limit,
-          tier2.dedupeBy,
-          { pageUrl: effectiveDocUrl },
-        )
-      : [];
+    const domItems = readList(html, effectiveDocUrl);
 
     let downloads: DownloadedFile[];
     if (opts.stageDownloadsOnly) {

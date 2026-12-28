@@ -1,3 +1,4 @@
+import { withoutRest } from "../engine/rest-of-page.js";
 import net from "node:net";
 import { isDeepStrictEqual } from "node:util";
 import {
@@ -170,7 +171,8 @@ export type PreparedShare = { ok: true; blueprint: Blueprint } | { ok: false; re
  * An action whose request only works with values that must stay here is not shared at all, because
  * without them it would return something else under the same name.
  */
-export function prepareShare(bp: Blueprint): PreparedShare {
+export function prepareShare(given: Blueprint): PreparedShare {
+  const bp = withoutRest(given);
   const t1 = bp.tier1_http;
   if (!t1) return { ok: false, reason: "It only works through browser steps, which are not shared." };
   if (t1.answer) return { ok: false, reason: "It was saved from what was done on a page, and what the page says can be about one person." };
@@ -424,7 +426,7 @@ export function createRemoteSyncHooks(
             if (!apiKey || isMadeInOwnChrome(bp)) return false;
             const url = `${base}/v1/actions/private`;
             const scrubbedPrivate = scrubBlueprintCredentials({
-              ...bp,
+              ...withoutRest(bp),
               visibility: "private",
             }).blueprint;
             const res = await fetch(url, {
