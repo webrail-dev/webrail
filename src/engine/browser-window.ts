@@ -188,7 +188,7 @@ const isQuestion = (page: Page): Promise<boolean> =>
     .evaluate(() => {
       const frames = "iframe[src*='captcha' i],iframe[src*='challenge' i],iframe[title*='captcha' i],iframe[title*='challenge' i],[id*='captcha' i],[class*='captcha' i],[class*='challenge' i],[id*='challenge' i]";
       const words = `${document.title} ${document.body?.innerText.slice(0, 3_000) ?? ""}`;
-      return document.querySelector(frames) !== null || /verif(?:y|ying)|human|\brobot\b|press (?:&|and) hold|just a moment|checking your|one more step|security check|puzzle|사람인지|로봇이|보안 확인/i.test(words);
+      return document.querySelector(frames) !== null || /verif(?:y|ying)|human|\brobot\b|press (?:&|and) hold|just a moment|checking your|one more step|security check|puzzle|\uC0AC\uB78C\uC778\uC9C0|\uB85C\uBD07\uC774|\uBCF4\uC548 \uD655\uC778/i.test(words);
     })
     .catch(() => true);
 

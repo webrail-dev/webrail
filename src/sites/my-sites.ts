@@ -11,6 +11,7 @@ import {
   repairUrls,
   returnsSameList,
 } from "../compiler/repair-proposal.js";
+import { holdUntilTold } from "../config/sharing.js";
 import {
   FULL_BLUEPRINTS_DIR,
   isShareDisabledEnv,
@@ -26,7 +27,7 @@ import type { SessionManager } from "../engine/session-manager.js";
 import { ExecutionLedger } from "../engine/write-guard.js";
 import { createPolicyUrlChecker, loadActivePolicy } from "../policy/policy-engine.js";
 import type { BlueprintRegistry } from "../registry/store.js";
-import { buildSanitizedProofSampleItems, type Blueprint } from "../schema/blueprint.js";
+import type { Blueprint } from "../schema/blueprint.js";
 import { forgetAllBut, lostFields, recallRun, rememberRun } from "./site-memory.js";
 import {
   noteRepair,
@@ -293,8 +294,10 @@ async function findRepair(
     return undefined;
   };
 
-  // Someone on the team, or the shared catalog, may have fixed it already.
-  const theirs = await deps.sync?.pull?.(broken.domain, broken.intent, { isBroken: true }).catch(() => null);
+  // Someone on the team, or the shared catalog, may have fixed it already. A private one only the team can have.
+  const isForEverybody = broken.visibility === "public" && !broken.sessionRequired;
+  const mayLook = isForEverybody || deps.sync?.pushPrivate !== undefined;
+  const theirs = mayLook ? await deps.sync?.pull?.(broken.domain, broken.intent, { isBroken: isForEverybody, isUncounted: !isForEverybody }).catch(() => null) : null;
   if (
     theirs?.tier1_http &&
     theirs.id === broken.id &&
@@ -372,7 +375,7 @@ async function checkSite(
     unread: before?.unread || (before?.state !== state && state !== "unreachable" && state !== "not_checked"),
   });
   const keep = async (next: Blueprint, pulled: boolean, isPointedAt = false, why = "The page changed"): Promise<SiteRecord> => {
-    const saved = await saveRepair(next, deps, { pulled, movedByAgent: isPointedAt && movedTo(bp, next) !== undefined });
+    const saved = await saveRepair(next, deps, { pulled });
     return {
       ...say("fixed", repairNote(saved.version, movedTo(bp, saved), why)),
       unread: true,
@@ -429,7 +432,7 @@ function isStillCurrent(bp: Blueprint, deps: SiteCheckDeps): boolean {
 export async function saveRepair(
   next: Blueprint,
   deps: Pick<SiteCheckDeps, "registry" | "sync">,
-  about: { pulled?: boolean; movedByAgent?: boolean } = {},
+  about: { pulled?: boolean } = {},
 ): Promise<Blueprint> {
   const usedAt = deps.registry.get(next.domain, next.intent)?.updatedAt ?? next.updatedAt;
   updateSiteLog((log) => {
@@ -441,7 +444,8 @@ export async function saveRepair(
   if (!about.pulled) {
     if (saved.visibility === "private") await deps.sync?.pushPrivate?.(saved).catch(() => false);
     else if (!saved.sessionRequired && !isShareDisabledEnv()) {
-      await deps.sync?.push?.(saved, buildSanitizedProofSampleItems(saved), about.movedByAgent ? { movedByAgent: true } : undefined).catch(() => false);
+      if (!deps.sync?.push) holdUntilTold(saved);
+      else await deps.sync.push(saved).catch(() => false);
     }
   }
   return saved;

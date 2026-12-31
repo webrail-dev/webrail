@@ -9,27 +9,28 @@ import { findInPage, runInPage } from "./deep-dom.js";
  */
 
 /** Labels that agree to something. They are the person's to press, always. */
-const AGREES = /continue|allow|authori[sz]e|agree|accept|confirm|approve|grant|계속|허용|동의|확인|승인|続行|許可|同意|继续|允许|weiter|fortfahren|erlauben|zulassen|zustimmen|akzeptieren|autoriser|accepter|continuar|permitir|aceptar|autorizar|consenti|accetta|autorizza/i;
+const AGREES = /continue|allow|authori[sz]e|agree|accept|confirm|approve|grant|\uACC4\uC18D|\uD5C8\uC6A9|\uB3D9\uC758|\uD655\uC778|\uC2B9\uC778|\u7D9A\u884C|\u8A31\u53EF|\u540C\u610F|\u7EE7\u7EED|\u5141\u8BB8|weiter|fortfahren|erlauben|zulassen|zustimmen|akzeptieren|autoriser|accepter|continuar|permitir|aceptar|autorizar|consenti|accetta|autorizza/i;
 /** Labels that end a sign-in or take a way to sign in away. */
 const TAKES_AWAY =
-  /disconnect|un-?link|detach|remov|delet|revok|disabl|de-?activat|(?:turn|switch) ?off|forget|(?:sign|log)(?:ing)?[ -]?(?:out|off)|(?:^|[^a-z])connect(?![a-z]| (?:with|using|via))|해제|삭제|끊|탈퇴|제거|취소|로그아웃|해지|解除|削除|切断|退会|ログアウト|解绑|解綁|取消|删除|刪除|断开|移除|注销|停用|退出|trennen|entfern|lösch|deaktiv|abmeld|widerruf|déconnect|dissoci|supprim|désactiv|retir|révoqu|desconect|desvincul|elimin|borrar|quitar|desactiv|revoc|cerrar|scolleg|disconnett|rimuov|disattiv|ontkoppel|verwijder|loskoppel|uitschakel|uitlog|odłącz|usuń|wyloguj|отключ|удал|отвяз|выйти|remover|excluir|desativar|sair|kaldır|çıkış|gỡ|xóa|đăng xuất/i;
+  /disconnect|un-?link|detach|remov|delet|revok|disabl|de-?activat|(?:turn|switch) ?off|forget|(?:sign|log)(?:ing)?[ -]?(?:out|off)|(?:^|[^a-z])connect(?![a-z]| (?:with|using|via))|\uD574\uC81C|\uC0AD\uC81C|\uB04A|\uD0C8\uD1F4|\uC81C\uAC70|\uCDE8\uC18C|\uB85C\uADF8\uC544\uC6C3|\uD574\uC9C0|\u89E3\u9664|\u524A\u9664|\u5207\u65AD|\u9000\u4F1A|\u30ED\u30B0\u30A2\u30A6\u30C8|\u89E3\u7ED1|\u89E3\u7D81|\u53D6\u6D88|\u5220\u9664|\u522A\u9664|\u65AD\u5F00|\u79FB\u9664|\u6CE8\u9500|\u505C\u7528|\u9000\u51FA|trennen|entfern|lösch|deaktiv|abmeld|widerruf|déconnect|dissoci|supprim|désactiv|retir|révoqu|desconect|desvincul|elimin|borrar|quitar|desactiv|revoc|cerrar|scolleg|disconnett|rimuov|disattiv|ontkoppel|verwijder|loskoppel|uitschakel|uitlog|odłącz|usuń|wyloguj|\u043E\u0442\u043A\u043B\u044E\u0447|\u0443\u0434\u0430\u043B|\u043E\u0442\u0432\u044F\u0437|\u0432\u044B\u0439\u0442\u0438|remover|excluir|desativar|sair|kaldır|çıkış|gỡ|xóa|đăng xuất/i;
+export const takesAway = (label: string) => TAKES_AWAY.test(label);
 /** In a list of accounts, a row that takes one out of it. "Signed out" is said of an account as well. */
-const REMOVES = /remov|delet|forget|삭제|제거|削除|移除|删除|刪除|entfern|lösch|supprim|elimin|borrar|quitar|rimuov|verwijder|usuń|удал|excluir|kaldır|xóa/i;
+const REMOVES = /remov|delet|forget|\uC0AD\uC81C|\uC81C\uAC70|\u524A\u9664|\u79FB\u9664|\u5220\u9664|\u522A\u9664|entfern|lösch|supprim|elimin|borrar|quitar|rimuov|verwijder|usuń|\u0443\u0434\u0430\u043B|excluir|kaldır|xóa/i;
 /** At such an address a provider asks for a permission, and nothing is learned or pressed again there. */
 export const PERMISSION_PLACE = "consent|approv|grant|authori[sz]e|/oauth";
-const asksPermission = (place: string) => new RegExp(PERMISSION_PLACE, "i").test(place) && !/choose|select/i.test(place);
+export const asksPermission = (place: string) => new RegExp(PERMISSION_PLACE, "i").test(place) && !/choose|select/i.test(place);
 const EMAIL_SOURCE = "[\\w.+-]+@[\\w-]+(?:\\.[\\w-]+)+";
 const NAMES: Array<[host: RegExp, name: string]> = [
-  [/(?:^|\.)google\./, "google|구글"],
-  [/(?:^|\.)github\.com$/, "github|깃허브|깃헙"],
-  [/(?:^|\.)(?:microsoftonline|live|microsoft)\.com$/, "microsoft|마이크로소프트"],
-  [/(?:^|\.)apple\.com$/, "apple|애플"],
-  [/(?:^|\.)facebook\.com$/, "facebook|페이스북"],
+  [/(?:^|\.)google\./, "google|\uAD6C\uAE00"],
+  [/(?:^|\.)github\.com$/, "github|\uAE43\uD5C8\uBE0C|\uAE43\uD5D9"],
+  [/(?:^|\.)(?:microsoftonline|live|microsoft)\.com$/, "microsoft|\uB9C8\uC774\uD06C\uB85C\uC18C\uD504\uD2B8"],
+  [/(?:^|\.)apple\.com$/, "apple|\uC560\uD50C"],
+  [/(?:^|\.)facebook\.com$/, "facebook|\uD398\uC774\uC2A4\uBD81"],
   [/(?:^|\.)gitlab\.com$/, "gitlab"],
   [/(?:^|\.)slack\.com$/, "slack"],
   [/(?:^|\.)linkedin\.com$/, "linkedin"],
-  [/(?:^|\.)kakao\.com$/, "kakao|카카오"],
-  [/(?:^|\.)naver\.com$/, "naver|네이버"],
+  [/(?:^|\.)kakao\.com$/, "kakao|\uCE74\uCE74\uC624"],
+  [/(?:^|\.)naver\.com$/, "naver|\uB124\uC774\uBC84"],
 ];
 
 /** The names a provider goes by on sign-in buttons. A label the person pressed names it as well. */
@@ -112,17 +113,17 @@ async function findProviderButton(page: Page | Frame, want: WantedButton & { inF
           "avec|se|connecter|continuer|connexion|inscrire|votre|compte|par|un|le|" +
           "con|com|iniciar|inicia|sesión|sesion|sessão|continuar|entrar|acceder|acesse|ingresar|registrarse|cuenta|conta|tu|su|sua|usar|" +
           "accedi|continua|registrati|tramite|met|inloggen|aanmelden|doorgaan|verder|gaan|med|logga|fortsätt|" +
-          "przez|zaloguj|się|kontynuuj|pomocą|za|z|войти|через|продолжить|с|помощью|ile|giriş|yap|devam|et|đăng|nhập|bằng|tiếp|tục|với" +
+          "przez|zaloguj|się|kontynuuj|pomocą|za|z|\u0432\u043E\u0439\u0442\u0438|\u0447\u0435\u0440\u0435\u0437|\u043F\u0440\u043E\u0434\u043E\u043B\u0436\u0438\u0442\u044C|\u0441|\u043F\u043E\u043C\u043E\u0449\u044C\u044E|ile|giriş|yap|devam|et|đăng|nhập|bằng|tiếp|tục|với" +
           ")$",
         "i",
       );
       const eastern =
-        /(?:계정|아이디)?(?:으로|로)?\s*(?:간편|빠르게|빠른)?\s*(?:\d초\s*만에)?\s*(?:계속|로그인|시작|회원 ?가입|가입|이용)(?:하기|하세요)?|간편|소셜|계정|아이디|톡(?=으로|로|\s|$)|최근에?|(?:を使用して|で)?(?:ログイン|サインイン|サインアップ|続ける|続行|新規登録|登録|始める|はじめる)(?:する)?|アカウント|使用|通过|透過|账号|帐号|账户|帳號|登录|登入|继续|繼續|注册|註冊|一键|快捷/g;
+        /(?:\uACC4\uC815|\uC544\uC774\uB514)?(?:\uC73C\uB85C|\uB85C)?\s*(?:\uAC04\uD3B8|\uBE60\uB974\uAC8C|\uBE60\uB978)?\s*(?:\d\uCD08\s*\uB9CC\uC5D0)?\s*(?:\uACC4\uC18D|\uB85C\uADF8\uC778|\uC2DC\uC791|\uD68C\uC6D0 ?\uAC00\uC785|\uAC00\uC785|\uC774\uC6A9)(?:\uD558\uAE30|\uD558\uC138\uC694)?|\uAC04\uD3B8|\uC18C\uC15C|\uACC4\uC815|\uC544\uC774\uB514|\uD1A1(?=\uC73C\uB85C|\uB85C|\s|$)|\uCD5C\uADFC\uC5D0?|(?:\u3092\u4F7F\u7528\u3057\u3066|\u3067)?(?:\u30ED\u30B0\u30A4\u30F3|\u30B5\u30A4\u30F3\u30A4\u30F3|\u30B5\u30A4\u30F3\u30A2\u30C3\u30D7|\u7D9A\u3051\u308B|\u7D9A\u884C|\u65B0\u898F\u767B\u9332|\u767B\u9332|\u59CB\u3081\u308B|\u306F\u3058\u3081\u308B)(?:\u3059\u308B)?|\u30A2\u30AB\u30A6\u30F3\u30C8|\u4F7F\u7528|\u901A\u8FC7|\u900F\u904E|\u8D26\u53F7|\u5E10\u53F7|\u8D26\u6237|\u5E33\u865F|\u767B\u5F55|\u767B\u5165|\u7EE7\u7EED|\u7E7C\u7E8C|\u6CE8\u518C|\u8A3B\u518A|\u4E00\u952E|\u5FEB\u6377/g;
       /** What is left of a label without the words every such button has. */
       const core = (text: string) =>
         tidy(text.toLowerCase().replace(eastern, " "))
           .split(/[\s/·|,.!?:()"'’-]+/)
-          .map((t) => t.replace(/(?:으로|로)$/, ""))
+          .map((t) => t.replace(/(?:\uC73C\uB85C|\uB85C)$/, ""))
           .filter((t) => t.length > 0 && !generic.test(t));
       const learned = w.press?.label ?? w.label ?? "";
       const words = new Set(core(learned));
@@ -138,7 +139,7 @@ async function findProviderButton(page: Page | Frame, want: WantedButton & { inF
       };
       const signsIn = (text: string) =>
         text.search(eastern) >= 0 ||
-        /(?:^|[^a-z])(?:continue|proceed|start|sign ?(?:in|up|on)|log ?(?:in|on)|signin|login|connect with|join|use|anmelden|einloggen|weiter|connecter|continuer|iniciar|inicia|continuar|entrar|acceder|ingresar|accedi|continua|inloggen|doorgaan|logga|zaloguj|kontynuuj|войти|продолжить|giriş|đăng nhập)(?:$|[^a-z])/i.test(text);
+        /(?:^|[^a-z])(?:continue|proceed|start|sign ?(?:in|up|on)|log ?(?:in|on)|signin|login|connect with|join|use|anmelden|einloggen|weiter|connecter|continuer|iniciar|inicia|continuar|entrar|acceder|ingresar|accedi|continua|inloggen|doorgaan|logga|zaloguj|kontynuuj|\u0432\u043E\u0439\u0442\u0438|\u043F\u0440\u043E\u0434\u043E\u043B\u0436\u0438\u0442\u044C|giriş|đăng nhập)(?:$|[^a-z])/i.test(text);
       const takesAway = new RegExp(w.takesAway, "i");
       /** Everything an element says about itself, also to a screen reader, and where it leads. */
       const says = (el: HTMLElement) =>
@@ -163,7 +164,7 @@ async function findProviderButton(page: Page | Frame, want: WantedButton & { inF
         const path = to && /auth|login|log-in|signin|sign-in|sso|social|connect|session/i.test(to.pathname) ? to.pathname : "";
         const src = el.querySelector("img")?.getAttribute("src") ?? "";
         const file = /^data:/.test(src) ? "" : (src.split(/[?#]/)[0]!.split("/").pop() ?? "").replace(/\.\w+$/, "");
-        return `${path} ${file}`.toLowerCase().split(/[^a-z\d가-힣]+/).filter((t) => t.length >= 4 && !generic.test(t));
+        return `${path} ${file}`.toLowerCase().split(/[^a-z\d\uAC00-\uD7A3]+/).filter((t) => t.length >= 4 && !generic.test(t));
       };
       /** The small cross in a field, which only takes away what was typed there. */
       const emptiesField = (o: HTMLElement, within: HTMLElement) => {
@@ -176,11 +177,11 @@ async function findProviderButton(page: Page | Frame, want: WantedButton & { inF
         const account = w.account?.toLowerCase();
         if (!account || t.length > 120 || !t.toLowerCase().endsWith(account)) return false;
         const rest = t.slice(0, -account.length).replace(/[\s(<]+$/, "");
-        const name = /^(?:sign ?in|log ?in|continue) as (.+)$/i.exec(rest)?.[1] ?? /^(.+?) ?(?:님|계정)?(?:\(으\)로|으로|로) (?:로그인|계속)(?:하기)?$/.exec(rest)?.[1];
+        const name = /^(?:sign ?in|log ?in|continue) as (.+)$/i.exec(rest)?.[1] ?? /^(.+?) ?(?:\uB2D8|\uACC4\uC815)?(?:\(\uC73C\)\uB85C|\uC73C\uB85C|\uB85C) (?:\uB85C\uADF8\uC778|\uACC4\uC18D)(?:\uD558\uAE30)?$/.exec(rest)?.[1];
         // A name is a few words with capitals, or in a script without them.
         return name !== undefined && name.length <= 40 && name.split(" ").length <= 4 && name.split(" ").every((part) => /^(?:\p{Lu}[\p{L}\p{M}'’.-]*|\p{Lo}+)$/u.test(part));
       };
-      const isNew = (t: string) => /sign ?up|register|회원 ?가입|가입하기/i.test(t);
+      const isNew = (t: string) => /sign ?up|register|\uD68C\uC6D0 ?\uAC00\uC785|\uAC00\uC785\uD558\uAE30/i.test(t);
       const score = (el: HTMLElement) => {
         const text = labelOf(el);
         // Somebody the provider knows is named on its own button, as in "Sign in as Sam, sam@example.com".
@@ -200,7 +201,7 @@ async function findProviderButton(page: Page | Frame, want: WantedButton & { inF
         for (let up = parent(el), n = 0; up && n < 4 && up.innerText.length <= 300; up = parent(up), n++) {
           if (up.innerText.length <= 60 && takesAway.test(up.innerText)) return 0;
           const others = Array.from(up.querySelectorAll<HTMLElement>(pressable + ", span, div")).filter((o) => o !== el && !o.contains(el) && o.childElementCount === 0 && !emptiesField(o, up!));
-          if (others.some((o) => o.innerText.length <= 40 && takesAway.test(o.innerText) && !/^(?:취소|取消)$/.test(o.innerText.trim()))) return 0;
+          if (others.some((o) => o.innerText.length <= 40 && takesAway.test(o.innerText) && !/^(?:\uCDE8\uC18C|\u53D6\u6D88)$/.test(o.innerText.trim()))) return 0;
         }
         const isProvider = (t: string) =>
           words.has(t) || (t.length >= 4 && hostWords.some((h) => h.startsWith(t) || t.startsWith(h))) || Boolean(names?.test(t));
@@ -319,7 +320,7 @@ export async function asksPerson(page: Page): Promise<boolean> {
     const boxes = deepAll("div, span, li").filter((el) => el.childElementCount < 6 && getComputedStyle(el).cursor === "pointer");
     return [...deepAll("button, input[type=submit], input[type=button], [role=button], [role=option], [tabindex='0'], [data-identifier]"), ...boxes].some((el) => {
       const text = ((el as HTMLInputElement).value || el.innerText || el.getAttribute("aria-label") || "").trim();
-      return shown(el) && text !== "" && !/^(?:cancel|back|help|close|\.\.\.|…|취소|뒤로|도움말|닫기|キャンセル|取消|abbrechen|annuler|cancelar|annulla|annuleren|avbryt|anuluj|отмена|iptal|hủy)$/i.test(text) && !/terms|privacy|cookie|language|약관|개인정보|언어/i.test(text);
+      return shown(el) && text !== "" && !/^(?:cancel|back|help|close|\.\.\.|…|\uCDE8\uC18C|\uB4A4\uB85C|\uB3C4\uC6C0\uB9D0|\uB2EB\uAE30|\u30AD\u30E3\u30F3\u30BB\u30EB|\u53D6\u6D88|abbrechen|annuler|cancelar|annulla|annuleren|avbryt|anuluj|\u043E\u0442\u043C\u0435\u043D\u0430|iptal|hủy)$/i.test(text) && !/terms|privacy|cookie|language|\uC57D\uAD00|\uAC1C\uC778\uC815\uBCF4|\uC5B8\uC5B4/i.test(text);
     });
   }).catch(() => false);
 }
@@ -355,12 +356,12 @@ export interface SignInStep {
 }
 
 /** A path without the parts that are new every time. */
-const shapeOf = (pathname: string) =>
+export const shapeOf = (pathname: string) =>
   pathname
     .split("/")
     .map((part) => (/@|%40|\d{5,}|^[0-9a-f-]{12,}$/i.test(part) || part.length > 32 ? "*" : part))
     .join("/");
-const tidyLabel = (label: string) => label.replace(/\s+/g, " ").trim().toLowerCase();
+export const tidyLabel = (label: string) => label.replace(/\s+/g, " ").trim().toLowerCase();
 
 /**
  * Runs in the page, and in the window of a sign-in: everything the page says, for a comparison only. Also

@@ -38,6 +38,9 @@ const valuesOf = (address: string): string[] => (URL.canParse(address) ? [...new
 export const isFieldInAddress = (secret: string | undefined, address: string): boolean =>
   Boolean(secret) && valuesOf(address).includes(secret!);
 
+/** The same while the secret is being typed. A page can send what was there one or two letters ago. */
+export const isPartInAddress = (part: string, address: string): boolean => valuesOf(address).some((value) => value !== "" && part.startsWith(value));
+
 export const carriedInAddress = (secret: string | undefined, address: string): boolean =>
   valuesOf(address).some((value) => carries(secret, value));
 

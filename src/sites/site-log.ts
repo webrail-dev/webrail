@@ -1,6 +1,7 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { WEBRAIL } from "../config/own-command.js";
 import { loadLocalStats } from "../config/local-stats.js";
 import { getUserConfigPath, withExclusiveFileLock } from "../config/user-config.js";
 
@@ -171,7 +172,7 @@ function turnWeek(log: SiteLog, now: Date): Week {
   if (week && done && done.tasks >= RUNS_WORTH_A_SUMMARY) {
     const repaired = week.repairs > 0 ? `, and ${count(week.repairs, "page")} repaired before you needed it` : "";
     (log.news ??= []).push(
-      `Last week webrail did ${count(done.tasks, "web task")} for you: about ${formatTime(done.savedMs)} and ${formatUsd(done.savedUsd)} of AI cost saved${repaired}. Your sites: npx webrail`,
+      `Last week webrail did ${count(done.tasks, "web task")} for you: about ${formatTime(done.savedMs)} and ${formatUsd(done.savedUsd)} of AI cost saved${repaired}. Your sites: ${WEBRAIL}`,
     );
   }
   return (log.week = startWeek(now));
@@ -194,7 +195,7 @@ export function noteSiteUse(run: SiteRun): void {
       use.lastAt = now.toISOString();
       if (first) {
         (log.news ??= []).push(
-          `${run.blueprintId} is saved as your first site. Next time it opens directly. While your agent is open, webrail checks it once a day and repairs it if the page changes. See your sites: npx webrail`,
+          `${run.blueprintId} is saved as your first site. Next time it opens directly. While your agent is open, webrail checks it once a day and repairs it if the page changes. See your sites: ${WEBRAIL}`,
         );
       }
       const project = run.cwd ? findProjectRoot(run.cwd) : undefined;
@@ -203,7 +204,7 @@ export function noteSiteUse(run: SiteRun): void {
         use.projects[project] = here;
         if (here === RUNS_BEFORE_SUGGESTING_PROJECT && !isSavedInProject(project, run.blueprintId)) {
           (log.news ??= []).push(
-            `You have used ${run.blueprintId} ${here} times in ${path.basename(project)}. Run \`npx webrail promote ${run.blueprintId}\` to save it in the repository, so everyone who pulls it has it too.`,
+            `You have used ${run.blueprintId} ${here} times in ${path.basename(project)}. Run \`${WEBRAIL} promote ${run.blueprintId}\` to save it in the repository, so everyone who pulls it has it too.`,
           );
         }
       }

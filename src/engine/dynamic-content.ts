@@ -21,7 +21,7 @@ type Element = Extract<Node, { tagName: string }>;
 const VALUE_PLACEHOLDER_RE = /^(?:[$€£¥₩]\s*)?(?:-{2,}(?:[.:,]-+)*|\.{3}|…)(?:\s*[%°a-z]{1,4})?$/i;
 const DASH_PLACEHOLDER_RE = /^[-\u2013\u2014]$/;
 const LOADING_TEXT_RE =
-  /^(?:(?:loading|fetching|please wait|chargement|cargando|carregando|wird geladen)(?![a-z]).{0,60}|(?:불러오는 중|로딩|로드 중|잠시만|読み込み中|加载中|正在加载).{0,30})$/i;
+  /^(?:(?:loading|fetching|please wait|chargement|cargando|carregando|wird geladen)(?![a-z]).{0,60}|(?:\uBD88\uB7EC\uC624\uB294 \uC911|\uB85C\uB529|\uB85C\uB4DC \uC911|\uC7A0\uC2DC\uB9CC|\u8AAD\u307F\u8FBC\u307F\u4E2D|\u52A0\u8F7D\u4E2D|\u6B63\u5728\u52A0\u8F7D).{0,30})$/i;
 const LOADER_CLASS_RE = /(?:^|[\s_-])(?:skeleton|shimmer|spinner|loader|placeholder-glow)(?:$|[\s_-])/i;
 const HIDDEN_CLASS_RE = /(?:^|\s)(?:sr-only|visually-hidden|d-none|hidden|screen-reader-text)(?:$|\s)/i;
 const SKIPPED_TAGS = new Set(["script", "style", "noscript", "template", "svg", "head", "button", "select", "option"]);

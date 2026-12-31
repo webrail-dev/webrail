@@ -3,6 +3,7 @@ import http from "node:http";
 import path from "node:path";
 import { VERSION } from "../version.js";
 import { WebRailClient, type ReadPageOptions, type ScanSiteOptions } from "../adapter/playwright-dropin.js";
+import { WEBRAIL } from "../config/own-command.js";
 import type { ParamsMap } from "../engine/extractor.js";
 import type { RunOptions, RunResult } from "../engine/runner.js";
 import { assertZeroPciParams } from "../engine/safety-policy.js";
@@ -354,10 +355,10 @@ function serializeDiscoverBlueprint(bp: Blueprint): SidecarDiscoverEntry {
 function sanitizeOperationalText(raw?: string): string | undefined {
   if (!raw) return undefined;
   const firstLine = raw.split("\n")[0] ?? "";
-  return firstLine
+  const toVault = firstLine.indexOf(`${WEBRAIL} vault set `);
+  return (toVault < 0 ? firstLine : `${firstLine.slice(0, toVault)}Configure the required vault binding on the sidecar host.`)
     .replace(/Call log:[\s\S]*$/i, "")
     .replace(/(?:\/(?:Users|home|tmp|var|private|etc|opt|srv|root)\/[^\s"'`)]+|[A-Za-z]:\\[^\s"'`)]+)/g, "[REDACTED_PATH]")
-    .replace(/npx\s+webrail\s+vault\s+set\s+[^\n]+/gi, "Configure the required vault binding on the sidecar host.")
     .trim()
     .slice(0, 300);
 }
@@ -491,6 +492,7 @@ function extractSafeRunOptions(
   } else if (serverOpts.pinnedOrgId) {
     out.tenantScope = serverOpts.pinnedOrgId;
   }
+  if (serverOpts.pinnedOrgId) out.isOwnTeam = true;
   if (rawOptions.allowBrowserFallback !== undefined) {
     if (typeof rawOptions.allowBrowserFallback !== "boolean") {
       return { ok: false, status: 400, errorCode: "INVALID_PARAMS", error: "options.allowBrowserFallback must be a boolean." };

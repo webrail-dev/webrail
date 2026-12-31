@@ -21,7 +21,7 @@ const MAX_FACTS = 8;
 const LOOK_MS = 5_000;
 const READ_ROWS = 500;
 const MAX_ELEMENTS = 30_000;
-/** In any script: whoever reads a Korean page calls its facts in Korean. */
+/** In any script: whoever reads a page in another language calls its facts in that language. */
 const NAME = /^(?!(?:constructor|prototype|__proto__)$)\p{L}[\p{L}\p{M}\p{N}_]{0,39}$/iu;
 
 const tidy = (value: unknown): string => String(value ?? "").normalize("NFKC").replace(/\s+/g, " ").trim();

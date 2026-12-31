@@ -63,6 +63,13 @@ export function isRecordName(intent: string): boolean {
   return MORE_RECORDS.has(last) || (Object.keys(KINDS) as RecordKind[]).some((k) => !PERSONAL.has(k) && KINDS[k].words.includes(last));
 }
 
+/** `list`, `newest`: what is done, and not with what. */
+export const isActionWord = (word: string): boolean => ACTION_WORDS.has(word);
+const VERBS = ["list", "search", "find", "get", "fetch", "read", "show", "browse"];
+export const isVerb = (word: string): boolean => VERBS.includes(word);
+/** What sites everywhere call their records, and what can be done with them: `book`, `recipe`, `newest`. In the singular. */
+export const isCommonWord = (word: string): boolean => MORE_RECORDS.has(word) || MORE_RECORDS.has(`${word}s`) || ACTION_WORDS.has(word) || Object.values(KINDS).some((kind) => kind.words.includes(word));
+
 /** Records that belong to one person or company. A site's public front page never lists them. */
 const PERSONAL = new Set<RecordKind>(["invoice", "order", "payment", "shipment", "account", "customer", "message"]);
 
@@ -93,7 +100,7 @@ export type SubjectVerdict =
   | { verdict: "match" | "unknown" }
   | { verdict: "different"; requested: string; found?: string; suggestion?: string };
 
-function singular(word: string): string {
+export function singular(word: string): string {
   if (word === "news" || word === "press") return word;
   if (word === "movies") return "movie";
   return word.replace(/ies$/, "y").replace(/(?<![su])s$/, "");

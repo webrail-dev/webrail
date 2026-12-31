@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
 import { z } from "zod";
+import { WEBRAIL } from "../config/own-command.js";
 import { withExclusiveFileLock } from "../config/user-config.js";
 import { estimateRunSavings } from "../config/local-stats.js";
 import type { Blueprint } from "../schema/blueprint.js";
@@ -535,7 +536,7 @@ export function formatLockCheckMarkdown(res: LockCheckResult): string {
       "",
       "#### Drifted Contracts",
       "",
-      "Run `npx webrail codegen` after verifying upstream changes.",
+      `Run \`${WEBRAIL} codegen\` after verifying upstream changes.`,
       "",
       ...res.drifted.map(
         (d) =>
@@ -1076,7 +1077,7 @@ export async function checkLockfile(
             hadOfflineFailure = true;
             const errMsg =
               replayRes.error ??
-              `Offline fixture replay failed for ${bp.id}. Re-capture with \`npx webrail snapshot ${bp.domain} ${bp.intent}\`.`;
+              `Offline fixture replay failed for ${bp.id}. Re-capture with \`${WEBRAIL} snapshot ${bp.domain} ${bp.intent}\`.`;
             offlineFailures.push({
               id,
               error: errMsg,
@@ -1131,7 +1132,7 @@ export async function checkLockfile(
   if (opts?.offlineReplay && offlineReplayed === 0 && offlineFailures.length === 0) {
     offlineFailures.push({
       id: "*",
-      error: `No offline VCR fixtures found in ${resolvedFixturesDir}. Run \`npx webrail snapshot <domain> <intent>\` first.`,
+      error: `No offline VCR fixtures found in ${resolvedFixturesDir}. Run \`${WEBRAIL} snapshot <domain> <intent>\` first.`,
     });
   }
 

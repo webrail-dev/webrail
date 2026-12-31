@@ -2,7 +2,7 @@
 
 Lets a [Browser Use](https://github.com/browser-use/browser-use) agent, or any Python program, run web actions that [webrail](https://github.com/webrail-dev/webrail) has saved, instead of working them out in a browser each time.
 
-It is a thin helper: it starts the local webrail server and passes calls on. It needs Node.js 20.19 or newer, and has no Python dependencies of its own.
+It is a thin helper: it starts the local webrail server and passes calls on. It has no Python dependencies of its own. It needs Node.js 20.19 or newer, or on macOS and Linux webrail with a Node.js of its own: `curl -fsSL https://webrail.dev/install.sh | sh`.
 
 ```bash
 pip install "webrail[browser-use] @ git+https://github.com/webrail-dev/webrail#subdirectory=python"

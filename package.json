@@ -1,8 +1,8 @@
 {
   "name": "webrail",
   "mcpName": "dev.webrail/webrail",
-  "version": "1.4.8",
-  "description": "Cut AI web agent costs by over 90%. Run pages, forms, and site actions over direct HTTPS with automatic local browser fallback.",
+  "version": "1.5.0",
+  "description": "Stop paying AI to click buttons. Once your agent knows a page, webrail runs it for $0 in about a second. When a site logs it out, webrail signs it back in.",
   "license": "MIT",
   "homepage": "https://webrail.dev",
   "repository": {
@@ -27,9 +27,11 @@
   "type": "module",
   "files": [
     "dist",
+    "python/wrap",
     "examples",
     "starter-blueprints",
     "docs/MCP_SETUP.md",
+    "docs/WRAP.md",
     "docs/SITE_OWNERS.md",
     "README.md",
     "LICENSE"

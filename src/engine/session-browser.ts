@@ -1,4 +1,5 @@
 import type { Browser, BrowserContext, Page } from "playwright";
+import { clearWayToForm } from "./on-the-way-in.js";
 import {
   chromeProfileDirFor,
   chromeProfileOwner,
@@ -117,10 +118,10 @@ export async function clearSignIn(context: BrowserContext, urls: readonly string
 }
 
 /** Opens the browser that the person signed in with, for a page of a site that they signed in to there. */
-export async function openSavedBrowser(url: string, opts: { headless?: boolean; sessionManager?: SessionManager } = {}): Promise<PersistentProfileConnection> {
-  const conn = await launchPersistentProfilePage({ headless: opts.headless ?? true, requireExisting: true });
+export async function openSavedBrowser(url: string, opts: { headless?: boolean; sessionManager?: SessionManager; brief?: boolean; profile?: string; canTakeBack?: boolean } = {}): Promise<PersistentProfileConnection> {
+  const conn = await launchPersistentProfilePage({ headless: opts.headless ?? true, requireExisting: true, ...(opts.brief ? { brief: true } : {}), ...(opts.canTakeBack ? { canTakeBack: true } : {}), ...(opts.profile ? { profileDir: chromeProfileDirFor(opts.profile) } : {}) });
   const store = opts.sessionManager ?? new (await import("./session-manager.js")).SessionManager();
-  const takeHome = await store.lendForgotten(conn.context, url).catch(() => null);
+  const takeHome = await store.lendForgotten(conn.context, url, opts.profile).catch(() => null);
   if (!takeHome) return conn;
   return {
     ...conn,
@@ -483,6 +484,13 @@ export async function visitSignedIn(
       await page.waitForLoadState("networkidle", { timeout: Math.max(1, Math.min(budget(), 4000)) }).catch(() => {});
       // "Not found" has no login form either. The site has moved the page, and others lead to the new one.
       if (opts.signInAgain && url !== appUrl && [404, 410].includes(answer?.status() ?? 0) && !(await showsLoginForm(page)) && !(await offersSignIn(page))) continue;
+      if (opts.signInAgain && opts.parent) {
+        // What the person pressed there first, such as a notice. The button of the provider is found below.
+        const { label, id } = opts.config.ssoPress ?? { label: "" };
+        const isAsking = await asksToSignIn(page);
+        const onTheWay = sessions.onTheWay(opts.domain, opts.profile).filter((p) => p.isBefore && (p.isOver || !isAsking) && !((p.label ?? "") === label && p.id === id));
+        if (onTheWay.length > 0) await clearWayToForm(page, { known: onTheWay, isKnownOnly: true, isFree: () => asksToSignIn(page), isCovered: async () => false, again: async () => false, left: () => budget() - 10_000 });
+      }
       // A check of the browser can end by itself. An error of the server does not.
       back = (await wait((answer?.status() ?? 0) >= 500 ? 3000 : 12_000, url)) && !(await onlyACopy());
       if (back || accountUnknown || !opts.parent || !opts.signInAgain) break;
@@ -519,6 +527,16 @@ export async function visitSignedIn(
       asked = appUrl;
       await page.goto(appUrl, { waitUntil: "domcontentloaded", timeout: Math.min(budget(), 15_000) }).catch(() => {});
       back = (await wait(10_000, appUrl)) && !(await onlyACopy());
+    }
+    if (back && signedInAgain && budget() > 6000) {
+      const { asks } = await sessions.passNotices(page, opts.domain, opts.profile, {
+        goal: appUrl,
+        asksToSignIn: async () => !isSameSiteHost(new URL(page.url()).hostname, opts.domain) || (await asksToSignIn(page)),
+        left: () => budget() - 4000,
+        allowLocalhost: opts.allowLocalhost,
+        policyCheck: opts.policyCheck,
+      });
+      if (asks || sessions.signInQuestion(opts.domain, opts.profile)) sessions.setSignInQuestion(opts.domain, opts.profile, asks);
     }
     if (back && copyUnclear) {
       return { signedIn: null, capturedCount: 0, finalUrl: page.url(), viaProvider, refused: true, status: lastStatus };

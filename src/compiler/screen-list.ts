@@ -298,7 +298,7 @@ function collectLists({ nouns, maxRows, isSearch, onlyTerm = false }: { nouns: s
           : 1;
         // A menu or the foot of a page is a list only when that is what was asked for.
         const isAsked = nouns.some((n) => ownLabel.toLowerCase().includes(n));
-        const isLegal = named.filter((n) => /^(?:terms (?:of|and|&)\b.{0,30}|(?:.{0,20} )?privacy (?:policy|rights|notice|choices)\b.*|cookie (?:policy|settings|preferences)|do not sell\b.*|imprint|impressum|이용약관|개인정보.{0,12})$/i.test(n.title)).length >= 2;
+        const isLegal = named.filter((n) => /^(?:terms (?:of|and|&)\b.{0,30}|(?:.{0,20} )?privacy (?:policy|rights|notice|choices)\b.*|cookie (?:policy|settings|preferences)|do not sell\b.*|imprint|impressum|\uC774\uC6A9\uC57D\uAD00|\uAC1C\uC778\uC815\uBCF4.{0,12})$/i.test(n.title)).length >= 2;
         // The heading of the whole page can stand right before them.
         if (isLegal && !nouns.some((n) => /^(?:links?|legal|polic|terms|privacy|foot|menu|nav)/.test(n))) continue;
         if ((place === 0.15 || isFoot(box)) && !isAsked) continue;

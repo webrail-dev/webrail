@@ -1,3 +1,4 @@
+import { WEBRAIL } from "../config/own-command.js";
 import { ANSWER_FIELDS } from "../compiler/judging.js";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
@@ -10,7 +11,7 @@ import {
   runStaticActionBot,
 } from "../compiler/action-bot.js";
 import { isWriteIntentName } from "../compiler/recorder.js";
-import { isOfflineEnv } from "../config/user-config.js";
+import { isOfflineEnv, isShareDisabledEnv } from "../config/user-config.js";
 import {
   checkPaymentClick,
   checkPaymentFieldEntry,
@@ -83,8 +84,17 @@ import {
 } from "../policy/policy-engine.js";
 import { BlueprintRegistry, normalizeDomain } from "../registry/store.js";
 import { addSitesPrompt, buildHome, sitesForAgent, sitesForTool } from "../sites/home.js";
+import { compilerAgent } from "../box/ask-model.js";
+import { hasSavedBrowserFor } from "../engine/session-browser.js";
+import { isOwn } from "../box/shared-code.js";
+import { addCodeTool, codeForDiscover, runSavedCode } from "./code-tool.js";
+import { addDoTool } from "./do-tool.js";
 import { addRepairTool, modelOfAgent, repairFromVisits, repairJobs, repairStep, type AgentRepairDeps } from "../sites/agent-repair.js";
+import { contributePublicAction } from "../registry/remote-client.js";
 import { startSiteChecks, withSiteNotices } from "../sites/my-sites.js";
+import { withShared } from "../sites/shared-functions.js";
+import { withSignInQuestion } from "./sign-in-question.js";
+import { withShareNotice } from "../sites/share-notice.js";
 import { isSafeCssSelector, sanitizeBlueprint, type Blueprint } from "../schema/blueprint.js";
 import { isLikelyPaymentCard } from "../vault/local-vault.js";
 
@@ -144,6 +154,7 @@ export interface PlaywrightDropInOptions {
   disableRemoteSync?: boolean;
 }
 
+const SIGNED_IN_ELSEWHERE = "The user is signed in to this site with webrail, but the browser_* tools do not use that. Do this task with webrail_code and useSession: true; to look around, call it without save.";
 const LEARNING_OFF_RE = /^(?:off|0|false|no)$/i;
 
 /** Tells the agent about actions that replace work in the browser. */
@@ -266,9 +277,9 @@ function sanitizeDropInHintText(text: string): string {
       /Call webrail_discover or webrail_learn to compile this domain\./gi,
       "Use webrail_scan_site, webrail_page_state, or browser_navigate on this server.",
     )
-    .replace(
-      /Run `npx webrail compile <url> <intent>` or call `webrail_learn` to compile this site\./gi,
-      "Use webrail_scan_site, webrail_page_state, or browser_navigate on this server, or run `npx webrail compile <url> <intent>`.",
+    .replaceAll(
+      `Run \`${WEBRAIL} compile <url> <intent>\` or call \`webrail_learn\` to compile this site.`,
+      `Use webrail_scan_site, webrail_page_state, or browser_navigate on this server, or run \`${WEBRAIL} compile <url> <intent>\`.`,
     )
     .replace(
       /Re-run with debug: true to inspect transport\/schema diagnostics, or re-compile via webrail_learn\./gi,
@@ -625,6 +636,9 @@ export function createPlaywrightDropInMcpServer(
           hasSavedLogin: (domain) => visitor.hasSavedSession(domain),
           allowLocalhost: opts.allowLocalhostAutoCompile ?? false,
           idleMs: opts.learnIdleMs,
+          onPublicSaved: (bp) => {
+            if (!offline) void contributePublicAction(bp, getRunner().getSyncHooks(), { verifiedDirect: true, optedOut: isShareDisabledEnv() });
+          },
         })
       : null;
   const offerFor = (url: string): SavedActionOffer | null => learner?.offer(url) ?? null;
@@ -932,6 +946,8 @@ export function createPlaywrightDropInMcpServer(
     }
   };
 
+  /** The browser tools go to a site as a stranger unless the person wants it otherwise. Their agent should know the other way. */
+  const hasOtherWayIn = (url: string, asksToSignIn: boolean): boolean => asksToSignIn && opts.sessionProfile === undefined && hasSavedBrowserFor(extractDropInDomain(url), "default");
   const captureBrowserResponse = async (
     handle: LiveBrowserHandle,
     startedAt: number,
@@ -964,14 +980,15 @@ export function createPlaywrightDropInMcpServer(
         })
       : null;
     const blockerStats = handle.binaryBlocker?.stats();
-    const signedOutOf =
-      visitor.signedInAs && (await showsLoginForm(handle.page).catch(() => false)) ? visitor.signedInAs : null;
+    const asksToSignIn = await showsLoginForm(handle.page).catch(() => false);
+    const signedOutOf = visitor.signedInAs && asksToSignIn ? visitor.signedInAs : null;
     return {
       ok: responseOk,
+      ...(hasOtherWayIn(currentUrl, asksToSignIn) ? { notice: SIGNED_IN_ELSEWHERE } : {}),
       ...(signedOutOf
         ? {
             signedOut: true,
-            notice: `The saved sign-in for ${signedOutOf} no longer works: the site is asking to log in. Run \`npx webrail login https://${signedOutOf}\`.`,
+            notice: `The saved sign-in for ${signedOutOf} no longer works: the site is asking to log in. Run \`${WEBRAIL} login https://${signedOutOf}\`.`,
           }
         : {}),
       mode: "playwright_fallback",
@@ -1496,7 +1513,9 @@ export function createPlaywrightDropInMcpServer(
         "Also exposes webrail_run, webrail_fanout, webrail_page_state, and webrail_scan_site for compiled direct-HTTP web actions, parallel store and job searches, structured page reads, and static site scans." +
         (learner
           ? " What you do in the browser is saved as an action when you call browser_close, so call it when a task is done. When a result lists savedActions, call webrail_run with one of them instead of repeating the steps in the browser."
-          : ""),
+          : "") +
+        " Something that the user may want again, also behind a sign-in and also when it changes something: " +
+        (compilerAgent() ? "hand it over with webrail_do. It is done for the user now, and from then on webrail_run does it without AI." : "webrail_code. You write it as one function, webrail does it with that for the user now, and from then on webrail_run does it without AI. When webrail_run says that a saved one no longer fits, the answer has what you need to write it anew."),
     },
   );
 
@@ -1504,11 +1523,22 @@ export function createPlaywrightDropInMcpServer(
   if (opts.siteChecks) {
     const repairs: AgentRepairDeps = {
       registry: getRegistry,
+      sync: () => getRunner().getSyncHooks(),
       sessionManager: opts.sessionManager ?? new SessionManager(),
       policyCheck: () => buildDropInPolicyChecker(),
       offline: () => offline,
     };
     withSiteNotices(server, repairJobs(repairs.registry));
+    withSignInQuestion(server, () => opts.sessionManager ?? new SessionManager());
+    if (!opts.disableRemoteSync) {
+      withShared(server, { connect: connectCatalog, rules: () => ({ frontDoor: "playwright_mcp", offline, ...(projectDir ? { cwd: projectDir } : {}) }) });
+      withShareNotice(server, {
+        renew: async () => {
+          await connectCatalog.renew();
+          return getRunner().getSyncHooks();
+        },
+      });
+    }
     stopWatching = watchPublicPages(repairFromVisits(repairs));
     addSitesPrompt(server, homeOf);
     addRepairTool(server, repairs);
@@ -1516,6 +1546,9 @@ export function createPlaywrightDropInMcpServer(
       askModel: () => modelOfAgent(server.server),
       get registry() {
         return getRegistry();
+      },
+      get sync() {
+        return getRunner().getSyncHooks();
       },
       ...(opts.sessionManager ? { sessionManager: opts.sessionManager } : {}),
     });
@@ -1765,7 +1798,9 @@ export function createPlaywrightDropInMcpServer(
                       pageStateEstimatedTokens: outTokens,
                       tokensSaved: Math.max(0, rawTokens - outTokens),
                       ...describeSavedActions(offer),
-                      ...(canWaitForBrowser
+                      ...(hasOtherWayIn(ps.finalUrl, ps.forms.some((f) => f.inputs.some((n) => n.type === "password")))
+                        ? { notice: SIGNED_IN_ELSEWHERE }
+                        : canWaitForBrowser
                         ? { notice: "This page needs a browser. If no saved action fits, call browser_snapshot to open it." }
                         : ps.dynamicContent
                           ? { notice: "Parts of this page load later. Call browser_snapshot to read them." }
@@ -3167,11 +3202,18 @@ export function createPlaywrightDropInMcpServer(
     },
   );
 
+  if (compilerAgent()) addDoTool(server, buildDropInPolicyChecker);
+  else {
+    addCodeTool(server, buildDropInPolicyChecker, {
+      isOn: () => Boolean(opts.siteChecks) && !opts.disableRemoteSync && !offline && !isShareDisabledEnv(),
+    });
+  }
+
   // Native Webrail power tools bundled alongside @playwright/mcp tools
   server.tool(
     "webrail_run",
     savedInTool +
-      "Execute a compiled Webrail direct-HTTP action (~0.2s, 0 browser RAM) on any catalog domain.",
+      "Run what is saved, without AI: the user's own tasks (webrail_code) and compiled direct-HTTP actions of any catalog domain (~0.2s, 0 browser RAM).",
     {
       domain: z.string().optional().describe("Target website domain (optional when replayTraceId is provided)"),
       intent: z.string().optional().describe("Compiled action intent (optional when replayTraceId is provided)"),
@@ -3222,6 +3264,7 @@ export function createPlaywrightDropInMcpServer(
       const domain = rawDomain?.trim() ?? "";
       const intent = rawIntent?.trim() ?? "";
       if (!domain || !intent) {
+        const kept = domain ? codeForDiscover(domain) : [];
         return {
           isError: true,
           content: [
@@ -3231,12 +3274,15 @@ export function createPlaywrightDropInMcpServer(
                 ok: false,
                 errorCode: "MISSING_TARGET",
                 error: "Both `domain` and `intent` are required unless `replayTraceId` is provided.",
+                ...(kept.length > 0 ? { saved: kept, next: "This is saved for the site. Run what fits with its intent and params." } : {}),
               }),
             },
           ],
         };
       }
 
+      const mine = await runSavedCode(domain, intent, params, { ownProcess: true, hasOwnAction: isOwn(getRegistry().get(domain, intent)), frontDoor: "playwright_mcp", offline, ...(projectDir ? { cwd: projectDir } : {}), ...(idempotencyKey ? { idempotencyKey } : {}), ...(opts.sessionProfile ? { profile: opts.sessionProfile } : {}), ...(dryRun ? { dryRun } : {}) });
+      if (mine) return mine;
       await connectCatalog();
       const projectTool = resolveProjectToolByDomainOrName(domain, intent, projectDir);
       const effectiveDomain = projectTool ? projectTool.domain : domain;
@@ -3314,7 +3360,7 @@ export function createPlaywrightDropInMcpServer(
       const resolvedBp = targetBp ?? getRegistry().get(effectiveDomain, effectiveIntent);
       if (resolvedBp && !projectTool) learner?.noteRun(resolvedBp, res);
       if (res.errorCode === "AUTH_REQUIRED" && resolvedBp?.sessionRequired && !opts.sessionProfile) {
-        res.recoveryHint = `Sign in once with \`npx webrail login https://${resolvedBp.domain}\` and start this server with --session.`;
+        res.recoveryHint = `Sign in once with \`${WEBRAIL} login https://${resolvedBp.domain}\` and start this server with --session.`;
       }
       const runHook = RuntimeHook.afterAction({
         frontDoor: "playwright_mcp",

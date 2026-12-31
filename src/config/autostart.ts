@@ -1,7 +1,8 @@
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 
 const LABEL = "dev.webrail.sessions";
 const UNIT = "webrail-sessions.service";
@@ -28,8 +29,8 @@ function definitionPath(): string | null {
   return null;
 }
 
-/** Command that keeps every saved session signed in. An npx cache can be emptied, so npx itself is used then. */
-export function keeperCommand(cliPath = process.argv[1] ?? "", nodePath = process.execPath): string[] {
+/** Command that keeps every saved session signed in. An npx cache can be emptied, so npx itself is used then. A starter outlives the version that it starts. */
+export function keeperCommand(cliPath = process.argv[1] ?? "", nodePath = process.execPath, starter = process.env.WEBRAIL_STARTER?.trim()): string[] {
   let real = cliPath;
   try {
     real = fs.realpathSync(cliPath);
@@ -37,6 +38,7 @@ export function keeperCommand(cliPath = process.argv[1] ?? "", nodePath = proces
     // keep the path as given
   }
   const args = ["session", "keepalive", "--all", "--daemon"];
+  if (starter) return [starter, ...args];
   return /[\\/]_npx[\\/]/.test(real)
     ? [path.join(path.dirname(nodePath), process.platform === "win32" ? "npx.cmd" : "npx"), "-y", "webrail", ...args]
     : [nodePath, real, ...args];
@@ -187,6 +189,18 @@ export async function enableAutostart(command = keeperCommand()): Promise<Autost
     throw new Error(`AUTOSTART_FAILED: ${started.output || "The system refused to start the background check."}`);
   }
   return autostartState();
+}
+
+let isReplaced = false;
+/**
+ * A keeper of an earlier version cannot read a key that has moved. It goes on without a word and keeps nobody signed in,
+ * so this version takes its place. That goes on by itself: whoever is at work does not wait for it.
+ */
+export function replaceKeeper(): void {
+  const cli = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "cli.js");
+  if (isReplaced || process.argv.includes("--while") || !autostartState().enabled || !fs.existsSync(cli)) return;
+  isReplaced = true;
+  spawn(process.execPath, [cli, "session", "autostart", "on"], { detached: true, stdio: "ignore", windowsHide: true }).on("error", () => {}).unref();
 }
 
 export async function disableAutostart(): Promise<AutostartState> {

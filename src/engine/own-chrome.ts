@@ -760,7 +760,7 @@ async function readOnce(pid: string, address: string, opts: { timeoutMs?: number
 }
 
 /** Words of a page that says no, or that only holds a check. */
-const CLOSED_RE = /\b(?:access (?:to this page has been )?denied|forbidden|robot or human|pardon our interruption|verify you are (?:a )?human|captcha|unusual (?:traffic|activity))\b|사용권한이 없|접근(?:이|할 수) (?:거부|없)|접근 권한이 없|アクセスが拒否/i;
+const CLOSED_RE = /\b(?:access (?:to this page has been )?denied|forbidden|robot or human|pardon our interruption|verify you are (?:a )?human|captcha|unusual (?:traffic|activity))\b|\uC0AC\uC6A9\uAD8C\uD55C\uC774 \uC5C6|\uC811\uADFC(?:\uC774|\uD560 \uC218) (?:\uAC70\uBD80|\uC5C6)|\uC811\uADFC \uAD8C\uD55C\uC774 \uC5C6|\u30A2\u30AF\u30BB\u30B9\u304C\u62D2\u5426/i;
 
 /** Chrome tells no status. What the page says decides whether the site let it in. */
 export function isLetIn(page: Pick<OwnPage, "url" | "title" | "html">): boolean {

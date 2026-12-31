@@ -102,7 +102,7 @@ export function isPrivateOrReservedIp(ip: string): boolean {
   return true;
 }
 
-function isLoopbackHost(host: string): boolean {
+export function isLoopbackHost(host: string): boolean {
   const h = host.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.+$/, "");
   return (
     h === "localhost" ||

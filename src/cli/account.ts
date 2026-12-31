@@ -1,10 +1,12 @@
+import { createInterface } from "node:readline/promises";
+import { sharingFor } from "../config/sharing.js";
 import { loadUserConfig, resolveDefaultBlueprintsDir, saveUserConfig } from "../config/user-config.js";
 import { plainText } from "../engine/plain-text.js";
 import { BlueprintRegistry } from "../registry/store.js";
 import { countQueuedWriteReports, discardQueuedWriteReports, writeReportTarget } from "../registry/write-reports.js";
 import { CliError, connectAccount, formatWhen, runAccountCommand } from "./account-client.js";
 import { previewShape, sharingTarget } from "../registry/signed-in-share.js";
-import { ACCOUNT_HELP, REPAIRS_HELP, REPORT_WRITES_HELP, SHARE_SIGNED_IN_HELP } from "./help.js";
+import { ACCOUNT_HELP, REPAIRS_HELP, REPORT_WRITES_HELP, SHARE_SIGNED_IN_HELP, SHARE_TEAM_HELP } from "./help.js";
 
 interface Repair {
   blueprintId: string;
@@ -111,6 +113,49 @@ async function runReportWrites(args: string[]): Promise<void> {
   });
 }
 
+/** An agent can type a command as well. What leaves this computer is for the person to say. */
+async function askPerson(command: string, about: string, question: string): Promise<boolean> {
+  if (!process.stdin.isTTY || !process.stdout.isTTY) {
+    throw new CliError(`Only a person can turn this on. Run \`webrail account ${command} on\` in a terminal yourself.`, "CONFIRMATION_REQUIRED");
+  }
+  console.log(about);
+  const prompt = createInterface({ input: process.stdin, output: process.stdout });
+  const said = await prompt.question(`${question} [y/N] `).finally(() => prompt.close());
+  const isYes = /^y(?:es)?$/i.test(said.trim());
+  if (!isYes) console.log("Nothing was changed.");
+  return isYes;
+}
+
+const TEAM_SPACE =
+  "Actions of sites you sign in to are private and stay on this computer. Your team can have them as well: the site, the requests and the rules for reading the answers are then kept in your team's own space. Cookies, passwords and results stay here.";
+
+async function runShareTeam(args: string[]): Promise<void> {
+  await runAccountCommand(args, SHARE_TEAM_HELP, {}, async ({ positionals, json }) => {
+    const [action = "status", extra] = positionals;
+    if (extra !== undefined || !["on", "off", "status"].includes(action)) throw new CliError("Use on, off or status.", "INVALID_ARGS");
+    if (action === "off") saveUserConfig({ shareTeam: undefined });
+    if (action === "on" && !sharingFor().team) {
+      const account = connectAccount();
+      // Asked without showing any action: a plan without a team space must not get to see one.
+      const { orgId, tier } = await account.request("GET", "/v1/keys/me");
+      if (tier === "free") {
+        throw new CliError("This account has no team space. It is part of the company plan: hello@webrail.dev. Private actions on your own computer stay free.", "PRO_PLAN_REQUIRED");
+      }
+      if (await askPerson("share-team", TEAM_SPACE, `Keep private actions in the space of ${orgId} as well?`)) saveUserConfig({ shareTeam: { registry: account.registry, orgId } });
+    }
+    const agreed = loadUserConfig().shareTeam;
+    const { team } = sharingFor();
+    if (!json) {
+      console.log(
+        team ? `On. Private actions are kept in the space of ${agreed!.orgId} on ${agreed!.registry} as well. Turn it off: webrail account share-team off`
+        : agreed ? `On for ${agreed.orgId} on ${agreed.registry}, but this computer is offline or connected to another account, so nothing is sent.`
+        : "Off. Nothing about your private actions leaves this computer.",
+      );
+    }
+    return { shareTeam: Boolean(agreed), active: team, ...(agreed ?? {}) };
+  });
+}
+
 async function runShareSignedIn(args: string[]): Promise<void> {
   await runAccountCommand(args, SHARE_SIGNED_IN_HELP, {}, async ({ positionals, json }) => {
     const [action = "status", site, name, extra] = positionals;
@@ -138,13 +183,13 @@ async function runShareSignedIn(args: string[]): Promise<void> {
           ? new CliError("The server of this account does not collect actions of signed-in sites. Nothing was changed.", "NOT_ENABLED")
           : err;
       });
-      saveUserConfig({ shareSignedIn: { registry: account.registry, orgId } });
+      if (await askPerson("share-signed-in", SHARE_SIGNED_IN_HELP, "Take part in this?")) saveUserConfig({ shareSignedIn: { registry: account.registry, orgId } });
     } else if (action === "off") saveUserConfig({ shareSignedIn: undefined });
     const agreed = loadUserConfig().shareSignedIn;
     const active = sharingTarget() !== undefined;
     if (!json) {
       console.log(
-        !agreed ? "Off. Nothing about sites you sign in to leaves this machine."
+        !agreed ? "Off. Nothing that is read with a sign-in leaves this machine."
         : active ? `On, with ${agreed.registry}. See what is sent for an action: webrail account share-signed-in preview <site> <action>`
         : `On for ${agreed.orgId} on ${agreed.registry}, but this machine is offline or connected to another account, so nothing is sent.`,
       );
@@ -157,6 +202,7 @@ export async function runAccountGroup(args: string[]): Promise<void> {
   const [command, ...rest] = args;
   if (command === "repairs") return runRepairs(rest);
   if (command === "report-writes") return runReportWrites(rest);
+  if (command === "share-team") return runShareTeam(rest);
   if (command === "share-signed-in") return runShareSignedIn(rest);
   if (!command || command === "--help" || command === "-h") {
     console.log(ACCOUNT_HELP);

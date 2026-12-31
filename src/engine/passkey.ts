@@ -138,8 +138,8 @@ export function passkeyCovers(rpId: string, host: string): boolean {
 /** Presses the page's own passkey button, when it has one. */
 export async function pressPasskeyButton(page: Page): Promise<boolean> {
   return runInPage(page, (deepAll) => {
-      const re = /passkey|security key|face id|touch id|fingerprint|windows hello|biometric|패스키|지문|생체/i;
-      const not = /create|add|set ?up|register|learn|what is|manage|만들|등록|추가/i;
+      const re = /passkey|security key|face id|touch id|fingerprint|windows hello|biometric|\uD328\uC2A4\uD0A4|\uC9C0\uBB38|\uC0DD\uCCB4/i;
+      const not = /create|add|set ?up|register|learn|what is|manage|\uB9CC\uB4E4|\uB4F1\uB85D|\uCD94\uAC00/i;
       const hit = deepAll(
         'button, a, input[type="button"], input[type="submit"], [role="button"], [role="link"]',
       ).find((el) => {

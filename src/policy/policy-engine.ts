@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { domainToASCII } from "node:url";
 import { z } from "zod";
+import { WEBRAIL } from "../config/own-command.js";
 import { withExclusiveFileLock } from "../config/user-config.js";
 import type { WritePolicyConfig } from "../engine/write-guard.js";
 import {
@@ -798,7 +799,7 @@ function hasPrototypePollutionKey(node: unknown, depth = 0): boolean {
 }
 
 const SECRET_REJECTION_MESSAGE =
-  "POLICY_SECRET_REJECTED: webrail.policy.json must never store secrets, tokens, cookies, or payment cards. Store credentials in encrypted local vault via `npx webrail vault set`.";
+  `POLICY_SECRET_REJECTED: webrail.policy.json must never store secrets, tokens, cookies, or payment cards. Store credentials in encrypted local vault via \`${WEBRAIL} vault set\`.`;
 
 /**
  * Fail-closed zero-secrets & zero-PCI check for `webrail.policy.json`.

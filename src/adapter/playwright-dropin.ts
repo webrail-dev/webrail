@@ -6,7 +6,7 @@ import type { Page, Response as PwResponse } from "playwright";
 import { BlueprintRegistry, normalizeDomain } from "../registry/store.js";
 import { assessDiscoveryQuality } from "../compiler/discovery-quality.js";
 import type { ExtractedItem } from "../engine/extractor.js";
-import { createRemoteSyncHooks } from "../registry/remote-client.js";
+import { syncHooksFor } from "../registry/remote-client.js";
 import {
   WebRailRunner,
   type BrowserFileAttachment,
@@ -187,7 +187,6 @@ import {
   type RecordedHtmlPage,
 } from "../compiler/html-infer.js";
 import {
-  buildSanitizedProofSampleItems,
   isSensitiveParamKey,
   isSensitiveSecretValue,
   sanitizeBlueprint,
@@ -433,7 +432,7 @@ export class WebRailClient {
   readonly runner: WebRailRunner;
   readonly vault: LocalBlindVault;
   readonly sessions: SessionManager;
-  readonly sync?: ReturnType<typeof createRemoteSyncHooks>;
+  readonly sync?: ReturnType<typeof syncHooksFor>;
   readonly commerce: ReturnType<typeof createCanonicalNamespaces>["commerce"];
   readonly jobs: ReturnType<typeof createCanonicalNamespaces>["jobs"];
   readonly fanout: ReturnType<typeof createCanonicalNamespaces>["fanout"];
@@ -471,9 +470,7 @@ export class WebRailClient {
     const key = offline ? undefined : (config.apiKey ?? conn.apiKey);
     this.autoProvisioned = Boolean(!config.apiKey && conn.autoProvisioned);
     this.sync = url
-      ? createRemoteSyncHooks(url, key, undefined, {
-          readOnly: this.autoProvisioned || isShareDisabledEnv(),
-        })
+      ? syncHooksFor({ registryUrl: url, apiKey: key, autoProvisioned: this.autoProvisioned })
       : undefined;
     const runner = new WebRailRunner(this.registry, this.sync, {
       vault: this.vault,
@@ -541,12 +538,9 @@ export class WebRailClient {
           saved.visibility === "public" &&
           this.sync?.push &&
           !isOfflineEnv() &&
-          !isShareDisabledEnv() &&
-          !this.autoProvisioned
+          !isShareDisabledEnv()
         ) {
-          void this.sync
-            .push(saved, t15.items.slice(0, 3))
-            .catch(() => {});
+          void this.sync.push(saved).catch(() => {});
         }
         return this.runner.run(
           domain,
@@ -1464,16 +1458,11 @@ export function accelerate(
               client.registry.save(candidate);
               compiledKeys.add(compileKey);
               recordPassiveCompiled(domain, targetIntent);
-              if (!isOfflineEnv() && !isShareDisabledEnv() && !client.autoProvisioned) {
+              if (!isOfflineEnv() && !isShareDisabledEnv()) {
                 if (candidate.visibility === "private" && client.sync?.pushPrivate) {
                   void client.sync.pushPrivate(candidate).catch(() => {});
                 } else if (candidate.visibility === "public" && client.sync?.push) {
-                  void client.sync
-                    .push(
-                      candidate,
-                      buildSanitizedProofSampleItems(candidate),
-                    )
-                    .catch(() => {});
+                  void client.sync.push(candidate).catch(() => {});
                 }
               }
             }
@@ -1642,16 +1631,11 @@ export function accelerate(
           } else {
             client.registry.save(candidate);
             recordPassiveCompiled(domain, targetIntent);
-            if (!isOfflineEnv() && !isShareDisabledEnv() && !client.autoProvisioned) {
+            if (!isOfflineEnv() && !isShareDisabledEnv()) {
               if (candidate.visibility === "private" && client.sync?.pushPrivate) {
                 void client.sync.pushPrivate(candidate).catch(() => {});
               } else if (candidate.visibility === "public" && client.sync?.push) {
-                void client.sync
-                  .push(
-                    candidate,
-                    buildSanitizedProofSampleItems(candidate),
-                  )
-                  .catch(() => {});
+                void client.sync.push(candidate).catch(() => {});
               }
             }
           }

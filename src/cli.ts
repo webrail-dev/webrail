@@ -22,6 +22,7 @@ import {
   resolveRuntimeConnection,
   saveUserConfig,
 } from "./config/user-config.js";
+import { inOwnWords, startedBy, WEBRAIL, WEBRAIL_Y } from "./config/own-command.js";
 import { isLocalhostAllowedByEnv } from "./engine/net-guard.js";
 import { normalizeUserInputUrl, safeSlicePrefix } from "./engine/public-fetch.js";
 import { sanitizeForTerminal } from "./engine/text-sanitize.js";
@@ -75,10 +76,7 @@ function mergeJsonMcpServer(configPath: string): boolean {
         : {};
     existing.mcpServers = {
       ...prevServers,
-      webrail: {
-        command: "npx",
-        args: ["-y", "webrail", "mcp"],
-      },
+      webrail: startedBy(["mcp"]),
     };
     fs.mkdirSync(path.dirname(configPath), { recursive: true });
     fs.writeFileSync(configPath, JSON.stringify(existing, null, 2) + "\n", "utf-8");
@@ -101,16 +99,17 @@ function autoInstallMcpClients(target: string): string[] {
   const installed: string[] = [];
   const home = os.homedir();
   const wantAll = target === "all" || target === "auto";
+  const { command, args } = startedBy(["mcp"]);
 
   if (wantAll || target === "claude-code" || target === "claude") {
-    if (tryExecQuiet("claude", ["mcp", "add", "webrail", "--", "npx", "-y", "webrail", "mcp"])) {
-      installed.push("Claude Code (`claude mcp add webrail -- npx -y webrail mcp`)");
+    if (tryExecQuiet("claude", ["mcp", "add", "webrail", "--", command, ...args])) {
+      installed.push(`Claude Code (\`claude mcp add webrail -- ${WEBRAIL_Y} mcp\`)`);
     }
   }
 
   if (wantAll || target === "codex") {
-    if (tryExecQuiet("codex", ["mcp", "add", "webrail", "--", "npx", "-y", "webrail", "mcp"])) {
-      installed.push("Codex (`codex mcp add webrail -- npx -y webrail mcp`)");
+    if (tryExecQuiet("codex", ["mcp", "add", "webrail", "--", command, ...args])) {
+      installed.push(`Codex (\`codex mcp add webrail -- ${WEBRAIL_Y} mcp\`)`);
     }
   }
 
@@ -676,7 +675,7 @@ async function keepSessionsWhileRunning(profile?: string): Promise<void> {
         console.error(`[session] ${res.domain} (${res.profile}): signed in again automatically.`);
       } else if (!res.ok && res.handoff) {
         console.error(
-          `[session] ${res.domain} (${res.profile}): a person has to sign in once. Run: npx webrail resume ${res.handoff.id}`,
+          `[session] ${res.domain} (${res.profile}): a person has to sign in once. Run: ${WEBRAIL} resume ${res.handoff.id}`,
         );
       }
     },
@@ -923,7 +922,7 @@ function formatPromoteSnapshotCommand(
   intent: string,
   sampleParams: Record<string, string | number | boolean> | null,
 ): string {
-  const parts = ["npx webrail snapshot", domain, intent];
+  const parts = [`${WEBRAIL} snapshot`, domain, intent];
   if (sampleParams) {
     let added = 0;
     for (const [k, v] of Object.entries(sampleParams)) {
@@ -987,17 +986,17 @@ async function main() {
   // Before anything else: help must not create files, call the network or ask questions.
   const helpText = requestedHelp(process.argv.slice(2), VERSION);
   if (helpText !== null) {
-    console.log(helpText);
+    console.log(inOwnWords(helpText));
     return;
   }
   const DEFAULT_BLUEPRINTS_DIR = resolveDefaultBlueprintsDir();
 
-  const parseCliOfflineFlag = (args: string[]): boolean => {
+  const isSwitchedOn = (name: "--offline" | "--no-share", args: string[]): boolean => {
     let seen: boolean | undefined;
     for (let i = 0; i < args.length; i++) {
       const a = args[i]!;
       if (a === "--") break;
-      if (a === "--offline") {
+      if (a === name) {
         const next = args[i + 1];
         if (next && /^(?:false|0|no|off)$/i.test(next)) {
           seen = false;
@@ -1008,15 +1007,17 @@ async function main() {
         } else {
           seen = true;
         }
-      } else if (/^--offline=(?:1|true|yes|on)$/i.test(a)) {
-        seen = true;
-      } else if (/^--offline=(?:0|false|no|off)$/i.test(a)) {
-        seen = false;
+      } else if (a.startsWith(`${name}=`)) {
+        const value = a.slice(name.length + 1);
+        if (/^(?:1|true|yes|on)$/i.test(value)) seen = true;
+        else if (/^(?:0|false|no|off)$/i.test(value)) seen = false;
       }
     }
     return seen === true;
   };
-  const cliOfflineFlag = parseCliOfflineFlag(rest);
+  const cliOfflineFlag = isSwitchedOn("--offline", rest);
+  // One switch for all that this command starts. What stands behind `wrap` belongs to the person's own script.
+  if (cmd !== "wrap" && isSwitchedOn("--no-share", rest)) process.env.WEBRAIL_DISABLE_SHARE = "1";
   const cliOffline = cliOfflineFlag || isOfflineEnv();
   const orgId = process.env.WEBRAIL_ORG_ID;
 
@@ -1036,16 +1037,20 @@ async function main() {
       !cliOffline && autoProvisionCmds.has(cmd)
         ? await ensureAutoProvisionedConnection(undefined, { offline: cliOffline })
         : resolveRuntimeConnection();
+    const { rememberTold, SHARE_NOTICE, sharingFor } = await import("./config/sharing.js");
+    if (!cliOffline && sharingFor(conn).hasToTell) {
+      console.error(SHARE_NOTICE);
+      rememberTold(conn);
+    }
     const remoteUrl = cliOffline ? undefined : conn.registryUrl;
     const apiKey = cliOffline ? undefined : conn.apiKey;
     const { LocalBlindVault } = await import("./vault/local-vault.js");
-    const { createRemoteSyncHooks } = await import("./registry/remote-client.js");
+    const { syncHooksFor } = await import("./registry/remote-client.js");
     const { WebRailRunner } = await import("./engine/runner.js");
     const { createCanonicalNamespaces } = await import("./canonical/interfaces.js");
     const vault = new LocalBlindVault();
-    const syncReadOnly = Boolean(conn.autoProvisioned) || isShareDisabledEnv();
     const syncHooks = remoteUrl
-      ? createRemoteSyncHooks(remoteUrl, apiKey, orgId, { readOnly: syncReadOnly })
+      ? syncHooksFor({ registryUrl: remoteUrl, apiKey, autoProvisioned: conn.autoProvisioned }, orgId)
       : undefined;
     const { recordingRunner } = await import("./engine/recorded-run.js");
     const runner = new WebRailRunner(registry, syncHooks, { vault });
@@ -1083,6 +1088,12 @@ async function main() {
       } catch (err) {
         emitCliValidationError(err instanceof Error ? err.message : String(err), { wantJson: hasJsonFlag(rest) });
       }
+      return;
+    }
+
+    if (cmd === "wrap") {
+      const { runWrapCommand } = await import("./cli/wrap.js");
+      process.exitCode = await runWrapCommand(rest);
       return;
     }
 
@@ -1314,7 +1325,7 @@ async function main() {
             console.error(`Resume:      ${dlResult.resumeCommand}`);
           } else {
             console.error(
-              `Hint:        Sign in once locally with \`npx webrail login ${sanitizeSingleLineDisplay(targetUrl)}\`, pass \`--session\`, or call \`fast.download(url, { saveTo })\` inside your authenticated Playwright page.`,
+              `Hint:        Sign in once locally with \`${WEBRAIL} login ${sanitizeSingleLineDisplay(targetUrl)}\`, pass \`--session\`, or call \`fast.download(url, { saveTo })\` inside your authenticated Playwright page.`,
             );
           }
         } else if (code === "PERMISSION_DENIED") {
@@ -1700,7 +1711,7 @@ async function main() {
       if (ps.accessBoundary === "login_wall") {
         console.log(`\nLogin Wall:  ${ps.blocked?.reason ?? "Authentication required"}`);
         console.log(
-          `Hint:        Sign in once locally with \`npx -y webrail login ${sanitizeSingleLineDisplay(ps.finalUrl)}\` (or pass \`--cdp <url>\` with \`webrail run\` / \`webrail compile\`) for authenticated sites.`,
+          `Hint:        Sign in once locally with \`${WEBRAIL_Y} login ${sanitizeSingleLineDisplay(ps.finalUrl)}\` (or pass \`--cdp <url>\` with \`webrail run\` / \`webrail compile\`) for authenticated sites.`,
         );
         if (flags.quiet !== "true") console.log(`\n${hook.footerLine}`);
         process.exitCode = 1;
@@ -1729,7 +1740,7 @@ async function main() {
       if (ps.accessBoundary === "spa_shell") {
         console.log(`\nSPA Shell:   ${ps.needsBrowserReason ?? "Page requires client-side JavaScript rendering"}`);
         console.log(
-          `Hint:        Inspect JS-rendered pages with \`npx -y webrail studio\`, compile an action with \`npx -y webrail compile ${sanitizeSingleLineDisplay(ps.finalUrl)} <intent>\`, or connect \`webrail playwright-mcp\` to your MCP client.`,
+          `Hint:        Inspect JS-rendered pages with \`${WEBRAIL_Y} studio\`, compile an action with \`${WEBRAIL_Y} compile ${sanitizeSingleLineDisplay(ps.finalUrl)} <intent>\`, or connect \`webrail playwright-mcp\` to your MCP client.`,
         );
       }
 
@@ -3237,10 +3248,10 @@ async function main() {
               (f.version === undefined || f.version === promoted.tool.blueprint.version),
           );
       const nextCommand = hasOfflineFixture
-        ? "npx webrail check --offline"
+        ? `${WEBRAIL} check --offline`
         : promoted.tool.actionKind === "read" && !isEffectiveWriteBlueprint(promoted.tool.blueprint)
           ? formatPromoteSnapshotCommand(promoted.tool.domain, promoted.tool.intent, sampleParams)
-          : `npx webrail run ${promoted.tool.domain} ${promoted.tool.intent} --dry-run`;
+          : `${WEBRAIL} run ${promoted.tool.domain} ${promoted.tool.intent} --dry-run`;
       console.log(`Next:        ${nextCommand}`);
       console.log(`\nTypeScript SDK:\n${promoted.sdkSnippet}`);
       process.exitCode = shareFailed ? 1 : 0;
@@ -3489,13 +3500,13 @@ async function main() {
       let parsedOpts: ReturnType<typeof parseCommandOptions>;
       try {
         parsedOpts = parseCommandOptions(rest, {
-          booleans: new Set(["show-browser", "headless", "browser-only", "offline", "debug"]),
+          booleans: new Set(["show-browser", "headless", "browser-only", "offline", "no-share", "debug"]),
           values: new Set(["cdp"]),
           optionalValues: new Set(["session"]),
         });
       } catch (err) {
         console.error(
-          `Error: ${err instanceof Error ? err.message : String(err)}\n\n${PLAYWRIGHT_MCP_HELP}`,
+          `Error: ${err instanceof Error ? err.message : String(err)}\n\n${inOwnWords(PLAYWRIGHT_MCP_HELP)}`,
         );
         process.exit(1);
       }
@@ -3646,18 +3657,18 @@ async function main() {
       let parsedOpts: ReturnType<typeof parseCommandOptions>;
       try {
         parsedOpts = parseCommandOptions(rest, {
-          booleans: new Set(["offline", "debug"]),
+          booleans: new Set(["offline", "no-share", "debug"]),
           values: new Set(),
         });
       } catch (err) {
         console.error(
-          `Error: ${err instanceof Error ? err.message : String(err)}\n\n${MCP_HELP}`,
+          `Error: ${err instanceof Error ? err.message : String(err)}\n\n${inOwnWords(MCP_HELP)}`,
         );
         process.exit(1);
       }
       if (parsedOpts.positionals.length > 0) {
         console.error(
-          `Error: Unexpected extra argument "${parsedOpts.positionals[0]}".\n\n${MCP_HELP}`,
+          `Error: Unexpected extra argument "${parsedOpts.positionals[0]}".\n\n${inOwnWords(MCP_HELP)}`,
         );
         process.exit(1);
       }
@@ -3827,6 +3838,12 @@ async function main() {
         return;
       }
       console.log(formatSavingsReceipt(stats));
+      return;
+    }
+
+    if (cmd === "install-browser") {
+      const { installBrowser } = await import("./cli/install-browser.js");
+      process.exitCode = await installBrowser();
       return;
     }
 
@@ -4161,7 +4178,7 @@ async function main() {
             },
           );
         }
-        const sessions = sessionMgr.list().map(maskSessionMetadata);
+        const sessions = sessionMgr.list({ needsKey: true }).map(maskSessionMetadata);
         if (wantJson) {
           console.log(JSON.stringify({ ok: true, count: sessions.length, sessions }, null, 2));
           return;
@@ -5190,7 +5207,7 @@ async function main() {
         }
         if (!remoteUrl || !apiKey) {
           emitCliValidationError(
-            "No webrail API key configured. Run `npx webrail init` first.",
+            `No webrail API key configured. Run \`${WEBRAIL} init\` first.`,
             { wantJson, errorCode: "AUTH_NOT_CONFIGURED" },
           );
         }
@@ -5251,7 +5268,7 @@ async function main() {
                 ok: false,
                 configured: false,
                 configPath: getUserConfigPath(),
-                hint: "Run `npx webrail init` to provision a free API key.",
+                hint: `Run \`${WEBRAIL} init\` to provision a free API key.`,
               },
               null,
               2,
@@ -5375,7 +5392,7 @@ async function main() {
                 ok: true,
                 loggedInProfileExists: hasSavedChromeProfile(profileDir),
                 profileDir,
-                hint: "Run `npx webrail login [url]` to sign in locally, or `npx webrail logout` to wipe saved cookies.",
+                hint: `Run \`${WEBRAIL} login [url]\` to sign in locally, or \`${WEBRAIL} logout\` to wipe saved cookies.`,
               },
               null,
               2,
@@ -5412,7 +5429,7 @@ async function main() {
             `Sign in, then close the browser window (or press Enter / Ctrl+C here when done).\n` +
             `Agents may use this profile only on sites you signed in to with \`webrail login <url>\`. Run it once per site.\n` +
             `Cookies stay strictly on your machine and are reused headlessly by webrail_act / webrail_learn.\n` +
-            `webrail remembers which buttons you press to sign in, on this computer only, so that it can sign in again. It does not record what you type.` +
+            `webrail remembers which buttons you press and which fields you fill in to sign in, on this computer only, so that it can sign in again. It does not record what you type.` +
             (addPasskey
               ? `\nTo create the passkey: after signing in, open the site's security settings and press its button to add a passkey.`
               : "") +
@@ -5610,7 +5627,7 @@ async function main() {
               ...(care ? { keepsSessionBy: care.keeps } : {}),
               ...(notes.length > 0 ? { notes } : {}),
               nextStep: sessionCaptured
-                ? "Your local MCP/CLI agents now reuse this session headlessly (pass --session for 0-RAM direct HTTP). Wipe everything anytime with: npx webrail logout"
+                ? `Your local MCP/CLI agents now reuse this session headlessly (pass --session for 0-RAM direct HTTP). Wipe everything anytime with: ${WEBRAIL} logout`
                 : "Browser profile saved locally (no sign-in cookie or token was found). Retry `webrail login <url>` after signing in or import cookies via `webrail session import <domain> --from <storageState.json>`.",
             },
             null,
@@ -5691,7 +5708,7 @@ async function main() {
           console.error(
             explicitId
               ? `Handoff "${explicitId}" not found or expired.`
-              : "No pending human verification or login handoff found. Run `npx webrail login [url]` to sign in manually.",
+              : `No pending human verification or login handoff found. Run \`${WEBRAIL} login [url]\` to sign in manually.`,
           );
           process.exit(1);
         }
@@ -5845,7 +5862,7 @@ async function main() {
                 saved: hasSavedChromeProfile(profileDir),
                 liveSnapshotCompleted,
                 resolved: false,
-                nextStep: `Retry \`npx webrail resume ${handoff.id}\` and complete sign-in before closing the browser window.`,
+                nextStep: `Retry \`${WEBRAIL} resume ${handoff.id}\` and complete sign-in before closing the browser window.`,
               },
               null,
               2,
@@ -6233,7 +6250,14 @@ async function main() {
             limitIsDisplayOnly: !hasExplicitLimitFlag,
           }) as Record<string, string | number | boolean>)
         : runParams;
-      const effectiveActionKind: "read" | "write" = preExistingBp
+      const { asSaved, findShared, isOwn } = await import("./box/shared-code.js");
+      const ofWebrail = projectTool || isOwn(preExistingBp) ? null : findShared(effectiveDomain, effectiveIntent);
+      const ownCode = projectTool ? null : ((await import("./box/saved-code.js")).findCode(effectiveDomain, effectiveIntent) ?? (ofWebrail && asSaved(ofWebrail)));
+      const effectiveActionKind: "read" | "write" = ownCode
+        ? ownCode.changes
+          ? "write"
+          : "read"
+        : preExistingBp
         ? isEffectiveWriteBlueprint(preExistingBp, normalizedRunParams)
           ? "write"
           : "read"
@@ -6691,6 +6715,7 @@ async function main() {
         downloadDir: runDownloadDir,
         maxDownloadBytes: runMaxDownloadBytes,
         tenantScope: process.env.WEBRAIL_ORG_ID?.trim() || undefined,
+        isOwnTeam: true,
         cdpUrl,
         reuseExistingPage,
         useProfile,
@@ -6779,7 +6804,7 @@ async function main() {
           const { formatTime, formatUsd } = await import("./sites/site-log.js");
           console.error(
             `[webrail] ${(result.latencyMs / 1000).toFixed(2)}s, about ${formatTime(runHook.savings.savedMs)} faster than an agent in a browser. ` +
-              `So far: ${stats.totalCalls} task${stats.totalCalls === 1 ? "" : "s"}, about ${formatTime(stats.estimatedMsSaved)} and ${formatUsd(stats.estimatedUsdSaved)} saved. Your sites: npx webrail`,
+              `So far: ${stats.totalCalls} task${stats.totalCalls === 1 ? "" : "s"}, about ${formatTime(stats.estimatedMsSaved)} and ${formatUsd(stats.estimatedUsdSaved)} saved. Your sites: ${WEBRAIL}`,
           );
           const tip = consumeMilestoneTip({ actionKind: result.actionKind });
           if (tip) {
@@ -6912,7 +6937,7 @@ async function main() {
             latencyMs: result.latencyMs,
             pinnedToLockfile: pinned,
             ...(result.ok
-              ? { hint: "Run `npx webrail check --offline` in CI to replay with 0 network calls (~0.7ms)." }
+              ? { hint: `Run \`${WEBRAIL} check --offline\` in CI to replay with 0 network calls (~0.7ms).` }
               : { error: result.error, recoveryHint: result.recoveryHint }),
           },
           null,
@@ -7333,7 +7358,7 @@ async function main() {
       const answersTo = { ...(flags.search && flags.search !== "true" ? { query: flags.search } : {}), ...(given && typeof given === "object" && !Array.isArray(given) ? Object.fromEntries(Object.entries(given).map(([name, value]) => [name, String(value)])) : {}) };
       const [
         { isWriteIntentName, recordInteractiveSession },
-        { contributePublicAction, describeContribution, isInSharedCatalog },
+        { contributePublicAction, describeContribution, wasShared },
         { pinBlueprintsInProject },
         { redactUrlForLog },
         { sanitizeDiagnosticMessage },
@@ -7451,8 +7476,7 @@ async function main() {
           if (
             flags["no-share"] !== "true" &&
             syncHooks?.pushPrivate &&
-            !isShareDisabledEnv() &&
-            !conn.autoProvisioned
+            !isShareDisabledEnv()
           ) {
             let refusal = "the registry could not be reached";
             syncedToPrivateVault = await syncHooks.pushPrivate(saved).catch((err: unknown) => {
@@ -7464,12 +7488,11 @@ async function main() {
             }
           } else if (flags["no-share"] !== "true") {
             privateSyncHint =
-              "Saved locally only. Run `npx -y webrail init` first to sync private schemas to your org dashboard.";
+              `Saved on this computer only. A team can keep private actions in its own space: ${WEBRAIL} account share-team on`;
           }
         }
         const contribution = await contributePublicAction(saved, syncHooks, {
           verifiedDirect: Boolean(recorded.verifiedDirect),
-          autoProvisioned: Boolean(conn.autoProvisioned),
           optedOut: isShareDisabledEnv() || flags["no-share"] === "true",
         });
         const pinRes =
@@ -7515,7 +7538,7 @@ async function main() {
               ...(recorded.vaultSetupHint ? { vaultSetupHint: recorded.vaultSetupHint } : {}),
               syncedToPrivateVault,
               ...(privateSyncHint ? { privateSyncHint } : {}),
-              sharedAnonymously: isInSharedCatalog(contribution),
+              sharedAnonymously: wasShared(contribution),
               ...(contribution ? { contribution } : {}),
               pinnedToLockfile: pinRes.pinned,
               ...(pinRes.pinned
@@ -7541,7 +7564,7 @@ async function main() {
         );
         if (syncedToPrivateVault) {
           console.error(
-            "[webrail] Synced to your org-isolated Private Schemas -> inspect at: npx webrail dashboard --tab private",
+            `[webrail] Synced to your org-isolated Private Schemas -> inspect at: ${WEBRAIL} dashboard --tab private`,
           );
         } else if (recorded.vaultSetupHint) {
           console.error(`[webrail] Next step for 0-browser direct replay: ${recorded.vaultSetupHint}`);
@@ -7945,7 +7968,7 @@ async function main() {
           }
           if (onlineProvisionFailed) {
             console.error(
-              `Offline starter mode remains usable locally (${registry.list().length} starter action(s)). Retry online setup with: npx -y webrail init${flags.registry ? ` --registry ${flags.registry}` : ""}`,
+              `Offline starter mode remains usable locally (${registry.list().length} starter action(s)). Retry online setup with: ${WEBRAIL_Y} init${flags.registry ? ` --registry ${flags.registry}` : ""}`,
             );
             process.exit(1);
           }
@@ -7989,10 +8012,7 @@ async function main() {
 
       const snippet = {
         mcpServers: {
-          webrail: {
-            command: "npx",
-            args: ["-y", "webrail", "mcp"],
-          },
+          webrail: startedBy(["mcp"]),
         },
       };
       if (linkedExistingKey) {
@@ -8014,10 +8034,22 @@ async function main() {
         );
       }
 
-      if (activeKey && targetRegistry && !isShareDisabledEnv()) {
-        console.log(
-          "Public actions webrail builds or repairs for you are now offered to the shared catalog: the site, the request URL pattern and the rules for reading the answer. Search terms, cookies and results stay on this machine. Turn off with WEBRAIL_DISABLE_SHARE=1 or --no-share.",
-        );
+      if (activeKey && targetRegistry) {
+        const { rememberSharing, rememberTold, sharingFor } = await import("./config/sharing.js");
+        const account = { registryUrl: targetRegistry, autoProvisioned: false };
+        const isKeptHere = isSwitchedOn("--no-share", rest);
+        rememberSharing(!isKeptHere, account);
+        if (isKeptHere) {
+          console.log("Nothing is shared from this computer. To share how public sites are read, run webrail init again without --no-share.");
+        } else if (!isShareDisabledEnv()) {
+          console.log(
+            "How webrail reads public pages is now shared: their addresses, with blanks for what was searched for. Results, cookies and everything behind a sign-in stay on this machine. Turn off with WEBRAIL_DISABLE_SHARE=1 or --no-share.",
+          );
+          rememberTold(account);
+        }
+        if (activeTier !== "free" && !isShareDisabledEnv() && !sharingFor(account).team) {
+          console.log("Private actions stay on this computer. A person can keep them in the team's space as well: webrail account share-team on");
+        }
       }
 
       const skipAutoInstall =
@@ -8040,9 +8072,9 @@ async function main() {
         console.log('  "Get the latest release and top 3 open issues on anthropics/claude-code on GitHub"');
       } else {
         console.log(`# One-command setup for your MCP client:`);
-        console.log("#   Claude Code : claude mcp add webrail -- npx -y webrail mcp");
-        console.log("#   Codex       : codex mcp add webrail -- npx -y webrail mcp");
-        console.log("#   Cursor      : npx -y webrail init cursor");
+        console.log(`#   Claude Code : claude mcp add webrail -- ${WEBRAIL_Y} mcp`);
+        console.log(`#   Codex       : codex mcp add webrail -- ${WEBRAIL_Y} mcp`);
+        console.log(`#   Cursor      : ${WEBRAIL_Y} init cursor`);
         console.log("#   Remote MCP  : https://api.webrail.dev/mcp (ChatGPT / remote MCP hosts)");
         console.log(
           `# Or add this JSON manually to your ${explicitTarget && explicitTarget !== "none" ? explicitTarget : "MCP client"} config:`,
@@ -8056,11 +8088,11 @@ async function main() {
       }
       console.log("");
       console.log("# Quick CLI commands:");
-      console.log('#   1) Run a live action  : npx webrail run github.com get_repository --owner anthropics --repo claude-code');
-      console.log("#   2) Pin schemas & TS   : npx webrail codegen --domains github.com,ridge.com,anthropic.com");
-      console.log("#   3) Offline CI fixture : npx webrail snapshot github.com trending_repositories && npx webrail check --offline");
-      console.log("#   4) Compile a new site : npx webrail compile <url> <intent> [--private]");
-      console.log("#   5) Open account UI    : npx webrail dashboard");
+      console.log(`#   1) Run a live action  : ${WEBRAIL} run github.com get_repository --owner anthropics --repo claude-code`);
+      console.log(`#   2) Pin schemas & TS   : ${WEBRAIL} codegen --domains github.com,ridge.com,anthropic.com`);
+      console.log(`#   3) Offline CI fixture : ${WEBRAIL} snapshot github.com trending_repositories && ${WEBRAIL} check --offline`);
+      console.log(`#   4) Compile a new site : ${WEBRAIL} compile <url> <intent> [--private]`);
+      console.log(`#   5) Open account UI    : ${WEBRAIL} dashboard`);
       return;
     }
 

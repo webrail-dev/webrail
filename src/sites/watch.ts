@@ -88,7 +88,7 @@ const MAX_KNOWN = 5_000;
 const TELL_AFTER_FAILURES = 3;
 /** Differs on every look, or says how the entry is doing among the others. */
 const RESTLESS_RE = /^(?:rank|position|index|score|points|votes|upvotes|likes|views|comments?|commentCount|comment_count|image|imageUrl|thumbnail|avatar|icon|fetchedAt|timestamp|age|timeAgo|summary_html)$/i;
-const TIME_AGO_RE = /\b(?:\d+|an?|few)\s*(?:s|m|h|d|w|mo|y|sec(?:ond)?|min(?:ute)?|hour|day|week|month|year)s?\s+ago\b|^(?:just now|yesterday|today)\b|방금|\d+\s*(?:초|분|시간|일|주|개월|년)\s*전/i;
+const TIME_AGO_RE = /\b(?:\d+|an?|few)\s*(?:s|m|h|d|w|mo|y|sec(?:ond)?|min(?:ute)?|hour|day|week|month|year)s?\s+ago\b|^(?:just now|yesterday|today)\b|\uBC29\uAE08|\d+\s*(?:\uCD08|\uBD84|\uC2DC\uAC04|\uC77C|\uC8FC|\uAC1C\uC6D4|\uB144)\s*\uC804/i;
 const TRACKING_RE = /^(?:utm_.+|gclid|fbclid|srsltid|ref|ref_|_pos|_sid|_ss|_psq|_v|variant_ref|position)$/i;
 
 const folder = (): string => path.join(path.dirname(getUserConfigPath()), "watches");
@@ -165,8 +165,8 @@ function stockOf(item: ExtractedItem): boolean | undefined {
     if (typeof value === "boolean") return value;
     if (typeof value === "number") return value > 0;
     if (typeof value !== "string" || !value.trim()) continue;
-    if (/out[\s_-]*of[\s_-]*stock|sold[\s_-]*out|unavailable|not available|discontinued|품절|일시품절|^(?:false|no|0)$/i.test(value)) return false;
-    if (/in[\s_-]*stock|available|재고\s*있|구매\s*가능|^(?:true|yes)$/i.test(value)) return true;
+    if (/out[\s_-]*of[\s_-]*stock|sold[\s_-]*out|unavailable|not available|discontinued|\uD488\uC808|\uC77C\uC2DC\uD488\uC808|^(?:false|no|0)$/i.test(value)) return false;
+    if (/in[\s_-]*stock|available|\uC7AC\uACE0\s*\uC788|\uAD6C\uB9E4\s*\uAC00\uB2A5|^(?:true|yes)$/i.test(value)) return true;
   }
   return undefined;
 }

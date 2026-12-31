@@ -794,6 +794,8 @@ export function computeRobotsTimeoutMs(callerTimeoutMs = 8000): number {
 
 export interface CheckRobotsOptions {
   timeoutMs?: number;
+  /** Nobody waits for it: a small site can take several seconds for its robots.txt. */
+  isPatient?: boolean;
   deadlineAt?: number;
   allowLocalhost?: boolean;
   offline?: boolean;
@@ -884,7 +886,7 @@ export async function checkRobotsAllowed(
     }
     effectiveTimeoutMs = Math.max(1, Math.min(Math.floor(capped), 6000));
   } else {
-    effectiveTimeoutMs = Math.max(1, Math.min(Math.floor(opts.timeoutMs ?? 2500), 6000));
+    effectiveTimeoutMs = Math.max(1, Math.min(Math.floor(opts.timeoutMs ?? (opts.isPatient ? 20_000 : 2500)), opts.isPatient ? 20_000 : 6000));
   }
   const canShareInFlight = !opts.byteBudget && !opts.lookupFn;
   const startGen = robotsCacheGeneration;

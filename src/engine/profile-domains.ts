@@ -1,6 +1,7 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { WEBRAIL } from "../config/own-command.js";
 import { assertNotSymlink } from "../policy/policy-engine.js";
 import { chromeProfileDirFor, listChromeProfileDirs, setChromeProfileOwner } from "./cdp-fallback.js";
 import { getRegistrableDomain, isSameSiteHost } from "./public-suffix.js";
@@ -97,6 +98,6 @@ export function profileDomainRefusal(url: string): {
   return {
     errorCode: "PROFILE_DOMAIN_NOT_ALLOWED",
     error: `The saved login profile is used only for sites you signed in to, and ${origin} is not one of them.`,
-    hint: `Run \`npx webrail login ${origin}\` once in your terminal, then retry.`,
+    hint: `Run \`${WEBRAIL} login ${origin}\` once in your terminal, then retry.`,
   };
 }

@@ -29,7 +29,7 @@ function showsPendingContent(): boolean {
   for (let i = 0; i < 6000 && walker.nextNode(); i++) {
     const text = (walker.currentNode.nodeValue ?? "").trim();
     if (!text || text.length > 70) continue;
-    if (/^(?:-{2,}(?:[.:,]-+)*|\.{3}|…)\s*%?$|^(?:loading|fetching|please wait)(?![a-z])|^(?:불러오는 중|로딩|読み込み中|加载中)/i.test(text)) {
+    if (/^(?:-{2,}(?:[.:,]-+)*|\.{3}|…)\s*%?$|^(?:loading|fetching|please wait)(?![a-z])|^(?:\uBD88\uB7EC\uC624\uB294 \uC911|\uB85C\uB529|\u8AAD\u307F\u8FBC\u307F\u4E2D|\u52A0\u8F7D\u4E2D)/i.test(text)) {
       const el = walker.currentNode.parentElement;
       if (el && !/^(?:SCRIPT|STYLE|NOSCRIPT|TEMPLATE|BUTTON)$/.test(el.tagName)) waiting.push(el);
     }

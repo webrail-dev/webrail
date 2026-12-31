@@ -1,5 +1,7 @@
 import os from "node:os";
 import path from "node:path";
+import { WEBRAIL } from "../config/own-command.js";
+import { listCode } from "../box/saved-code.js";
 import { findConnectedAgents } from "../cli/doctor.js";
 import { loadLocalStats } from "../config/local-stats.js";
 import { isEffectiveWriteBlueprint } from "../engine/safety-policy.js";
@@ -30,6 +32,8 @@ export interface HomeSite extends SiteRow {
   /** Changes something on the site, such as a cart or a form. */
   write: boolean;
   savedInProject: boolean;
+  /** Saved on this computer as code, from something the agent of the person has done. */
+  taught?: true;
 }
 
 const REPAIR_IS_NEWS_MS = 7 * 24 * 60 * 60 * 1000;
@@ -60,6 +64,12 @@ export function buildHome(
       savedInProject: inProject.has(row.id),
     };
   });
+  for (const c of listCode().sort((a, b) => b.savedAt.localeCompare(a.savedAt))) {
+    sites.push({
+      id: `${c.domain}/${c.intent}`, domain: c.domain, intent: c.intent, private: true, version: c.version, usedAt: c.savedAt, runs: 0,
+      inputs: Object.keys(c.inputs), write: c.changes, savedInProject: false, taught: true,
+    });
+  }
   let signIns: Home["signIns"] = [];
   try {
     signIns = (opts.sessionManager?.list() ?? []).map((s) => ({
@@ -81,16 +91,16 @@ export function buildHome(
     needsYou.push({
       what: s.domain,
       why: s.status === "needs_mfa" ? "waits for a code from you" : "signed out",
-      command: `npx webrail login https://${s.domain}`,
+      command: `${WEBRAIL} login https://${s.domain}`,
     });
   }
   for (const { id, domain, record } of sites) {
     if (record?.state === "sign_in" && !signedOut.has(domain)) {
-      needsYou.push({ what: id, why: "signed out", command: `npx webrail login https://${domain}` });
+      needsYou.push({ what: id, why: "signed out", command: `${WEBRAIL} login https://${domain}` });
     }
   }
   if (sites.length > 0 && agents.length === 0) {
-    needsYou.push({ what: "Your agent", why: "is not connected yet", command: "npx webrail init" });
+    needsYou.push({ what: "Your agent", why: "is not connected yet", command: `${WEBRAIL} init` });
   }
 
   return {
@@ -141,15 +151,15 @@ export function formatHome(home: Home, opts: { maxSites?: number } = {}): string
     ].filter(Boolean);
     lines.push(`  ${site.id.padEnd(width + 2)}${state.padEnd(13)}${tail.join(", ")}`.trimEnd());
   }
-  if (home.sites.length > shown.length) lines.push(`  and ${home.sites.length - shown.length} more: npx webrail sites`);
+  if (home.sites.length > shown.length) lines.push(`  and ${home.sites.length - shown.length} more: ${WEBRAIL} sites`);
   const live = home.signIns.filter((s) => s.status === "active" || s.status === "expiring");
   if (live.length > 0) lines.push("", `Signed in to ${live.map((s) => s.domain).join(", ")}`);
   if (home.agents.length > 0) lines.push("", `${home.agents.join(", ")}: your sites are there already. Just ask.`);
   lines.push(
     "",
-    "  npx webrail studio        see this as a page",
-    "  npx webrail sites check   check every site now",
-    "  npx webrail help          all commands",
+    `  ${WEBRAIL} studio        see this as a page`,
+    `  ${WEBRAIL} sites check   check every site now`,
+    `  ${WEBRAIL} help          all commands`,
   );
   return lines.join("\n");
 }
@@ -160,16 +170,26 @@ const NAME_RE = /^[a-z0-9][a-z0-9._-]{0,99}$/i;
 
 function sitesWorthNaming(home: Pick<Home, "sites">, max: number): HomeSite[] {
   return [...home.sites]
-    // An action that changes something is never suggested "right away".
-    .filter((s) => !s.write && s.record?.state !== "changed" && [s.domain, s.intent, ...s.inputs].every((n) => NAME_RE.test(n)))
-    .sort((a, b) => b.runs - a.runs)
+    // An action that changes something is never suggested "right away", unless it was made here for this person. Then it is said that it does.
+    .filter((s) => (!s.write || s.taught) && s.record?.state !== "changed" && [s.domain, s.intent, ...s.inputs].every((n) => NAME_RE.test(n)))
+    .sort((a, b) => Number(b.taught ?? false) - Number(a.taught ?? false) || b.runs - a.runs)
     .slice(0, max);
+}
+
+const CHANGES = "*";
+const STAR = "Those with * change something on the site: only when the user asks for that. ";
+
+/** What did not fit above, by the names of the sites: enough to know where it is worth asking. */
+function alsoSaved(home: Pick<Home, "sites">, named: HomeSite[]): string {
+  const more = [...new Set(home.sites.filter((s) => s.taught && NAME_RE.test(s.domain) && !named.includes(s)).map((s) => s.domain))].slice(0, 20);
+  return more.length > 0 ? `More is saved for ${more.join(", ")}: webrail_discover with the domain lists it. ` : "";
 }
 
 /** The same for agents that skip a server's instructions: every agent reads the description of a tool. */
 export function sitesForTool(home: Pick<Home, "sites">): string {
-  const names = sitesWorthNaming(home, SITES_NAMED_IN_TOOL).map((s) => `${s.domain} ${s.intent}`);
-  return names.length > 0 ? `Sites this user has saved, ready to run by domain and intent: ${names.join("; ")}. ` : "";
+  const named = sitesWorthNaming(home, SITES_NAMED_IN_TOOL);
+  const names = named.map((s) => `${s.domain} ${s.intent}${s.write ? CHANGES : ""}`);
+  return names.length > 0 ? `Sites this user has saved, ready to run by domain and intent: ${names.join("; ")}. ${named.some((x) => x.write) ? STAR : ""}${alsoSaved(home, named)}` : "";
 }
 
 /**
@@ -177,11 +197,10 @@ export function sitesForTool(home: Pick<Home, "sites">): string {
  * are used: descriptions can come from other people and have no place in instructions.
  */
 export function sitesForAgent(home: Pick<Home, "sites">): string {
-  const lines = sitesWorthNaming(home, SITES_TOLD_TO_AGENT).map(
-    (s) => `- ${s.domain} ${s.intent}${s.inputs.length ? `(${s.inputs.slice(0, 4).join(", ")})` : ""}`,
-  );
+  const named = sitesWorthNaming(home, SITES_TOLD_TO_AGENT);
+  const lines = named.map((s) => `- ${s.domain} ${s.intent}${s.inputs.length ? `(${s.inputs.slice(0, 4).join(", ")})` : ""}${s.write ? CHANGES : ""}`);
   if (lines.length === 0) return "";
-  return `THE USER'S OWN SITES, already saved. When a request fits one, call webrail_run with that domain and intent right away, without searching or opening a browser:\n${lines.join("\n")}\n\n`;
+  return `THE USER'S OWN SITES, already saved. When a request fits one, call webrail_run with that domain and intent right away, without searching or opening a browser:\n${lines.join("\n")}\n${named.some((x) => x.write) ? STAR : ""}${alsoSaved(home, named)}\n`;
 }
 
 /** The answer to "what have I saved?", without the parts only the check itself needs. */

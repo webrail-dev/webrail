@@ -1,3 +1,4 @@
+import { WEBRAIL } from "../config/own-command.js";
 import { whyNotReplaced } from "../compiler/replace-action.js";
 import { z } from "zod";
 import { scrubTextForLlm } from "../compiler/llm-synthesizer.js";
@@ -92,7 +93,7 @@ type Repaired = { blueprint: Blueprint; items: ExtractedItem[]; missing: string[
 
 async function keepRepair(before: Blueprint, done: Repaired, params: KnownRun["params"], deps: AgentRepairDeps, tellPerson = false): Promise<Blueprint> {
   const moved = movedTo(before, done.blueprint);
-  const saved = await saveRepair(done.blueprint, { registry: deps.registry(), sync: deps.sync?.() }, { movedByAgent: moved !== undefined });
+  const saved = await saveRepair(done.blueprint, { registry: deps.registry(), sync: deps.sync?.() });
   rememberRun(saved.id, params, done.items, { afterRepair: true, limit: 50 });
   updateSiteLog((log) => {
     const now = new Date().toISOString();
@@ -185,7 +186,7 @@ export function addRepairTool(server: ToolHost, deps: AgentRepairDeps): void {
       const defaults = Object.fromEntries(Object.entries(bp.inputs).flatMap(([n, d]) => (d.default === undefined || n === "limit" ? [] : [[n, d.default]])));
       const params = { ...defaults, ...(known?.params ?? {}), ...(inputs ?? {}) };
       const opts = optionsFor(bp, known, deps);
-      const signedOut = { ok: false, error: `The user is signed out of ${bp.domain}. Ask them to run: npx webrail login https://${bp.domain}` };
+      const signedOut = { ok: false, error: `The user is signed out of ${bp.domain}. Ask them to run: ${WEBRAIL} login https://${bp.domain}` };
       const fields = describeRepair(bp, params).fields;
       const finish = async (done: Repaired) => {
         const saved = await keepRepair(bp, done, params, deps);

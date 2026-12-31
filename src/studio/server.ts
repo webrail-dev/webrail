@@ -2029,7 +2029,7 @@ export function createStudioServer(
             });
             return;
           }
-          const isSsrf = /ssrf|blocked|private|loopback|metadata/i.test(msg);
+          const isSsrf = !msg.startsWith("BROWSER_LAUNCH_FAILED:") && /ssrf|blocked|private|loopback|metadata/i.test(msg);
           sendJson(res, isSsrf ? 400 : 502, {
             ok: false,
             errorCode: isSsrf ? "SSRF_BLOCKED" : "BROWSER_ESCALATION_FAILED",

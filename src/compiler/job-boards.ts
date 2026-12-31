@@ -128,13 +128,13 @@ export function linksToOpenPositions(links: Array<{ text: string; url: string }>
     const to = new URL(url);
     if (!/^https?:$/.test(to.protocol) || to.href.replace(/#.*$/, "") === here.href.replace(/#.*$/, "")) return false;
     const words = text.replace(/\s+/g, " ").trim();
-    return words.length <= 60 && /\b(?:open|current|all|view|see|browse|explore|find|search)\b.{0,20}\b(?:roles?|positions?|jobs?|openings?|vacancies|opportunities)\b|^(?:open roles|job openings|openings|jobs|join us|join the team)$|채용\s*(?:공고|중)|공고\s*보기/i.test(words);
+    return words.length <= 60 && /\b(?:open|current|all|view|see|browse|explore|find|search)\b.{0,20}\b(?:roles?|positions?|jobs?|openings?|vacancies|opportunities)\b|^(?:open roles|job openings|openings|jobs|join us|join the team)$|\uCC44\uC6A9\s*(?:\uACF5\uACE0|\uC911)|\uACF5\uACE0\s*\uBCF4\uAE30/i.test(words);
   });
   return [...new Set(good.map(({ url }) => url.replace(/#.*$/, "")))].slice(0, 2);
 }
 
 const JOB_WORDS =
-  /\b(?:engineer(?:ing)?|developer|designer|manager|director|head|lead|principal|staff|senior|junior|analyst|scientist|researcher|specialist|associate|assistant|coordinator|executive|representative|recruiter|counsel|attorney|accountant|architect|administrator|consultant|intern(?:ship)?|technician|nurse|teacher|operator|officer|partner|strategist|marketer|writer|editor|producer|supervisor|buyer|planner|sales|support|success|operations|finance|product|marketing|vp|president|chef|driver|cashier|barista|warehouse)\b|엔지니어|개발자|디자이너|매니저|담당자?|채용|인턴|연구원/i;
+  /\b(?:engineer(?:ing)?|developer|designer|manager|director|head|lead|principal|staff|senior|junior|analyst|scientist|researcher|specialist|associate|assistant|coordinator|executive|representative|recruiter|counsel|attorney|accountant|architect|administrator|consultant|intern(?:ship)?|technician|nurse|teacher|operator|officer|partner|strategist|marketer|writer|editor|producer|supervisor|buyer|planner|sales|support|success|operations|finance|product|marketing|vp|president|chef|driver|cashier|barista|warehouse)\b|\uC5D4\uC9C0\uB2C8\uC5B4|\uAC1C\uBC1C\uC790|\uB514\uC790\uC774\uB108|\uB9E4\uB2C8\uC800|\uB2F4\uB2F9\uC790?|\uCC44\uC6A9|\uC778\uD134|\uC5F0\uAD6C\uC6D0/i;
 
 /** Names of people, countries or products under "careers" are no positions. */
 export function looksLikeJobs(items: Array<Record<string, unknown>>): boolean {

@@ -1,4 +1,5 @@
 import crypto from "node:crypto";
+import { WEBRAIL, WEBRAIL_Y } from "../config/own-command.js";
 import type { ActionBotReport } from "../compiler/action-bot.js";
 import {
   assertSafePublicUrl,
@@ -117,7 +118,7 @@ export async function validateStudioInspectUrl(
         kind: "ssrf_blocked",
         title: "Blocked embedded URL credentials",
         message: "Remove username/password credentials or `@` userinfo from the URL before inspecting.",
-        hint: "Store private portal credentials locally via `npx webrail vault set` or `npx webrail login`.",
+        hint: `Store private portal credentials locally via \`${WEBRAIL} vault set\` or \`${WEBRAIL} login\`.`,
         canEscalateBrowser: false,
       },
     );
@@ -156,7 +157,7 @@ export async function validateStudioInspectUrl(
         kind: "ssrf_blocked",
         title: "Blocked embedded URL credentials",
         message: "Remove username/password credentials from the URL before inspecting.",
-        hint: "Store private portal credentials locally via `npx webrail vault set` or `npx webrail login`.",
+        hint: `Store private portal credentials locally via \`${WEBRAIL} vault set\` or \`${WEBRAIL} login\`.`,
         canEscalateBrowser: false,
       },
     );
@@ -205,9 +206,9 @@ export function buildCliCommands(url: string): {
 } {
   const arg = shellQuoteUrl(url);
   return {
-    read: `npx -y webrail read ${arg}`,
-    scan: `npx -y webrail scan ${arg}`,
-    playwrightMcp: "claude mcp add webrail -- npx -y webrail playwright-mcp",
+    read: `${WEBRAIL_Y} read ${arg}`,
+    scan: `${WEBRAIL_Y} scan ${arg}`,
+    playwrightMcp: `claude mcp add webrail -- ${WEBRAIL_Y} playwright-mcp`,
   };
 }
 
@@ -249,7 +250,7 @@ export function buildInspectRecovery(pageState: PageState): StudioRecoveryInfo |
       message:
         pageState.blocked?.reason ||
         "This page requires a signed-in user session.",
-      hint: "Run `npx webrail login <url>` once locally (cookies stay in your local 0700 profile) to compile a private blueprint.",
+      hint: `Run \`${WEBRAIL} login <url>\` once locally (cookies stay in your local 0700 profile) to compile a private blueprint.`,
       canEscalateBrowser: false,
     };
   }

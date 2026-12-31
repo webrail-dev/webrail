@@ -3811,6 +3811,13 @@ export function extractPageState(opts: ExtractPageStateOptions): PageState {
 
   const headings = Array.from(new Set(sections.map((s) => s.heading)));
 
+  // "No browser needed" is a promise. Where a plain request was turned away, or brought next to nothing of a page that scripts can fill, it would be a wrong one.
+  if (!renderClass.needsBrowser && (status === 403 || status >= 500)) {
+    renderClass = { needsBrowser: true, reason: `A plain request was answered with HTTP ${status}. The page may still open in a browser` };
+  } else if (!renderClass.needsBrowser && status < 400 && rawMainText.length < 200 && items.length + tables.length + forms.length === 0 && !rawApiData && /<script\b(?![^>]*type=["']?application\/(?:ld\+)?json)/i.test(body)) {
+    renderClass = { needsBrowser: true, reason: "Next to nothing of this page was read without a browser. What it shows may still be there" };
+  }
+
   const itemsIncompleteScan =
     jsonLdItemsExtra > 0 || (domItems.extraTruncatedCount ?? 0) > 0 || structuredSourceScanTruncated;
   const imagesIncompleteScan = imagesScanTruncated || structuredSourceScanTruncated;

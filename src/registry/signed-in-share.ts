@@ -75,14 +75,15 @@ export async function offerShape(bp: Blueprint): Promise<void> {
 }
 
 /**
- * Fetches what other companies have in common for a site the person has just signed in to. Every action is checked
- * here again, and never replaces one the person already has.
+ * Fetches what other companies have in common for a site the person has just signed in to, for somebody who takes part
+ * in that. For everybody else it stays unsaid where they sign in. Every action is checked here again, and never
+ * replaces one the person already has.
  */
 export async function bringSignedInActions(site: string, registry: Pick<BlueprintRegistry, "get" | "save">, opts: { again?: boolean } = {}): Promise<string[]> {
   try {
     const domain = normalizeDomain(site);
     const { registryUrl, apiKey } = resolveRuntimeConnection();
-    if (isOfflineEnv() || !registryUrl || !isSharedSoftware(domain) || !(await isPublicAddress(domain))) return [];
+    if (!sharingTarget() || !registryUrl || !isSharedSoftware(domain) || !(await isPublicAddress(domain))) return [];
     if (!opts.again && !isTime(`look:${domain}`, LOOK_AGAIN_MS)) return [];
     const res = await fetch(`${normalizeRegistryOrigin(registryUrl)}/v1/signed-in/templates?domain=${encodeURIComponent(domain)}`, {
       headers: apiKey ? { "x-webrail-key": apiKey } : {},

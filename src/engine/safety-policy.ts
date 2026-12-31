@@ -656,8 +656,8 @@ export function addressNamesChange(rawUrl: string, method = "POST"): boolean {
 }
 
 const SEARCH_CONTROL_RE =
-  /search|find|filter|lookup|magnif|\bsort|name=["']?q\b|검색|찾기|検索|搜索|搜尋|查找|suche|recherche|busca|pesquis|cerca|zoek|szukaj|поиск|найти/i;
-const CHANGE_CONTROL_RE = /save|delete|remove|clear|\badd|create|\bnew\b|edit|archive|send|submit-(?!search)|저장|삭제|추가|보내기/i;
+  /search|find|filter|lookup|magnif|\bsort|name=["']?q\b|\uAC80\uC0C9|\uCC3E\uAE30|\u691C\u7D22|\u641C\u7D22|\u641C\u5C0B|\u67E5\u627E|suche|recherche|busca|pesquis|cerca|zoek|szukaj|\u043F\u043E\u0438\u0441\u043A|\u043D\u0430\u0439\u0442\u0438/i;
+const CHANGE_CONTROL_RE = /save|delete|remove|clear|\badd|create|\bnew\b|edit|archive|send|submit-(?!search)|\uC800\uC7A5|\uC0AD\uC81C|\uCD94\uAC00|\uBCF4\uB0B4\uAE30/i;
 /** Keys that only move around. */
 const HARMLESS_KEY_RE = /^(?:Tab|Escape|Arrow(?:Up|Down|Left|Right)|Page(?:Up|Down)|Home|End)$/;
 

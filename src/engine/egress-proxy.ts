@@ -93,6 +93,8 @@ export interface EgressProxy {
    * explicitly created with `allowLocalhost: true`; otherwise the process-level rule applies.
    */
   allowLoopback: () => () => void;
+  /** Asked about every address before a connection is opened, also after a redirect. What it throws refuses it. Ends with the returned function. */
+  addGuard: (check: (url: string) => void) => () => void;
   /** Ties the proxy to the browser that uses it: it shuts down when the browser goes away. */
   bindTo: (owner: Browser | BrowserContext) => void;
   close: () => void;
@@ -374,10 +376,13 @@ export async function startEgressProxy(
   };
 
   let loopbackLeases = 0;
-  const verify = (url: string): Promise<VerifiedPublicUrl> =>
-    assertSafePublicUrlWithIps(url, {
+  const guards = new Set<(url: string) => void>();
+  const verify = async (url: string): Promise<VerifiedPublicUrl> => {
+    for (const check of guards) check(url);
+    return assertSafePublicUrlWithIps(url, {
       allowLocalhost: isLocalhostAllowedByEnv() || loopbackLeases > 0,
     });
+  };
   const upstreamFor = (verified: VerifiedPublicUrl, scheme: "http" | "https"): URL | undefined => {
     const isLoopback = verified.resolvedIps.some((ip) => /^(?:127\.|::1$)/.test(ip.address));
     if (!upstream || isLoopback || isUpstreamBypassed(verified.url.hostname, upstream.noProxy)) {
@@ -573,6 +578,10 @@ export async function startEgressProxy(
         released = true;
         loopbackLeases--;
       };
+    },
+    addGuard: (check) => {
+      guards.add(check);
+      return () => void guards.delete(check);
     },
     bindTo: (owner) => {
       proxiesByOwner.set(owner, handle);

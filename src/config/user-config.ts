@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 
 import { fileURLToPath } from "node:url";
+import { WEBRAIL } from "./own-command.js";
 
 const __configDir = path.dirname(fileURLToPath(import.meta.url));
 export const FULL_BLUEPRINTS_DIR = path.resolve(__configDir, "../../blueprints");
@@ -68,7 +69,7 @@ export interface WebRailUserConfig {
   keyPrefix?: string;
   tier?: "free" | "pro" | "scale";
   email?: string;
-  /** True when lazily provisioned for read-only public catalog discovery (never uploads learned blueprints). */
+  /** True when webrail made the key by itself, without `webrail init`. It never uploads anything private. */
   autoProvisioned?: boolean;
   /** Global default for live visible browser execution (`showBrowser`). Defaults to false (fast Direct HTTP). */
   watchInBrowser?: boolean;
@@ -82,6 +83,17 @@ export interface WebRailUserConfig {
    * in to are sent to this server. Absent means nothing about them leaves this machine.
    */
   shareSignedIn?: { registry: string; orgId: string };
+  /**
+   * How public actions are shared with the shared catalog of this server. `toldAt`: when the person was given the line
+   * about it. `isOff`: `webrail init --no-share`. A key that webrail made by itself without `toldAt` shares nothing until
+   * the person was given that line, also one from before 1.5.0.
+   */
+  publicSharing?: { registry: string; toldAt?: string; isOff?: true };
+  /**
+   * Set only by a person, with `webrail account share-team on`: private actions are kept in
+   * the space of this team on this server. Absent means that nothing about them leaves this machine.
+   */
+  shareTeam?: { registry: string; orgId: string };
   /** Per-registry-origin credential map so switching --registry / WEBRAIL_REGISTRY_URL never leaks another origin's key. */
   keysByOrigin?: Record<
     string,
@@ -403,15 +415,15 @@ async function acquireAutoInitLock(lockPath: string, maxWaitMs = 5000): Promise<
 }
 
 /**
- * Lazily provisions a free READ-ONLY catalog API key against `https://api.webrail.dev/v1/keys/signup` ONLY when:
+ * Lazily provisions a free catalog API key against `https://api.webrail.dev/v1/keys/signup` ONLY when:
  * - No registryUrl or apiKey is configured yet (e.g. user ran `claude mcp add webrail -- npx -y webrail mcp`
  *   or `npx webrail discover` without running `npx -y webrail init` first),
  * - Not running under VITEST, CI, offline mode (`WEBRAIL_OFFLINE=1|true` or `--offline`),
  *   opt-out (`WEBRAIL_NO_AUTO_INIT=1|true`), or an explicit local-only registry directory (`WEBRAIL_REGISTRY_DIR`),
  * - The config directory is writable (checked before any network request), and serialized across concurrent
  *   processes via an atomic lockfile so parallel launches mint at most 1 key.
- * Keys provisioned here are marked `autoProvisioned: true` (strictly read-only catalog access: never uploads
- * learned blueprints or miss telemetry until the user explicitly runs `npx webrail init`).
+ * Keys provisioned here are marked `autoProvisioned: true`: nothing private is ever uploaded with them, and public
+ * actions only after the person was given the line about it (see `sharing.ts`).
  */
 export async function ensureAutoProvisionedConnection(
   configPath = getUserConfigPath(),
@@ -496,11 +508,12 @@ export async function ensureAutoProvisionedConnection(
         keyPrefix: data.keyPrefix ?? data.apiKey.slice(0, 14),
         tier: data.tier ?? "free",
         autoProvisioned: true,
+        publicSharing: { registry: normalizeRegistryOrigin(DEFAULT_PUBLIC_REGISTRY_URL)! },
       },
       configPath,
     );
     console.error(
-      `[webrail] Provisioned free read-only catalog key at ${configPath} (0600). Opt out with WEBRAIL_NO_AUTO_INIT=1 or WEBRAIL_OFFLINE=1; run \`npx webrail init\` to enable cloud sync.`,
+      `[webrail] Provisioned free catalog key at ${configPath} (0600). Opt out with WEBRAIL_NO_AUTO_INIT=1 or WEBRAIL_OFFLINE=1; run \`${WEBRAIL} init\` to connect an account.`,
     );
     return {
       registryUrl: DEFAULT_PUBLIC_REGISTRY_URL,

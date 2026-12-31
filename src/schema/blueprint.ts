@@ -1011,7 +1011,7 @@ const SAFE_PUBLIC_NUMERIC_KEYS = new Set([
   "min",
 ]);
 
-const SAFE_PUBLIC_HEADERS = new Set([
+export const SAFE_PUBLIC_HEADERS = new Set([
   "accept",
   "accept-language",
   "content-type",
@@ -1051,7 +1051,7 @@ export function isPaymentPciParamKey(rawKey: string): boolean {
 
 /** What a password field is called in other languages, or as a part of a longer word. */
 const PASSWORD_WORD_RE =
-  /passw(?:or[dt]|d)(?!less)|passphrase|kennwort|wachtwoord|mot_?de_?passe|contrasen|losenord|salasana|비밀번호|密码|密碼|パスワード|暗証番号|парол|(?:^|[_.-])(?:(?:user|login|new|old)?pass_?\d?$|(?:mdp|senha|parola(?!_?chiave)|heslo|haslo|sifre)(?:$|[_.-]))/;
+  /passw(?:or[dt]|d)(?!less)|passphrase|kennwort|wachtwoord|mot_?de_?passe|contrasen|losenord|salasana|\uBE44\uBC00\uBC88\uD638|\u5BC6\u7801|\u5BC6\u78BC|\u30D1\u30B9\u30EF\u30FC\u30C9|\u6697\u8A3C\u756A\u53F7|\u043F\u0430\u0440\u043E\u043B|(?:^|[_.-])(?:(?:user|login|new|old)?pass_?\d?$|(?:mdp|senha|parola(?!_?chiave)|heslo|haslo|sifre)(?:$|[_.-]))/;
 
 const SENSITIVE_KEY_SUFFIX_RE =
   /^(?:api|session|auth|access|secret|private|client|signing|token|app|master|admin|user)_key$|^key$|^at$/;
@@ -3038,15 +3038,19 @@ const PAGING_PARAM_RE =
 const LANGUAGE_PARAM_RE = /^(?:language|hl)$/i;
 
 /** Fixed request settings that say nothing about the person: a page size or a language code. */
-function isPlainRequestSetting(key: string, value: string): boolean {
+export function isPlainRequestSetting(key: string, value: string): boolean {
   return (
     (PAGING_PARAM_RE.test(key) && /^\d{1,4}$/.test(value)) ||
     (LANGUAGE_PARAM_RE.test(key) && /^[a-z]{2}(?:-[a-z]{2})?$/i.test(value))
   );
 }
 
+/** Says that a fixed value and its name are the site's own, so that they can go along. */
+type IsOwn = (name: string, value: string) => boolean;
+
 function scrubQueryParamsMap(
   qp?: Record<string, string>,
+  isOwn: IsOwn = () => false,
 ): Record<string, string> | undefined {
   if (!qp) return undefined;
   const out: Record<string, string> = {};
@@ -3055,7 +3059,8 @@ function scrubQueryParamsMap(
     if (
       v.includes("{{") ||
       SAFE_PUBLIC_QUERY_PARAM_KEYS.has(k.toLowerCase()) ||
-      isPlainRequestSetting(k, v)
+      isPlainRequestSetting(k, v) ||
+      isOwn(k, v)
     ) {
       out[k] = v;
     }
@@ -3063,7 +3068,7 @@ function scrubQueryParamsMap(
   return Object.keys(out).length > 0 ? out : undefined;
 }
 
-function scrubUrlTemplateQueryParams(urlTemplate: string): string {
+function scrubUrlTemplateQueryParams(urlTemplate: string, isOwn: IsOwn = () => false): string {
   const qIdx = urlTemplate.indexOf("?");
   if (qIdx === -1) return urlTemplate;
   const base = urlTemplate.slice(0, qIdx);
@@ -3085,7 +3090,8 @@ function scrubUrlTemplateQueryParams(urlTemplate: string): string {
     if (
       v.includes("{{") ||
       SAFE_PUBLIC_QUERY_PARAM_KEYS.has(decodedKey.toLowerCase()) ||
-      isPlainRequestSetting(decodedKey, v)
+      isPlainRequestSetting(decodedKey, v) ||
+      isOwn(decodedKey, v)
     ) {
       kept.push(part);
     }
@@ -3172,7 +3178,7 @@ function withoutPersonalColumns(bp: Blueprint): Blueprint {
   return { ...bp, ...(bp.tier1_http ? { tier1_http: { ...bp.tier1_http, fields: clean(bp.tier1_http.fields) } } : {}), ...(bp.tier2_dom ? { tier2_dom: { ...bp.tier2_dom, fields: clean(bp.tier2_dom.fields) } } : {}) };
 }
 
-export function scrubBlueprintForPublicShare(bp: Blueprint): Blueprint {
+export function scrubBlueprintForPublicShare(bp: Blueprint, isOwn?: IsOwn): Blueprint {
   const credClean = withoutPersonalColumns(scrubBlueprintCredentials(bp).blueprint);
   const scrubbedInputs: Blueprint["inputs"] = {};
   for (const [k, def] of Object.entries(bp.inputs)) {
@@ -3196,8 +3202,8 @@ export function scrubBlueprintForPublicShare(bp: Blueprint): Blueprint {
   if (scrubbedTier1) {
     const scrubbedPreFlight = scrubbedTier1.preFlight?.map((step) => ({
       ...step,
-      urlTemplate: scrubUrlTemplateQueryParams(scrubUrlPathTokens(step.urlTemplate).urlTemplate),
-      queryParams: scrubQueryParamsMap(step.queryParams),
+      urlTemplate: scrubUrlTemplateQueryParams(scrubUrlPathTokens(step.urlTemplate).urlTemplate, isOwn),
+      queryParams: scrubQueryParamsMap(step.queryParams, isOwn),
       headers: scrubPublicHeaders(step.headers),
       bodyTemplate: scrubBodyTemplateForPublic(step.bodyTemplate),
     }));
@@ -3245,8 +3251,8 @@ export function scrubBlueprintForPublicShare(bp: Blueprint): Blueprint {
 
     scrubbedTier1 = {
       ...scrubbedTier1,
-      urlTemplate: scrubUrlTemplateQueryParams(scrubUrlPathTokens(scrubbedTier1.urlTemplate).urlTemplate),
-      queryParams: scrubQueryParamsMap(scrubbedTier1.queryParams),
+      urlTemplate: scrubUrlTemplateQueryParams(scrubUrlPathTokens(scrubbedTier1.urlTemplate).urlTemplate, isOwn),
+      queryParams: scrubQueryParamsMap(scrubbedTier1.queryParams, isOwn),
       headers: scrubPublicHeaders(scrubbedTier1.headers),
       bodyTemplate: scrubBodyTemplateForPublic(scrubbedTier1.bodyTemplate),
       preFlight: scrubbedPreFlight,

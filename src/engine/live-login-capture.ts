@@ -1,6 +1,6 @@
 import type { BrowserContext, Frame, Page, Request } from "playwright";
 import { runInPage, type DeepAll } from "./deep-dom.js";
-import { SECOND_STEP_RE, SIGN_UP_RE, findLoginField, isSignUpAddress } from "./login-form.js";
+import { SECOND_STEP_RE, SIGN_UP_RE, asksForName, findLoginField, isSignUpAddress, searchLoginField } from "./login-form.js";
 import type { LoginObserver } from "./login-observer.js";
 import type { SessionManager } from "./session-manager.js";
 import { getRegistrableDomain, isSameNameElsewhere, isSameSiteHost } from "./public-suffix.js";
@@ -57,7 +57,7 @@ function asksForNameFirst(deepAll: DeepAll): boolean {
 
 /** A sign-in page can hold no field at all, only buttons such as "Continue with Google". */
 function hasSignInButton(deepAll: DeepAll): boolean {
-  const re = /(?:continue|sign ?in|log ?in) (?:with|using)|로 (?:계속|로그인)|로그인/i;
+  const re = /(?:continue|sign ?in|log ?in) (?:with|using)|\uB85C (?:\uACC4\uC18D|\uB85C\uADF8\uC778)|\uB85C\uADF8\uC778/i;
   // A provider can draw its button itself, in a frame of its own.
   if (deepAll("iframe").some((f) => f.offsetWidth > 100 && f.offsetHeight > 25 && f.offsetHeight < 80 && /^https:\/\/(?:accounts?|login|auth|id|sso)\.[^/]+\/[^?]*button/i.test((f as HTMLIFrameElement).src))) return true;
   return deepAll("button, a, [role=button], input[type=submit]").some(
@@ -69,7 +69,9 @@ function hasSignInButton(deepAll: DeepAll): boolean {
 export async function showsLoginForm(page: Page): Promise<boolean> {
   if (page.isClosed()) return false;
   const inPage = () => false;
-  if (await findLoginField(page, "password", inPage)) return true;
+  const secret = await searchLoginField(page, "password", inPage);
+  // Text is hidden for other reasons as well: the number on a card, a key in the settings.
+  if (secret && (!secret.isMasked || isLoginAddress(page.url()) || (await asksForName(page)))) return true;
   if (!URL.canParse(page.url())) return false;
   if (await runInPage(page, oneTimeCodeAsked).catch(() => false)) return true;
   if (isLoginAddress(page.url()) && (await findLoginField(page, "username", inPage)) !== null) return true;
@@ -82,9 +84,10 @@ export const offersSignIn = (page: Page): Promise<boolean> => findSignInOffer(pa
 
 /**
  * Presses the site's own "Log in", to open its sign-in page or window. A button of a provider is left
- * alone: which one is the right one is known to `pressProviderButton` only.
+ * alone: which one is the right one is known to `pressProviderButton` only. `reached` presses only what a click of a
+ * person would reach: what lies over a page can be an agreement, and nobody gets past that by a link below it.
  */
-export const pressSignInOffer = (page: Page): Promise<boolean> => findSignInOffer(page, true);
+export const pressSignInOffer = (page: Page, how?: "reached"): Promise<boolean> => findSignInOffer(page, how ?? true);
 
 /**
  * True where a visitor is asked to sign in. Pages for somebody who is signed in can look alike: a
@@ -101,15 +104,15 @@ export async function asksToSignIn(page: Page): Promise<boolean> {
     const buttons = deepAll("button, input[type=submit], input[type=button], [role=button]").filter(
       (el) => shown(el) && !el.closest('[id*="cookie" i], [class*="cookie" i], [id*="consent" i], [class*="consent" i], [id*="onetrust" i], [class*="ketch" i]'),
     );
-    if (buttons.some((el) => /^(?:save|update|change|edit|apply)(?: (?:changes?|password|e-?mail|profile|account|settings|details|my \w+))?$|^(?:저장|변경|수정|적용|비밀번호 ?변경)(?:하기)?$|^(?:保存|変更|更新|変更を保存|修改|更改)(?:する)?$|^(?:speichern|ändern|aktualisieren|enregistrer|modifier|guardar|cambiar|actualizar|salvar|alterar|salva|modifica|opslaan|wijzigen|spara|zapisz|сохранить|изменить|kaydet|lưu)(?: .{0,20})?$/i.test(text(el)))) return true;
+    if (buttons.some((el) => /^(?:save|update|change|edit|apply)(?: (?:changes?|password|e-?mail|profile|account|settings|details|my \w+))?$|^(?:\uC800\uC7A5|\uBCC0\uACBD|\uC218\uC815|\uC801\uC6A9|\uBE44\uBC00\uBC88\uD638 ?\uBCC0\uACBD)(?:\uD558\uAE30)?$|^(?:\u4FDD\u5B58|\u5909\u66F4|\u66F4\u65B0|\u5909\u66F4\u3092\u4FDD\u5B58|\u4FEE\u6539|\u66F4\u6539)(?:\u3059\u308B)?$|^(?:speichern|ändern|aktualisieren|enregistrer|modifier|guardar|cambiar|actualizar|salvar|alterar|salva|modifica|opslaan|wijzigen|spara|zapisz|\u0441\u043E\u0445\u0440\u0430\u043D\u0438\u0442\u044C|\u0438\u0437\u043C\u0435\u043D\u0438\u0442\u044C|kaydet|lưu)(?: .{0,20})?$/i.test(text(el)))) return true;
     // A sign-in page can remember the name, but then it says "Log in" as well.
     const filled = (deepAll("input") as HTMLInputElement[]).some((el) => shown(el) && /^(?:text|email|)$/.test(el.type) && /user|mail|login|account/i.test(`${el.name} ${el.id} ${el.autocomplete}`) && el.value.trim() !== "");
-    return filled && !deepAll("button, a, input[type=submit], [role=button]").some((el) => shown(el) && /^(?:log ?in|sign ?in|log ?on|continue|next|로그인|계속|다음|ログイン|次へ|登录|登入|anmelden|einloggen|weiter|se connecter|suivant|iniciar sesión|entrar|accedi|inloggen|logga in|войти)(?:하기)?$/i.test(text(el)));
+    return filled && !deepAll("button, a, input[type=submit], [role=button]").some((el) => shown(el) && /^(?:log ?in|sign ?in|log ?on|continue|next|\uB85C\uADF8\uC778|\uACC4\uC18D|\uB2E4\uC74C|\u30ED\u30B0\u30A4\u30F3|\u6B21\u3078|\u767B\u5F55|\u767B\u5165|anmelden|einloggen|weiter|se connecter|suivant|iniciar sesión|entrar|accedi|inloggen|logga in|\u0432\u043E\u0439\u0442\u0438)(?:\uD558\uAE30)?$/i.test(text(el)));
   }).catch(() => true);
   if (edits) return false;
   if (await offersSignIn(page)) return true;
   const inside = await runInPage(page, (deepAll) =>
-    deepAll("a, button, [role=button], [role=menuitem]").some((el) => /^(?:log|sign) ?(?:out|off)$|^로그아웃$|^ログアウト$|^退出(?:登录)?$|^登出$|^abmelden$|^(?:se )?déconne(?:xion|cter)$|^cerrar sesión$|^sair$|^esci$|^uitloggen$|^logga ut$|^выйти$/i.test((el.innerText || el.getAttribute("aria-label") || "").trim())),
+    deepAll("a, button, [role=button], [role=menuitem]").some((el) => /^(?:log|sign) ?(?:out|off)$|^\uB85C\uADF8\uC544\uC6C3$|^\u30ED\u30B0\u30A2\u30A6\u30C8$|^\u9000\u51FA(?:\u767B\u5F55)?$|^\u767B\u51FA$|^abmelden$|^(?:se )?déconne(?:xion|cter)$|^cerrar sesión$|^sair$|^esci$|^uitloggen$|^logga ut$|^\u0432\u044B\u0439\u0442\u0438$/i.test((el.innerText || el.getAttribute("aria-label") || "").trim())),
   ).catch(() => true);
   if (inside || !(await showsLoginForm(page))) return false;
   const inPage = () => false;
@@ -122,7 +125,7 @@ export async function asksToSignIn(page: Page): Promise<boolean> {
  */
 export const offersMainSignIn = (page: Page): Promise<boolean> => findSignInOffer(page, "main");
 
-async function findSignInOffer(page: Page, press: boolean | "main"): Promise<boolean> {
+async function findSignInOffer(page: Page, press: boolean | "main" | "reached"): Promise<boolean> {
   if (page.isClosed()) return false;
   return runInPage(page, (deepAll, pressIt) => {
       const visible = (el: HTMLElement) => el.offsetWidth > 4 && el.offsetHeight > 4;
@@ -158,34 +161,34 @@ async function findSignInOffer(page: Page, press: boolean | "main"): Promise<boo
         .flatMap((text) => {
           const lines = text.split("\n").map((line) => line.trim()).filter(Boolean);
           if (lines.length !== 2 || text.length > 40) return [text];
-          return /^(?:(?:(?:my |your )?account|hello|hi|welcome)\b|내 ?정보|마이 ?페이지)/i.test(lines[0]!) ? [text, ...lines] : [text, lines[0]!];
+          return /^(?:(?:(?:my |your )?account|hello|hi|welcome)\b|\uB0B4 ?\uC815\uBCF4|\uB9C8\uC774 ?\uD398\uC774\uC9C0)/i.test(lines[0]!) ? [text, ...lines] : [text, lines[0]!];
         })
         .filter((text) => text.length > 0 && text.length <= 32);
       const everything = elements.map((el) => (el.innerText || el.getAttribute("aria-label") || "").trim());
-      if (everything.some((t) => t.length <= 32 && /(?:log|sign) ?(?:out|off)$|로그아웃|ログアウト|退出|abmelden|déconnexion|cerrar sesión/i.test(t))) return false;
+      if (everything.some((t) => t.length <= 32 && /(?:log|sign) ?(?:out|off)$|\uB85C\uADF8\uC544\uC6C3|\u30ED\u30B0\u30A2\u30A6\u30C8|\u9000\u51FA|abmelden|déconnexion|cerrar sesión/i.test(t))) return false;
       const by =
-        /^(?:(?:continue|start) (?:with|using) (?:google|github|gitlab|bitbucket|apple|microsoft|facebook|slack|linkedin|discord|okta|sso|saml|e-?mail|a? ?passkey)|(?:log|sign) ?in (?:with|using|via) .+|(?:google|구글|github|apple|애플|카카오|네이버|이메일|휴대폰)(?:톡|계정|아이디| 계정| 아이디)?(?:으로|로) ?(?:계속|시작|로그인)(?:하기)?|(?!.*(?:デバイス|端末|场所|设备)).{2,20}(?:で|を使用して|を使って)(?:ログイン|サインイン)(?:する)?|(?:使用|通过|透過|用|以) ?(?!.*设备).{2,20}(?:登录|登入|登錄)|mit .{2,24} (?:anmelden|einloggen)|(?:anmelden|einloggen) (?:mit|über) .{2,24}|(?:se connecter|s['’]identifier) (?:avec|via) .{2,24}|(?:iniciar sesión|iniciar sessão|fazer login) (?:con|com|usando) .{2,24}|accedi (?:con|tramite) .{2,24}|(?:inloggen|aanmelden) (?:met|via) .{2,24}|logga in med .{2,24}|zaloguj(?: się)? (?:przez|z|za pomocą) .{2,24}|войти (?:через|с помощью|с) .{2,24}|.{2,20} ile (?:giriş yap|oturum aç)|đăng nhập (?:bằng|với) .{2,24})$/i;
+        /^(?:(?:continue|start) (?:with|using) (?:google|github|gitlab|bitbucket|apple|microsoft|facebook|slack|linkedin|discord|okta|sso|saml|e-?mail|a? ?passkey)|(?:log|sign) ?in (?:with|using|via) .+|(?:google|\uAD6C\uAE00|github|apple|\uC560\uD50C|\uCE74\uCE74\uC624|\uB124\uC774\uBC84|\uC774\uBA54\uC77C|\uD734\uB300\uD3F0)(?:\uD1A1|\uACC4\uC815|\uC544\uC774\uB514| \uACC4\uC815| \uC544\uC774\uB514)?(?:\uC73C\uB85C|\uB85C) ?(?:\uACC4\uC18D|\uC2DC\uC791|\uB85C\uADF8\uC778)(?:\uD558\uAE30)?|(?!.*(?:\u30C7\u30D0\u30A4\u30B9|\u7AEF\u672B|\u573A\u6240|\u8BBE\u5907)).{2,20}(?:\u3067|\u3092\u4F7F\u7528\u3057\u3066|\u3092\u4F7F\u3063\u3066)(?:\u30ED\u30B0\u30A4\u30F3|\u30B5\u30A4\u30F3\u30A4\u30F3)(?:\u3059\u308B)?|(?:\u4F7F\u7528|\u901A\u8FC7|\u900F\u904E|\u7528|\u4EE5) ?(?!.*\u8BBE\u5907).{2,20}(?:\u767B\u5F55|\u767B\u5165|\u767B\u9304)|mit .{2,24} (?:anmelden|einloggen)|(?:anmelden|einloggen) (?:mit|über) .{2,24}|(?:se connecter|s['’]identifier) (?:avec|via) .{2,24}|(?:iniciar sesión|iniciar sessão|fazer login) (?:con|com|usando) .{2,24}|accedi (?:con|tramite) .{2,24}|(?:inloggen|aanmelden) (?:met|via) .{2,24}|logga in med .{2,24}|zaloguj(?: się)? (?:przez|z|za pomocą) .{2,24}|\u0432\u043E\u0439\u0442\u0438 (?:\u0447\u0435\u0440\u0435\u0437|\u0441 \u043F\u043E\u043C\u043E\u0449\u044C\u044E|\u0441) .{2,24}|.{2,20} ile (?:giriş yap|oturum aç)|đăng nhập (?:bằng|với) .{2,24})$/i;
       // "Continue with" is said of lessons and orders as well, so the rest has to be a way to sign in.
-      const way = "(?:google|github|gitlab|bitbucket|apple|microsoft|facebook|slack|linkedin|discord|okta|twitter|x|kakao|naver|line|yahoo|sso|saml|passkey|e-?mail|mail|correo|courriel|メール(?:アドレス)?|電話番号|邮箱|郵箱|手机|手機|微信|支付宝)(?:[ -]?(?:konto|account|アカウント|账号|帳號))?";
+      const way = "(?:google|github|gitlab|bitbucket|apple|microsoft|facebook|slack|linkedin|discord|okta|twitter|x|kakao|naver|line|yahoo|sso|saml|passkey|e-?mail|mail|correo|courriel|\u30E1\u30FC\u30EB(?:\u30A2\u30C9\u30EC\u30B9)?|\u96FB\u8A71\u756A\u53F7|\u90AE\u7BB1|\u90F5\u7BB1|\u624B\u673A|\u624B\u6A5F|\u5FAE\u4FE1|\u652F\u4ED8\u5B9D)(?:[ -]?(?:konto|account|\u30A2\u30AB\u30A6\u30F3\u30C8|\u8D26\u53F7|\u5E33\u865F))?";
       const goesOn = new RegExp(
-        `^(?:${way} ?(?:で|を使用して|を使って)(?:続ける|続行|登録|始める|はじめる)(?:する)?|(?:使用|通过|透過|用|以) ?${way} ?(?:继续|繼續)|(?:weiter|fortfahren) (?:mit|über) ${way}|mit ${way} (?:fortfahren|weiter)|continuer (?:avec|via) ${way}|(?:continuar|entrar|acceder|ingresar) (?:con|com|usando) (?:el |tu |su |o )?${way}|continua (?:con|tramite) ${way}|doorgaan (?:met|via) ${way}|fortsätt med ${way}|kontynuuj (?:przez|z|za pomocą) ${way}|продолжить (?:через|с помощью|с) ${way}|${way} ile devam et|tiếp tục (?:bằng|với) ${way})$`,
+        `^(?:${way} ?(?:\u3067|\u3092\u4F7F\u7528\u3057\u3066|\u3092\u4F7F\u3063\u3066)(?:\u7D9A\u3051\u308B|\u7D9A\u884C|\u767B\u9332|\u59CB\u3081\u308B|\u306F\u3058\u3081\u308B)(?:\u3059\u308B)?|(?:\u4F7F\u7528|\u901A\u8FC7|\u900F\u904E|\u7528|\u4EE5) ?${way} ?(?:\u7EE7\u7EED|\u7E7C\u7E8C)|(?:weiter|fortfahren) (?:mit|über) ${way}|mit ${way} (?:fortfahren|weiter)|continuer (?:avec|via) ${way}|(?:continuar|entrar|acceder|ingresar) (?:con|com|usando) (?:el |tu |su |o )?${way}|continua (?:con|tramite) ${way}|doorgaan (?:met|via) ${way}|fortsätt med ${way}|kontynuuj (?:przez|z|za pomocą) ${way}|\u043F\u0440\u043E\u0434\u043E\u043B\u0436\u0438\u0442\u044C (?:\u0447\u0435\u0440\u0435\u0437|\u0441 \u043F\u043E\u043C\u043E\u0449\u044C\u044E|\u0441) ${way}|${way} ile devam et|tiếp tục (?:bằng|với) ${way})$`,
         "i",
       );
       // One label for both: "Sign in or create account".
       const both =
-        /^(?:log ?in|sign ?in|로그인)\s*(?:\/|\||·|&|or|and|또는)\s*(?:sign ?up|register|join|create (?:an )?account|(?:회원)? ?가입)$|^(?:sign ?up|register|join|(?:회원)? ?가입)\s*(?:\/|\||·|&|or|and|또는)\s*(?:log ?in|sign ?in|로그인)$/i;
+        /^(?:log ?in|sign ?in|\uB85C\uADF8\uC778)\s*(?:\/|\||·|&|or|and|\uB610\uB294)\s*(?:sign ?up|register|join|create (?:an )?account|(?:\uD68C\uC6D0)? ?\uAC00\uC785)$|^(?:sign ?up|register|join|(?:\uD68C\uC6D0)? ?\uAC00\uC785)\s*(?:\/|\||·|&|or|and|\uB610\uB294)\s*(?:log ?in|sign ?in|\uB85C\uADF8\uC778)$/i;
       // Titles of mails and tasks end in the same words.
       const title =
-        /(?:can(?:'|’)?t|cannot|unable to|new|recent|last|failed|slow|fix|broken) (?:log|sign) ?(?:in|on)$|(?:새|새로운|최근|마지막|에서) ?로그인$/i;
+        /(?:can(?:'|’)?t|cannot|unable to|new|recent|last|failed|slow|fix|broken) (?:log|sign) ?(?:in|on)$|(?:\uC0C8|\uC0C8\uB85C\uC6B4|\uCD5C\uADFC|\uB9C8\uC9C0\uB9C9|\uC5D0\uC11C) ?\uB85C\uADF8\uC778$/i;
       // A few sites say "Enter". That is a sign-in only when the address says so as well.
       const enters = (el: HTMLElement) => /^\/enter(?:[/?]|$)/i.test(el.closest("a")?.getAttribute("href") ?? "") && linesOf(el).some((t) => /^enter$/i.test(t));
       const isLabel = (t: string) =>
-        by.test(t) || goesOn.test(t) || both.test(t) || /already have an account/i.test(t) || (t.length <= 24 && !title.test(t) && /(?:^|\s)(?:log ?in|sign ?in|log ?on|로그인(?:하기)?|ログイン|登录|登入|anmelden|einloggen|se connecter|connexion|iniciar sesión|entrar|ingresar?|acceder|accedi|inloggen|zaloguj(?: się)?|logga in|войти|giriş yap|đăng nhập)$/i.test(t));
+        by.test(t) || goesOn.test(t) || both.test(t) || /already have an account/i.test(t) || (t.length <= 24 && !title.test(t) && /(?:^|\s)(?:log ?in|sign ?in|log ?on|\uB85C\uADF8\uC778(?:\uD558\uAE30)?|\u30ED\u30B0\u30A4\u30F3|\u767B\u5F55|\u767B\u5165|anmelden|einloggen|se connecter|connexion|iniciar sesión|entrar|ingresar?|acceder|accedi|inloggen|zaloguj(?: się)?|logga in|\u0432\u043E\u0439\u0442\u0438|giriş yap|đăng nhập)$/i.test(t));
       const offers = elements.filter((el) => isOffer(el) && (linesOf(el).some(isLabel) || enters(el)));
       if (!pressIt) return offers.length > 0;
       const plain =
-        /^(?:log ?in|sign ?in|log ?on|로그인(?:하기)?|ログイン|登录|登入|anmelden|einloggen|se connecter|connexion|iniciar sesión|entrar|ingresar?|acceder|accedi|inloggen|zaloguj(?: się)?|logga in|войти|giriş yap|đăng nhập)$/i;
-      const provider = /google|구글|github|gitlab|bitbucket|apple|애플|microsoft|마이크로소프트|facebook|페이스북|slack|linkedin|discord|okta|twitter|kakao|카카오|naver|네이버|\bline\b|라인|\bsso\b|passkey|패스키/i;
+        /^(?:log ?in|sign ?in|log ?on|\uB85C\uADF8\uC778(?:\uD558\uAE30)?|\u30ED\u30B0\u30A4\u30F3|\u767B\u5F55|\u767B\u5165|anmelden|einloggen|se connecter|connexion|iniciar sesión|entrar|ingresar?|acceder|accedi|inloggen|zaloguj(?: się)?|logga in|\u0432\u043E\u0439\u0442\u0438|giriş yap|đăng nhập)$/i;
+      const provider = /google|\uAD6C\uAE00|github|gitlab|bitbucket|apple|\uC560\uD50C|microsoft|\uB9C8\uC774\uD06C\uB85C\uC18C\uD504\uD2B8|facebook|\uD398\uC774\uC2A4\uBD81|slack|linkedin|discord|okta|twitter|kakao|\uCE74\uCE74\uC624|naver|\uB124\uC774\uBC84|\bline\b|\uB77C\uC778|\bsso\b|passkey|\uD328\uC2A4\uD0A4/i;
       if (pressIt === "main") {
         const small = (document.body?.innerText ?? "").length < 1500;
         return offers.some(
@@ -195,7 +198,11 @@ async function findSignInOffer(page: Page, press: boolean | "main"): Promise<boo
             (small || el.closest("header, nav, [role=banner], [role=navigation]") !== null || el.getBoundingClientRect().top + scrollY < 200),
         );
       }
-      const own = offers.filter((el) => !linesOf(el).some((t) => by.test(t) || goesOn.test(t) || provider.test(t)));
+      // The button of a form that has its password field already opens nothing. It would send the form as it is.
+      const sends = (el: HTMLElement) =>
+        (el as HTMLButtonElement).type === "submit" &&
+        deepAll.passwordsAmong(Array.from((el as HTMLButtonElement).form?.elements ?? []).filter((i): i is HTMLInputElement => i instanceof HTMLInputElement && deepAll.isShown(i))).length > 0;
+      const own = offers.filter((el) => (pressIt !== "reached" || deepAll.isReached(el)) && !sends(el) && !linesOf(el).some((t) => by.test(t) || goesOn.test(t) || provider.test(t)));
       const offer = own.find((el) => linesOf(el).some((t) => plain.test(t))) ?? own[0];
       offer?.click();
       return offer !== undefined;
@@ -230,7 +237,7 @@ export async function isHeldBack(page: Page): Promise<boolean> {
       if (text.length > 700) return false;
       if (/(?:^|\/)[\w-]*captcha[\w-]*(?:[/.]|$)/i.test(location.pathname)) return true;
       const re =
-        /prove your humanity|(?:verify|confirm|make sure|checking) (?:that |if )?you(?:'|’)?(?: a)?re (?:a )?(?:human|not a (?:ro)?bot)|are you a (?:ro)?bot|checking your browser|^just a moment|press (?:&|and) hold|complete the (?:security check|challenge|captcha)|사람인지 확인|로봇이 아님|자동 ?입력 ?방지/i;
+        /prove your humanity|(?:verify|confirm|make sure|checking) (?:that |if )?you(?:'|’)?(?: a)?re (?:a )?(?:human|not a (?:ro)?bot)|are you a (?:ro)?bot|checking your browser|^just a moment|press (?:&|and) hold|complete the (?:security check|challenge|captcha)|\uC0AC\uB78C\uC778\uC9C0 \uD655\uC778|\uB85C\uBD07\uC774 \uC544\uB2D8|\uC790\uB3D9 ?\uC785\uB825 ?\uBC29\uC9C0/i;
       if (re.test(document.title) || re.test(text)) return true;
       // The badge of an invisible check is on ordinary pages and asks nothing.
       return deepAll(
@@ -330,6 +337,7 @@ export function createLiveBrowserSessionCapture(opts: {
   let signedInHere = false;
   /** What the browser had when somebody was signed in here in this window. */
   let heldThen: { domain: string; keys: string[] } | undefined;
+  let hasSignedOut = false;
   let formSeen = false;
   /** No login form appeared yet, and the page still offers to sign in: this is a visitor. */
   let onlyVisiting = false;
@@ -464,6 +472,8 @@ export function createLiveBrowserSessionCapture(opts: {
         if ((loginFormOpen || onlyVisiting) && heldThen?.domain === targetDomain) {
           // Somebody signed out. What the site took away is no sign-in for anybody any more. Whoever only gives up at
           // the form had none of it in this window, and keeps the old one.
+          if (!hasSignedOut) opts.observer?.noteSignedOut();
+          hasSignedOut = true;
           await opts.sessionManager.takeHome(opts.context, targetDomain, opts.profile, heldThen.keys);
         }
         if (loginFormOpen || onlyVisiting || unfinishedAt || (humanCheck && !signedInHere)) {
@@ -491,6 +501,7 @@ export function createLiveBrowserSessionCapture(opts: {
           // At once, because the window can be ended at any moment.
           if (movedTo && targetDomain === movedTo && isUnsure(movedTo)) opts.sessionManager.keepOnlyForSso(targetDomain, opts.profile);
           if (cap.signedIn) {
+            hasSignedOut = false;
             heldThen = { domain: targetDomain, keys: await opts.sessionManager.storedKeysIn(opts.context, targetDomain, opts.profile) };
             if (formSeen) signedInHere = true;
             const visitor = asVisitor;

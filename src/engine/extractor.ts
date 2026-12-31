@@ -1447,7 +1447,7 @@ const MAX_READABLE_TEXT_DEPTH = 48;
  * `<span>Sentence A.</span><span>Sentence B.</span>`, `<div>Q?</div><div>Answer</div>`)
  * from jamming together while preserving adjacent numbers (`<span>20</span><span>26</span>`),
  * decimals (`<span>10.</span><span>50</span>`), mid-word emphasis (`<strong>Web</strong>Rail`),
- * and CJK compounds (`<span>東京</span><span>駅</span>`).
+ * and CJK compounds (`<span>\u6771\u4EAC</span><span>\u99C5</span>`).
  */
 export function extractReadableElementText(
   $: cheerio.CheerioAPI,
@@ -1478,7 +1478,7 @@ export function extractReadableElementText(
         const firstCh = nextTrimStart[0] ?? "";
         const startsPunct = /^[,.;:!?)\]}'"’]/.test(firstCh) || /^['’]s\b/i.test(nextTrimStart);
         // Never split split-digit numbers (`20`+`26`), decimals (`10.`+`50`), currency+amount (`$`+`5`),
-        // or adjacent CJK/Hangul script characters (`東京`+`駅`)
+        // or adjacent CJK/Hangul script characters (`\u6771\u4EAC`+`\u99C5`)
         const isSplitNumber =
           (/\d$/.test(prevTrimEnd) && /^\d/.test(nextTrimStart)) ||
           (/\d\.$/.test(prevTrimEnd) && /^\d/.test(nextTrimStart));
@@ -1548,7 +1548,7 @@ export function extractReadableElementText(
 }
 
 const SECTION_CTA_BOILERPLATE_RE =
-  /^(?:read more|learn more|view more|see more|see all(?:\s+\w+){0,2}|view all(?:\s+\w+){0,2}|details|view details|buy now|shop now|add to cart|quick view|quick add|sign in|log in|sign up|register|get started|start free trial|try free|get code|show code|copy code|get deal|view deal|claim now|watch now|play now|play(?: the)? video|watch(?: the)? video|download|download app|open app|get app|call us|contact us|chat now|talk to us|next|prev|previous|back|close|skip|skip(?: to| the)? carousel|passer le carrousel|skip to(?: main)? content|share|save|more|search|submit|subscribe|accept|accept all|reject all|manage cookies|cookie settings|privacy choices|loading\.{0,3}|loading…|詳細を見る|もっと見る|詳しく見る|一覧を見る)$/i;
+  /^(?:read more|learn more|view more|see more|see all(?:\s+\w+){0,2}|view all(?:\s+\w+){0,2}|details|view details|buy now|shop now|add to cart|quick view|quick add|sign in|log in|sign up|register|get started|start free trial|try free|get code|show code|copy code|get deal|view deal|claim now|watch now|play now|play(?: the)? video|watch(?: the)? video|download|download app|open app|get app|call us|contact us|chat now|talk to us|next|prev|previous|back|close|skip|skip(?: to| the)? carousel|passer le carrousel|skip to(?: main)? content|share|save|more|search|submit|subscribe|accept|accept all|reject all|manage cookies|cookie settings|privacy choices|loading\.{0,3}|loading…|\u8A73\u7D30\u3092\u898B\u308B|\u3082\u3063\u3068\u898B\u308B|\u8A73\u3057\u304F\u898B\u308B|\u4E00\u89A7\u3092\u898B\u308B)$/i;
 
 const SECTION_SKIP_HREF_RE = /^(?:#|javascript:|vbscript:|mailto:|tel:|data:|file:|about:|blob:)|\/#$/i;
 const SECTION_IMAGE_HREF_RE = /\.(?:jpg|jpeg|png|gif|webp|svg|ico|bmp|avif)(?:[?#]|$)/i;
@@ -1602,7 +1602,7 @@ export function isInlineNavParagraph($: cheerio.CheerioAPI, $p: cheerio.Cheerio<
 }
 
 const TRAILING_CTA_RE =
-  /(?:(?<=[.!?·|•\u3002\uFF01\uFF1F])\s+|\s+)(?:explore|learn more|read more|read story|read article|read post|view story|view more|view details|get started|see more|see details|play(?:\s+the)?\s+video|watch(?:\s+the)?\s+video|詳細を見る|もっと見る|詳しく見る|一覧を見る)\s*$/i;
+  /(?:(?<=[.!?·|•\u3002\uFF01\uFF1F])\s+|\s+)(?:explore|learn more|read more|read story|read article|read post|view story|view more|view details|get started|see more|see details|play(?:\s+the)?\s+video|watch(?:\s+the)?\s+video|\u8A73\u7D30\u3092\u898B\u308B|\u3082\u3063\u3068\u898B\u308B|\u8A73\u3057\u304F\u898B\u308B|\u4E00\u89A7\u3092\u898B\u308B)\s*$/i;
 
 // The lookbehind starts the trailing match only where a run begins, so inner runs are scanned once.
 const EDGE_ARROWS_RE = /^[↗↘→←➔➜➤▸►»\s]+|(?<![↗↘→←➔➜➤▸►»\s])[↗↘→←➔➜➤▸►»\s]+$/g;
@@ -3725,7 +3725,7 @@ const INSTRUCTIONAL_TITLE_RE =
   /\b(?:how\s+to|guide\s+to|tutorial|help\s+center|faq|troubleshoot|support|docs?|documentation|steps?\s+to|unable\s+to|can['’]t\s+log\s*in)\b/i;
 
 const LOGIN_TITLE_RE =
-  /(?:^|[\s|–—:-])(?:log\s*in|sign\s*in|login|logowanie|anmelden|connexion|iniciar\s+sesi[oó]n|accedi|вход|로그인|ログイン|authenticate)(?:$|[\s|–—:-])/i;
+  /(?:^|[\s|–—:-])(?:log\s*in|sign\s*in|login|logowanie|anmelden|connexion|iniciar\s+sesi[oó]n|accedi|\u0432\u0445\u043E\u0434|\uB85C\uADF8\uC778|\u30ED\u30B0\u30A4\u30F3|authenticate)(?:$|[\s|–—:-])/i;
 
 const LOGIN_FORM_CTA_RE =
   /\b(?:log\s*in|sign\s*in|password|username|enter\s+otp|one-time\s+password|logowanie|hasło|mot\s+de\s+passe|passwort|contraseña|continue\s+with|dalej|zaloguj)\b/i;

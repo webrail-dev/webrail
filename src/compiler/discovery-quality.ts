@@ -47,7 +47,7 @@ const TAXONOMY_INTENT_RE =
   /(?:categor|collection|department|section|topic|tag|genre|menu|navigation|nav_|link|sitemap|director|state|countr|cit(?:y|ies)|location|brand)/i;
 
 /** What stands at the end of every page of a site, and nowhere else. */
-const LEGAL_TITLE_RE = /^(?:terms\b.{0,30}|.{0,20}privacy\b.{0,30}|cookies?\b.{0,20}|do not (?:sell|share)\b.*|accessibility.{0,15}|legal.{0,15}|imprint|impressum|이용약관|개인정보.{0,12})$/i;
+const LEGAL_TITLE_RE = /^(?:terms\b.{0,30}|.{0,20}privacy\b.{0,30}|cookies?\b.{0,20}|do not (?:sell|share)\b.*|accessibility.{0,15}|legal.{0,15}|imprint|impressum|\uC774\uC6A9\uC57D\uAD00|\uAC1C\uC778\uC815\uBCF4.{0,12})$/i;
 
 const FEED_INTENT_RE = /(?:blog|post|news|article|stor(?:y|ies)|feed|rss|announcement|update|press|release|changelog|headline)/i;
 

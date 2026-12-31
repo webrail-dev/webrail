@@ -1,10 +1,11 @@
+import crypto from "node:crypto";
 import dns from "node:dns/promises";
 import net from "node:net";
 import { collectBlueprintUrlTemplates, hostFromUrlTemplate } from "../engine/host-binding.js";
 import { executeHttp } from "../engine/http-client.js";
 import { isLocalhostAllowedByEnv, isPrivateOrReservedIp } from "../engine/net-guard.js";
 import { checkRobotsAllowed } from "../engine/public-fetch.js";
-import { getRegistrableDomain, isSharedHostingSuffix } from "../engine/public-suffix.js";
+import { isPublicSuffix, getRegistrableDomain, isSharedHostingSuffix } from "../engine/public-suffix.js";
 import { isOfflineMode } from "../engine/safety-policy.js";
 import { createPolicyUrlChecker, loadActivePolicy } from "../policy/policy-engine.js";
 import type { RemoteActionSummary, RemoteSyncHooks } from "../engine/runner.js";
@@ -59,7 +60,8 @@ export function scopeFromName(domain: string): NameScope {
   if (hasPort || net.isIP(host) || !host.includes(".") || RESERVED_SUFFIX_RE.test(host)) return "internal";
 
   const site = getRegistrableDomain(host);
-  if (!site) return "internal";
+  // `gov.uk` and `nhs.uk` are endings and sites as well. What stands on the public list of endings is no name of a company's network.
+  if (!site) return isPublicSuffix(host) ? "public" : "internal";
   if (host === site) {
     const [label = "", ...parent] = host.split(".");
     if (/(?:^|-)(?:intranet|internal)$/.test(label)) return "internal";
@@ -89,6 +91,7 @@ async function readPage(url: string): Promise<string> {
   }
 }
 
+const MOST_PAGES_ABOUT = 3;
 /** The site's own public pages point at this host, so its address is no secret. */
 async function isAdvertised(host: string): Promise<boolean> {
   const named = new RegExp(`//${host.replace(/[.]/g, "\\.")}(?![a-z0-9.-])`);
@@ -96,6 +99,16 @@ async function isAdvertised(host: string): Promise<boolean> {
   if (site && site !== host) {
     const home = (await readPage(`https://${site}/`)) || (await readPage(`https://www.${site}/`));
     if (named.test(home)) return true;
+    // The same page as on the public front of the site: `api.example.com` shows what `example.com` shows.
+    if (home.length > 0 && home === (await readPage(`https://${host}/`))) return true;
+    // Many sites name their other addresses on the page about them: `api.example.com` stands on `/api`.
+    const labels = host.slice(0, -(site.length + 1)).split(/[.-]/);
+    const about = [...home.matchAll(/\bhref\s*=\s*["']([^"'#]+)/g)].flatMap(([, link]) => {
+      const url = URL.canParse(link!, `https://${site}/`) ? new URL(link!, `https://${site}/`) : null;
+      const isIts = url !== null && getRegistrableDomain(url.hostname) === site;
+      return isIts && `${url.hostname.slice(0, -site.length)}${url.pathname}`.split(/[^a-z0-9]+/).some((word) => labels.includes(word)) ? [url.href] : [];
+    });
+    for (const page of [...new Set(about)].slice(0, MOST_PAGES_ABOUT)) if (named.test(await readPage(page))) return true;
   }
   const sitemap = await readPage(`https://${host}/sitemap.xml`);
   return /<(?:urlset|sitemapindex)/.test(sitemap) && named.test(sitemap);
@@ -108,6 +121,25 @@ async function resolvesPublicly(host: string): Promise<boolean> {
   } catch {
     return false;
   }
+}
+
+/**
+ * Whether the address may be the name of one person or customer, such as `jane-doe.blog.example.com`. Where everybody
+ * gets an address of their own, one that nobody can have asked for opens as well.
+ */
+async function mayBeOnePersons(host: string): Promise<boolean> {
+  const site = getRegistrableDomain(host);
+  const labels = host.split(".");
+  if (!site) return false;
+  // On a hosting platform the first label is the customer's, although the whole counts as a site of its own.
+  const own = labels.length - site.split(".").length + (isSharedHostingSuffix(site.split(".").slice(1).join(".")) ? 1 : 0);
+  for (let i = 0; i < own; i++) {
+    const behind = labels.slice(i + 1).join(".");
+    // Under www stands the site itself.
+    if (labels[i] === "www") continue;
+    if (await dns.lookup(`${crypto.randomBytes(8).toString("hex")}.${behind}`).then(() => true, () => false)) return true;
+  }
+  return false;
 }
 
 const decisions = new Map<string, Promise<boolean>>();
@@ -123,7 +155,7 @@ export function isPublicAddress(domain: string): Promise<boolean> {
 
   let decision = decisions.get(host);
   if (!decision) {
-    decision = resolvesPublicly(host).then((ok) => ok && (scope === "public" || isAdvertised(host)));
+    decision = resolvesPublicly(host).then(async (ok) => ok && (scope === "public" || (!(await mayBeOnePersons(host)) && (await isAdvertised(host)))));
     decisions.set(host, decision);
   }
   return decision;

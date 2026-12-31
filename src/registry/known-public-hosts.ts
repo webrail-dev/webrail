@@ -1,6 +1,6 @@
 /**
- * Sites whose address is already public knowledge because the shared catalog covers them. Looking one up
- * needs no further check. `tests/address-scope.test.ts` keeps this list in step with `blueprints/`.
+ * Addresses that are public knowledge already, because the shared catalog covers the site or names the address in a
+ * request. Looking one up needs no further check. `tests/address-scope.test.ts` keeps this list in step with `blueprints/`.
  */
 export const KNOWN_PUBLIC_HOSTS: ReadonlySet<string> = new Set(
   `
@@ -44,6 +44,22 @@ answerthis.io
 anthrogen.com
 anthropic.com
 aon3d.com
+api.ashbyhq.com
+api.coingecko.com
+api.crossref.org
+api.fda.gov
+api.frankfurter.app
+api.github.com
+api.jsr.io
+api.lever.co
+api.modrinth.com
+api.npmjs.org
+api.open-meteo.com
+api.openalex.org
+api.osv.dev
+api.stackexchange.com
+api.steampowered.com
+api.tvmaze.com
 apolink.space
 apollo.io
 apollofirst.xyz
@@ -86,6 +102,7 @@ awaytravel.com
 axiom.trade
 axle.insure
 axlehealth.com
+azuresearch-usnc.nuget.org
 baseten.co
 bbc.com
 beam.cloud
@@ -109,6 +126,7 @@ blee.com
 blender.stackexchange.com
 blissway.com
 blog.mozilla.org
+boards-api.greenhouse.io
 bollandbranch.com
 bolna.ai
 bolsterbuilt.com
@@ -238,6 +256,7 @@ curri.com
 cutsclothing.com
 daft.ai
 dagnedover.com
+data.sec.gov
 databricks.com
 datadoghq.com
 datafold.com
@@ -303,6 +322,7 @@ dust.tt
 dyneti.com
 eastfork.com
 eatfishwife.com
+efts.sec.gov
 ehl.markets
 eightsleep.com
 ekster.com
@@ -328,6 +348,7 @@ escape.tech
 espn.com
 evergoods.us
 everlane.com
+export.arxiv.org
 fablepets.com
 fahertybrand.com
 faire.com
@@ -393,6 +414,7 @@ gamedev.stackexchange.com
 geckorobotics.com
 generalastro.com
 generalproximity.bio
+geocoding-api.open-meteo.com
 getagency.com
 getaleph.com
 getauctor.com
@@ -430,6 +452,7 @@ goveagle.com
 gozney.com
 gradolabs.com
 granola.ai
+graphql.anilist.co
 graza.co
 greatjonesgoods.com
 greatquestion.co
@@ -442,6 +465,7 @@ guildai.co
 gusto.com
 gymshark.com
 hackaday.com
+hacker-news.firebaseio.com
 hackerrank.com
 hacks.mozilla.org
 halluminate.ai
@@ -466,6 +490,7 @@ heygen.com
 heypocket.com
 heytenor.com
 hightouch.com
+hn.algolia.com
 honeycomb.io
 hotplate.com
 hub.docker.com
@@ -506,6 +531,7 @@ jackery.com
 jeevyfabrication.com
 jiga.io
 jira-software.status.atlassian.com
+jobs.ashbyhq.com
 joinattain.com
 joincandidhealth.com
 joinfleek.com
@@ -753,6 +779,7 @@ redditstatus.com
 redis.io
 reducto.ai
 reformhq.com
+registry.npmjs.org
 registry.terraform.io
 relace.ai
 relling.co
@@ -820,6 +847,7 @@ signoz.io
 siliconangle.com
 sim.ai
 simplemodern.com
+site.api.espn.com
 skydio.com
 skyways.com
 slack.engineering
@@ -1017,6 +1045,7 @@ users.scala-lang.org
 usesimple.ai
 usestable.com
 usul.com
+v3.sg.media-imdb.com
 vanta.com
 vapi.ai
 variance.com

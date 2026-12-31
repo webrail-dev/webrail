@@ -8,6 +8,7 @@
  * - Only http: and https: URLs allowed in href attributes via window.safeHttpUrl.
  * - Zero external image loading in the Inspector (image URL + alt text are shown as text only).
  */
+import { WEBRAIL } from "../config/own-command.js";
 import { VERSION } from "../version.js";
 
 export const STUDIO_HTML: string = `<!doctype html>
@@ -8387,8 +8388,8 @@ export const STUDIO_HTML: string = `<!doctype html>
       rail.appendChild(makeHomeList('Signed in', data.signIns.map((s) => {
         const live = s.status === 'active' || s.status === 'expiring';
         return [s.domain, s.profile === 'default' ? '' : s.profile, makeState(live ? 'ok' : 'warn', live ? 'Signed in' : 'Signed out')];
-      }), 'No sign-ins saved. Run npx webrail login with a site address.'));
-      rail.appendChild(makeHomeList('Knows your sites', data.agents.map((name) => [name, 'just ask', makeState('ok', 'Connected')]), 'No agent connected yet. Run npx webrail init.'));
+      }), ${JSON.stringify(`No sign-ins saved. Run ${WEBRAIL} login with a site address.`)}));
+      rail.appendChild(makeHomeList('Knows your sites', data.agents.map((name) => [name, 'just ask', makeState('ok', 'Connected')]), ${JSON.stringify(`No agent connected yet. Run ${WEBRAIL} init.`)}));
       if (data.project) {
         rail.appendChild(makeHomeList('In this project', [[data.project.name, data.project.saved ? 'everyone who pulls it has them' : 'pin a run to share it through the repository', el('span', 'row-aside is-muted', plural(data.project.saved, 'site') + ' saved')]], ''));
       }

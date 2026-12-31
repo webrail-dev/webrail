@@ -42,6 +42,7 @@ import {
   type OutgoingBrowserRequest,
   type PersistentProfileConnection,
 } from "./cdp-fallback.js";
+import { noBrowserStarted } from "./browser-start.js";
 import { getEgressProxy, startEgressProxy } from "./egress-proxy.js";
 import {
   assertNetworkAllowed,
@@ -112,13 +113,14 @@ export async function launchChromiumWithFallback(opts: {
     args: [...(opts.args ?? []), ...(egress?.args ?? [])],
     ...(egress ? { proxy: egress.proxy } : {}),
   };
-  const launch = async (channel?: "chrome" | "msedge"): Promise<Browser> => {
-    const browser = await chromium.launch({ ...launchOpts, ...(channel ? { channel } : {}) });
+  const launch = async (channel?: "chrome" | "msedge", more: { timeout?: number } = {}): Promise<Browser> => {
+    const browser = await chromium.launch({ ...launchOpts, ...(channel ? { channel } : {}), ...more });
     egress?.bindTo(browser);
     return browser;
   };
   if (opts.prefer) {
-    const installed = await launch(opts.prefer).catch(() => null);
+    // Now and then an installed Chrome stands still while it starts. There is another browser, so nobody waits three minutes for it.
+    const installed = await launch(opts.prefer, { timeout: 15_000 }).catch(() => null);
     if (installed) return installed;
   }
   try {
@@ -129,17 +131,16 @@ export async function launchChromiumWithFallback(opts: {
       egress?.close();
       throw firstErr;
     }
+    const failures = [firstErr];
     for (const channel of ["chrome", "msedge"] as const) {
       try {
         return await launch(channel);
-      } catch {
-        // try next installed system browser
+      } catch (err) {
+        failures.push(err);
       }
     }
     egress?.close();
-    throw new Error(
-      "No Chromium/Chrome browser found on this machine. Install Google Chrome or run: npx playwright install chromium",
-    );
+    throw noBrowserStarted(failures);
   }
 }
 
@@ -727,8 +728,26 @@ async function stageDownloadFromPlaywrightPageCore(
   let overallTimer: ReturnType<typeof setTimeout> | null = null;
   let onResponse: ((res: import("playwright").Response) => void) | null = null;
   let onDownload: ((dl: unknown) => void) | null = null;
+  /** The page, and each window that the press has opened: a file can begin in there, also some time later. */
+  const listened = new Set<Page>();
+  const listen = (page: Page) => {
+    if (settled || listened.has(page) || typeof page.on !== "function") return;
+    listened.add(page);
+    if (onDownload) page.on("download", onDownload);
+    if (onResponse) page.on("response", onResponse);
+    page.on("popup", listen);
+  };
   let onAbort: (() => void) | null = null;
   let bestInlineCandidate: { response: import("playwright").Response; priority: number } | null = null;
+  /** A link says itself which file it is about. One that only starts a script does not. */
+  const linkNamesFile = /^https?:/.test(expectedHrefNorm) && expectedHrefNorm !== normalizeUrlForCorrelation((targetFrameRef ?? input.page).url?.() ?? "");
+  /** The best file of another window so far, and why such a window showed none. */
+  let beside: { outcome: DownloadRaceOutcome; rank: number } | null = null;
+  let besideFailure: Error | null = null;
+  const besideTimers: ReturnType<typeof setTimeout>[] = [];
+  /** A press is over once the page itself has gone where it leads. */
+  let endPress = () => {};
+  const pressed = new Promise<void>((done) => (endPress = done));
   // Retain attachment response metadata (Content-Type + Content-Disposition) so native Playwright
   // downloads of magic-less formats (like text/csv) pass expectedContentTypes cleanly!
   const attachmentResponseMeta = new Map<string, { contentType: string; contentDisposition?: string }>();
@@ -755,7 +774,25 @@ async function stageDownloadFromPlaywrightPageCore(
     rejectRace(err);
   };
 
+  /**
+   * A press can open windows that have nothing to do with the file, and those can begin files too. When it is another
+   * file than the link names, or one of another site where no link names any, the page itself comes first.
+   */
+  const offerBeside = (outcome: DownloadRaceOutcome, address: string) => {
+    const hostOf = (at = "") => (URL.canParse(at) ? new URL(at.replace(/^blob:/, "")).hostname : "");
+    const isAsked = linkNamesFile
+      ? normalizeUrlForCorrelation(address) === expectedHrefNorm
+      : isSameSiteHost(hostOf(address), hostOf(input.page.url?.()));
+    const rank = (isAsked ? 2 : 0) + (outcome.kind === "download" ? 1 : 0);
+    if (!beside || rank > beside.rank) beside = { outcome, rank };
+    const takeAfter = (ms: number) => void (settled || besideTimers.push(setTimeout(() => finishWith(beside!.outcome), ms)));
+    // The browser tells of a file as a page first, and a moment later that it keeps it.
+    if (isAsked) takeAfter(outcome.kind === "download" ? 0 : 300);
+    else void pressed.then(() => takeAfter(3000));
+  };
+
   const cleanup = () => {
+    for (const timer of besideTimers.splice(0)) clearTimeout(timer);
     if (inlineGraceTimer) {
       clearTimeout(inlineGraceTimer);
       inlineGraceTimer = null;
@@ -772,31 +809,30 @@ async function stageDownloadFromPlaywrightPageCore(
       input.signal.removeEventListener("abort", onAbort);
       onAbort = null;
     }
-    if (onDownload && typeof input.page.off === "function") {
+    for (const page of listened) {
       try {
-        input.page.off("download", onDownload);
+        if (onDownload) page.off("download", onDownload);
+        if (onResponse) page.off("response", onResponse);
+        page.off("popup", listen);
       } catch {
         // ignore closed page listener cleanup errors
       }
-      onDownload = null;
     }
-    if (onResponse && typeof input.page.off === "function") {
-      try {
-        input.page.off("response", onResponse);
-      } catch {
-        // ignore closed page listener cleanup errors
-      }
-      onResponse = null;
-    }
+    listened.clear();
+    onDownload = null;
+    onResponse = null;
   };
 
   // Register a named native download listener via page.on() (NOT un-cancellable waitForEvent)
   // so inline downloads cleanly remove the listener in finally with zero leaked waiters!
   if (typeof input.page.on === "function") {
     onDownload = (dl: unknown) => {
-      finishWith({ kind: "download", download: dl as PlaywrightDownloadLike });
+      const download = dl as PlaywrightDownloadLike & { page?: () => Page };
+      if (typeof download.page === "function" && download.page() !== input.page) {
+        return offerBeside({ kind: "download", download }, typeof download.url === "function" ? download.url() : "");
+      }
+      finishWith({ kind: "download", download });
     };
-    input.page.on("download", onDownload);
 
     onResponse = (res: import("playwright").Response) => {
       if (settled) return;
@@ -811,9 +847,13 @@ async function stageDownloadFromPlaywrightPageCore(
         const isNav = Boolean(req && typeof req.isNavigationRequest === "function" && req.isNavigationRequest());
         const resType = req && typeof req.resourceType === "function" ? req.resourceType() : "";
         const resFrame = typeof res.frame === "function" ? res.frame() : null;
-        if (targetFrameRef && resFrame && resFrame !== targetFrameRef) {
+        const isBeside = typeof resFrame?.page === "function" && resFrame.page() !== input.page;
+        // Another window counts for the file that it goes to itself, not for what its page reads.
+        if (isBeside ? !isNav : targetFrameRef && resFrame && resFrame !== targetFrameRef) {
           return;
         }
+        /** What such a window is refused can be its own matter. It is the reason only when no file comes. */
+        const fail = (err: Error) => (isBeside ? void (besideFailure ??= err) : failWith(err));
         const matchesClickedHref = Boolean(expectedHrefNorm && normResUrl && normResUrl === expectedHrefNorm);
         const isFetchOrXhr = resType === "fetch" || resType === "xhr";
 
@@ -839,11 +879,11 @@ async function stageDownloadFromPlaywrightPageCore(
                 failure?.kind === "rate_limited" ||
                 failure?.kind === "geo_restricted";
               if (!isBlocked && (failure?.kind === "auth_required" || status === 401)) {
-                failWith(
+                fail(
                   new Error(`AUTH_REQUIRED: ${failure?.reason ?? `HTTP ${status} while downloading ${resUrl}`}`),
                 );
               } else if (isBlocked) {
-                failWith(new Error(`BOT_BLOCKED: ${failure.reason}`));
+                fail(new Error(`BOT_BLOCKED: ${failure.reason}`));
               }
             })
             .catch(() => {});
@@ -857,7 +897,7 @@ async function stageDownloadFromPlaywrightPageCore(
         if (isAttachmentContentDisposition(cd)) {
           const meta = { contentType: ct, contentDisposition: cd };
           if (normResUrl) attachmentResponseMeta.set(normResUrl, meta);
-          lastAttachmentMeta = meta;
+          if (!isBeside) lastAttachmentMeta = meta;
           return;
         }
 
@@ -877,7 +917,9 @@ async function stageDownloadFromPlaywrightPageCore(
                 blockIndicators: DEFAULT_BLOCK_INDICATORS,
                 checkLoginAndGeo: true,
               });
-              if (failure?.kind === "auth_required" && !authGraceTimer) {
+              if (failure?.kind !== "auth_required") return;
+              if (isBeside) return fail(new Error(`AUTH_REQUIRED: ${failure.reason}`));
+              if (!authGraceTimer) {
                 authGraceTimer = setTimeout(() => {
                   failWith(new Error(`AUTH_REQUIRED: ${failure.reason}`));
                 }, 300);
@@ -891,7 +933,7 @@ async function stageDownloadFromPlaywrightPageCore(
         if (isNav && (mime === "application/octet-stream" || detectBinaryContent(ct, cd).isBinary)) {
           const meta = { contentType: ct, contentDisposition: cd };
           if (normResUrl) attachmentResponseMeta.set(normResUrl, meta);
-          lastAttachmentMeta = meta;
+          if (!isBeside) lastAttachmentMeta = meta;
         }
 
         const binaryCheck = detectBinaryContent(ct, cd);
@@ -929,6 +971,7 @@ async function stageDownloadFromPlaywrightPageCore(
               matchesExpected));
 
         if (!isPrimaryBinary) return;
+        if (isBeside) return offerBeside({ kind: "response", response: res }, resUrl);
 
         const priority = matchesClickedHref ? 3 : isNav || resType === "document" ? 2 : 1;
         if (!bestInlineCandidate || priority > bestInlineCandidate.priority) {
@@ -947,12 +990,13 @@ async function stageDownloadFromPlaywrightPageCore(
         // ignore detached response inspection errors
       }
     };
-    input.page.on("response", onResponse);
+    listen(input.page);
   }
 
   overallTimer = setTimeout(() => {
+    if (beside) return finishWith(beside.outcome);
     failWith(
-      new Error(
+      besideFailure ?? new Error(
         `DOWNLOAD_FAILED: Timed out after ${stepTimeout}ms waiting for browser download from "${cleanSelector}".`,
       ),
     );
@@ -975,6 +1019,7 @@ async function stageDownloadFromPlaywrightPageCore(
           ? input.page.click(cleanSelector, { timeout: clickBudget })
           : Promise.reject(new Error("DOWNLOAD_FAILED: Page/target does not support click."));
 
+    clickPromise.then(endPress, () => {});
     // Await click AND race together cleanly via Promise.all so neither can leave an unhandled rejection!
     const [, winner] = await Promise.all([clickPromise, racePromise]);
     cleanup();
@@ -1015,14 +1060,24 @@ async function stageDownloadFromPlaywrightPageCore(
         `DOWNLOAD_TOO_LARGE: Upstream Content-Length (${declaredLen} bytes) exceeds maxDownloadBytes (${maxBytes} bytes).`,
       );
     }
-    const bodyBuf = await res.body();
+    const req = typeof res.request === "function" ? res.request() : null;
+    const isShown = req?.isNavigationRequest?.() === true && req.method() === "GET" && detectBinaryContent(ct, cd).isBinary;
+    const bodyBuf = await res.body().catch((err: unknown) => {
+      if (isShown) return null;
+      throw err;
+    });
     throwIfAborted(input.signal);
-    if (bodyBuf.byteLength > maxBytes) {
+    if (isShown && !(bodyBuf && detectBinaryContent(ct, cd, bodyBuf).isBinary)) {
+      // A browser with a window shows a PDF in a viewer of its own and hands out that page, not the file.
+      // The file is asked for once more then, in the same session.
+      return await stageDownloadFromPlaywrightPageCore({ ...input, url: resUrl, selector: undefined, onBeforeTransmit: undefined });
+    }
+    if (bodyBuf!.byteLength > maxBytes) {
       throw new Error(
-        `DOWNLOAD_TOO_LARGE: Downloaded file (${bodyBuf.byteLength} bytes) exceeds maxDownloadBytes (${maxBytes} bytes).`,
+        `DOWNLOAD_TOO_LARGE: Downloaded file (${bodyBuf!.byteLength} bytes) exceeds maxDownloadBytes (${maxBytes} bytes).`,
       );
     }
-    const { effectiveContentType } = validateBinaryPayload(bodyBuf, {
+    const { effectiveContentType } = validateBinaryPayload(bodyBuf!, {
       contentType: ct,
       contentDisposition: cd,
       expectedContentTypes: input.expectedContentTypes,
@@ -1031,7 +1086,7 @@ async function stageDownloadFromPlaywrightPageCore(
       classifyHtmlFailure: makeHtmlFailureClassifier(resUrl, res.status(), ct),
     });
     return stageBinaryFileSafely(
-      bodyBuf,
+      bodyBuf!,
       {
         url: resUrl,
         contentType: effectiveContentType,

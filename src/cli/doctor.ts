@@ -1,3 +1,4 @@
+import { INSTALL_BROWSER, WEBRAIL, WEBRAIL_Y } from "../config/own-command.js";
 import { keyIsInKeychain } from "../vault/key-store.js";
 import fs from "node:fs";
 import http from "node:http";
@@ -85,7 +86,7 @@ const REQUIRED_NODE_MIN: readonly [number, number, number] = [20, 19, 0];
 const REQUIRED_NODE_LABEL = "20.19.0";
 const MAX_CONFIG_READ_BYTES = 2 * 1024 * 1024;
 const DEFAULT_REGISTRY_TIMEOUT_MS = 2_000;
-const MCP_INSTALL_HINT = "claude mcp add webrail -- npx -y webrail playwright-mcp";
+const MCP_INSTALL_HINT = `claude mcp add webrail -- ${WEBRAIL_Y} playwright-mcp`;
 
 const SECRET_SCRUB_PATTERNS: readonly RegExp[] = [
   /\bwr_(?:live|test)_[a-zA-Z0-9_-]{4,}\b/gi,
@@ -283,7 +284,7 @@ async function checkPlaywrightBrowser(
         executableExists: false,
         executablePath: displayExecPath,
       },
-      hints: ["npx playwright install chromium"],
+      hints: [`${INSTALL_BROWSER}`],
       latencyMs,
     };
   }
@@ -298,7 +299,7 @@ async function checkPlaywrightBrowser(
       executableExists: false,
       ...(probe.error ? { error: sanitizeDoctorText(probe.error) } : {}),
     },
-    hints: ["npx playwright install chromium"],
+    hints: [`${INSTALL_BROWSER}`],
     latencyMs,
   };
 }
@@ -862,7 +863,7 @@ function checkMcpClients(
       configuredClients: [],
       clients: clientResults,
     },
-    hints: [MCP_INSTALL_HINT, "Or run: npx -y webrail init"],
+    hints: [MCP_INSTALL_HINT, `Or run: ${WEBRAIL_Y} init`],
   };
 }
 
@@ -1004,7 +1005,7 @@ function checkLocalState(
           canReadFile: false,
         }
       : keyIsInKeychain(vaultKeyPath)
-        ? { info: { path: `${formatDisplayPath(vaultKeyPath, homeDir)} (key in the login keychain)`, exists: true }, canReadFile: false }
+        ? { info: { path: `${formatDisplayPath(vaultKeyPath, homeDir)} (${platform === "win32" ? "key sealed for this Windows account" : "key in the login keychain"})`, exists: true }, canReadFile: false }
         : inspectPathMode(vaultKeyPath, homeDir, platform, "0600", "file");
   const profileCheck =
     !profileExplicit && webrailDirSymlink
@@ -1177,11 +1178,11 @@ function checkProjectContracts(
       failures.push(`lockfile: ${lockError}`);
       if (!lockExistsOnDisk) {
         hints.push(
-          `Verify the path ${lockFileLabel} or generate a lockfile with \`npx webrail promote <domain/intent>\`.`,
+          `Verify the path ${lockFileLabel} or generate a lockfile with \`${WEBRAIL} promote <domain/intent>\`.`,
         );
       } else {
         hints.push(
-          `Fix or back up and remove ${lockFileLabel}, then regenerate it with \`npx webrail promote <domain/intent>\` or \`npx webrail codegen\`.`,
+          `Fix or back up and remove ${lockFileLabel}, then regenerate it with \`${WEBRAIL} promote <domain/intent>\` or \`${WEBRAIL} codegen\`.`,
         );
       }
     }
@@ -1280,14 +1281,14 @@ function checkProjectContracts(
       if (!policyExistsOnDisk) {
         hints.push(
           isCustomPolicyPath
-            ? `Verify the path ${policyFileLabel}, or create a starter policy at that path with \`npx webrail policy init --out ${formatShellPath(policyFileLabel)}\`.`
-            : "Create a starter policy with `npx webrail policy init`.",
+            ? `Verify the path ${policyFileLabel}, or create a starter policy at that path with \`${WEBRAIL} policy init --out ${formatShellPath(policyFileLabel)}\`.`
+            : `Create a starter policy with \`${WEBRAIL} policy init\`.`,
         );
       } else {
         hints.push(
           isCustomPolicyPath
-            ? `Fix ${policyFileLabel}, or overwrite it with \`npx webrail policy init --out ${formatShellPath(policyFileLabel)} --force\`.`
-            : "Fix webrail.policy.json, or overwrite it with `npx webrail policy init --force`.",
+            ? `Fix ${policyFileLabel}, or overwrite it with \`${WEBRAIL} policy init --out ${formatShellPath(policyFileLabel)} --force\`.`
+            : `Fix webrail.policy.json, or overwrite it with \`${WEBRAIL} policy init --force\`.`,
         );
       }
     }
@@ -1335,8 +1336,8 @@ function checkProjectContracts(
         policy: { present: false, zeroPci: true },
       },
       hints: [
-        "Pin project contracts with: npx webrail promote <domain/intent>",
-        "Create a project policy with: npx webrail policy init",
+        `Pin project contracts with: ${WEBRAIL} promote <domain/intent>`,
+        `Create a project policy with: ${WEBRAIL} policy init`,
       ],
     };
   }
@@ -1758,7 +1759,7 @@ export function formatDoctorReport(report: DoctorReport): string {
     lines.push("Overall status: WARN (ready to use with optional recommendations above)");
   } else {
     lines.push(
-      "Overall status: FAIL (fix the failed checks above and re-run `npx webrail doctor`)",
+      `Overall status: FAIL (fix the failed checks above and re-run \`${WEBRAIL} doctor\`)`,
     );
   }
 

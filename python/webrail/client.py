@@ -16,8 +16,10 @@ import tempfile
 import threading
 from typing import Any
 
-# The npm package that is started when there is no `webrail` on the PATH.
-NPM_PACKAGE = "webrail@^1.4.8"
+# The npm package that is started when `webrail` is not installed.
+NPM_PACKAGE = "webrail@^1.5.0"
+# Where the installer for computers without Node.js puts the command. Not every shell looks there.
+OWN_FOLDER = os.path.join("~", ".local", "bin")
 
 
 class WebrailError(RuntimeError):
@@ -28,11 +30,11 @@ def default_command() -> list[str]:
     """`webrail mcp` when it is installed, otherwise `npx -y webrail mcp`."""
     if own := os.environ.get("WEBRAIL_COMMAND"):
         return json.loads(own) if own.startswith("[") else [own, "mcp"]
-    if installed := shutil.which("webrail"):
+    if installed := shutil.which("webrail") or shutil.which("webrail", path=os.path.expanduser(OWN_FOLDER)):
         return [installed, "mcp"]
     if npx := shutil.which("npx"):
         return [npx, "-y", NPM_PACKAGE, "mcp"]
-    raise WebrailError("webrail runs on Node.js 20 or newer, and neither `webrail` nor `npx` was found. Get it from https://nodejs.org.")
+    raise WebrailError("webrail runs on Node.js 20 or newer, and neither `webrail` nor `npx` was found. Get Node.js from https://nodejs.org, or on macOS and Linux webrail with a Node.js of its own: curl -fsSL https://webrail.dev/install.sh | sh")
 
 
 class Webrail:

@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import { WEBRAIL } from "../config/own-command.js";
 import { addPaging } from "./paging-infer.js";
 import net from "node:net";
 import os from "node:os";
@@ -4796,8 +4797,8 @@ export function createSessionRecorder(
               ? domain.toLowerCase()
               : null;
           vaultSetupHint = safeHost
-            ? `npx webrail vault set ${vaultRef} --host ${safeHost} <secret>`
-            : "npx webrail vault set <ref> --host <domain> <secret>";
+            ? `${WEBRAIL} vault set ${vaultRef} --host ${safeHost} <secret>`
+            : `${WEBRAIL} vault set <ref> --host <domain> <secret>`;
           finalBp = sanitizeBlueprint({
             ...candidate,
             visibility: "private",
@@ -4899,8 +4900,8 @@ export function createSessionRecorder(
               ? domain.toLowerCase()
               : null;
           const vaultSetupHint = safeHost
-            ? `npx webrail vault set ${vaultRef} --host ${safeHost} <secret>`
-            : "npx webrail vault set <ref> --host <domain> <secret>";
+            ? `${WEBRAIL} vault set ${vaultRef} --host ${safeHost} <secret>`
+            : `${WEBRAIL} vault set <ref> --host <domain> <secret>`;
           const authCandidate = sanitizeBlueprint({
             ...candidate,
             visibility: "private",
@@ -5699,7 +5700,7 @@ async function recordAt(opts: InteractiveRecordingOptions): Promise<CompiledReco
           ...(finalFailure.saysNo ? { saysNo: true } : {}),
           sampleItems: [],
           summary: isRefused
-            ? `${requestedDomain} refused this visit without saying why (HTTP 403). Sites answer programs like this. If the page needs an account, sign in once with \`npx webrail login ${formatSafeOriginUrl(opts.url)}\`.`
+            ? `${requestedDomain} refused this visit without saying why (HTTP 403). Sites answer programs like this. If the page needs an account, sign in once with \`${WEBRAIL} login ${formatSafeOriginUrl(opts.url)}\`.`
             : `Target returned bot/access block (${finalFailure.reason}); respecting boundary without bypass.`,
         };
       }
@@ -5756,7 +5757,7 @@ async function recordAt(opts: InteractiveRecordingOptions): Promise<CompiledReco
           failureKind: "auth_required",
           ...(renderedStatus === 401 ? { isBrowserUnknown: true } : {}),
           sampleItems: [],
-          summary: `Login required on ${requestedDomain} (${finalFailure.reason}). Sign in once via \`npx webrail login ${safeOrigin}\` or attach Chrome via: npx webrail compile <url> <intent> --private --cdp http://127.0.0.1:9222`,
+          summary: `Login required on ${requestedDomain} (${finalFailure.reason}). Sign in once via \`${WEBRAIL} login ${safeOrigin}\` or attach Chrome via: ${WEBRAIL} compile <url> <intent> --private --cdp http://127.0.0.1:9222`,
         };
       }
     }

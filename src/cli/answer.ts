@@ -1,6 +1,8 @@
 import { WebRailRunner } from "../engine/runner.js";
 import { resolveDefaultBlueprintsDir } from "../config/user-config.js";
 import { BlueprintRegistry } from "../registry/store.js";
+import { SIGN_IN_QUESTION } from "../engine/on-the-way-in.js";
+import { SessionManager } from "../engine/session-manager.js";
 import { ANSWER_HELP } from "./help.js";
 
 /** `webrail answer …`: tells webrail once what it could not know, such as whether the words on a page mean yes. */
@@ -20,6 +22,12 @@ export async function runAnswerCommand(args: string[]): Promise<void> {
   }
   const [site, action, id, said] = words;
   if (!site || !action || !id || words.length > 4 || (said && !/^(?:yes|no)$/i.test(said)) || (!said && !flags["--press"])) throw new Error('INVALID_PARAM: Use webrail answer <site> <action> <id> yes|no [--words "…"], or --press "…".');
+  if (id === SIGN_IN_QUESTION) {
+    const done = await new SessionManager().answerSignIn(site, flags["--press"] ?? "");
+    if (!done.ok) process.exitCode = 1;
+    if (flags["--json"]) return console.log(JSON.stringify(done.ok ? { ok: true, remembered: true } : done));
+    return done.ok ? console.log("Signed in. From now on webrail presses it by itself. Run the action again.") : console.error(done.error);
+  }
   const told = new WebRailRunner(new BlueprintRegistry(resolveDefaultBlueprintsDir())).takeAnswer(site, action, {
     id,
     ...(said ? { yes: said.toLowerCase() === "yes" } : {}),

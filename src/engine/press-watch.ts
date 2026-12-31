@@ -130,7 +130,7 @@ async function readFrame(page: Page | Frame, heading?: string): Promise<Shown> {
     // A drawing has text as well, and says it in another way.
     const textIn = (el: Element): string => (el as HTMLElement).innerText ?? el.textContent ?? "";
     /** One of several cards side by side, each with its own link and its own picture or price, and not about this page. */
-    const isCard = (el: Element) => Boolean(el.querySelector("a[href]")) && (el.querySelector("img, picture, svg") !== null || /[$€£¥₩]\s?\d|\d\s?(?:€|원|円|kr|zł)/.test(textIn(el)));
+    const isCard = (el: Element) => Boolean(el.querySelector("a[href]")) && (el.querySelector("img, picture, svg") !== null || /[$€£¥₩]\s?\d|\d\s?(?:€|\uC6D0|\u5186|kr|zł)/.test(textIn(el)));
     const headWords = [...new Set(heading.split(" "))].filter((w) => w.length > 2);
     /** The card of the thing that the page is about, also when it is called a little differently there. */
     const isOurs = (el: Element) => {

@@ -1,3 +1,5 @@
+import { WEBRAIL } from "../config/own-command.js";
+import { carriedBy } from "../box/right-record.js";
 import crypto from "node:crypto";
 import type {
   Browser,
@@ -15,7 +17,9 @@ import { canOpenWindow, findOwnChrome, opensWindowByItself, waitForPerson, type 
 import { asksForPayment, openPayWindow, watchPayment, type PayResult, type PayWindow } from "./pay-window.js";
 import { launchChromiumWithFallback } from "./dom-runner.js";
 import { COUNTER_HOST_RE } from "./press-watch.js";
-import { heldAt, SAFE_REF_RE } from "./held-elements.js";
+import { HELD_ELEMENTS, heldAt, SAFE_REF_RE, type HeldElements } from "./held-elements.js";
+import { fileToAttach } from "./attach-file.js";
+import { stripInvisibleText } from "./text-sanitize.js";
 import { boxOf, describeControl, isInBox, noteTyped, numbersBeside, pressControl, pressKey } from "./named-control.js";
 import {
   captureCompactAxTree,
@@ -84,13 +88,13 @@ const ZERO_WIDTH_OR_BIDI_RE = /[\u200B-\u200F\u202A-\u202E\u2060\uFEFF\u00AD]/g;
 
 // Common Cyrillic (lower + upper) & Greek homoglyphs mapped to ASCII Latin before payment/Zero-PCI checks
 const CONFUSABLE_MAP: Record<string, string> = {
-  а: "a", е: "e", о: "o", р: "p", с: "c", х: "x", у: "y", і: "i", ѕ: "s", ј: "j",
-  к: "k", м: "m", н: "h", т: "t", в: "b",
-  А: "a", В: "b", Е: "e", К: "k", М: "m", Н: "h", О: "o", Р: "p", С: "c", Т: "t",
-  У: "y", Х: "x", І: "i", Ѕ: "s", Ј: "j",
-  Α: "a", Β: "b", Ε: "e", Η: "h", Ι: "i", Κ: "k", Μ: "m", Ν: "n", Ο: "o", Ρ: "p",
-  Τ: "t", Χ: "x", Υ: "y",
-  α: "a", ε: "e", ο: "o", ρ: "p", ι: "i", κ: "k", ν: "v", τ: "t", χ: "x",
+  \u0430: "a", \u0435: "e", \u043E: "o", \u0440: "p", \u0441: "c", \u0445: "x", \u0443: "y", \u0456: "i", \u0455: "s", \u0458: "j",
+  \u043A: "k", \u043C: "m", \u043D: "h", \u0442: "t", \u0432: "b",
+  \u0410: "a", \u0412: "b", \u0415: "e", \u041A: "k", \u041C: "m", \u041D: "h", \u041E: "o", \u0420: "p", \u0421: "c", \u0422: "t",
+  \u0423: "y", \u0425: "x", \u0406: "i", \u0405: "s", \u0408: "j",
+  \u0391: "a", \u0392: "b", \u0395: "e", \u0397: "h", \u0399: "i", \u039A: "k", \u039C: "m", \u039D: "n", \u039F: "o", \u03A1: "p",
+  \u03A4: "t", \u03A7: "x", \u03A5: "y",
+  \u03B1: "a", \u03B5: "e", \u03BF: "o", \u03C1: "p", \u03B9: "i", \u03BA: "k", \u03BD: "v", \u03C4: "t", \u03C7: "x",
 };
 const CONFUSABLE_RE = new RegExp(`[${Object.keys(CONFUSABLE_MAP).join("")}]`, "g");
 
@@ -109,45 +113,50 @@ const NON_PAYMENT_AUTH_CODE_RE =
   /(?:2fa|mfa|otp|totp|authenticator|sms[-_ ]?code|email[-_ ]?code|login[-_ ]?code|one[-_ ]?time|backup[-_ ]?code)/i;
 
 const AFFIRMATIVE_2FA_PAGE_RE =
-  /(?:2fa|two[- ]?factor|two[- ]?step|multi[- ]?factor|mfa|one[- ]?time(?:\s+(?:code|passcode|password))?|otp|totp|authenticator|sms[-_ ]?code|text[-_ ]?message[-_ ]?code|verify\s+your\s+(?:identity|account|login|sign[- ]?in|email|phone)|verification\s+code|sign[- ]?in\s+code|login\s+code|resend\s+code|2단계\s*인증|인증\s*코드|본인\s*확인)/i;
+  /(?:2fa|two[- ]?factor|two[- ]?step|multi[- ]?factor|mfa|one[- ]?time(?:\s+(?:code|passcode|password))?|otp|totp|authenticator|sms[-_ ]?code|text[-_ ]?message[-_ ]?code|verify\s+your\s+(?:identity|account|login|sign[- ]?in|email|phone)|verification\s+code|sign[- ]?in\s+code|login\s+code|resend\s+code|2\uB2E8\uACC4\s*\uC778\uC99D|\uC778\uC99D\s*\uCF54\uB4DC|\uBCF8\uC778\s*\uD655\uC778)/i;
 
 const PAGE_PAYMENT_CONTEXT_RE =
-  /(?:credit\s+card|debit\s+card|saved\s+card|stored\s+card|card\s+on\s+file|card\s+ending\s+in|ending\s+in\s+\d{4}|\bvisa\b|\bmastercard\b|\bamex\b|american\s+express|billing\s+(?:address|details|info)|order\s+total|payment\s+(?:method|details|info)|checkout|charge\s+my\s+card|\bcvv\b|\bcvc\b|\bcsc\b|신용카드|체크카드|결제\s*수단|카드\s*결제)/i;
+  /(?:credit\s+card|debit\s+card|saved\s+card|stored\s+card|card\s+on\s+file|card\s+ending\s+in|ending\s+in\s+\d{4}|\bvisa\b|\bmastercard\b|\bamex\b|american\s+express|billing\s+(?:address|details|info)|order\s+total|payment\s+(?:method|details|info)|checkout|charge\s+my\s+card|\bcvv\b|\bcvc\b|\bcsc\b|\uC2E0\uC6A9\uCE74\uB4DC|\uCCB4\uD06C\uCE74\uB4DC|\uACB0\uC81C\s*\uC218\uB2E8|\uCE74\uB4DC\s*\uACB0\uC81C)/i;
 
 const COMMIT_ACTION_NAV_RE =
-  /^(?:confirm|continue|complete|finish|proceed|submit|next|place|pay|order|buy|checkout|purchase|subscribe|donate|확인|계속|완료|진행|제출)\b/i;
+  /^(?:confirm|continue|complete|finish|proceed|submit|next|place|pay|order|buy|checkout|purchase|subscribe|donate|\uD655\uC778|\uACC4\uC18D|\uC644\uB8CC|\uC9C4\uD589|\uC81C\uCD9C)\b/i;
 
 const CARD_TERM_RE =
-  /(?:^|[^a-z])(?:cvc|cvv|csc|cc[-_](?:num|number|csc|cvv|cvc|exp|name|type)|card[-_ ]?(?:number|num|no|holder|details?|info(?:rmation)?|code|pin|exp|expir|verification|security|csc|cvv|cvc)|name[-_ ]?on[-_ ]?card|credit[-_ ]?card|debit[-_ ]?card|payment[-_ ]?card|bank[-_ ]?card|stored[-_ ]?card|saved[-_ ]?card|pan|expir(?:ation|y)(?:[-_ ]?(?:date|month|year|mm|yy)|\s*\(?\s*mm\s*\/\s*yy\s*\)?))(?:$|[^a-z])|카드\s*(?:번호|비밀번호|유효|보안|정보)|カード番号|卡号/i;
+  /(?:^|[^a-z])(?:cvc|cvv|csc|cc[-_](?:num|number|csc|cvv|cvc|exp|name|type)|card[-_ ]?(?:number|num|no|holder|details?|info(?:rmation)?|code|pin|exp|expir|verification|security|csc|cvv|cvc)|name[-_ ]?on[-_ ]?card|credit[-_ ]?card|debit[-_ ]?card|payment[-_ ]?card|bank[-_ ]?card|stored[-_ ]?card|saved[-_ ]?card|pan|expir(?:ation|y)(?:[-_ ]?(?:date|month|year|mm|yy)|\s*\(?\s*mm\s*\/\s*yy\s*\)?))(?:$|[^a-z])|\uCE74\uB4DC\s*(?:\uBC88\uD638|\uBE44\uBC00\uBC88\uD638|\uC720\uD6A8|\uBCF4\uC548|\uC815\uBCF4)|\u30AB\u30FC\u30C9\u756A\u53F7|\u5361\u53F7/i;
 
 // Strictly unambiguous payment card fields (always blocked regardless of page context)
 const STRICT_PAYMENT_FIELD_RE =
-  /(?:cc-number|cc-csc|cc-exp|cc[_-]?num|card[-_ ]?num|credit[-_ ]?card|debit[-_ ]?card|cardholder|name[-_ ]?on[-_ ]?card|card[-_ ]?(?:details?|info(?:rmation)?)|cvv|cvc|csc|verification[-_ ]?value|\bpan\b|expir(?:ation|y)(?:[-_ ]?(?:date|month|year)|(?:\s*\(?\s*mm\s*\/\s*yy\s*\)?))|카드\s*(?:번호|비밀번호|정보)|유효\s*기간|カード番号|有効期限|卡号|有效期|kartennummer|prüfziffer|ablaufdatum|numéro\s*de\s*carte|número\s*de\s*tarjeta)/i;
+  /(?:cc-number|cc-csc|cc-exp|cc[_-]?num|card[-_ ]?num|credit[-_ ]?card|debit[-_ ]?card|cardholder|name[-_ ]?on[-_ ]?card|card[-_ ]?(?:details?|info(?:rmation)?)|cvv|cvc|csc|verification[-_ ]?value|\bpan\b|expir(?:ation|y)(?:[-_ ]?(?:date|month|year)|(?:\s*\(?\s*mm\s*\/\s*yy\s*\)?))|\uCE74\uB4DC\s*(?:\uBC88\uD638|\uBE44\uBC00\uBC88\uD638|\uC815\uBCF4)|\uC720\uD6A8\s*\uAE30\uAC04|\u30AB\u30FC\u30C9\u756A\u53F7|\u6709\u52B9\u671F\u9650|\u5361\u53F7|\u6709\u6548\u671F|kartennummer|prüfziffer|ablaufdatum|numéro\s*de\s*carte|número\s*de\s*tarjeta)/i;
 
 // Ambiguous "security code" fields: blocked as payment CVV whenever ANY payment/checkout signal
 // or card term is present, while permitted on pure 2FA/login pages with zero payment signals.
 const AMBIGUOUS_SECURITY_CODE_RE =
-  /(?:security[-_ ]?code|보안\s*코드|セキュリティコード|安全码|código\s*de\s*seguridad)/i;
+  /(?:security[-_ ]?code|\uBCF4\uC548\s*\uCF54\uB4DC|\u30BB\u30AD\u30E5\u30EA\u30C6\u30A3\u30B3\u30FC\u30C9|\u5B89\u5168\u7801|código\s*de\s*seguridad)/i;
 
 const PAYMENT_FIELD_RE =
-  /(?:cc-number|cc-csc|cc-exp|cc[_-]?num|card[-_ ]?num|credit[-_ ]?card|debit[-_ ]?card|cardholder|cvv|cvc|csc|verification[-_ ]?value|security[-_ ]?code|\bpan\b|expir(?:ation|y)[-_ ]?(?:date|month|year)|카드\s*번호|보안\s*코드|유효\s*기간|카드\s*비밀번호|カード番号|セキュリティコード|有効期限|卡号|安全码|有效期|kartennummer|prüfziffer|ablaufdatum|numéro\s*de\s*carte|número\s*de\s*tarjeta|código\s*de\s*seguridad)/i;
+  /(?:cc-number|cc-csc|cc-exp|cc[_-]?num|card[-_ ]?num|credit[-_ ]?card|debit[-_ ]?card|cardholder|cvv|cvc|csc|verification[-_ ]?value|security[-_ ]?code|\bpan\b|expir(?:ation|y)[-_ ]?(?:date|month|year)|\uCE74\uB4DC\s*\uBC88\uD638|\uBCF4\uC548\s*\uCF54\uB4DC|\uC720\uD6A8\s*\uAE30\uAC04|\uCE74\uB4DC\s*\uBE44\uBC00\uBC88\uD638|\u30AB\u30FC\u30C9\u756A\u53F7|\u30BB\u30AD\u30E5\u30EA\u30C6\u30A3\u30B3\u30FC\u30C9|\u6709\u52B9\u671F\u9650|\u5361\u53F7|\u5B89\u5168\u7801|\u6709\u6548\u671F|kartennummer|prüfziffer|ablaufdatum|numéro\s*de\s*carte|número\s*de\s*tarjeta|código\s*de\s*seguridad)/i;
 
+/** An address where something may be paid. Whole words: `/subscribers` is a list of people. */
 const CHECKOUT_URL_RE =
-  /(?:\/checkout|\/check-out|\/payment|\/payments|\/pay(?:\/|$|\?)|\/billing|\/order[-_]?confirm|\/purchase|\/subscribe|\/donate|\/cart\/checkout)/i;
+  /\/(?:checkout|check-out|payments?|pay|billing|order[-_]?confirm(?:ation)?|purchase|subscribe|donate)(?=$|[/?#._-])/i;
+/** An address of a checkout, or one that ends in paying. Bills, pay stubs and receipts are read under addresses that only have such a word in them. */
+const ONLY_PAYING_URL_RE = /\/(?:(?:checkout|check-out)(?=$|[/?#])|(?:pay|place[-_]?order|donate)\/?(?=$|[?#]))/i;
+/** The same without "checkout": guests check out of a hotel, and tools out of a store room. */
+const PAYS_URL_RE = /\/(?:pay|place[-_]?order|donate)\/?(?=$|[?#])/i;
 
 const PAYMENT_FORM_ACTION_HOST_RE =
   /^https?:\/\/(?:[^/]*\.)?(?:donate|checkout|pay|payments|billing)\./i;
 
 
 const FINAL_PAYMENT_SUBMIT_RE =
-  /(?:^(?:pay|purchase|buy|order|checkout|check\s*out|subscribe|donate|payer|kaufen|bezahlen|comprar|pagar|acquista|결제|구매|주문|支払う?|購入する?|注文する?|下单|付款|结算)$|\bpay\s*(?:now|with|by|for|using|via|online|order|total|invoice|balance|card|apple\s*pay|google\s*pay|paypal|usd|eur|gbp|krw|jpy|cad|aud|[$€£¥₩₹]|\d)|\b(?:place\s+(?:your\s+)?order|buy\s+(?:now|with|it\s+now|today)|order\s+now|express\s+checkout|purchase\s+now|confirm\s*(?:&|and|\+)?\s*(?:pay|purchase|order|payment|booking|subscription)|complete\s+(?:your\s+)?(?:purchase|order|payment|checkout|transaction|booking)|finish\s+(?:your\s+)?(?:purchase|order|payment|checkout)|finalize\s+(?:your\s+)?(?:purchase|order|payment|checkout)|submit\s+(?:your\s+)?(?:payment|order|purchase)|authorize\s+(?:payment|card|charge)|send\s+payment|donate(?:\s+now)?|subscribe(?:\s+now)?|charge\s+(?:card|my)|proceed\s+to\s+pay|make\s+payment|process\s+payment|confirm\s+checkout|payer\s+maintenant|passer\s+la\s+commande|confirmer\s+et\s+payer|valider\s+(?:la\s+commande|et\s+payer)|acheter\s+maintenant|jetzt\s+(?:kaufen|bezahlen|bestellen)|zahlungspflichtig\s+bestellen|kostenpflichtig\s+bestellen|bestellung\s+abschließen|comprar\s+ahora|pagar\s+ahora|realizar\s+pedido|finalizar\s+compra|confirmar\s+y\s+pagar|paga\s+ora|conferma\s+e\s+paga)\b|결제\s*(?:하기|진행|완료|확정)|구매\s*(?:하기|확정|완료)|주문\s*(?:하기|완료|확정)|바로\s*(?:구매|결제|주문)|송금\s*하기|후원\s*하기|注文\s*(?:する|を確定|を完了)|購入\s*(?:する|を確定|を完了)|支払\s*(?:う|いを確定|いを完了)|立即购买|立即下单|提交订单|确认支付|立即支付|去付款|去结算|确认下单)/i;
+  /(?:^(?:pay|purchase|buy|order|checkout|check\s*out|subscribe|donate|payer|kaufen|bezahlen|comprar|pagar|acquista|\uACB0\uC81C|\uAD6C\uB9E4|\uC8FC\uBB38|\u652F\u6255\u3046?|\u8CFC\u5165\u3059\u308B?|\u6CE8\u6587\u3059\u308B?|\u4E0B\u5355|\u4ED8\u6B3E|\u7ED3\u7B97)$|\bpay\s*(?:now|with|by|for|using|via|online|order|total|invoice|balance|card|apple\s*pay|google\s*pay|paypal|usd|eur|gbp|krw|jpy|cad|aud|[$€£¥₩₹]|\d)|\b(?:place\s+(?:your\s+)?order|buy\s+(?:now|with|it\s+now|today)|order\s+now|express\s+checkout|purchase\s+now|confirm\s*(?:&|and|\+)?\s*(?:pay|purchase|order|payment|booking|subscription)|complete\s+(?:your\s+)?(?:purchase|order|payment|checkout|transaction|booking)|finish\s+(?:your\s+)?(?:purchase|order|payment|checkout)|finalize\s+(?:your\s+)?(?:purchase|order|payment|checkout)|submit\s+(?:your\s+)?(?:payment|order|purchase)|authorize\s+(?:payment|card|charge)|send\s+payment|donate(?:\s+now)?|subscribe(?:\s+now)?|charge\s+(?:card|my)|proceed\s+to\s+pay|make\s+payment|process\s+payment|confirm\s+checkout|payer\s+maintenant|passer\s+la\s+commande|confirmer\s+et\s+payer|valider\s+(?:la\s+commande|et\s+payer)|acheter\s+maintenant|jetzt\s+(?:kaufen|bezahlen|bestellen)|zahlungspflichtig\s+bestellen|kostenpflichtig\s+bestellen|bestellung\s+abschließen|comprar\s+ahora|pagar\s+ahora|realizar\s+pedido|finalizar\s+compra|confirmar\s+y\s+pagar|paga\s+ora|conferma\s+e\s+paga)\b|\uACB0\uC81C\s*(?:\uD558\uAE30|\uC9C4\uD589|\uC644\uB8CC|\uD655\uC815)|\uAD6C\uB9E4\s*(?:\uD558\uAE30|\uD655\uC815|\uC644\uB8CC)|\uC8FC\uBB38\s*(?:\uD558\uAE30|\uC644\uB8CC|\uD655\uC815)|\uBC14\uB85C\s*(?:\uAD6C\uB9E4|\uACB0\uC81C|\uC8FC\uBB38)|\uC1A1\uAE08\s*\uD558\uAE30|\uD6C4\uC6D0\s*\uD558\uAE30|\u6CE8\u6587\s*(?:\u3059\u308B|\u3092\u78BA\u5B9A|\u3092\u5B8C\u4E86)|\u8CFC\u5165\s*(?:\u3059\u308B|\u3092\u78BA\u5B9A|\u3092\u5B8C\u4E86)|\u652F\u6255\s*(?:\u3046|\u3044\u3092\u78BA\u5B9A|\u3044\u3092\u5B8C\u4E86)|\u7ACB\u5373\u8D2D\u4E70|\u7ACB\u5373\u4E0B\u5355|\u63D0\u4EA4\u8BA2\u5355|\u786E\u8BA4\u652F\u4ED8|\u7ACB\u5373\u652F\u4ED8|\u53BB\u4ED8\u6B3E|\u53BB\u7ED3\u7B97|\u786E\u8BA4\u4E0B\u5355)/i;
 
 /** Something put into a cart is not paid for yet, also where the page offers other ways to pay. */
-const INTO_CART_RE = /^(?:(?:add|put)\s+(?:\d+\s+)?(?:items?\s+)?(?:in)?to\s+(?:my\s+|your\s+)?(?:shopping\s+)?(?:cart|bag|basket|trolley)|in\s+den\s+(?:warenkorb|einkaufswagen)|ajouter\s+au\s+panier|añadir\s+(?:al\s+carrito|a\s+la\s+cesta)|aggiungi\s+al\s+carrello|adicionar\s+ao\s+carrinho|장바구니(?:에)?\s*(?:담기|추가)|カートに(?:入れる|追加)|加入购物车|加入購物車)$/i;
+const INTO_CART_RE = /^(?:(?:add|put)\s+(?:\d+\s+)?(?:items?\s+)?(?:in)?to\s+(?:my\s+|your\s+)?(?:shopping\s+)?(?:cart|bag|basket|trolley)|in\s+den\s+(?:warenkorb|einkaufswagen)|ajouter\s+au\s+panier|añadir\s+(?:al\s+carrito|a\s+la\s+cesta)|aggiungi\s+al\s+carrello|adicionar\s+ao\s+carrinho|\uC7A5\uBC14\uAD6C\uB2C8(?:\uC5D0)?\s*(?:\uB2F4\uAE30|\uCD94\uAC00)|\u30AB\u30FC\u30C8\u306B(?:\u5165\u308C\u308B|\u8FFD\u52A0)|\u52A0\u5165\u8D2D\u7269\u8F66|\u52A0\u5165\u8CFC\u7269\u8ECA)$/i;
 
 // Non-committing helper controls explicitly allowed on checkout/payment pages (ONLY when FINAL_PAYMENT_SUBMIT_RE does NOT match)
 const BENIGN_NON_PAYMENT_RE =
-  /^(?:purchase\s+history|order\s+history|payment\s+methods?|manage\s+payment(?:\s+methods?)?|billing\s+history|checkout\s+as\s+(?:a\s+)?guest|continue\s+as\s+(?:a\s+)?guest|guest\s+checkout|apply\s+(?:coupon|promo|discount|code|voucher)|add\s+(?:coupon|promo|discount|code|gift\s+card)|redeem(?:\s+code)?|remove|delete|edit|change(?:\s+address|\s+shipping|\s+payment)?|back|go\s+back|cancel|close|return\s+to\s+cart|view\s+cart|continue\s+shopping|show\s+(?:order\s+)?summary|hide\s+(?:order\s+)?summary|결제\s*수단\s*관리|결제\s*내역|구매\s*내역|주문\s*내역|쿠폰\s*적용|할인\s*적용|뒤로|취소|수정|삭제)$/i;
+  /^(?:purchase\s+history|order\s+history|payment\s+methods?|manage\s+payment(?:\s+methods?)?|billing\s+history|checkout\s+as\s+(?:a\s+)?guest|continue\s+as\s+(?:a\s+)?guest|guest\s+checkout|apply\s+(?:coupon|promo|discount|code|voucher)|add\s+(?:coupon|promo|discount|code|gift\s+card)|redeem(?:\s+code)?|remove|delete|edit|change(?:\s+address|\s+shipping|\s+payment)?|back|go\s+back|cancel|close|return\s+to\s+cart|view\s+cart|continue\s+shopping|show\s+(?:order\s+)?summary|hide\s+(?:order\s+)?summary|\uACB0\uC81C\s*\uC218\uB2E8\s*\uAD00\uB9AC|\uACB0\uC81C\s*\uB0B4\uC5ED|\uAD6C\uB9E4\s*\uB0B4\uC5ED|\uC8FC\uBB38\s*\uB0B4\uC5ED|\uCFE0\uD3F0\s*\uC801\uC6A9|\uD560\uC778\s*\uC801\uC6A9|\uB4A4\uB85C|\uCDE8\uC18C|\uC218\uC815|\uC0AD\uC81C)$/i;
 
 const NON_PAYMENT_CARD_PHRASE_RE =
   /\b(?:gift|loyalty|reward|rewards|member(?:ship)?|library|student|id|business|trello|flash|greeting|post|playing|trading|graphics|video|sd|sim|microsd)[-_ ]?card(?:[-_ ]?(?:number|num|no|code|pin|id|name))?\b/i;
@@ -208,12 +217,16 @@ function classifyPaymentInput(
   return false;
 }
 
+const SAVED_CARD_RE = /\b(?:visa|mastercard|amex|american express|discover|maestro|card)\s+ending\s+(?:in|with)\s+\d{4}\b/i;
+
 function summarizePagePaymentContext(opts: {
   pageUrl: string;
   pageTextSample: string;
   allInputMetas: string[];
   formInputMetas: string[];
   formAction?: string;
+  /** What stands in the form that the control sends. Empty when it sends none. */
+  sentFormText?: string;
   formHasPaymentIframe: boolean;
   pageHasPaymentIframe: boolean;
 }) {
@@ -239,6 +252,9 @@ function summarizePagePaymentContext(opts: {
     pageHasAffirmative2fa,
   };
   const trimmedFormAction = (opts.formAction || "").trim();
+  // In a program for bills every form goes to its own host, whatever that is called.
+  const hostOf = (url: string): string => (URL.canParse(url, opts.pageUrl) ? new URL(url, opts.pageUrl).host : "");
+  const leadsAway = hostOf(trimmedFormAction) !== hostOf(opts.pageUrl);
   const formActionIsPayment =
     Boolean(trimmedFormAction) &&
     (CHECKOUT_URL_RE.test(trimmedFormAction) ||
@@ -254,6 +270,15 @@ function summarizePagePaymentContext(opts: {
     opts.allInputMetas.some((m) => classifyPaymentInput(m, baseCtx));
   return {
     ...baseCtx,
+    /** "Visa ending in 4242": what is asked for beside it is the code of that card. */
+    hasSavedCard: SAVED_CARD_RE.test(opts.pageTextSample),
+    /** The form asks for the code of it. */
+    asksForCardCode: SAVED_CARD_RE.test(opts.pageTextSample) && opts.formInputMetas.some((m) => classifyPaymentInput(m, baseCtx)),
+    /** It stands in the form that is sent: that is paid with the card. On the rest of the page it only tells what was paid with. */
+    sendsSavedCard: SAVED_CARD_RE.test(opts.sentFormText ?? ""),
+    paysByAddress: PAYS_URL_RE.test(opts.pageUrl) || PAYS_URL_RE.test(trimmedFormAction) || (leadsAway && (PAYMENT_FORM_ACTION_HOST_RE.test(trimmedFormAction) || PAYMENT_IFRAME_HOST_RE.test(trimmedFormAction))),
+    formActionIsPayment,
+    isOnlyForPaying: ONLY_PAYING_URL_RE.test(opts.pageUrl) || ONLY_PAYING_URL_RE.test(trimmedFormAction) || (leadsAway && (PAYMENT_FORM_ACTION_HOST_RE.test(trimmedFormAction) || PAYMENT_IFRAME_HOST_RE.test(trimmedFormAction))),
     formHasPayment,
     pageHasPaymentField,
   };
@@ -335,9 +360,41 @@ export function isBlockedPaymentAction(ctx: PaymentClickContext): { blocked: boo
 }
 
 export interface PaymentGuardRefusal {
-  errorCode: "PAYMENT_HANDOFF_REQUIRED" | "PAYMENT_GUARD_UNCERTAIN" | "ZERO_PCI_BLOCKED";
+  errorCode: "PAYMENT_HANDOFF_REQUIRED" | "PAYMENT_GUARD_UNCERTAIN" | "ZERO_PCI_BLOCKED" | "IS_THIS_A_PAYMENT";
   error: string;
   checkoutHandoffUrl: string;
+  /** Only words on the page sound like it, such as the expiration date of cheese. Whoever reads the page can tell. */
+  isGuess?: boolean;
+  /** Only the word "checkout" in the address or a card on file says so. Whoever writes a function has seen the page and is told. */
+  isByPlace?: boolean;
+}
+
+/** What nobody needs to interpret: the marks that browsers use for card fields, the frame of a payment service, a card on file in a form that is sent, an address for paying, or a button that says it pays. */
+const isCertainPayment = (pay: { isOnlyForPaying: boolean; pageHasPaymentIframe: boolean; hasSavedCard: boolean }, metas: string[], reason = ""): boolean =>
+  pay.isOnlyForPaying || pay.pageHasPaymentIframe || pay.hasSavedCard || reason.startsWith("final payment button") || metas.some((m) => /(?:^|\s)cc-(?:number|csc|exp|name|type)|\b(?:cvc|cvv2?|card verification)\b/i.test(m) || EXPLICIT_PAYMENT_CARD_RE.test(normalizeForGuard(m)));
+/** A button that says nothing but "Order", on a page without any price, sells nothing: parts from the store room, lunch in an office. "Place order" ends a purchase. */
+const ORDERS_ONLY_RE = /"order"$/i;
+const asked = (checkoutHandoffUrl: string, what: string): PaymentGuardRefusal => ({
+  errorCode: "IS_THIS_A_PAYMENT",
+  error: `Not done yet: ${what} sounds like a payment, but that is a guess from words on the page. Look at it. When nothing is paid here, repeat the call with noPayment: "<what this form is for>". When something is paid, leave it to the person with action='pay'.`,
+  checkoutHandoffUrl,
+  isGuess: true,
+});
+
+/**
+ * What the address of a request says that is about to leave: that money is spent by it, that it may be, or nothing.
+ * The name of a host says only that it may be: programs for bills have such names, and payment services count visitors.
+ */
+export const paysAt = (url: string): "pays" | "may pay" | null => {
+  if (!URL.canParse(url)) return null;
+  const { origin, pathname } = new URL(url);
+  return PAYS_URL_RE.test(pathname) ? "pays" : CHECKOUT_URL_RE.test(pathname) || PAYMENT_FORM_ACTION_HOST_RE.test(`${origin}/`) || PAYMENT_IFRAME_HOST_RE.test(origin) ? "may pay" : null;
+};
+
+/** Whether a button on the page says that it pays. What a script or a request does there cannot be read from a label. */
+export async function offersPaying(page: Page): Promise<boolean> {
+  const labels = await page.evaluate(() => [...document.querySelectorAll("button, input[type=submit], input[type=image], [role=button]")].filter((e) => (e as HTMLElement).getBoundingClientRect().height > 0).slice(0, 200).map((e) => `${(e as HTMLElement).innerText || (e as HTMLInputElement).value || e.getAttribute("aria-label") || ""}`)).catch(() => [] as string[]);
+  return labels.some((l) => FINAL_PAYMENT_SUBMIT_RE.test(normalizeForGuard(l)));
 }
 
 const PAYMENT_GUARD_READ_TIMEOUT_MS = 8000;
@@ -486,6 +543,7 @@ function readPaymentGuardFacts(
       (tag === "input" && (inputType === "submit" || inputType === "image")),
     inForm: Boolean(form),
     formAction: form?.getAttribute("action") || "",
+    sentFormText: form && (isFormField || arg.mode === "press" || (tag === "button" && (!inputType || inputType === "submit")) || /^(?:submit|image)$/.test(inputType)) ? form.innerText.slice(0, 3000) : "",
     formInputMetas: ownedByForm("input, select, textarea").map(readFieldMeta),
     allInputMetas: Array.from(document.querySelectorAll("input, select, textarea"))
       .filter(isDataEntryControl)
@@ -505,7 +563,7 @@ function readPaymentGuardFacts(
           return e.tagName.includes("-") && !(e as HTMLElement).innerText?.trim() && e.getBoundingClientRect().height > 0;
         });
       };
-      return read(document) || /\d[.,]\d{2}(?![\d.,])/.test(text) || /[$€£¥₩₹₽₺₫฿]|\b(?:usd|eur|gbp|jpy|krw|cny|inr|cad|aud|chf|sek|nok|dkk|pln|brl|mxn)\b|\d\s?(?:원|円|元|kr|zł|kč|ft|lei|руб)|\b(?:price|total|amount|cost|fee|payment|paid|card|invoice|billing|preis|summe|prix|montant|precio|importe|prezzo|totale|preço)\b|가격|금액|합계|결제|価格|金額|合計|支払|价格|总计|付款/i.test(text);
+      return read(document) || /\d[.,]\d{2}(?![\d.,])/.test(text) || /[$€£¥₩₹₽₺₫฿]|\b(?:usd|eur|gbp|jpy|krw|cny|inr|cad|aud|chf|sek|nok|dkk|pln|brl|mxn)\b|\d\s?(?:\uC6D0|\u5186|\u5143|kr|zł|kč|ft|lei|\u0440\u0443\u0431)|\b(?:price|total|amount|cost|fee|payment|paid|card|invoice|billing|preis|summe|prix|montant|precio|importe|prezzo|totale|preço)\b|\uAC00\uACA9|\uAE08\uC561|\uD569\uACC4|\uACB0\uC81C|\u4FA1\u683C|\u91D1\u984D|\u5408\u8A08|\u652F\u6255|\u4EF7\u683C|\u603B\u8BA1|\u4ED8\u6B3E/i.test(text);
     })(),
   };
 }
@@ -517,6 +575,7 @@ export async function checkPaymentClick(
 ): Promise<PaymentGuardRefusal | null> {
   const checkoutHandoffUrl = page.url();
   let clickCtx: PaymentClickContext;
+  let isCertain: (reason?: string, withPlace?: boolean) => boolean;
   try {
     const facts = await (target as Locator).evaluate(
       readPaymentGuardFacts,
@@ -524,6 +583,7 @@ export async function checkPaymentClick(
       { timeout: PAYMENT_GUARD_READ_TIMEOUT_MS },
     );
     const pay = summarizePagePaymentContext({ pageUrl: checkoutHandoffUrl, ...facts });
+    isCertain = (reason, withPlace = true) => isCertainPayment({ ...pay, isOnlyForPaying: withPlace ? pay.isOnlyForPaying : pay.paysByAddress, hasSavedCard: pay.asksForCardCode || (withPlace && pay.sendsSavedCard) }, facts.allInputMetas, facts.showsPrice === false && ORDERS_ONLY_RE.test(reason ?? "") ? "" : reason);
     const label = facts.labelParts.join(" ").trim();
     const isRealNavLink =
       facts.isHeaderNavLink &&
@@ -552,10 +612,12 @@ export async function checkPaymentClick(
   }
   const verdict = isBlockedPaymentAction(clickCtx);
   if (!verdict.blocked) return null;
+  if (!isCertain(verdict.reason)) return asked(checkoutHandoffUrl, verdict.reason ?? "this button");
   return {
     errorCode: "PAYMENT_HANDOFF_REQUIRED",
     error: `Refused to auto-click ${verdict.reason}. Paying is up to the person: tell them what it costs, and when they agree call action='pay' to show them this page in a window.`,
     checkoutHandoffUrl,
+    ...(isCertain(verdict.reason, false) ? {} : { isByPlace: true }),
   };
 }
 
@@ -583,6 +645,7 @@ export async function checkPaymentFieldEntry(
   }
   const pay = summarizePagePaymentContext({ pageUrl: checkoutHandoffUrl, ...facts });
   if (classifyPaymentInput(facts.fieldMeta, pay)) {
+    if (!isCertainPayment(pay, [facts.fieldMeta])) return asked(checkoutHandoffUrl, `the field "${facts.fieldMeta.replace(/\s+/g, " ").trim().slice(0, 60)}"`);
     return {
       errorCode: "ZERO_PCI_BLOCKED",
       error:
@@ -601,6 +664,7 @@ export async function checkPaymentFieldEntry(
     onCheckoutUrl: pay.onCheckoutUrl,
   });
   if (!verdict.blocked) return null;
+  if (!isCertainPayment(pay, facts.allInputMetas, facts.showsPrice === false && ORDERS_ONLY_RE.test(verdict.reason ?? "") ? "" : verdict.reason)) return asked(checkoutHandoffUrl, verdict.reason ?? "this form");
   return {
     errorCode: "PAYMENT_HANDOFF_REQUIRED",
     error: `Refused to auto-submit ${verdict.reason}. Paying is up to the person: tell them what it costs, and when they agree call action='pay' to show them this page in a window.`,
@@ -615,6 +679,7 @@ export async function checkPaymentSelect(
 ): Promise<PaymentGuardRefusal | null> {
   const checkoutHandoffUrl = page.url();
   let fieldMeta: string;
+  let isCertain: boolean;
   try {
     const facts = await target.evaluate(
       readPaymentGuardFacts,
@@ -622,6 +687,7 @@ export async function checkPaymentSelect(
       { timeout: PAYMENT_GUARD_READ_TIMEOUT_MS },
     );
     fieldMeta = facts.fieldMeta;
+    isCertain = isCertainPayment(summarizePagePaymentContext({ pageUrl: checkoutHandoffUrl, ...facts }), [facts.fieldMeta]);
   } catch {
     return {
       errorCode: "PAYMENT_GUARD_UNCERTAIN",
@@ -631,6 +697,7 @@ export async function checkPaymentSelect(
     };
   }
   if (!PAYMENT_FIELD_RE.test(normalizeForGuard(fieldMeta))) return null;
+  if (!isCertain) return asked(checkoutHandoffUrl, `the list "${fieldMeta.replace(/\s+/g, " ").trim().slice(0, 60)}"`);
   return {
     errorCode: "ZERO_PCI_BLOCKED",
     error:
@@ -649,6 +716,7 @@ export async function checkPaymentKeyPress(
 ): Promise<PaymentGuardRefusal | null> {
   const checkoutHandoffUrl = page.url();
   let pressCtx: PaymentClickContext;
+  let isCertain: (reason?: string, withPlace?: boolean) => boolean;
   try {
     // Focus can sit inside an iframe, where the outer page only sees the frame element.
     let scope: Page | Frame = page;
@@ -669,6 +737,7 @@ export async function checkPaymentKeyPress(
     } as const);
     await active.dispose().catch(() => {});
     const pay = summarizePagePaymentContext({ pageUrl: checkoutHandoffUrl, ...facts });
+    isCertain = (reason, withPlace = true) => isCertainPayment({ ...pay, isOnlyForPaying: withPlace ? pay.isOnlyForPaying : pay.paysByAddress, hasSavedCard: pay.asksForCardCode || (withPlace && pay.sendsSavedCard) }, facts.allInputMetas, facts.showsPrice === false && ORDERS_ONLY_RE.test(reason ?? "") ? "" : reason);
     const labelParts = [...facts.labelParts, ...facts.submitLabelParts];
     pressCtx = {
       label: labelParts.join(" ").trim(),
@@ -691,10 +760,12 @@ export async function checkPaymentKeyPress(
   }
   const verdict = isBlockedPaymentAction(pressCtx);
   if (!verdict.blocked) return null;
+  if (!isCertain(verdict.reason)) return asked(checkoutHandoffUrl, verdict.reason ?? "this key");
   return {
     errorCode: "PAYMENT_HANDOFF_REQUIRED",
     error: `Refused to submit ${verdict.reason} via keyboard (${key}). Paying is up to the person: tell them what it costs, and when they agree call action='pay' to show them this page in a window.`,
     checkoutHandoffUrl,
+    ...(isCertain(verdict.reason, false) ? {} : { isByPlace: true }),
   };
 }
 
@@ -1011,6 +1082,30 @@ export interface ActCloseResult {
 export interface ActCloseOptions {
   skipAutoCompile?: boolean;
   reason?: "explicit_close" | "idle_timeout" | "abort" | "finish" | "shutdown";
+}
+
+export interface SentRequest {
+  method: string;
+  url: string;
+  status: number;
+  sent?: string;
+  got: string;
+}
+
+/** What an agent cannot see in a page that only says "failed" for a moment, or says nothing at all. */
+function refusedSince(log: SentRequest[], from: number): string {
+  const no = log.slice(from).filter((r) => r.status >= 400);
+  return no.length > 0 ? ` THE SITE REFUSED what was sent, so it is not done: ${no.slice(0, 3).map((r) => `${r.method} ${r.url.slice(0, 160)} answered ${r.status}${r.got ? ` ${r.got.slice(0, 240)}` : ""}`).join("; ")}.` : "";
+}
+
+function listenToSending(context: BrowserContext, log: SentRequest[]): void {
+  context.on("response", (r) => {
+    const q = r.request();
+    if (/^(?:GET|HEAD|OPTIONS)$/.test(q.method()) || log.length >= 40) return;
+    const entry: SentRequest = { method: q.method(), url: q.url().slice(0, 500), status: r.status(), ...(q.postData() ? { sent: carriedBy(q).split("\n").slice(1).join("\n").slice(0, 900) } : {}), got: "" };
+    log.push(entry);
+    void r.text().then((t) => void (entry.got = t.replace(/\s+/g, " ").slice(0, 500)), () => {});
+  });
 }
 
 export interface ActSessionManagerOptions {
@@ -1596,6 +1691,8 @@ export async function readPageLook(page: Page): Promise<PageLook | null> {
 /** A browser session as automatic saving sees it. */
 export interface AutoCompileSession {
   recorder: ReturnType<typeof createSessionRecorder>;
+  /** What the agent said that the form is for, after it was asked whether something is paid here. */
+  noPayment?: string;
   audit: PageAuthAudit;
   initialUrl: string;
   intentHint?: string;
@@ -1616,6 +1713,10 @@ interface ActiveActSession extends Omit<AutoCompileSession, "cookies" | "look"> 
   popups: Set<Page>;
   disposeSsrfGuard: () => void;
   activity: PageActivity;
+  /** Addresses whose page never finished to load while somebody waited for it. */
+  /** What the pages have sent to change something, and what the site answered, also when it refused. */
+  sentLog: SentRequest[];
+  waitedInVain: Set<string>;
   lastNavBlock: { code: string; reason: string } | null;
   opQueue: Promise<void>;
   offline?: boolean;
@@ -1707,7 +1808,8 @@ export interface ActStepResult {
 }
 
 export interface ActBatchStep {
-  action: "click" | "type" | "select" | "press" | "scroll" | "wait";
+  action: "click" | "type" | "select" | "attach" | "press" | "scroll" | "wait";
+  file?: string;
   ref?: string;
   text?: string;
   value?: string;
@@ -1771,6 +1873,13 @@ function applyWriteRefusal(
     errorCode: refusal?.errorCode ?? "STEP_FAILED",
     error: refusal?.error ?? "The step did not run.",
   };
+}
+
+/** Waits for a page that is still arriving, once for each address: some pages never end to load. */
+async function hasArrived(page: Page, waitedInVain: Set<string>): Promise<void> {
+  if (waitedInVain.has(page.url())) return;
+  const isThere = await page.waitForLoadState("load", { timeout: 10_000 }).then(() => true, () => false);
+  if (!isThere) waitedInVain.add(page.url());
 }
 
 export class ActSessionManager {
@@ -1920,7 +2029,7 @@ export class ActSessionManager {
           handoffId = rec.id;
           askedAt = rec.askedAt;
           noteTold(rec.id);
-          resumeCommand = `npx webrail resume ${rec.id}`;
+          resumeCommand = `${WEBRAIL} resume ${rec.id}`;
         }
       }
       return {
@@ -2070,6 +2179,7 @@ export class ActSessionManager {
     let context: BrowserContext | null = null;
     let page: Page;
     let recorder: ReturnType<typeof createSessionRecorder> | null = null;
+    const sentLog: SentRequest[] = [];
     let disposeAuthAuditFn: (() => void) | null = null;
     let disposeSsrfGuardFn: (() => void) | null = null;
     let activity: PageActivity | null = null;
@@ -2098,8 +2208,9 @@ export class ActSessionManager {
           page = profileConn.page;
         } else {
           browser = await launchChromiumWithFallback({
+            // What is recorded for the writer of a function runs in the same browser as the function later.
             headless: opts.headless ?? true,
-            ...(opts.isWindow ? { prefer: "chrome" as const } : {}),
+            ...(opts.isWindow || process.env.WEBRAIL_COMPILER_AGENT ? { prefer: "chrome" as const } : {}),
           });
           context = await browser.newContext({ viewport: { width: 1280, height: 860 } });
           page = await context.newPage();
@@ -2126,6 +2237,7 @@ export class ActSessionManager {
         };
       }
 
+      listenToSending(page.context(), sentLog);
       recorder = createSessionRecorder(page, {
         intent: "__pending_act__",
         visibility: effectiveVisibility,
@@ -2171,7 +2283,13 @@ export class ActSessionManager {
 
       activity = trackPageActivity(page);
       try {
-        await page.goto(opts.url, { waitUntil: "domcontentloaded", timeout: 20_000 });
+        // A slow site is not one that refuses. Its page has begun to arrive, and what is there by now can be worked with.
+        let hasAnswered = false;
+        const main = page.mainFrame();
+        page.on("response", (r) => void (hasAnswered ||= r.status() < 300 && r.request().isNavigationRequest() && r.frame() === main));
+        await page.goto(opts.url, { waitUntil: "domcontentloaded", timeout: 20_000 }).catch((err: Error) => {
+          if (!hasAnswered || !/Timeout \d+ms exceeded/.test(err.message)) throw err;
+        });
         if (opts.isWindow) await waitForPerson(page);
         recorder.noteActionStep({ action: "goto", url: opts.url });
         if (navBlockState.error) {
@@ -2240,9 +2358,11 @@ export class ActSessionManager {
         cdpConn,
         profileConn,
         recorder,
+        sentLog,
         popups,
         disposeSsrfGuard: ssrfGuard.dispose,
         activity,
+        waitedInVain: new Set(),
         audit,
         lastNavBlock: null,
         opQueue: Promise.resolve(),
@@ -2311,9 +2431,19 @@ export class ActSessionManager {
     }
   }
 
+  /** What the page of a session has asked its site so far, for the recording of a first run. */
+  requestsOf(sessionId: string): { method: string; url: string; status: number; sent?: string; got: string }[] {
+    const session = this.sessions.get(sessionId);
+    if (!session) return [];
+    const read = session.recorder.getExchanges().slice(-60).map((x) => ({ method: x.method, url: x.url, status: x.status, ...(x.postData ? { sent: x.postData.slice(0, 600) } : {}), got: (JSON.stringify(x.responseJson) ?? "").slice(0, 900) }));
+    return [...read.filter((x) => !session.sentLog.some((y) => y.method === x.method && y.url === x.url)), ...session.sentLog];
+  }
+
   async step(opts: {
     sessionId: string;
-    action: "click" | "type" | "select" | "press" | "scroll" | "snapshot";
+    action: "click" | "type" | "select" | "attach" | "press" | "scroll" | "snapshot";
+      /** For attach: the path of a file on this computer. */
+      file?: string;
     ref?: string;
     text?: string;
     value?: string;
@@ -2323,6 +2453,7 @@ export class ActSessionManager {
     maxNodes?: number;
     /** Of a snapshot: only what has these words. */
     find?: string;
+    noPayment?: string;
     allowLocalhost?: boolean;
     /** Internal: skip re-stamping `[data-wr-ref]` mid-batch so remaining batch refs stay valid. */
     skipSnapshot?: boolean;
@@ -2338,6 +2469,7 @@ export class ActSessionManager {
         error: "Interactive session not found or already closed. Call open first.",
       };
     }
+    if (opts.noPayment?.trim()) session.noPayment = opts.noPayment.trim();
     return this.withSessionLock(session, async () => {
       if (session.closed || session.closeRequested) {
         return {
@@ -2372,7 +2504,9 @@ export class ActSessionManager {
     session: ActiveActSession,
     opts: {
       sessionId: string;
-      action: "click" | "type" | "select" | "press" | "scroll" | "snapshot";
+      action: "click" | "type" | "select" | "attach" | "press" | "scroll" | "snapshot";
+      /** For attach: the path of a file on this computer. */
+      file?: string;
       ref?: string;
       text?: string;
       value?: string;
@@ -2386,6 +2520,7 @@ export class ActSessionManager {
       skipSnapshot?: boolean;
     },
   ): Promise<ActStepResult> {
+    const sentBefore = session.sentLog.length;
     if (session.closed) {
       return {
         ok: false,
@@ -2403,10 +2538,12 @@ export class ActSessionManager {
     try {
       session.recorder.noteActing();
       if (opts.action === "click" || opts.action === "press") await recorder.settleFilling();
+      // A button that is pressed before its page has arrived does something else, or nothing: what it does is not attached yet.
+      if (opts.action !== "snapshot" && opts.action !== "scroll") await hasArrived(page, session.waitedInVain);
       if (opts.action !== "snapshot" && opts.action !== "scroll") recorder.beforeStep();
       // A person can have typed a password in the window since the last step.
       if (opts.action !== "scroll") await recorder.notePasswordFields();
-      if (opts.action === "click" || opts.action === "type" || opts.action === "select") {
+      if (opts.action === "click" || opts.action === "type" || opts.action === "select" || opts.action === "attach") {
         const ref = opts.ref?.trim() ?? "";
         if (!SAFE_REF_RE.test(ref)) {
           return {
@@ -2444,8 +2581,20 @@ export class ActSessionManager {
             };
           }
           const fieldRefusal = await checkPaymentFieldEntry(page, loc, opts.submit === true);
-          if (fieldRefusal) {
+          if (fieldRefusal && !(fieldRefusal.isGuess && session.noPayment)) {
             return { ok: false, sessionId: session.id, ...fieldRefusal };
+          }
+          if (!(await loc.waitFor({ state: "visible", timeout: 3000 }).then(() => true, () => false))) {
+            const now = await captureCompactAxTree(page, { maxNodes: opts.maxNodes ?? 80 });
+            return {
+              ok: false,
+              sessionId: session.id,
+              errorCode: "FIELD_HIDDEN",
+              error: `[${ref}] is not shown on the page now, so nobody can type into it. When the page has put an editor in its place, that is in the refreshed list as a textbox: type into that one.`,
+              url: now.url,
+              title: now.title,
+              axSnapshot: now,
+            };
           }
           const selInfo = await extractStableElementSelector(loc);
           selInfo.isSensitive ||= recorder.isPasswordField(selInfo.names);
@@ -2489,7 +2638,7 @@ export class ActSessionManager {
           }
         } else if (opts.action === "click") {
           const clickRefusal = await checkPaymentClick(page, loc);
-          if (clickRefusal) {
+          if (clickRefusal && !(clickRefusal.isGuess && session.noPayment)) {
             return { ok: false, sessionId: session.id, ...clickRefusal };
           }
           const clickSelInfo = await extractStableElementSelector(loc);
@@ -2518,7 +2667,7 @@ export class ActSessionManager {
           domActionExecuted = true;
         } else if (opts.action === "select") {
           const selectRefusal = await checkPaymentSelect(page, loc);
-          if (selectRefusal) {
+          if (selectRefusal && !(selectRefusal.isGuess && session.noPayment)) {
             return { ok: false, sessionId: session.id, ...selectRefusal };
           }
           const selectSelInfo = await extractStableElementSelector(loc);
@@ -2539,6 +2688,29 @@ export class ActSessionManager {
             });
           } else recorder.noteMissingStep("a list cannot be told from the others");
           domActionExecuted = true;
+        } else if (opts.action === "attach") {
+          const file = fileToAttach(opts.file ?? opts.text ?? "");
+          if ("error" in file) return { ok: false, sessionId: session.id, errorCode: "FILE_NOT_ATTACHED", error: file.error };
+          // The field lies on top of its button, unseen, or belongs to the label that was named.
+          const field = (await loc.evaluateHandle((el) => {
+            const isField = (x: unknown): x is HTMLInputElement => x instanceof HTMLInputElement && x.type === "file";
+            el.scrollIntoView({ block: "center" });
+            const r = el.getBoundingClientRect();
+            return [el, (el as HTMLLabelElement).control, document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2)].find(isField) ?? null;
+          })).asElement();
+          if (field) await field.setInputFiles(file.path);
+          else {
+            // The field itself is often hidden behind a button that opens the window for choosing a file.
+            const refusal = await checkPaymentClick(page, loc);
+            if (refusal && !(refusal.isGuess && session.noPayment)) return { ok: false, sessionId: session.id, ...refusal };
+            const chooser = page.waitForEvent("filechooser", { timeout: 6_000 }).catch(() => null);
+            await loc.click({ timeout: 6_000 });
+            const opened = await chooser;
+            if (!opened) return { ok: false, sessionId: session.id, stepExecuted: true, errorCode: "NO_FILE_CHOOSER", error: `[${ref}] was pressed and did not ask for a file. Take a snapshot and use the ref of the file field or of the button that opens the choice of a file.` };
+            await opened.setFiles(file.path);
+          }
+          recorder.noteMissingStep("a file was attached");
+          domActionExecuted = true;
         }
       } else if (opts.action === "press") {
         const key = opts.key?.trim() || "Enter";
@@ -2552,7 +2724,7 @@ export class ActSessionManager {
         }
         if (key === "Enter" || key === "Space") {
           const pressRefusal = await checkPaymentKeyPress(page, key);
-          if (pressRefusal) {
+          if (pressRefusal && !(pressRefusal.isGuess && session.noPayment)) {
             return { ok: false, sessionId: session.id, ...pressRefusal };
           }
         }
@@ -2579,6 +2751,8 @@ export class ActSessionManager {
         domActionExecuted = true;
       }
 
+      // Whoever looks again at a page that is still arriving has no other way to wait for it.
+      if (opts.action === "snapshot") await hasArrived(page, session.waitedInVain);
       if (opts.action !== "snapshot") {
         await session.activity.settle({ minMs: 300, maxMs: 4_000 });
         await recorder.afterPress();
@@ -2631,7 +2805,7 @@ export class ActSessionManager {
           sessionId: session.id,
           url: redactUrlForLog(page.url()),
           exchangesCaptured: recorder.getExchanges().length,
-          message: `Executed ${opts.action}${opts.ref ? ` on [${opts.ref}]` : ""}.`,
+          message: `Executed ${opts.action}${opts.ref ? ` on [${opts.ref}]` : ""}.${refusedSince(session.sentLog, sentBefore)}`,
         };
       }
 
@@ -2643,14 +2817,14 @@ export class ActSessionManager {
         title: axSnapshot.title,
         exchangesCaptured: recorder.getExchanges().length,
         axSnapshot,
-        message: `Executed ${opts.action}${opts.ref ? ` on [${opts.ref}]` : ""}. ${recorder.getExchanges().length} JSON exchange(s) recorded.`,
+        message: `Executed ${opts.action}${opts.ref ? ` on [${opts.ref}]` : ""}. ${recorder.getExchanges().length} JSON exchange(s) recorded.${refusedSince(session.sentLog, sentBefore)}`,
       };
     } catch (err) {
       return {
         ok: false,
         sessionId: session.id,
         errorCode: "STEP_FAILED",
-        error: err instanceof Error ? err.message : String(err),
+        error: `${/outside of the viewport/.test(String(err)) ? "It is on the page and not on the screen, as in a menu or panel that is closed. Open that first: press what opens it, usually an arrow or a button right beside it, and then press this one. When nothing in the list opens it, look at the screen with action='picture' and press there with click, x and y.\n" : ""}${err instanceof Error ? err.message : String(err)}`,
         url: redactUrlForLog(page.url()),
         ...(domActionExecuted ? { stepExecuted: true } : {}),
       };
@@ -2666,6 +2840,7 @@ export class ActSessionManager {
   async batch(opts: {
     sessionId: string;
     steps: ActBatchStep[];
+    noPayment?: string;
     maxNodes?: number;
     allowLocalhost?: boolean;
     /** Daily write caps (counted per step) and one idempotency key for the whole batch. */
@@ -2765,6 +2940,10 @@ export class ActSessionManager {
             error: `Batch step ${i} ('select') requires a string 'value' or 'text' parameter.`,
           };
         }
+      } else if (s.action === "attach") {
+        if (!SAFE_REF_RE.test(s.ref?.trim() ?? "") || typeof s.file !== "string") {
+          return { ok: false, sessionId: opts.sessionId, completedSteps: 0, totalSteps: opts.steps.length, failedStepIndex: i, errorCode: "INVALID_BATCH", error: `Batch step ${i} ('attach') requires a valid ref (e.g. 'e1') and file, the path of a file.` };
+        }
       } else if (s.action !== "scroll" && s.action !== "wait") {
         return {
           ok: false,
@@ -2790,6 +2969,7 @@ export class ActSessionManager {
       };
     }
 
+    if (opts.noPayment?.trim()) session.noPayment = opts.noPayment.trim();
     return this.withSessionLock(session, async () => {
       if (session.closed || session.closeRequested) {
         return {
@@ -2820,6 +3000,7 @@ export class ActSessionManager {
     opts: { sessionId: string; steps: ActBatchStep[]; maxNodes?: number; allowLocalhost?: boolean },
     writes: InteractiveWriteScope,
   ): Promise<ActBatchResult> {
+    const sentBefore = session.sentLog.length;
     const allowLocal = opts.allowLocalhost ?? allowLocalhostInEnv();
     let completed = 0;
 
@@ -2904,6 +3085,7 @@ export class ActSessionManager {
         ref: s.ref,
         text: s.text,
         value: s.value,
+        ...(s.file ? { file: s.file } : {}),
         key: s.key,
         submit: s.submit,
         direction: s.direction,
@@ -2966,7 +3148,7 @@ export class ActSessionManager {
       title: axSnapshot.title,
       exchangesCaptured: session.recorder.getExchanges().length,
       axSnapshot,
-      message: `Executed batch of ${completed}/${opts.steps.length} guarded steps in 1 round-trip. ${session.recorder.getExchanges().length} JSON exchange(s) recorded.`,
+      message: `Executed batch of ${completed}/${opts.steps.length} guarded steps in 1 round-trip. ${session.recorder.getExchanges().length} JSON exchange(s) recorded.${refusedSince(session.sentLog, sentBefore)}`,
     };
   }
 
@@ -3375,7 +3557,7 @@ export class ActSessionManager {
 
     // Atomically save strictly locally ONLY if no blueprint already exists for (domain, intent)
     // (NEVER silently overwrite existing learned, healed, curated, private, or user-edited blueprints;
-    // NEVER auto-share to remote cloud on implicit close/timeout!)
+    // whoever calls this decides whether it is shared.)
     let saved: Blueprint;
     if (opts.registry) {
       if (typeof opts.registry.saveIfAbsent === "function") {
@@ -3564,6 +3746,49 @@ export class ActSessionManager {
     if ((await at.count().catch(() => 0)) !== 1) return undefined;
     const address = await at.elementHandle({ timeout: 2_000 }).then((el) => el?.contentFrame()).then((frame) => frame?.url(), () => undefined);
     return address && /^https?:/i.test(address) && !PAYMENT_IFRAME_HOST_RE.test(address) ? address : undefined;
+  }
+
+  /** The screen as a person sees it, for what the list of controls does not name. One dot of it is one step of x and y. */
+  async picture(sessionId: string): Promise<{ jpeg: Buffer; width: number; height: number } | null> {
+    const session = this.sessions.get(sessionId);
+    if (!session || session.closed || session.closeRequested) return null;
+    return this.withSessionLock(session, async () => {
+      session.lastUsedAt = Date.now();
+      await hasArrived(session.page, session.waitedInVain);
+      const jpeg = await session.page.screenshot({ type: "jpeg", quality: 70, scale: "css", timeout: 15_000 });
+      const size = await session.page.evaluate(() => ({ width: innerWidth, height: innerHeight }));
+      return { jpeg, ...size };
+    });
+  }
+
+  /** What stands at a point of the picture. It gets a number like everything in the list, and is pressed under the same guards. */
+  async pointedAt(sessionId: string, x: number, y: number): Promise<{ ref: string; is: string } | null> {
+    const page = this.sessions.get(sessionId)?.page;
+    if (!page) return null;
+    const found = await page
+      .evaluate(({ x, y, place }) => {
+        let el = document.elementFromPoint(x, y);
+        for (let inner = el; inner; inner = el!.shadowRoot?.elementFromPoint(x, y) ?? null) {
+          if (inner === el && inner !== document.elementFromPoint(x, y)) break;
+          el = inner;
+          if (!el.shadowRoot) break;
+        }
+        // A drawing is part of what holds it.
+        const at = el?.closest("a, button, input, select, textarea, label, [role], [onclick]") ?? (el instanceof SVGElement ? el.closest("svg")?.parentElement : el);
+        if (!at || at === document.body || at === document.documentElement || at.tagName === "IFRAME") return null;
+        const all = window as never as Record<symbol, HeldElements | undefined>;
+        const held = (all[Symbol.for(place)] ??= { byRef: new Map(), next: 1 });
+        const ref = [...held.byRef].find(([, w]) => w.deref() === at)?.[0] ?? `e${held.next++}`;
+        held.byRef.set(ref, new WeakRef(at));
+        return { ref, is: `${(at.cloneNode(false) as Element).outerHTML.slice(0, 200)}${(at as HTMLElement).innerText?.trim() ? ` "${(at as HTMLElement).innerText.trim().slice(0, 80)}"` : ""}` };
+      }, { x, y, place: HELD_ELEMENTS })
+      .catch(() => null);
+    return found && SAFE_REF_RE.test(found.ref) ? { ref: found.ref, is: stripInvisibleText(found.is).replace(/\s+/g, " ") } : null;
+  }
+
+  /** The open session that works with the saved sign-in. One browser at a time can have that. */
+  onProfile(): string | undefined {
+    return [...this.sessions.values()].find((s) => s.tierUsed === "tier2_profile" && !s.closed && !s.closeRequested)?.id;
   }
 
   /** Whether something was pressed in this session that belongs to an action. */

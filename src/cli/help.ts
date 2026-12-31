@@ -44,6 +44,7 @@ const JSON_OPTIONS = [
   ["--pretty", "Same as --json"],
 ] as const;
 const OFFLINE = ["--offline", "Make no network calls"] as const;
+const NO_SHARE = ["--no-share", "Keep what webrail learns about public sites on this computer"] as const;
 const QUIET = ["--quiet", "Leave out the trace and next-step lines"] as const;
 const DEBUG = ["--debug", "Print more detail when something fails"] as const;
 const PROFILE = ["--profile <name>", "Saved sign-in to use when you have several (default: default)"] as const;
@@ -59,6 +60,32 @@ const LLM_NOTES = [
   "Page text goes to that provider after cookies, tokens, emails and phone numbers are removed.",
   "WEBRAIL_ALLOW_LLM_SYNTHESIS=true turns --llm on for every command.",
 ];
+
+export const WRAP_HELP = help({
+  usage: ["webrail wrap <script.mjs|script.py> [options] [-- arguments of the script]", "webrail wrap [options] -- <command that starts a Python script>"],
+  about: [
+    "Run a Playwright script that you have already, as it is, and add what it lacks:",
+    "- it is signed in where you are signed in with `webrail login <url>`",
+    "- an empty result, or one that lacks a field of the good runs, counts as a failure (exit code 3)",
+    "- when the page has changed, a coding agent on this computer can correct the script, in 30 lines at most.",
+    "  It is kept only when it was tried and somebody who has not written it finds it right. The old script stays.",
+    "- a script that had sent something before it failed is not run again: the corrected one is put beside it for you",
+  ],
+  options: [
+    ["--site <url>", "The site to be signed in to, when the script does not name it"],
+    ["--agent codex|claude", "The coding agent that may correct the script (claude needs ANTHROPIC_API_KEY)"],
+    ["--reads-only", "The script changes nothing, although it sends searches like a change"],
+    ["--no-repair", "Only look, correct nothing"],
+    ["--no-share", "Do not share the address of a public site that the script has read"],
+    ["--use-corrected", "Put the corrected script that lies beside it in its place, keep the old one, and run it"],
+    ["--status", "Show what is known about the script"],
+  ],
+  notes: [
+    "What the script prints goes to standard output, everything else to standard error. The script, its",
+    "arguments and its results stay on this computer. An agent that corrects is shown the script and the page.",
+  ],
+  examples: ["webrail wrap bills.mjs --agent codex -- 2026-11", "webrail wrap bills.py -- 2026-11", "webrail wrap --agent codex -- uv run bills.py 2026-11"],
+});
 
 export const READ_HELP = help({
   usage: ["webrail read <url> [options]"],
@@ -284,6 +311,7 @@ export const PLAYWRIGHT_MCP_HELP = help({
     ["--browser-only", "Always use a browser"],
     ["--headless", "Keep the browser hidden (default)"],
     ["--cdp <url>", "Use a Chrome that is already open, for example http://127.0.0.1:9222"],
+    NO_SHARE,
     OFFLINE,
   ],
   notes: [
@@ -296,7 +324,7 @@ export const PLAYWRIGHT_MCP_HELP = help({
 export const MCP_HELP = help({
   usage: ["webrail mcp [options]"],
   about: ["Start the webrail MCP server for Claude Code, Cursor, Codex and other MCP clients."],
-  options: [OFFLINE, DEBUG],
+  options: [NO_SHARE, OFFLINE, DEBUG],
   examples: ["claude mcp add webrail -- npx -y webrail mcp", "codex mcp add webrail -- npx -y webrail mcp"],
 });
 
@@ -375,6 +403,15 @@ export const DOCTOR_HELP = help({
     OFFLINE,
   ],
   examples: ["webrail doctor"],
+});
+
+export const INSTALL_BROWSER_HELP = help({
+  usage: ["webrail install-browser"],
+  about: [
+    "Fetch the Chromium that webrail uses for pages that need a browser. It is not needed when Google Chrome is installed.",
+    "It goes into the folder that all programs with Playwright share, and stays as it is when it is there already.",
+  ],
+  examples: ["webrail install-browser"],
 });
 
 export const COMPILE_HELP = help({
@@ -531,6 +568,7 @@ const INIT_HELP = help({
     ["--no-install", "Do not change any MCP client"],
     ["--write", "Add every action on this computer to webrail.lock"],
     ["--no-lock", "Do not write webrail.lock"],
+    ["--no-share", "Share nothing from this computer, also later"],
     ["--offline", "Set up without a key"],
   ],
   notes: [
@@ -631,6 +669,7 @@ export const ANSWER_HELP = help({
     "    after the last press   Did it work? yes or no, and the words on the page that say so",
     "    a box over the page    What to press on it, or yes to go on without answering it",
     "    a button that is gone  Which one it is now, or no when it is not needed any more",
+    "    a page after sign-in   The button that goes on to the site. Its id is sign-in",
   ],
   options: [["--words", "The words on the page that say so, without names"], ["--beside", "What is new is only shown beside it and changes each time, such as suggestions"], ["--press", "What to press"], ["--any-number", "Only a number in the button or the box changes"], ["--json", "Print the result as JSON"]],
   notes: ["After an answer about a result nothing is sent."],
@@ -978,12 +1017,26 @@ export const REPORT_WRITES_HELP = help({
   examples: ["webrail account report-writes on"],
 });
 
+export const SHARE_TEAM_HELP = help({
+  usage: ["webrail account share-team [on | off | status] [--json]"],
+  about: [
+    "Private actions, such as those of sites you sign in to, stay on this computer. Turn this on to keep them in",
+    "your team's own space as well, so that everybody in the team can run them. It is off until you turn it on.",
+  ],
+  options: [["--json", "Print the result as JSON"]],
+  notes: [
+    "Kept there: the site, the requests and the rules for reading the answers. Cookies, passwords and results stay",
+    "on this computer. A team space is part of the company plan. Only a person can turn it on, in a terminal.",
+  ],
+  examples: ["webrail account share-team on"],
+});
+
 export const SHARE_SIGNED_IN_HELP = help({
   usage: ["webrail account share-signed-in [on | off | status] [--json]", "webrail account share-signed-in preview <site> <action>"],
   about: [
     "Actions on sites you sign in to stay on this machine. Turn this on to help each other: when five",
     "independent companies have the very same action, others get it ready-made after they sign in.",
-    "It is off until you turn it on.",
+    "It is off until you turn it on, and nobody is asked which sites you sign in to before that.",
   ],
   options: [["--json", "Print the result as JSON"]],
   notes: [
@@ -1001,6 +1054,7 @@ export const ACCOUNT_HELP = help({
   body: [
     "  webrail account repairs                         Actions you use that broke and were repaired",
     "  webrail account report-writes [on|off|status]   Report writes made on this machine to your audit log",
+    "  webrail account share-team [on|off|status]      Keep private actions in your team's space as well",
     "  webrail account share-signed-in [on|off|status] Offer actions of signed-in sites that others have too",
     "",
     "Run `webrail account <command> --help` for its options.",
@@ -1080,6 +1134,12 @@ const COMMANDS: Readonly<Record<string, CommandHelp>> = {
     usage: "discover [--domain <site>]",
     summary: "Find saved actions",
     text: DISCOVER_HELP,
+  },
+  wrap: {
+    group: "Use actions",
+    usage: "wrap <script>",
+    summary: "Run a Playwright script that you have already, signed in",
+    text: WRAP_HELP,
   },
   run: { group: "Use actions", usage: "run <domain> <action>", summary: "Run a saved action", text: RUN_HELP },
   commerce: {
@@ -1207,7 +1267,7 @@ const COMMANDS: Readonly<Record<string, CommandHelp>> = {
     usage: "account <command>",
     summary: "See repaired actions; report local writes to your audit log",
     text: ACCOUNT_HELP,
-    subcommands: { repairs: REPAIRS_HELP, "report-writes": REPORT_WRITES_HELP, "share-signed-in": SHARE_SIGNED_IN_HELP },
+    subcommands: { repairs: REPAIRS_HELP, "report-writes": REPORT_WRITES_HELP, "share-team": SHARE_TEAM_HELP, "share-signed-in": SHARE_SIGNED_IN_HELP },
   },
   whoami: {
     group: "Share with a team",
@@ -1287,6 +1347,12 @@ const COMMANDS: Readonly<Record<string, CommandHelp>> = {
     usage: "doctor",
     summary: "Check that this computer is ready",
     text: DOCTOR_HELP,
+  },
+  "install-browser": {
+    group: "Look back and debug",
+    usage: "install-browser",
+    summary: "Fetch a Chromium, when there is no Google Chrome",
+    text: INSTALL_BROWSER_HELP,
   },
   bench: {
     group: "Look back and debug",

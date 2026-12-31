@@ -29,8 +29,8 @@ export interface PayResult {
 
 /** The total a page asks for. Runs in the page. */
 function readTotal(): string | undefined {
-  const money = /(?:[$€£¥₩]|(?:USD|EUR|GBP|CAD|AUD|KRW|JPY)\s?)\s?\d[\d.,\s]*\d|\d[\d.,]*\s?(?:[$€£¥₩원]|USD|EUR|GBP|CAD|AUD|KRW|JPY)/;
-  const name = /^(?:(?:order|grand|estimated)\s+)?total\b(?!.*(?:saved|savings|discount|items))|^(?:amount|total)\s+(?:due|to pay|payable)|^(?:to pay|you pay)\b|^(?:총|최종|결제)\s*(?:결제)?\s*(?:금액|합계)|^합계|^gesamt|^total à payer|^importe total/i;
+  const money = /(?:[$€£¥₩]|(?:USD|EUR|GBP|CAD|AUD|KRW|JPY)\s?)\s?\d[\d.,\s]*\d|\d[\d.,]*\s?(?:[$€£¥₩\uC6D0]|USD|EUR|GBP|CAD|AUD|KRW|JPY)/;
+  const name = /^(?:(?:order|grand|estimated)\s+)?total\b(?!.*(?:saved|savings|discount|items))|^(?:amount|total)\s+(?:due|to pay|payable)|^(?:to pay|you pay)\b|^(?:\uCD1D|\uCD5C\uC885|\uACB0\uC81C)\s*(?:\uACB0\uC81C)?\s*(?:\uAE08\uC561|\uD569\uACC4)|^\uD569\uACC4|^gesamt|^total à payer|^importe total/i;
   const found: Array<{ text: string; size: number }> = [];
   for (const el of Array.from(document.querySelectorAll("*")).slice(0, 20_000)) {
     if (el.childElementCount > 6 || !(el as HTMLElement).innerText) continue;
@@ -85,7 +85,7 @@ export async function openPayWindow(from: Page, launch: () => Promise<OpenedWind
   }
 }
 
-const ORDER_NUMBER = /(?:order|confirmation|reference|receipt|booking|주문|예약|접수)\s*(?:number|no\.?|code|id|번호)?\s*(?:is\s*)?[:#]?\s*#?\s*([A-Z]{0,6}-?\d[A-Z0-9-]{2,24})\b/i;
+const ORDER_NUMBER = /(?:order|confirmation|reference|receipt|booking|\uC8FC\uBB38|\uC608\uC57D|\uC811\uC218)\s*(?:number|no\.?|code|id|\uBC88\uD638)?\s*(?:is\s*)?[:#]?\s*#?\s*([A-Z]{0,6}-?\d[A-Z0-9-]{2,24})\b/i;
 
 /** Waits until the site says that it worked, or the person closes the window, or the time is up. */
 export async function watchPayment(window: PayWindow, seconds: number, everyMs = 1_000): Promise<PayResult> {

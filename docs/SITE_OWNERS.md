@@ -93,8 +93,7 @@ An action that breaks one of these is left out, and `webrail scan` says why. The
 
 ## How the file is fetched
 
-- One `GET` as `WebrailAgent/1.0 (+https://webrail.dev/bot)`, at most once every 10 minutes for each running copy.
-- `robots.txt` applies. If you disallow `/.well-known/`, the file is not read.
+- One `GET`, at most once every 10 minutes for each running copy.
 - At most 64 KB, within 1.5 seconds. A redirect is followed only between your site with and without `www.`.
 
 ## Check it

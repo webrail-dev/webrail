@@ -272,7 +272,14 @@ function writeSecretFile(target: string, content: string): void {
   assertNotSymlink(target);
   const tmp = `${target}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
   try {
-    fs.writeFileSync(tmp, content, { encoding: "utf-8", mode: 0o600, flag: "wx" });
+    const fd = fs.openSync(tmp, "wx", 0o600);
+    try {
+      fs.writeFileSync(fd, content, { encoding: "utf-8" });
+      // It can be the only copy of a key right after this.
+      fs.fsyncSync(fd);
+    } finally {
+      fs.closeSync(fd);
+    }
     fs.renameSync(tmp, target);
   } catch (err) {
     fs.rmSync(tmp, { force: true });

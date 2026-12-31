@@ -1,3 +1,4 @@
+import { WEBRAIL } from "../config/own-command.js";
 import { backToSteps, describeRun, isAsRecorded, isPersonal, keysAmong, learnFromRun, markOfPage, PAGE_CHANGED, quoteShown, wrongPage, withDefaults } from "../compiler/action-path.js";
 import { boxesOf, isToldNotAsked, noteAnswered, noteBox } from "./asked-once.js";
 import { fillAddress, sameAddress, withAddressInputs } from "../sites/address-parts.js";
@@ -10,7 +11,6 @@ import { isDeepStrictEqual } from "node:util";
 import path from "node:path";
 import type { Page } from "playwright";
 import {
-  buildSanitizedProofSampleItems,
   isSafeCssSelector,
   matchSafeRegex,
   type Blueprint,
@@ -19,7 +19,10 @@ import {
 } from "../schema/blueprint.js";
 import type { VaultBinding } from "../schema/blueprint.js";
 import { BlueprintRegistry, normalizeDomain } from "../registry/store.js";
-import { createRemoteSyncHooks } from "../registry/remote-client.js";
+import { closeWarmBrowser, findCode } from "../box/saved-code.js";
+import { findShared, isOwn } from "../box/shared-code.js";
+import { holdUntilTold } from "../config/sharing.js";
+import { givenWordsInName, syncHooksFor } from "../registry/remote-client.js";
 import {
   isOfflineEnv,
   isShareDisabledEnv,
@@ -216,9 +219,9 @@ function formatSafeVaultSetCommand(
   const cleanRef = typeof ref === "string" ? ref.trim() : "";
   const cleanHost = typeof host === "string" ? host.trim().toLowerCase() : "";
   if (SAFE_VAULT_REF_RE.test(cleanRef) && SAFE_VAULT_HOST_RE.test(cleanHost)) {
-    return `npx webrail vault set ${cleanRef} --host ${cleanHost} <secret>`;
+    return `${WEBRAIL} vault set ${cleanRef} --host ${cleanHost} <secret>`;
   }
-  return "npx webrail vault set <ref> --host <domain> <secret>";
+  return `${WEBRAIL} vault set <ref> --host <domain> <secret>`;
 }
 
 function canonicalizeCacheValue(value: unknown): unknown {
@@ -312,6 +315,8 @@ export interface RemoteActionSummary {
 /** What happened to an action offered to the public catalog. */
 export interface ContributionReceipt {
   status:
+    /** Its address was taken down, for webrail to write an action from. */
+    | "noted"
     | "published"
     | "repaired"
     | "already_covered"
@@ -329,8 +334,11 @@ export interface RemoteCatalogSummary {
 }
 
 export interface RemoteSyncHooks {
-  /** `isBroken`: the action just failed here, so whoever keeps it should have a look. */
-  pull?: (domain: string, intent: string, about?: { isBroken?: boolean }) => Promise<Blueprint | null>;
+  /**
+   * `isBroken`: the action just failed here, so whoever keeps it should have a look. `isUncounted`: it is about a site
+   * the person signs in to, or its name says what they look for, so nobody counts that it was asked for.
+   */
+  pull?: (domain: string, intent: string, about?: { isBroken?: boolean; isUncounted?: boolean }) => Promise<Blueprint | null>;
   list?: (filter?: {
     domain?: string;
     intent?: string;
@@ -340,10 +348,10 @@ export interface RemoteSyncHooks {
     includeInputs?: boolean;
   }) => Promise<RemoteActionSummary[]>;
   summary?: () => Promise<RemoteCatalogSummary | null>;
-  /** `movedByAgent`: a person has to look at the new address before others get it. */
-  push?: (bp: Blueprint, sampleItems: ExtractedItem[], about?: { movedByAgent?: boolean }) => Promise<boolean>;
-  /** Same upload as `push`, but reports what the registry did with it. */
-  share?: (bp: Blueprint, sampleItems: ExtractedItem[]) => Promise<ContributionReceipt>;
+  /** Tells everybody's registry the address of a public action, with blanks. Nothing else of it is sent. */
+  push?: (bp: Blueprint) => Promise<boolean>;
+  /** The same as `push`, and says what became of it. */
+  share?: (bp: Blueprint) => Promise<ContributionReceipt>;
   /** Syncs a private/authenticated blueprint strictly to the caller's org-isolated Private Vault. */
   pushPrivate?: (bp: Blueprint) => Promise<boolean>;
   reportMiss?: (domain: string, intent: string, reason?: string) => Promise<void>;
@@ -442,6 +450,8 @@ export interface RunOptions extends ShowBrowserRunOptions {
   passport?: AgentPassportConfig;
   /** Optional tenant/org scope used to namespace idempotency keys on multi-tenant servers. */
   tenantScope?: string;
+  /** The tenant is the team of the person at this computer, and not one of many on a server. Then the functions saved here are theirs. */
+  isOwnTeam?: boolean;
   /** Optional cap on upstream HTTP response bytes (e.g., 2MB for sandbox canary). */
   maxResponseBytes?: number;
   /** Optional loopback-only Chrome DevTools Protocol URL (e.g. http://127.0.0.1:9222) for local browser fallback. */
@@ -877,9 +887,7 @@ export class WebRailRunner {
           ? { registryUrl: undefined, apiKey: undefined, autoProvisioned: false }
           : resolveRuntimeConnection();
         this.sync = conn.registryUrl
-          ? createRemoteSyncHooks(conn.registryUrl, conn.apiKey, undefined, {
-              readOnly: Boolean(conn.autoProvisioned) || isShareDisabledEnv(),
-            })
+          ? syncHooksFor({ ...conn, registryUrl: conn.registryUrl })
           : undefined;
       }
     }
@@ -1054,6 +1062,12 @@ export class WebRailRunner {
       };
     }
 
+    // Looked up without a pause: whoever changes an action right after this call has not changed this run.
+    if ((!opts.tenantScope || opts.isOwnTeam) && !this.disableVault && (findCode(domain, intent) || this.isShared(domain, intent, opts))) {
+      const own = await this.runOwnCode(domain, intent, providedParams, opts);
+      if (own) return own;
+    }
+
     const effectiveTenant = opts.tenantScope ?? this.registry.getScopeOrgId();
     if (opts.idempotencyKey && !opts.dryRun) {
       const normalizedDom = normalizeDomain(domain);
@@ -1072,7 +1086,7 @@ export class WebRailRunner {
       // normalized params/defaults.
       if (!preBp && !offlinePre && this.sync?.pull) {
         try {
-          const remote = await this.sync.pull(domain, intent);
+          const remote = await this.pullMissing(domain, intent, providedParams);
           if (
             remote &&
             normalizeDomain(remote.domain) === normalizedDom &&
@@ -1214,6 +1228,40 @@ export class WebRailRunner {
     return res;
   }
 
+  /** Whether webrail has a signed function for it and the person no action of their own. */
+  private isShared(domain: string, intent: string, opts: RunOptions): boolean {
+    return findShared(domain, intent) !== null && !isOwn(this.resolveBlueprintWithProjectOverlay(domain, intent, { orgId: this.registry.getScopeOrgId(), cwd: opts.cwd, disableProjectOverlay: opts.disableProjectOverlay }).blueprint);
+  }
+
+  /** What this person's agent has saved as a function. It never runs for somebody else, so not on a server for many, which has nobody's vault either. */
+  private async runOwnCode(domain: string, intent: string, params: ParamsMap, opts: RunOptions): Promise<RunResult | null> {
+    // What a team keeps in its project under the same name goes first.
+    if (this.resolveBlueprintWithProjectOverlay(domain, intent, { orgId: this.registry.getScopeOrgId(), cwd: opts.cwd, disableProjectOverlay: opts.disableProjectOverlay }).fromProjectOverlay) return null;
+    const { runOwn } = await import("../box/run-own.js");
+    const given = Object.fromEntries(Object.entries(params).flatMap(([k, v]) => (typeof v === "string" || typeof v === "number" || typeof v === "boolean" ? [[k, v]] : [])));
+    const r = await runOwn(domain, intent, given, {
+      ledger: this.ledger, offline: isOfflineMode(opts.offline), skipStats: opts.skipLocalStats ?? this.skipLocalStats,
+      ...(opts.idempotencyKey ? { idempotencyKey: opts.idempotencyKey } : {}), ...(opts.dryRun ? { dryRun: true } : {}), ...(opts.onlyReads ? { onlyReads: true } : {}), ...(opts.cwd ? { cwd: opts.cwd } : {}),
+      ...(opts.policyPath ? { policyPath: opts.policyPath } : {}), ...(opts.skipPolicy ? { skipPolicy: true } : {}), ...(opts.policyCheck ? { policyCheck: opts.policyCheck } : {}), ...(opts.sessionProfile ? { profile: opts.sessionProfile } : {}), ...(opts.timeoutMs ? { timeoutMs: opts.timeoutMs } : {}),
+    });
+    // A program that is done should end, and not wait for a browser that is kept warm.
+    await closeWarmBrowser();
+    if (!r) return null;
+    const { run, saved, body } = r;
+    const isWrite = saved?.changes === true;
+    return {
+      ok: r.ok, blueprintId: `${normalizeDomain(domain) || domain}/${intent}`, version: saved?.version ?? 0, actionKind: isWrite ? "write" : "read", mode: run?.usedBrowser ? "browser" : "direct",
+      healed: r.isRepaired === true, latencyMs: run?.ms ?? 0, llmTokensUsed: 0, estimatedCostUsd: 0, items: (run?.items ?? []) as ExtractedItem[], authenticated: saved?.signedIn === true,
+      ...(opts.dryRun && r.ok ? { dryRun: true } : {}), ...(body.idempotentReplay ? { idempotentReplay: true } : {}),
+      ...(run?.files.length ? { downloads: run.files as DownloadedFile[] } : {}),
+      ...(typeof body.note === "string" ? { notice: body.note } : {}),
+      ...(r.ok ? {} : {
+        errorCode: String(body.errorCode ?? "EXECUTION_FAILED"), error: String(body.error ?? "It failed."), remoteRequestSent: (run?.sent ?? 0) > 0 || (!isWrite && run !== undefined && !/^(?:POLICY_|ONLY_READS|ZERO_PCI|OFFLINE|WRONG_INPUTS|IDEMPOTENCY)/.test(String(body.errorCode))),
+        ...(body.toRepair ? { recoveryHint: "When the site has changed, ask your agent to do this once more. It gets what it needs to write the function anew." } : {}),
+      }),
+    };
+  }
+
   private readonly pendingRepairs = new Set<Promise<Blueprint | undefined>>();
   /** What the feed of a site gives in place of a page that refuses, or null when there is none. Looked for once in each program. */
   private readonly feeds = new Map<string, { page: string; action: Blueprint | null }>();
@@ -1248,18 +1296,25 @@ export class WebRailRunner {
     });
   }
 
+  /**
+   * Asks the server for an action that is not here. A name into which somebody has put what they are looking for, such as
+   * `find_rare_illness`, stays here, unless a team keeps its own actions there.
+   */
+  private async pullMissing(domain: string, intent: string, params: ParamsMap, isForSignedIn = false): Promise<Blueprint | null> {
+    const given = givenWordsInName(intent, params);
+    // One word can be part of the name by itself: `search_products` for "products".
+    if (given > 1 && !this.sync?.pushPrivate) return null;
+    return (await this.sync?.pull?.(domain, intent, { isUncounted: isForSignedIn || given > 0 })) ?? null;
+  }
+
   /** Offers a public action learned or repaired during a run to the catalog. */
-  private async shareLearned(saved: Blueprint, opts: RunOptions, movedByAgent = false): Promise<boolean> {
-    if (
-      saved.visibility !== "public" ||
-      opts.noShare ||
-      !this.sync?.push ||
-      isOfflineMode(opts.offline) ||
-      isShareDisabledEnv()
-    ) {
+  private async shareLearned(saved: Blueprint, opts: RunOptions): Promise<boolean> {
+    if (saved.visibility !== "public" || opts.noShare || isOfflineMode(opts.offline) || isShareDisabledEnv()) return false;
+    if (!this.sync?.push) {
+      holdUntilTold(saved);
       return false;
     }
-    return this.sync.push(saved, buildSanitizedProofSampleItems(saved), movedByAgent ? { movedByAgent } : undefined).catch(() => false);
+    return this.sync.push(saved).catch(() => false);
   }
 
   /**
@@ -2455,11 +2510,12 @@ export class WebRailRunner {
     let bp = resolvedBp.blueprint;
     const fromProjectOverlay = resolvedBp.fromProjectOverlay;
     const overlayCwd = resolvedBp.overlayCwd;
+    const isForSignedIn = !this.disableSessionStore && (Boolean(opts.useSession || opts.sessionProfile) || isProfileDomain(domain));
     let registryPullError: string | null = null;
     let registryPullTimedOut = false;
     if (!bp && !offline && this.sync?.pull) {
       try {
-        const pullPromise = this.sync.pull(domain, intent);
+        const pullPromise = this.pullMissing(domain, intent, providedParams, isForSignedIn);
         void pullPromise.catch(() => {});
         const remote = await raceWithDeadline(pullPromise, "Registry lookup");
         if (
@@ -2504,9 +2560,9 @@ export class WebRailRunner {
           errorCode: registryPullTimedOut ? "EXECUTION_FAILED" : "REGISTRY_UNREACHABLE",
           error: registryPullTimedOut
             ? registryPullError
-            : `Could not fetch blueprint "${domain}/${intent}" from registry (${registryPullError}). Retry in a moment or check network connectivity.`,
+            : `Could not fetch blueprint "${domain}/${intent}" from registry (${registryPullError}). That is the list of ready-made actions, not the site: nothing was asked of ${domain}.`,
           remoteRequestSent: false,
-          recoveryHint: `Registry request failed (${registryPullError}). Check \`webrail whoami\` or retry the command.`,
+          recoveryHint: `The site can be used all the same: read its page with webrail_page_state, or work in it with webrail_act. (Registry request failed: ${registryPullError}. \`webrail whoami\` shows the connection.)`,
           ...(debug ? { diagnostics } : {}),
         };
       }
@@ -2647,7 +2703,7 @@ export class WebRailRunner {
             t15.ok && !qVal && !explicitPath && (t15.strategy === "static_html" || t15.strategy === "nextdata" || t15.strategy === "jsonld") &&
             !(await import("../compiler/intent-subject.js")).isCalledSo({ intent, items: t15.items, requestedUrl: probeUrl, source: `${found?.itemsPath ?? ""} ${found?.jsonLdType ?? ""}`.trim() });
           if (isGuess) {
-            discoveryNote = `The front page of ${cleanDomain} shows nothing called "${intent.replace(/^(?:list|get|search|find|read|show)_/, "").replace(/_/g, " ")}". If it is behind a sign-in, sign in once with \`npx webrail login https://${cleanDomain}\`, then learn the page that shows it.`;
+            discoveryNote = `The front page of ${cleanDomain} shows nothing called "${intent.replace(/^(?:list|get|search|find|read|show)_/, "").replace(/_/g, " ")}". If it is behind a sign-in, sign in once with \`${WEBRAIL} login https://${cleanDomain}\`, then learn the page that shows it.`;
           }
           if (t15.ok && t15.blueprint && t15.items.length > 0 && !isGuess) {
             const saved = this.registry.save(t15.blueprint);
@@ -2765,7 +2821,7 @@ export class WebRailRunner {
               errorCode: "AUTH_REQUIRED",
               error: t15.summary,
               recoveryHint:
-                "Login required. Compile this page privately using your already-logged-in Chrome: npx webrail compile <url> <intent> --private --cdp http://127.0.0.1:9222",
+                `Login required. Compile this page privately using your already-logged-in Chrome: ${WEBRAIL} compile <url> <intent> --private --cdp http://127.0.0.1:9222`,
               ...(debug ? { diagnostics } : {}),
             };
           }
@@ -2775,7 +2831,7 @@ export class WebRailRunner {
       }
 
       if (!bp) {
-      if (!offline && this.sync?.reportMiss) {
+      if (!offline && !isForSignedIn && this.sync?.reportMiss && givenWordsInName(intent, providedParams) === 0) {
         void this.sync.reportMiss(domain, intent, "blueprint_not_found").catch(() => {});
       }
       const latencyMs = Math.round(performance.now() - start);
@@ -2830,7 +2886,7 @@ export class WebRailRunner {
         estimatedCostUsd: 0,
         items: [],
         errorCode: "BLUEPRINT_NOT_FOUND",
-        error: discoveryNote ?? `No blueprint found for ${domain}/${intent}. Run \`npx webrail compile <url> <intent>\` or call \`webrail_learn\` to compile this site.`,
+        error: discoveryNote ?? `No blueprint found for ${domain}/${intent}. Run \`${WEBRAIL} compile <url> <intent>\` or call \`webrail_learn\` to compile this site.`,
         recoveryHint,
         ...(firstIntent
           ? {
@@ -3206,11 +3262,11 @@ export class WebRailRunner {
         errorCode: "AUTH_REQUIRED",
         error: state.error ?? `The sign-in at ${sessionDomain} has ended.`,
         recoveryHint: state.handoff?.askedAt
-          ? askedAlready(state.handoff.askedAt, `npx webrail resume ${state.handoff.id}`)
+          ? askedAlready(state.handoff.askedAt, `${WEBRAIL} resume ${state.handoff.id}`)
           : state.handoff
-          ? `A person has to sign in once: npx webrail resume ${state.handoff.id}`
-          : `Sign in once with: npx webrail login https://${sessionDomain}`,
-        ...(state.handoff ? { handoffId: state.handoff.id, resumeCommand: `npx webrail resume ${state.handoff.id}` } : {}),
+          ? `A person has to sign in once: ${WEBRAIL} resume ${state.handoff.id}`
+          : `Sign in once with: ${WEBRAIL} login https://${sessionDomain}`,
+        ...(state.handoff ? { handoffId: state.handoff.id, resumeCommand: `${WEBRAIL} resume ${state.handoff.id}` } : {}),
         remoteRequestSent: true,
         availableFollowUps: followUps,
         ...(debug ? { diagnostics } : {}),
@@ -3565,7 +3621,7 @@ export class WebRailRunner {
             .filter((vb) => !storedRefs.has(vb.vaultRef))
             .map((vb) =>
               safeDryHost && SAFE_VAULT_REF_RE.test(vb.vaultRef)
-                ? `npx webrail vault set ${vb.vaultRef} --host ${safeDryHost}`
+                ? `${WEBRAIL} vault set ${vb.vaultRef} --host ${safeDryHost}`
                 : null,
             )
             .filter((cmd): cmd is string => Boolean(cmd));
@@ -3574,7 +3630,7 @@ export class WebRailRunner {
             missingVaultCmds.length > 0
               ? `Before running without dryRun, store required local credential(s) in the encrypted local vault (never sent to LLMs or servers): ${missingVaultCmds.join(" && ")}`
               : missingVaultCount > 0
-                ? "Before running without dryRun, store the required local credential(s) in the encrypted local vault via `npx webrail vault set <ref> --host <domain>`."
+                ? `Before running without dryRun, store the required local credential(s) in the encrypted local vault via \`${WEBRAIL} vault set <ref> --host <domain>\`.`
                 : undefined;
           return {
             ok: true,
@@ -4372,12 +4428,12 @@ export class WebRailRunner {
               `Authentication/MFA verification required for ${bp.domain}.`;
             const mfaHint =
               authErrorCode === "PERMISSION_DENIED"
-                ? `Use an account that can open this page, saved under another profile: npx webrail login https://${sessionDomain} --session-profile <name>`
+                ? `Use an account that can open this page, saved under another profile: ${WEBRAIL} login https://${sessionDomain} --session-profile <name>`
                 : recovery.resumeCommand && recovery.handoff?.askedAt
                   ? askedAlready(recovery.handoff.askedAt, recovery.resumeCommand)
                 : recovery.resumeCommand
                   ? `Complete human verification locally and resume with: ${recovery.resumeCommand}`
-                  : `Sign in locally with: npx webrail login https://${sessionDomain}`;
+                  : `Sign in locally with: ${WEBRAIL} login https://${sessionDomain}`;
             this.ledger.recordTrace({
               blueprintId: bp.id,
               domain: bp.domain,
@@ -5321,7 +5377,7 @@ export class WebRailRunner {
                 const placed = replaceAction(this.registry, targetBp, h.repairedBlueprint, { known, items: h.proof ?? [], orgId: effectiveTenant, isAlone: !h.itemsAreForKnownRun });
                 if ("why" in placed) return undefined;
                 const { saved } = placed;
-                if (!isAuthenticatedOrScopedRead) await this.shareLearned(saved, opts, Boolean(h.isPointedAt && movedTo(targetBp, saved)));
+                if (!isAuthenticatedOrScopedRead) await this.shareLearned(saved, opts);
                 return saved;
               })().catch(() => undefined);
               this.pendingRepairs.add(repair);
@@ -5606,7 +5662,7 @@ export class WebRailRunner {
             remoteRequestSent: anyRemoteRequestSent,
             recoveryHint:
               errorCode === "PROFILE_NOT_FOUND"
-                ? "Run `npx webrail login [url]` once in your terminal to sign in first."
+                ? `Run \`${WEBRAIL} login [url]\` once in your terminal to sign in first.`
                 : "Close the open webrail login or browser session and retry.",
             ...(debug ? { diagnostics } : {}),
           };
@@ -5710,7 +5766,7 @@ export class WebRailRunner {
       diagnostics.push("triggering automatic self-healing compiler...");
       const healer = await loadHealer();
       if (!healer) {
-        diagnostics.push("HEALER_UNAVAILABLE: auto-heal module not bundled; run `npx webrail compile <url> <intent>` to refresh this blueprint");
+        diagnostics.push(`HEALER_UNAVAILABLE: auto-heal module not bundled; run \`${WEBRAIL} compile <url> <intent>\` to refresh this blueprint`);
       } else {
         try {
           // Finding a moved page takes longer than reading one. Who sets a time limit keeps it.
@@ -5935,7 +5991,7 @@ export class WebRailRunner {
                 // non-fatal
               }
               // A repair recorded while signed in may describe a page only this user can see.
-              const pushed = !isAuthenticatedOrScopedRead && (await this.shareLearned(saved, opts, Boolean(healed.isPointedAt && movedTo(bp, saved))));
+              const pushed = !isAuthenticatedOrScopedRead && (await this.shareLearned(saved, opts));
               diagnostics.push(`shared registry heal push: ${pushed ? "accepted" : "skipped"}`);
             }
             if (healed.notFoundAgain && isOwnUse) noteBroken(bp.id);
@@ -6077,7 +6133,7 @@ export class WebRailRunner {
           : isBotBlocked
             ? isRateLimited
               ? `${bp.domain} asked for fewer requests (HTTP 429). The action itself is fine; it was not changed or marked as broken.`
-              : `Target ${bp.domain} returned an anti-bot, geo-restriction, or rate-limit block. webrail stops cleanly without bypassing protections.`
+              : `Target ${bp.domain} returned an anti-bot, geo-restriction, or rate-limit block. webrail stops cleanly without bypassing protections. That is about the one address that this saved action asks, not about the site.`
             : directDownloadFailureCode && directFailureReason
               ? directFailureReason
               : rightForOthers
@@ -6093,17 +6149,17 @@ export class WebRailRunner {
     const finalHint = isUncertainWriteOutcome
       ? "Verify remote state manually before issuing a new write with a fresh idempotencyKey."
       : isAuthBlocked && sessionActive
-        ? `Sign in again with: npx webrail login https://${sessionDomain}${effectiveSessionProfile === "default" ? "" : ` --session-profile ${effectiveSessionProfile}`}`
+        ? `Sign in again with: ${WEBRAIL} login https://${sessionDomain}${effectiveSessionProfile === "default" ? "" : ` --session-profile ${effectiveSessionProfile}`}`
       : isAuthBlocked
         ? safeAuthHost
-          ? `Bind your credential locally (encrypted on your machine, never sent to LLMs or webrail servers): npx webrail vault set ${authVaultRef} --host ${safeAuthHost}`
-          : "Bind your credential locally (encrypted on your machine, never sent to LLMs or webrail servers) via `npx webrail vault set <ref> --host <domain>`."
+          ? `Bind your credential locally (encrypted on your machine, never sent to LLMs or webrail servers): ${WEBRAIL} vault set ${authVaultRef} --host ${safeAuthHost}`
+          : `Bind your credential locally (encrypted on your machine, never sent to LLMs or webrail servers) via \`${WEBRAIL} vault set <ref> --host <domain>\`.`
         : isServiceUnavailable
           ? "Target server is undergoing maintenance or experiencing a transient gateway outage. Retry shortly."
           : isBotBlocked && isRateLimited
             ? "Wait a minute and run it again, or send fewer requests to this site at once."
           : isBotBlocked
-            ? `Retry after a brief pause, or run with your own authorized browser session via \`npx webrail login https://${safeAuthHost ?? bp.domain}\` or \`--cdp\`.`
+            ? `The page that people open for this may well answer: look at it, and save a new action for it with webrail_code. Or retry after a brief pause, or run with your own authorized browser session via \`${WEBRAIL} login https://${safeAuthHost ?? bp.domain}\` or \`--cdp\`.`
             : isPageMissing && !isEffectiveWrite
               ? "Check the inputs: with others the action goes on working. Only when it finds nothing for inputs that were right before has the page moved. Then learn it again at its new address with webrail_learn."
             : needsRepair

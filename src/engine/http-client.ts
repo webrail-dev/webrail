@@ -1,3 +1,4 @@
+import { hear } from "../registry/heard-answers.js";
 import { AsyncLocalStorage } from "node:async_hooks";
 import crypto from "node:crypto";
 import http from "node:http";
@@ -1412,6 +1413,7 @@ async function executeHttpOnce(
       respHeaders[k.toLowerCase()] = v;
     });
     const combinedCookieHeader = selectTransientCookieHeader(accumulatedCookies, currentUrl);
+    if (finalOk && opts.method === "GET" && !Object.keys(opts.headers ?? {}).some((name) => /^(?:cookie|authorization)$/i.test(name))) hear(opts.url, respHeaders["content-type"] ?? "", body);
     return {
       status: finalStatus,
       ok: finalOk,

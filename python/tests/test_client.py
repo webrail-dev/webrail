@@ -59,11 +59,15 @@ def test_a_program_that_is_not_there():
 
 def test_which_command_is_started(monkeypatch):
     monkeypatch.delenv("WEBRAIL_COMMAND", raising=False)
-    monkeypatch.setattr("shutil.which", lambda name: f"/bin/{name}")
+    monkeypatch.setattr("shutil.which", lambda name, path=None: f"/bin/{name}")
     assert default_command() == ["/bin/webrail", "mcp"]
-    monkeypatch.setattr("shutil.which", lambda name: "/bin/npx" if name == "npx" else None)
+    # Installed without Node.js, and this program does not have ~/.local/bin on its PATH.
+    monkeypatch.setenv("HOME", "/home/zoe")
+    monkeypatch.setattr("shutil.which", lambda name, path=None: f"{path}/{name}" if path else None)
+    assert default_command() == ["/home/zoe/.local/bin/webrail", "mcp"]
+    monkeypatch.setattr("shutil.which", lambda name, path=None: "/bin/npx" if name == "npx" else None)
     assert default_command() == ["/bin/npx", "-y", NPM_PACKAGE, "mcp"]
-    monkeypatch.setattr("shutil.which", lambda name: None)
+    monkeypatch.setattr("shutil.which", lambda name, path=None: None)
     with pytest.raises(WebrailError, match="Node.js 20"):
         default_command()
     monkeypatch.setenv("WEBRAIL_COMMAND", '["node", "cli.js", "mcp"]')

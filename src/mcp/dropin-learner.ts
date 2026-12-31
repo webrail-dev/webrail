@@ -1,4 +1,5 @@
 import type { BrowserContext, Locator, Page, Request } from "playwright";
+import { WEBRAIL } from "../config/own-command.js";
 import { renameQuestion } from "../compiler/judging.js";
 import { describeControl, boxOf, isInBox, noteChoice, noteTyped, numbersBeside } from "../engine/named-control.js";
 import { createSessionRecorder, NOISE_PATH_REGEX, type RecordedActionStep } from "../compiler/recorder.js";
@@ -46,6 +47,8 @@ export interface DropInLearnerOptions {
   policyCheck: () => ((url: string, actionKind: "read" | "write") => void) | undefined;
   hasSavedLogin: (domain: string) => boolean;
   allowLocalhost: boolean;
+  /** Told about every public action that was saved and tried, so that it can be shared with everybody. */
+  onPublicSaved?: (bp: Blueprint) => void;
   /** Time without activity after which a task counts as finished. */
   idleMs?: number;
 }
@@ -333,7 +336,11 @@ export class DropInLearner {
         registry: {
           get: registry.get.bind(registry),
           save: registry.save.bind(registry),
-          saveIfAbsent: (bp) => this.save(bp, task),
+          saveIfAbsent: (bp) => {
+            const saved = this.save(bp, task);
+            if (saved?.visibility === "public") this.opts.onPublicSaved?.(saved);
+            return saved;
+          },
         },
         allowLocalhostAutoCompile: this.opts.allowLocalhost,
       },
@@ -464,7 +471,7 @@ export class DropInLearner {
       const unverified = saved.sessionRequired && !isWrite && !saved.telemetry.lastVerifiedAt;
       this.saved.push({
         ...summarizeAction(saved),
-        ...(unverified ? { needsLogin: `npx webrail login https://${domain}` } : {}),
+        ...(unverified ? { needsLogin: `${WEBRAIL} login https://${domain}` } : {}),
       });
       return saved;
     }

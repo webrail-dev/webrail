@@ -36,7 +36,7 @@ const LOGIN_ERROR_TEXT_RE =
 
 /** True when a site says that the name or the password is wrong. */
 export function saysWrongPassword(text: string): boolean {
-  return LOGIN_ERROR_TEXT_RE.test(text) || /(?:비밀번호|아이디|이메일|계정)[^.\n]{0,40}(?:일치하지|올바르지|잘못|틀)|(?:パスワード|メールアドレス|ログイン)[^。\n]{0,40}(?:正しくありません|違います|一致しません|間違)|(?:密码|密碼|用户名|帳號|账号)[^。\n]{0,20}(?:错误|錯誤|不正确|不正確)/.test(text);
+  return LOGIN_ERROR_TEXT_RE.test(text) || /(?:\uBE44\uBC00\uBC88\uD638|\uC544\uC774\uB514|\uC774\uBA54\uC77C|\uACC4\uC815)[^.\n]{0,40}(?:\uC77C\uCE58\uD558\uC9C0|\uC62C\uBC14\uB974\uC9C0|\uC798\uBABB|\uD2C0)|(?:\u30D1\u30B9\u30EF\u30FC\u30C9|\u30E1\u30FC\u30EB\u30A2\u30C9\u30EC\u30B9|\u30ED\u30B0\u30A4\u30F3)[^。\n]{0,40}(?:\u6B63\u3057\u304F\u3042\u308A\u307E\u305B\u3093|\u9055\u3044\u307E\u3059|\u4E00\u81F4\u3057\u307E\u305B\u3093|\u9593\u9055)|(?:\u5BC6\u7801|\u5BC6\u78BC|\u7528\u6237\u540D|\u5E33\u865F|\u8D26\u53F7)[^。\n]{0,20}(?:\u9519\u8BEF|\u932F\u8AA4|\u4E0D\u6B63\u786E|\u4E0D\u6B63\u78BA)/.test(text);
 }
 
 function parseJsonObject(body: string, contentType?: string): Record<string, unknown> | null {

@@ -2,6 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import crypto from "node:crypto";
+import { WEBRAIL } from "./own-command.js";
 import { withExclusiveFileLock } from "./user-config.js";
 
 export interface LocalUsageStats {
@@ -406,11 +407,11 @@ export function consumeMilestoneTip(
       if (opts.actionKind === "write" && !stats.guardrailHintShown) {
         stats.guardrailHintShown = true;
         tip =
-          "Tip: set daily write limits or Slack approval alerts via `npx webrail dashboard --tab team`.";
+          `Tip: set daily write limits or Slack approval alerts via \`${WEBRAIL} dashboard --tab team\`.`;
       } else if (stats.directCalls >= 5 && !stats.ciHintShown) {
         stats.ciHintShown = true;
         tip =
-          "Tip: pin schemas into CI with `npx webrail init-ci` or inspect savings & private vault with `npx webrail dashboard`.";
+          `Tip: pin schemas into CI with \`${WEBRAIL} init-ci\` or inspect savings & private vault with \`${WEBRAIL} dashboard\`.`;
       }
       if (!tip) return undefined;
       fs.mkdirSync(path.dirname(filePath), { recursive: true, mode: 0o700 });
@@ -440,7 +441,7 @@ export function formatSavingsReceipt(stats: LocalUsageStats): string {
     if (stats.totalCalls === 0) {
       return [
         "webrail local stats: no calls accelerated yet.",
-        'Try: npx webrail run github.com get_repository --owner anthropics --repo claude-code',
+        `Try: ${WEBRAIL} run github.com get_repository --owner anthropics --repo claude-code`,
       ].join("\n");
     }
   const avgMs = Math.round(stats.totalLatencyMs / Math.max(1, stats.totalCalls));

@@ -1,6 +1,8 @@
 import type { BrowserContext, CDPSession, Frame, Page, Request, Response } from "playwright";
-import { findLoginField, isNoSignInStart, isSignUpForm, tickStaySignedIn } from "./login-form.js";
-import { PERMISSION_PLACE, accountShownOn, flowOfArrival, isRepeatable, readQuestion, type SeenStep, type WayIn } from "./provider-steps.js";
+import { AS_SEEN, type AsSeen } from "./deep-dom.js";
+import { findLoginField, isNoSignInStart, isSignUpForm, tickStaySignedIn, type NotedField, type SignInFields } from "./login-form.js";
+import { pressPlace, type PressOnTheWay } from "./on-the-way-in.js";
+import { PERMISSION_PLACE, accountShownOn, asksPermission, flowOfArrival, isRepeatable, readQuestion, type SeenStep, type WayIn } from "./provider-steps.js";
 import { carriedInAddress, carriedInHeaders, carries } from "./secret-in-flight.js";
 import { isSameSiteHost } from "./public-suffix.js";
 import { isStateChangingGetUrl } from "./safety-policy.js";
@@ -33,11 +35,15 @@ export interface LoginObservation {
   continued?: boolean;
   /** The person came in with a password typed at the site itself. Never what it was. */
   passwordTyped?: boolean;
+  /** The fields the name and the password were typed into, to find them again. Never what was typed. */
+  fields?: SignInFields;
   /** The name with it was another one than the saved one. */
   otherName?: boolean;
   /** A provider's window let the person in without asking anything. Not enough to learn it, only to keep it. */
   passedProvider?: string[];
   fingerprint?: PinnedDeviceFingerprint;
+  /** What the person pressed and ticked from the first page on, until a while after the password. */
+  presses?: PressOnTheWay[];
 }
 
 export interface TypedCredentials {
@@ -141,13 +147,15 @@ function inSubframe(req: Request): boolean {
 }
 
 /** Runs in an isolated world: the page cannot see or call it. */
-function watchTyping(collectTyped: boolean, read: () => string | null, permissionPlace: string, savedNames: string[] | null): void {
+function watchTyping(collectTyped: boolean, read: () => string | null, permissionPlace: string, savedNames: string[] | null, seen: AsSeen): void {
   const report = (m: Record<string, string>) => {
     const send = (globalThis as unknown as { __wrLoginEvent?: (s: string) => void }).__wrLoginEvent;
     send?.(JSON.stringify({ ...m, host: location.hostname }));
   };
   // Whether anything was typed on this page, and never what: such a page cannot be passed by a button.
   let typedHere = false;
+  /** An app can show its form and what comes after it on one page, so it counts whether the field is still there. */
+  const filled = new Set<HTMLElement>();
   // Ticks and choices the person changed are theirs: the page would not come like that the next time.
   let changedHere = false;
   let lastAsked: string | undefined;
@@ -155,11 +163,22 @@ function watchTyping(collectTyped: boolean, read: () => string | null, permissio
     ...root.querySelectorAll<HTMLInputElement>(selector),
     ...Array.from(root.querySelectorAll("*")).flatMap((el) => (el.shadowRoot ? everywhere(selector, el.shadowRoot) : [])),
   ];
-  const shownField = (selector: string) =>
-    everywhere(selector).some((i) => {
-      const r = i.getBoundingClientRect();
-      return r.width > 4 && r.height > 4 && r.right > 0 && r.bottom > 0 && r.left < innerWidth && i.getAttribute("aria-hidden") !== "true" && getComputedStyle(i).visibility !== "hidden";
-    });
+  const shownField = (selector: string) => everywhere(selector).some(seen.isShown);
+  /** Text fields that were seen hiding what is typed. One that shows it on request is still for the password. */
+  const hiding = new WeakSet<HTMLInputElement>();
+  const isSecret = (i: HTMLInputElement) => i.type === "password" || hiding.has(i);
+  /** The fields for a password that the page shows now. */
+  const secretsShown = (): HTMLInputElement[] => {
+    const fields = everywhere('input:not([type]), input[type="text"], input[type="email"], input[type="tel"], input[type="number"], input[type="password"]');
+    for (const i of seen.passwordsAmong(fields.filter((i) => seen.isMasked(i) && seen.isShown(i)))) hiding.add(i);
+    return fields.filter((i) => isSecret(i) && seen.isShown(i));
+  };
+  /** How a field is found again. The label of a password can hold the name that was typed one step before. */
+  const noted = (i: HTMLInputElement) => {
+    const label = isSecret(i) ? "" : seen.labelOf(i);
+    const all = { id: i.id.slice(0, 200), name: i.name.slice(0, 200), label: i.value && label.includes(i.value) ? "" : label };
+    return JSON.stringify(Object.fromEntries(Object.entries(all).filter(([, value]) => value)));
+  };
   // A page with a field still waits for the person. Whoever closes the window there has given up.
   let waits = false;
   setInterval(() => {
@@ -167,45 +186,52 @@ function watchTyping(collectTyped: boolean, read: () => string | null, permissio
     if (now !== waits) report({ t: "waits", value: now ? "1" : "" });
     waits = now;
     // Two of them, or one for a new password, are there to change it: the person is in then.
-    const secrets = everywhere('input[type="password"]').filter((i) => i.offsetWidth > 4);
-    const asksPassword = secrets.length === 1 && secrets[0]!.autocomplete !== "new-password";
+    const asked = secretsShown();
+    const asksPassword = asked.length === 1 && asked[0]!.autocomplete !== "new-password";
     if (asksPassword && !formShown) report({ t: "form", value: "" });
     formShown = asksPassword;
   }, 200);
   /** That the person pressed or typed something here, and whether the page still asks to sign in. Never what it was. */
-  const acted = (pressed = false) =>
-    report({ t: "acted", value: "", page: location.href, ...(pressed ? { pressed: "1" } : {}), ...(shownField('input[type="password"], input[type="email"], input[autocomplete~="username"]') ? { start: "1" } : {}), ...(shownField('input[type="password"], input[type="email"], input[autocomplete~="username"], input[autocomplete="one-time-code"], input[name*="mail" i], input[name*="user" i], input[name*="code" i]') ? { asks: "1" } : {}) });
+  const acted = (pressed = false) => {
+    const isStart = secretsShown().length > 0 || shownField('input[type="email"], input[autocomplete~="username"]');
+    const asks = isStart || shownField('input[autocomplete="one-time-code"], input[name*="mail" i], input[name*="user" i], input[name*="code" i]');
+    report({ t: "acted", value: "", page: location.href, ...(pressed ? { pressed: "1" } : {}), ...(isStart ? { start: "1" } : {}), ...(asks ? { asks: "1" } : {}) });
+  };
   // The saved name is compared here, so that what is typed stays on the page.
-  const shownIn = (scope: ParentNode) => Array.from(scope.querySelectorAll("input")).filter((i) => i.offsetWidth > 4 && !/^(?:checkbox|radio|button|submit|image)$/.test(i.type));
+  const shownIn = (scope: ParentNode) => Array.from(scope.querySelectorAll("input")).filter((i) => seen.isShown(i) && !/^(?:checkbox|radio|button|submit|image)$/.test(i.type));
   /** How surely a field is for the name of the account. Below zero it is for something else. */
   const nameRank = (i: HTMLInputElement): number => {
-    if (!/^(?:text|email|tel|)$/.test(i.type) || i.autocomplete === "one-time-code") return -1;
+    if (!/^(?:text|email|tel|)$/.test(i.type) || i.autocomplete === "one-time-code" || isSecret(i)) return -1;
     if (/\busername\b/.test(i.autocomplete)) return 4;
     const called = `${i.name} ${i.id}`;
     if (!/search|query|code|otp|captcha|token|verif/i.test(called)) return i.type === "email" ? 3 : /user|mail|login/i.test(called) ? 2 : 1;
     // Some sites call the name of an account a code. It stands right before the password then.
     const fields = shownIn(i.form ?? document);
-    return fields[fields.indexOf(i) + 1]?.type === "password" ? 0 : -1;
+    const next = fields[fields.indexOf(i) + 1];
+    return next && isSecret(next) ? 0 : -1;
   };
   const isName = (i: HTMLInputElement) => nameRank(i) >= 0;
+  const touched = new WeakSet<HTMLInputElement>();
   /** The name that goes with a password. The letters of a picture can stand between the two, and an empty newsletter field below. */
   const nameIn = (scope: ParentNode) => {
     const fields = shownIn(scope).filter((i) => i.value && isName(i));
     const best = Math.max(...fields.map(nameRank));
-    return fields.filter((i) => nameRank(i) === best).pop();
+    const alike = fields.filter((i) => nameRank(i) === best);
+    // What the person typed says more than what the page had put there.
+    return alike.filter((i) => touched.has(i)).pop() ?? alike.pop();
   };
   const isSaved = (i: HTMLInputElement) => !savedNames || savedNames.includes(i.value.trim().toLowerCase());
   /** A page that asks for the password again did not take the one from before. */
   let formShown = false;
-  const typedSecret = () => {
+  const typedSecret = (into?: HTMLInputElement) => {
     if (!formShown) report({ t: "form", value: "" });
     formShown = true;
-    report({ t: "secret", value: "" });
+    report({ t: "secret", value: "", ...(into ? { field: noted(into), page: location.pathname } : {}) });
   };
   /** The name that goes with the password in this form, whoever filled it in. */
   const compareName = (scope: ParentNode) => {
     const name = nameIn(scope);
-    if (name) report({ t: "name", value: isSaved(name) ? "saved" : "other", near: "1" });
+    if (name) report({ t: "name", value: isSaved(name) ? "saved" : "other", near: "1", field: noted(name) });
   };
   const sentForm = (form: HTMLFormElement) => {
     compareName(form);
@@ -213,7 +239,7 @@ function watchTyping(collectTyped: boolean, read: () => string | null, permissio
   };
   /** Whether a press sends the password that stands in a form, or is for something else. */
   const pressedAt = (el: HTMLElement) => {
-    const form = everywhere('input[type="password"]').find((i) => i.value && i.offsetWidth > 4)?.form;
+    const form = secretsShown().find((i) => i.value)?.form;
     if (!form) return;
     const sends = (b: Element) => (b as HTMLElement).offsetWidth > 4 && b.matches('button:not([type]), button[type="submit"], input[type="submit"], input[type="image"]');
     const own = Array.from(form.elements);
@@ -227,7 +253,7 @@ function watchTyping(collectTyped: boolean, read: () => string | null, permissio
     "submit",
     (e) => {
       const form = e.composedPath()[0];
-      if (form instanceof HTMLFormElement && shownIn(form).some((i) => i.type === "password" && i.value)) sentForm(form);
+      if (form instanceof HTMLFormElement && shownIn(form).some((i) => isSecret(i) && i.value)) sentForm(form);
     },
     true,
   );
@@ -252,24 +278,42 @@ function watchTyping(collectTyped: boolean, read: () => string | null, permissio
         return;
       }
       typedHere = true;
-      if (el instanceof HTMLInputElement && (isName(el) || el.type === "password")) {
+      if (el instanceof HTMLElement) filled.add(el);
+      if (el instanceof HTMLInputElement) touched.add(el);
+      // Some fields hide what is typed only since the click into them.
+      secretsShown();
+      if (el instanceof HTMLInputElement && (isName(el) || isSecret(el))) {
         const scope: ParentNode = el.form ?? document;
-        if (shownIn(scope).some((i) => i.type === "password")) compareName(scope);
-        else if (el.value) report({ t: "name", value: isSaved(el) ? "saved" : "other" });
-        if (el.type === "password") typedSecret();
+        if (shownIn(scope).some(isSecret)) compareName(scope);
+        else if (el.value) report({ t: "name", value: isSaved(el) ? "saved" : "other", field: noted(el) });
+        if (isSecret(el)) typedSecret(el);
+        // Whoever corrects the name beside a password that is there already does not begin anew.
+        else if (!shownIn(scope).some((i) => isSecret(i) && i.value)) report({ t: "begins", value: "" });
       }
       acted(true);
     },
     true,
   );
   // Typed text leaves the page only when the person asked to save it.
+  const typedInto = new Map<HTMLInputElement, string>();
+  const reportPassword = (el: HTMLInputElement) => {
+    typedInto.set(el, el.value);
+    report({ t: "password", value: el.value, near: nameIn(el.form ?? document)?.value ?? "", field: noted(el), page: location.pathname });
+  };
+  /** Some pages write what is typed anew afterwards, such as in capitals. What stands there when the form is sent counts. */
+  const reportWritten = (e: Event) => {
+    if (!e.isTrusted || (e instanceof KeyboardEvent && e.key !== "Enter")) return;
+    const plain = (s: string) => s.trim().toLowerCase();
+    for (const [el, was] of typedInto) if (el.isConnected && el.value !== was && plain(el.value) === plain(was)) reportPassword(el);
+  };
+  if (collectTyped) for (const type of ["click", "keydown"]) addEventListener(type, reportWritten, true);
   if (collectTyped) addEventListener(
     "input",
     (e) => {
       const el = e.composedPath()[0];
       if (!(el instanceof HTMLInputElement)) return;
-      if (el.type === "password") {
-        report({ t: "password", value: el.value, near: nameIn(el.form ?? document)?.value ?? "" });
+      if (isSecret(el)) {
+        reportPassword(el);
       } else if (/^(?:text|email|tel|)$/.test(el.type) && !/search|query/i.test(`${el.name} ${el.id}`)) {
         report({ t: "text", value: el.value });
       }
@@ -288,7 +332,6 @@ function watchTyping(collectTyped: boolean, read: () => string | null, permissio
         e.composedPath().filter((n): n is HTMLElement => n instanceof HTMLElement && n.childElementCount < 6 && getComputedStyle(n).cursor === "pointer" && n.innerText.trim() !== "").pop();
       if (el) pressedAt(el);
       acted(el !== undefined);
-      const tidy = (s: string) => s.replace(/\s+/g, " ").trim();
       // Which account the person picks at a provider that offers several. Some hide a part of the
       // address, as in "ki***@example.com", and what they do show is enough to find the row again.
       const row = e.composedPath().find((n): n is HTMLElement => n instanceof HTMLElement && /@|[*•●]{2,}/.test(n.innerText ?? "") && n.innerText.length < 200);
@@ -296,25 +339,29 @@ function watchTyping(collectTyped: boolean, read: () => string | null, permissio
       const account = (/[^\s()<>]*[*•●]{2,}[^\s()<>]*/.exec(shown) ?? /[\w.+-]+@[\w-]+(?:\.[\w-]+)+/.exec(shown))?.[0];
       // A phone number with a part hidden is where a code is sent. It is in no list of accounts.
       if (account && /[^\s*•●]{2}/.test(account) && /[^\d\s*•●+().-]/.test(account)) report({ t: "account", value: account.toLowerCase() });
+      const box = e.composedPath()[0];
+      if (box instanceof HTMLElement && box.matches("input[type=checkbox], [role=checkbox]")) {
+        // The browser has changed its own box by now, and a page changes one of its own after this.
+        const isOn = box instanceof HTMLInputElement ? box.checked : box.getAttribute("aria-checked") !== "true";
+        report({ t: "tick", value: seen.pressLabel(box), id: box.id.slice(0, 80), page: location.href, ...(isOn ? { on: "1" } : {}), ...(seen.isOver(box) ? { over: "1" } : {}) });
+      }
       if (!el) return;
-      const image = el.querySelector("img[alt], svg title, [aria-label], [title]");
-      const label = tidy(
-        (el as HTMLInputElement).value || el.innerText || el.getAttribute("aria-label") || el.title ||
-          image?.getAttribute("alt") || image?.getAttribute("aria-label") || image?.getAttribute("title") || image?.textContent || "",
-      ).slice(0, 80);
+      // The names of the buttons of providers have been kept in this way from the beginning.
+      const says = seen.pressLabel(el);
+      const label = el.matches("button[value]") ? (el as HTMLButtonElement).value.replace(/\s+/g, " ").trim().slice(0, 80) || says : says;
       const link = el.closest("a")?.href ?? "";
       // A link to "#" leads nowhere. Every other such link on the page would look the same.
       const to = /^https?:/.test(link) && link.split("#")[0] !== location.href.split("#")[0] ? new URL(link) : null;
       const place = location.pathname + location.hash;
       const permits = new RegExp(permissionPlace, "i").test(place) && !/choose|select/i.test(place);
-      if (!typedHere && !changedHere && !permits && !shownField('input[type="password"], input[autocomplete="one-time-code"]')) {
+      if (!typedHere && !changedHere && !permits && secretsShown().length === 0 && !shownField('input[autocomplete="one-time-code"]')) {
         // The text is only compared: a hash of it is all that is kept.
         const text = read();
         // A click before this one on the same page can have chosen something that the page does not say.
         if (text !== null && lastAsked !== place + text) report({ t: "step", value: account ? "" : label, id: account ? "" : el.id.slice(0, 80), page: location.pathname, text, ...(account ? { account: "1" } : {}) });
         lastAsked = place + (text ?? "");
       }
-      if (label || el.id || to) report({ t: "click", value: label, id: el.id.slice(0, 80), to: to ? to.host + to.pathname.slice(0, 120) : "", page: location.href });
+      if (label || el.id || to) report({ t: "click", value: label, id: el.id.slice(0, 80), to: to ? to.host + to.pathname.slice(0, 120) : "", page: location.href, says, ...(seen.isOver(el) ? { over: "1" } : {}), ...([...filled].some((f) => f.isConnected && seen.isShown(f)) ? { typed: "1" } : {}) });
     },
     true,
   );
@@ -368,6 +415,8 @@ export interface LoginObserver {
   noteWaitedFor(): void;
   /** The site gave a new sign-in after it had asked for one. */
   noteSignedIn(): void;
+  /** The person was still signed in when the window opened, and has signed out in it. */
+  noteSignedOut(): void;
   /** Called while a provider's page is open, to learn which account the person signs in with there. */
   noteProviderPage(page: Page): Promise<void>;
   observation(): LoginObservation;
@@ -423,6 +472,22 @@ export function observeLogin(
   let accounts: Record<string, string> = {};
   /** By host: one window can show several sites, and each password belongs to its own. */
   const typed = new Map<string, TypedCredentials>();
+  /** By host as well: the fields it was typed into. */
+  const fields = new Map<string, SignInFields>();
+  /** By host: the field for the password since the name was typed last, and the page it stands on. */
+  const steps = new Map<string, NotedField & { page?: string }>();
+  /** The person has gone to a provider. */
+  let hasLeft = false;
+  /** What was pressed, in its order. */
+  const presses: PressOnTheWay[] = [];
+  /** What was typed last into other fields that hide it, by the field. Never leaves this process. */
+  const others = new Map<string, string>();
+  /** Of what was typed at several hosts, what let the person in. Whoever came in through a provider did not do so with what was typed at the site before. */
+  const ofWayIn = <T extends { host: string }>(all: Map<string, T>): T | undefined => {
+    const { identity } = observation;
+    const providers = identity ? [identity.host, ...identity.otherHosts] : [];
+    return [...all.values()].find(({ host }) => (identity ? providers.includes(host) : onTarget(host)));
+  };
   let formSeenAt: number | undefined;
   /** How well `loginUrl` serves to start a sign-in: 2 asks for the name, 1 only for the password. */
   let loginUrlRank = 0;
@@ -558,6 +623,7 @@ export function observeLogin(
         const press = lastClick && Date.now() - lastClick.at < 15_000 ? lastClick.press : undefined;
         const clicked = entryUrl !== entry && press?.label;
         accounts = {};
+        hasLeft = true;
         leaving = { hosts: [], steps: [], entryUrl, ...(clicked ? { button: press!.label } : {}), ...(press ? { press } : {}) };
       }
       if (!leaving.hosts.includes(url.hostname)) leaving.hosts.push(url.hostname);
@@ -617,6 +683,22 @@ export function observeLogin(
     observation.fingerprint = await readFingerprint(page);
   };
 
+  /** Keeps the address of a page of the site with a form to sign in. */
+  const noteLoginAddress = async (page: Page) => {
+    const address = page.url();
+    if (!URL.canParse(address) || !onTarget(new URL(address).hostname)) return;
+    // People also make their account in this window. The pages for that, and the ones that ask for a
+    // code, have fields as well, but nobody can sign in there the next time.
+    const start = startAddress(address) ?? lastReusable;
+    if (!start || isNoSignInStart(start) || (await isSignUpForm(page))) return;
+    const anywhere = () => true;
+    const rank = !(await findLoginField(page, "username", anywhere)) && (await findLoginField(page, "password", anywhere)) ? 1 : 2;
+    if (rank >= loginUrlRank && page.url() === address) {
+      observation.loginUrl = start;
+      loginUrlRank = rank;
+    }
+  };
+
   const watchPage = async (page: Page) => {
     page.on("domcontentloaded", () => noteArrival(page.url()));
     page.on("websocket", (ws) => ws.on("framesent", ({ payload }) => noteSent((password) => carries(password, payload.toString()))));
@@ -646,6 +728,11 @@ export function observeLogin(
           asks?: string;
           start?: string;
           pressed?: string;
+          field?: string;
+          over?: string;
+          says?: string;
+          typed?: string;
+          on?: string;
         };
         // What names the account in full is not replaced by something that hides a part.
         const known = accounts[m.host];
@@ -671,6 +758,23 @@ export function observeLogin(
             observation.signedInAnew = true;
             if (m.start) startSeen = true;
           }
+        }
+        // The first field for a secret after the name is the one for the password. What is typed into another one after
+        // that, such as a code on the next page, is not it. Into the same one it is a second try. A field without a name is
+        // read by a script and not sent by its form, so the page stays where it is when the password was not right.
+        const noted = fields.get(m.host);
+        const field = m.field ? (JSON.parse(m.field) as NotedField) : undefined;
+        if (m.t === "begins") steps.delete(m.host);
+        if (m.t === "secret" && field && !steps.has(m.host)) steps.set(m.host, { ...field, page: m.page });
+        const step = steps.get(m.host);
+        const isOther = m.t !== "name" && field !== undefined && step !== undefined && (field.name ?? step.name ? field.name !== step.name : field.id !== step.id || m.page !== step.page);
+        if (field && !isOther && !(cameIn && onTarget(m.host))) {
+          if (m.t === "secret") {
+            fields.set(m.host, { ...noted, host: m.host, password: field });
+            // Whatever else the page looks like, this is where somebody signs in.
+            if (!observation.loginUrl) void noteLoginAddress(page).catch(() => {});
+          }
+          if (m.t === "name" && (m.near || !noted?.password)) fields.set(m.host, { ...noted, host: m.host, username: field });
         }
         if (m.t === "waits" && leaving?.hosts.includes(m.host) && !onTarget(m.host)) leaving.waits = m.value !== "";
         if (m.t === "acted") {
@@ -703,6 +807,15 @@ export function observeLogin(
           if (step) way.steps.push({ ...step, at: Date.now() });
           if (step && late && observation.identity?.steps) observation.identity.steps.push(step);
         }
+        const said = m.says ?? m.value;
+        // Where something was typed the press belongs to that form.
+        if ((m.t === "tick" || (m.t === "click" && !m.typed)) && m.page && (said || m.id)) {
+          const what: PressOnTheWay = { ...pressPlace(m.page), ...(said ? { label: said } : {}), ...(m.id ? { id: m.id } : {}), ...(m.t === "tick" ? { isTick: true } : {}), ...(m.over ? { isOver: true } : {}), ...(!observation.passwordTyped && !steps.has(m.host) && !hasLeft && !cameIn ? { isBefore: true } : {}) };
+          const same = presses.findIndex((p) => p.host === what.host && p.path === what.path && p.label === what.label && p.id === what.id && p.isTick === what.isTick);
+          // The form can come once more after a wrong password.
+          if (same >= 0 && presses.splice(same, 1)[0]!.isBefore) what.isBefore = true;
+          if (presses.length < 30 && (m.t === "click" || m.on)) presses.push(what);
+        }
         if (m.t === "click" && onTarget(m.host)) {
           const shownAt = m.page ? startAddress(m.page) : null;
           lastClick = {
@@ -714,7 +827,11 @@ export function observeLogin(
         if (m.t === "text") typedName = m.value;
         // Password fields that appear after the sign-in, as on a settings page, are something else.
         const afterSignIn = typed.has(m.host) && formSeenAt !== undefined && Date.now() - formSeenAt > 5000;
-        if (m.t === "password" && m.value && !afterSignIn) {
+        // Some sites make whoever has signed in choose a new password first. That is typed twice, and a code
+        // is not. A single digit in a field of its own can be there twice by chance.
+        const isChosen = isOther && m.t === "password" && m.value.length > 3 && [...others].some(([at, value]) => at !== m.field && value === m.value);
+        if (isOther && m.t === "password" && m.field) others.set(m.field, m.value);
+        if (m.t === "password" && m.value && (isOther ? isChosen : !afterSignIn)) {
           const username = m.near || typedName;
           typed.set(m.host, { password: m.value, host: m.host, ...(username ? { username } : {}) });
         }
@@ -723,7 +840,7 @@ export function observeLogin(
       await cdp.send("Runtime.addBinding", { name: "__wrLoginEvent", executionContextName: "webrail" });
       await cdp.send("Page.enable");
       await cdp.send("Page.addScriptToEvaluateOnNewDocument", {
-        source: `(${watchTyping.toString()})(${opts.collectCredentials === true}, ${readQuestion.toString()}, ${JSON.stringify(PERMISSION_PLACE)}, ${JSON.stringify(opts.saved?.names.map((name) => name.trim().toLowerCase()) ?? null)})`,
+        source: `(${watchTyping.toString()})(${opts.collectCredentials === true}, ${readQuestion.toString()}, ${JSON.stringify(PERMISSION_PLACE)}, ${JSON.stringify(opts.saved?.names.map((name) => name.trim().toLowerCase()) ?? null)}, ${AS_SEEN})`,
         worldName: "webrail",
         runImmediately: true,
       });
@@ -758,19 +875,7 @@ export function observeLogin(
       candidates.clear();
       formSeenAt = Date.now();
       observation.formHost = url.hostname;
-      if (onTarget(url.hostname)) {
-        // People also make their account in this window. The pages for that, and the ones that ask for a
-        // code, have fields as well, but nobody can sign in there the next time.
-        const start = startAddress(page.url()) ?? lastReusable;
-        if (start && !isNoSignInStart(start) && !(await isSignUpForm(page))) {
-          const anywhere = () => true;
-          const rank = !(await findLoginField(page, "username", anywhere)) && (await findLoginField(page, "password", anywhere)) ? 1 : 2;
-          if (rank >= loginUrlRank && page.url() === url.href) {
-            observation.loginUrl = start;
-            loginUrlRank = rank;
-          }
-        }
-      }
+      await noteLoginAddress(page);
       const code = await page
         .locator('input[autocomplete="one-time-code"]')
         .count()
@@ -799,6 +904,10 @@ export function observeLogin(
     noteWaitedFor() {
       waitedFor = true;
     },
+    noteSignedOut() {
+      // What was pressed until then belongs to the app.
+      presses.length = 0;
+    },
     noteSignedIn() {
       observation.signedInAnew = true;
       cameIn = true;
@@ -808,21 +917,21 @@ export function observeLogin(
     },
     observation: () => {
       if (leaving?.closedAt !== undefined && cameThrough(leaving) && !observation.identity) noteIdentity(leaving, false);
+      const used = ofWayIn(fields);
+      // At a provider that signs people in for others a press can give a right to an app, so nothing is taken from there.
+      const providers = observation.identity ? [observation.identity.host, ...observation.identity.otherHosts] : [];
+      const own = presses.filter((p) => onTarget(p.host) || (p.host === used?.host && !providers.includes(p.host) && !asksPermission(p.path)));
       return {
       ...observation,
+      ...(used?.password ? { fields: used } : {}),
+      ...(own.length > 0 ? { presses: own } : {}),
       ...(observation.signedInAnew && waitedFor && !startSeen ? { continued: true } : {}),
       // A form on another site opens through this site's own entry address.
       ...(observation.loginUrl ? {} : observation.identity ? { loginUrl: observation.identity.entryUrl } : givenLogin()),
       candidates: [...candidates.values()].sort((a, b) => b.score - a.score),
       };
     },
-    credentials: () => {
-      const { identity } = observation;
-      const providers = identity ? [identity.host, ...identity.otherHosts] : [];
-      const own = [...typed.values()];
-      // Whoever came in through a provider did not come in with what was typed at the site before.
-      return identity ? own.find((t) => providers.includes(t.host)) : own.find((t) => onTarget(t.host));
-    },
+    credentials: () => ofWayIn(typed),
     dispose() {
       context.off("request", onRequest);
       context.off("request", onAnyRequest);

@@ -187,9 +187,9 @@ export function withPageTokens(body: string, contentType: string | undefined, to
 }
 
 const DONE =
-  /\b(?:thank(?:s| you)|received|success(?:ful(?:ly)?)?|submitted|confirm(?:ed|ation)|created|saved|sent|completed?|registered|recorded|added|updated|booked|scheduled|placed|reserved|posted|published|changed|deleted|removed|accepted|subscribed|gracias|enviad[oa]|recibid[oa]|merci|envoy[ée]e?|danke|gesendet|erhalten|obrigad[oa])\b|접수|완료|감사|(?:등록|전송|저장|신청|예약|주문|추가|변경|삭제|발송)(?:되|했|하였)|담(?:았|겼)|보냈|ありがとう|完了|受け付け|成功|已提交/i;
+  /\b(?:thank(?:s| you)|received|success(?:ful(?:ly)?)?|submitted|confirm(?:ed|ation)|created|saved|sent|completed?|registered|recorded|added|updated|booked|scheduled|placed|reserved|posted|published|changed|deleted|removed|accepted|subscribed|gracias|enviad[oa]|recibid[oa]|merci|envoy[ée]e?|danke|gesendet|erhalten|obrigad[oa])\b|\uC811\uC218|\uC644\uB8CC|\uAC10\uC0AC|(?:\uB4F1\uB85D|\uC804\uC1A1|\uC800\uC7A5|\uC2E0\uCCAD|\uC608\uC57D|\uC8FC\uBB38|\uCD94\uAC00|\uBCC0\uACBD|\uC0AD\uC81C|\uBC1C\uC1A1)(?:\uB418|\uD588|\uD558\uC600)|\uB2F4(?:\uC558|\uACBC)|\uBCF4\uB0C8|\u3042\u308A\u304C\u3068\u3046|\u5B8C\u4E86|\u53D7\u3051\u4ED8\u3051|\u6210\u529F|\u5DF2\u63D0\u4EA4/i;
 const NOT_DONE =
-  /\b(?:error|invalid|incorrect|required|failed|failure|unable|could not|cannot|can't|not (?:found|valid|allowed|sent|saved)|try again|please (?:enter|fill|correct|check|select|complete|provide)|missing|expired|denied|problem|went wrong)\b|오류|실패|잘못|입력해|선택해|필수|만료|다시 시도|エラー|失敗|错误|失败/i;
+  /\b(?:error|invalid|incorrect|required|failed|failure|unable|could not|cannot|can't|not (?:found|valid|allowed|sent|saved)|try again|please (?:enter|fill|correct|check|select|complete|provide)|missing|expired|denied|problem|went wrong)\b|\uC624\uB958|\uC2E4\uD328|\uC798\uBABB|\uC785\uB825\uD574|\uC120\uD0DD\uD574|\uD544\uC218|\uB9CC\uB8CC|\uB2E4\uC2DC \uC2DC\uB3C4|\u30A8\u30E9\u30FC|\u5931\u6557|\u9519\u8BEF|\u5931\u8D25/i;
 
 /** The page says that it was done. */
 export const saysDone = (line: string): boolean => DONE.test(line) && !NOT_DONE.test(line);

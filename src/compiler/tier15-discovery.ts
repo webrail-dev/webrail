@@ -1,3 +1,4 @@
+import { WEBRAIL } from "../config/own-command.js";
 import { feedFor, interfaceNamedIn, sectionOf } from "./official-ways.js";
 import { addressFor, descriptionsNamedOn } from "./api-description.js";
 import { getRegistrableDomain } from "../engine/public-suffix.js";
@@ -1012,7 +1013,7 @@ async function discoverFirstPage(
         failureKind: "bot_blocked",
         needsBrowser: false,
         items: [],
-        summary: `${domain} refused this visit without saying why (HTTP 403). Sites answer programs like this. If the page needs an account, sign in once with \`npx webrail login ${safeLoginOrigin}\`.`,
+        summary: `${domain} refused this visit without saying why (HTTP 403). Sites answer programs like this. If the page needs an account, sign in once with \`${WEBRAIL} login ${safeLoginOrigin}\`.`,
       };
     }
     if (pageFailure.kind === "auth_required") {
@@ -1025,7 +1026,7 @@ async function discoverFirstPage(
         failureKind: "auth_required",
         needsBrowser: true,
         items: [],
-        summary: `Login required on ${domain} (${pageFailure.reason}, ${latencyMs}ms). Sign in once via \`npx webrail login ${safeLoginOrigin}\` or attach Chrome via: npx webrail compile <url> <intent> --private --cdp http://127.0.0.1:9222`,
+        summary: `Login required on ${domain} (${pageFailure.reason}, ${latencyMs}ms). Sign in once via \`${WEBRAIL} login ${safeLoginOrigin}\` or attach Chrome via: ${WEBRAIL} compile <url> <intent> --private --cdp http://127.0.0.1:9222`,
       };
     }
     if (pageFailure.kind === "service_unavailable") {
@@ -2557,7 +2558,7 @@ async function discoverFirstPage(
       failureKind: "auth_required",
       needsBrowser: true,
       items: [],
-      summary: `Login required on ${domain} (${fallbackLoginReason}, ${latencyMs}ms). Sign in once via \`npx webrail login ${safeLoginOrigin}\` or attach Chrome via: npx webrail compile <url> <intent> --private --cdp http://127.0.0.1:9222`,
+      summary: `Login required on ${domain} (${fallbackLoginReason}, ${latencyMs}ms). Sign in once via \`${WEBRAIL} login ${safeLoginOrigin}\` or attach Chrome via: ${WEBRAIL} compile <url> <intent> --private --cdp http://127.0.0.1:9222`,
     };
   }
   if (rejected) {

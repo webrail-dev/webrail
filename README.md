@@ -1,8 +1,8 @@
 # webrail
 
-**Cut AI web agent costs by over 90%. Down to $0 on repeat runs.**
+**Stop paying AI to click buttons. webrail does it for $0, logged in.**
 
-Read pages, fill forms, and complete web actions up to 20x faster with $0 repeat cost, and run 1,000 at once on one machine. `webrail` uses a fast direct path by default and opens your local browser automatically whenever a page needs a login, security check, or visual review.
+Your agent reads a page or fills in a form one time, and `webrail` saves how. Repeats run without the model, signed in through your own Chrome on your own computer. What was measured, and against what, stands in the tables below. `webrail` uses a fast direct path by default and opens your local browser automatically whenever a page needs a login, security check, or visual review.
 
 - Website: https://webrail.dev
 - Hosted API & Remote MCP: https://api.webrail.dev
@@ -22,6 +22,14 @@ npx -y webrail run allbirds.com search_products --query "runner" --limit 5
 # 3. Read structured data from any public URL
 npx -y webrail read https://en.wikipedia.org/wiki/HTTP
 ```
+
+No Node.js on your computer? On macOS and Linux this installs `webrail` with a Node.js of its own, in your home folder and without administrator rights. After that, type `webrail` where the examples say `npx -y webrail`.
+
+```bash
+curl -fsSL https://webrail.dev/install.sh | sh
+```
+
+You can [read the script](https://webrail.dev/install.sh) first. The same line updates. With `| sh -s -- --uninstall` at its end it removes what it has installed and keeps your sign-ins.
 
 To watch an interactive local browser vs direct HTTPS form-fill race on `/demo/ap402`, launch Local Studio in its own terminal (`127.0.0.1:8788`, Ctrl+C to stop):
 
@@ -75,16 +83,16 @@ Head-to-head across 5 public, non-gated sites from WebVoyager's 15-site suite (1
 
 ## Connect to your agent (MCP)
 
-### Option A: `@playwright/mcp` 1-line drop-in (`webrail playwright-mcp`, 15 tools)
+### Option A: `@playwright/mcp` 1-line drop-in (`webrail playwright-mcp`, 16 tools)
 
-Exposes 10 compatible `browser_*` tools (`browser_navigate`, `browser_snapshot`, `browser_click`, `browser_type`, `browser_press_key`, `browser_select_option`, `browser_navigate_back`, `browser_wait_for`, `browser_take_screenshot`, `browser_close`) plus 5 native tools (`webrail_run`, `webrail_fanout`, `webrail_page_state`, `webrail_scan_site`, `webrail_repair`). Direct HTTPS runs first; a local browser launches only when a page needs JavaScript or login, including pages whose HTML still shows a placeholder such as `--` or "Loading". Cookies carry over from direct reads into the browser, and controls inside iframes get refs like any other. What your agent does in the browser is saved as an action when it closes the page or moves on, so the next time needs no browser (`WEBRAIL_LEARN=off` turns this off). Add `--session` to browse with sign-ins you saved with `webrail login`.
+Exposes 10 compatible `browser_*` tools (`browser_navigate`, `browser_snapshot`, `browser_click`, `browser_type`, `browser_press_key`, `browser_select_option`, `browser_navigate_back`, `browser_wait_for`, `browser_take_screenshot`, `browser_close`) plus 6 native tools (`webrail_run`, `webrail_code`, `webrail_fanout`, `webrail_page_state`, `webrail_scan_site`, `webrail_repair`). Direct HTTPS runs first; a local browser launches only when a page needs JavaScript or login, including pages whose HTML still shows a placeholder such as `--` or "Loading". Cookies carry over from direct reads into the browser, and controls inside iframes get refs like any other. What your agent does in the browser is saved as an action when it closes the page or moves on, so the next time needs no browser (`WEBRAIL_LEARN=off` turns this off). Add `--session` to browse with sign-ins you saved with `webrail login`.
 
 ```bash
 # Claude Code
 claude mcp add webrail -- npx -y webrail playwright-mcp
 ```
 
-### Option B: Native MCP (`webrail mcp`, 10 tools) & other clients
+### Option B: Native MCP (`webrail mcp`, 11 tools) & other clients
 
 ```bash
 # Codex CLI
@@ -100,7 +108,7 @@ npx -y webrail discover
 # https://api.webrail.dev/mcp  (Authorization: Bearer <your-api-key>)
 ```
 
-Native tools: `webrail_discover`, `webrail_run`, `webrail_fanout`, `webrail_page_state`, `webrail_scan_site`, `webrail_checkout`, `webrail_watch`, `webrail_learn`, `webrail_act`, and `webrail_repair`. See [docs/MCP_SETUP.md](./docs/MCP_SETUP.md) for full client configs.
+Native tools: `webrail_discover`, `webrail_run`, `webrail_code`, `webrail_fanout`, `webrail_page_state`, `webrail_scan_site`, `webrail_checkout`, `webrail_watch`, `webrail_learn`, `webrail_act`, and `webrail_repair`. See [docs/MCP_SETUP.md](./docs/MCP_SETUP.md) for full client configs.
 
 `npx -y webrail --help` lists every command by task. Add `--help` to any command for its options and examples.
 
@@ -157,7 +165,31 @@ A page is asked for plainly first, and a browser is opened only when that is not
 
 Two examples can still look alike where a third thing is different, so look at the first few answers for other things.
 
-## Do it once, repeat it with other values
+## Your agent does it once, webrail repeats it
+
+Ask your agent for something that comes again: "Set the priority of ticket 1042 to high, and remember how." It writes one short function with `webrail_code`, webrail does the task with it, and the function stays on your computer. From then on `webrail_run` does it with other values, and no model is asked. No key and no second AI is needed for this: the agent that you work with writes it.
+
+```json
+{ "domain": "desk.example.com", "intent": "set_priority", "params": { "ticket": "1043", "priority": "low" } }
+```
+
+- **Nothing is sent while it is being written.** webrail does everything up to the moment of sending and shows the agent what the site would get. Saving it does the task, once.
+- **The right record.** Right before something leaves, a second function reads from the site which record it is about. It is not told what was asked for. When the two differ, nothing is sent.
+- **Done means that the site shows it.** A third function looks at the site before and after. Without it there, the answer is `ok: false`.
+- **When the site has changed,** the run fails, says so, and hands the agent what it needs to write the function anew. Runs that still fit need no model.
+- **The function is locked in.** It runs in a process of its own without files, shell or other programs. Pages, requests and files go through webrail, under the rules of your `webrail.policy.json`.
+- **It stays with you.** Functions are kept in `~/.webrail/code` on your computer and are not shared.
+
+Where this does not hold:
+
+- **Kept back is what a page and its workers send.** Not kept back are a shared worker, the service worker of a site that you are signed in to, and a form that a page sends dozens of times in a moment.
+- **A site that puts a change in its own storage first** (Local Storage) can send it the next time it is opened.
+- **A site that hands out a new sign-in at each visit and keeps it in IndexedDB** can ask you to sign in again after your agent has looked around.
+- **An order or a table that a page saves row by row**, each to another address than the first and with pauses of 0.4 seconds or more, can be told as done before the last rows are there. Let the function that checks read the last row.
+
+You have a Playwright script already, for Node or Python? `npx -y webrail wrap script.mjs` (or `script.py`) runs it as it is, signed in where you are, and takes an empty result for a failure. See [docs/WRAP.md](./docs/WRAP.md).
+
+## Do it once by hand, repeat it with other values
 
 Let your agent do something on a page with `webrail_act`: put a product into the cart, fill in a form. When it is done, it finishes with the words on the page that say so, and the steps are saved:
 
@@ -262,7 +294,7 @@ A server without a saved sign-in can use a cookie or token from the vault instea
 | Share through | Plan | How it reaches the team |
 |---|---|---|
 | Git | Free | With the project, as above |
-| Your team space | Enterprise | Everyone runs `npx -y webrail init --key <team key>` once. After that `compile --private` syncs by itself (`"syncedToPrivateVault": true`). Add `--no-share` to keep an action on your computer |
+| Your team space | Enterprise | Everyone runs `npx -y webrail init --key <team key>` once, and `npx -y webrail account share-team on` to keep their private actions there. After that `compile --private` syncs by itself (`"syncedToPrivateVault": true`). Add `--no-share` to keep an action on your computer |
 | Your own registry server | Enterprise | The same, with `npx -y webrail init --registry https://registry.example.com --key <team key>` |
 
 ## Playwright SDK (Keep your existing code)
@@ -517,30 +549,31 @@ npx -y webrail serve --port 8787
 
 Good to know:
 
-- **Where it is kept**: sessions, passwords and passkeys are encrypted on your computer and never sent to webrail. On a Mac the key is in your login keychain, so a copy of the folder alone cannot be opened; elsewhere it is a file next to the data. The browser profile that `webrail login` keeps is protected only by your user account. Programs you run can read what you can read, so protect the computer itself, or set a passphrase (see Servers and containers). If the computer is lost, sign in again: your own password and passkeys at the site are not affected.
+- **Where it is kept**: sessions, passwords and passkeys are encrypted on your computer and never sent to webrail. On a Mac the key is in your login keychain and on Windows it is sealed for your Windows account (DPAPI), so a copy of the folder alone cannot be opened; elsewhere it is a file next to the data. The browser profile that `webrail login` keeps is protected only by your user account. Programs you run can read what you can read, so protect the computer itself, or set a passphrase (see Servers and containers). If the computer is lost, sign in again: your own password and passkeys at the site are not affected.
 - **Choosing the check yourself**: `--keepalive-url` should return 401 when signed out. If signed-out visitors get the same page, `keepalive` says so and does not count it as a live session; `--keepalive-expect "<text only signed-in users see>"` settles it.
+- **Notices and terms at the sign-in**: some sites show a notice each time, over the form or after the password, such as "This system is monitored". When webrail signs in again it presses what you pressed there the first time, also when the text has changed since. Where you have not shown it, it goes on with the only button, or your agent says once which button goes on. The rights that an app asks for at Google and other providers stay with you. In an app with only a few buttons one that you pressed right after signing in can be pressed once more, when the page you ended on is gone.
 - **Turning it off**: `WEBRAIL_NO_KEEPALIVE=1` stops the background visits.
 - **Failed sign-ins**: when a site turns the saved password down twice, webrail does not send it again until you save a new one or sign in yourself. This keeps a changed password from locking the account. After other failures it pauses (30 minutes, then longer). Either way the webhook is called once, with a resume link that works for 24 hours.
 - **403 is not a sign-out**: when the session is alive but the account lacks access, the run returns `PERMISSION_DENIED` and does not sign in again.
 - **Identity providers**: passwords are filled only on the site of `--login-url`. If signing in moves to another site, allow both on the secret: `webrail vault set app_portal.password --host app.example.com,login.example-idp.com`.
-- **Servers and containers**: by default, except on a Mac, the encryption key is a file next to the encrypted data. Set `WEBRAIL_VAULT_PASSPHRASE` and `WEBRAIL_SESSION_PASSPHRASE` before you store anything to use your own passphrase and no key file. Without a terminal, pipe the secret in: `printf %s "$PASSWORD" | npx -y webrail vault set app_portal.password --host app.example.com --stdin`.
+- **Servers and containers**: by default, except on a Mac and on Windows, the encryption key is a file next to the encrypted data. Set `WEBRAIL_VAULT_PASSPHRASE` and `WEBRAIL_SESSION_PASSPHRASE` before you store anything to use your own passphrase and no key file. Without a terminal, pipe the secret in: `printf %s "$PASSWORD" | npx -y webrail vault set app_portal.password --host app.example.com --stdin`.
 - **Mac keychain**: a key made by an earlier version moves to the keychain the first time it is used, and a folder with the name of the key file takes its place. Leave it there, and restart other programs that still run an earlier version: they stop with an error until then. A backup made before the move still holds the old key file. Over SSH the keychain is locked until you run `security unlock-keychain`. To keep the keys in files instead, set `WEBRAIL_KEYCHAIN=off` everywhere webrail runs, also in the settings of your MCP clients, and run `webrail session list` and `webrail vault list` once in Terminal on the Mac itself.
+- **Windows**: a key made by an earlier version is sealed the first time it is used. It is then in `vault.key.sealed` and `session.key.sealed`, and a folder with the name of the key file takes its place. Keep both. The background check of `webrail session autostart` starts anew by itself; restart other programs that still run an earlier version, because they cannot read the key. A backup made before still holds the old key file. Windows does not open the key over SSH, in another account or on another computer. To keep the keys in files instead, set `WEBRAIL_KEYCHAIN=off` in the same way as on a Mac.
 - **Python**: [examples/python_sidecar.py](./examples/python_sidecar.py) lists actions, reads a page and runs an action with `useSession`, using only the standard library.
-- **Browser Use and Python programs**: [python/](./python/README.md) holds a small helper. It needs webrail 1.4.8 or later.
 - **Scope**: cookies go only to the hosts they were issued for. Saved access tokens go only to the site that stored them and its own API hosts.
 
 ## Safe by default
 
 - **Zero-PCI (policy guardrail, not PCI DSS certification)**: Card numbers are refused in parameters, forms, and stored data, and the final payment button is always left to a person. For stores with a checkout for agents, `webrail_checkout` gets the final price and opens the store's page for them; on other sites `webrail_act` with `action: "pay"` shows them the page as it stands, in a window. Either way they pay there themselves and your agent learns the result.
-- **Local only**: Cookies, sessions, credentials, and traces stay on your machine (`0 bytes uploaded` in local mode). The one exception is a switch you turn on yourself: `webrail account report-writes on` adds the writes you make locally to your organisation's audit log (action name, time, result, amount and policy decision; never parameters, page content, cookies or addresses of internal sites). It is off by default. Local config (`~/.webrail/config.json`), encrypted credentials (`~/.webrail/vault.enc.json`, AES-256-GCM), encrypted portal sessions (`~/.webrail/sessions/`, AES-256-GCM, mode 0600), and optional browser profile state (`~/.webrail/chrome-profile`, mode 0700) are stored locally under `~/.webrail/`. Flight traces are stored locally in project-local `.webrail/traces/` when running inside a project (detected via `webrail.lock`, `webrail.policy.json`, `.webrail`, or `package.json`) and in `~/.webrail/traces/` outside a project (or overridden via `WEBRAIL_TRACES_DIR`).
+- **Local only**: Cookies, sessions, credentials, and traces stay on your machine (`0 bytes uploaded` in local mode). Private actions, such as those of sites you sign in to, stay there as well. Only switches that you turn on yourself change that: `webrail account share-team on` keeps private actions in your team's own space, and `webrail account report-writes on` adds the writes you make locally to your organisation's audit log (action name, time, result, amount and policy decision; never parameters, page content, cookies or addresses of internal sites). Both are off by default. Local config (`~/.webrail/config.json`), encrypted credentials (`~/.webrail/vault.enc.json`, AES-256-GCM), encrypted portal sessions (`~/.webrail/sessions/`, AES-256-GCM, mode 0600), and optional browser profile state (`~/.webrail/chrome-profile`, mode 0700) are stored locally under `~/.webrail/`. Flight traces are stored locally in project-local `.webrail/traces/` when running inside a project (detected via `webrail.lock`, `webrail.policy.json`, `.webrail`, or `package.json`) and in `~/.webrail/traces/` outside a project (or overridden via `WEBRAIL_TRACES_DIR`).
 - **Your logins stay on their own site**: A vault secret is sent only to the hosts you saved it for, a saved session only to its own site, and the `webrail login` browser profile is used only on sites you signed in to. Tool files in a project need `--session` before they can use a saved login.
 - **Write guardrails**: Supports `--dry-run`, `--idempotency-key` duplicate protection, per-run spend and write caps, and post-action receipt checks.
 - **Approval for hosted writes**: Set an amount in your account and every hosted write at or above it, or whose amount cannot be read, waits for a person. The agent gets the ID of the request and repeats the same call once it is approved. Approvers, admins and owners decide in the account page or with `webrail approvals list`, `approve <id>` and `deny <id>`; a Slack, Discord or JSON webhook can announce each request.
 - **Watch in browser**: Flip `--show-browser` (or the Studio toggle) anytime to watch or take over live in your own browser; stops before final submit unless `--auto-submit` is explicitly set.
-- **Zero-Eval & Strict SSRF Guard**: Saved workflows are declarative JSON only (no untrusted code execution). Private/LAN IPs, cloud metadata hosts (`169.254.169.254`, `metadata.google.internal`), and plaintext external `http://` pages are blocked (addresses on the default port are opened over `https://` instead), and browsers launched by webrail connect only to the address that was checked.
-- **Checks for people**: webrail never solves a CAPTCHA and never answers a check that asks whether you are a person. When a site refuses direct requests, a read goes on in a browser on your computer that is not on your screen, and on a Mac, once you have agreed, in a new tab behind the others of your own Chrome. When that is refused too, it stops and says so. No window comes up by itself, unless you set `WEBRAIL_WINDOW=1` for such sites. Some pages stay closed without you: Amazon `/product-reviews` asks for a sign-in, and Reddit closes its search to programs in its `robots.txt`.
-- **Offline & Privacy Controls**: Set `WEBRAIL_NO_AUTO_INIT=1` to opt out of auto-init, `WEBRAIL_OFFLINE=1` or `--offline` to block outbound traffic, and `WEBRAIL_DISABLE_SHARE=1` to disable public schema sharing. Internal addresses (private networks, names such as `intranet` or `vpn`, and subdomains your public site does not mention) are never sent to the registry, not even for a lookup. List your own in `WEBRAIL_PRIVATE_DOMAINS=acme.com,acme-tools.com`; use `WEBRAIL_TEAM_DOMAINS` for internal sites your team should share in its private space.
-- **Shared catalog**: After `webrail init`, public actions webrail builds or repairs for you are offered to the shared catalog. webrail sends the site, the request URL pattern (with fixed filters such as a category or a sort order), and the rules for reading the answer; search terms, descriptions, cookies, and results stay on your machine. An action whose address contains fixed values it cannot remove is not sent at all. The registry checks each action, and a maintainer reviews anything beyond a plain public read. A working action is never overwritten automatically: a broken one is replaced only by a version that takes the same inputs and returns the same fields and records. Your copy picks up the fix the next time it fails, `webrail account repairs` lists what was repaired for you, and a Slack, Discord or JSON webhook can tell your team. For this the registry keeps which actions your organisation fetched or ran on the hosted service, by day, for 180 days. Actions from a single contributor are labelled `community`. Use `--no-share` with `compile` or `run` to keep what it learns to yourself.
+- **Zero-Eval & Strict SSRF Guard**: Saved workflows are declarative JSON. Functions from `webrail_code` are written by your own agent and run closed off from your computer; nobody else gets them. A function that webrail offers for a public site was written and signed by webrail, and it can do nothing but read that site. Private/LAN IPs, cloud metadata hosts (`169.254.169.254`, `metadata.google.internal`), and plaintext external `http://` pages are blocked (addresses on the default port are opened over `https://` instead), and browsers launched by webrail connect only to the address that was checked.
+- **When a site refuses direct requests**, a read goes on in a browser on your computer that is not on your screen, and on a Mac, once you have agreed, in a new tab behind the others of your own Chrome. When that is refused too, it stops and says so. It never solves a CAPTCHA, that one is yours. No window comes up by itself, unless you set `WEBRAIL_WINDOW=1` for such sites. Some pages need you: Amazon `/product-reviews` asks for a sign-in, and Reddit closes its search to programs.
+- **Offline & Privacy Controls**: Set `WEBRAIL_NO_AUTO_INIT=1` to opt out of auto-init, `WEBRAIL_OFFLINE=1` or `--offline` to block outbound traffic, and `WEBRAIL_DISABLE_SHARE=1` to keep everything webrail saves on this computer. Internal addresses (private networks, names such as `intranet` or `vpn`, and subdomains your public site does not mention) are never sent to the registry, not even for a lookup. List your own in `WEBRAIL_PRIVATE_DOMAINS=acme.com,acme-tools.com`; use `WEBRAIL_TEAM_DOMAINS` for internal sites your team should share in its private space.
+- **Shared catalog**: When your agent has found out how to read a public page, its address goes to webrail, so that others find it faster. Before the first time it says so in one line. The address has blanks for every value that was given, for whatever stands in a setting, and for words that the site gives back as data: `https://example.com/search?q={{q}}`. Of a page without a blank only the front page of its site goes: `https://example.com/`. Beside that webrail is told that an action of the catalog stopped working, and that an action is missing on a public site, without its name. What was given, results, names, descriptions, cookies, saved actions and functions stay on your machine, and so does everything about internal sites, everything that can only be seen signed in, and addresses that belong to one person or customer, such as `jane.example-blogs.com`. Others do not see who sent an address. A working action of the catalog is never overwritten automatically: a broken one is replaced only by a version that takes the same inputs and returns the same fields and records. Your copy picks up the fix the next time it fails, `webrail account repairs` lists what was repaired for you, and a Slack, Discord or JSON webhook can tell your team. For this the registry keeps which actions your organisation fetched or ran on the hosted service, by day, for 180 days. To share nothing, set `WEBRAIL_DISABLE_SHARE=1`, add `--no-share` to a command or to `playwright-mcp` and `mcp` in the settings of your agent, or run `npx -y webrail init --no-share` once. A default install from before 1.5.0 shares nothing until it was given that line as well, and what was saved before is not sent.
 
 ## Pricing
 
@@ -550,6 +583,10 @@ Good to know:
 | **Enterprise** | **Custom** | We connect the portals your team uses. Unlimited private workflows & custom team seats, self-hosted registry control plane (SSO, RBAC, full CSV/JSON audit exports), dedicated engineering support, and contractual SLA. Email hello@webrail.dev. |
 
 Want to test webrail on your company's portals? Email hello@webrail.dev.
+
+## Contributing
+
+Pull requests are welcome. Please read the three points in [CONTRIBUTING.md](./CONTRIBUTING.md) first.
 
 ## License
 

@@ -125,7 +125,7 @@ export function returnsSameList(before: string[], after: string[], mayHaveGrown 
 
 /** Ends a sign-in, or changes something, in words that sites use for links. */
 export const NEVER_FOLLOW =
-  /(?:log|sign)[-_ ]?(?:out|off)|abmelden|kuendig|kündig|déconnexion|cerrar|logout|로그아웃|ログアウト|delete|remove|unsubscribe|cancel|deactivate|checkout|\/cart\b/i;
+  /(?:log|sign)[-_ ]?(?:out|off)|abmelden|kuendig|kündig|déconnexion|cerrar|logout|\uB85C\uADF8\uC544\uC6C3|\u30ED\u30B0\u30A2\u30A6\u30C8|delete|remove|unsubscribe|cancel|deactivate|checkout|\/cart\b/i;
 
 const MORE_OPERATIONS = new Set(
   ("accept decline deny mark unmark share sharing unshare start stop pause resume claim assign unassign move merge toggle set unset switch change undo redo use redeem apply launch run retry " +

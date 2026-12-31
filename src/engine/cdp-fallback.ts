@@ -3,6 +3,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { chromium, type Browser, type BrowserContext, type CDPSession, type Frame, type Page } from "playwright";
+import { WEBRAIL } from "../config/own-command.js";
+import { noBrowserStarted } from "./browser-start.js";
 import { getEgressProxy, introduceProxy, startEgressProxy, type EgressProxy } from "./egress-proxy.js";
 import {
   assertSafePublicUrl,
@@ -32,6 +34,7 @@ import {
 import {
   isSensitiveSecretValue,
 } from "../schema/blueprint.js";
+import { forgetStoredAside, putStoredBack, setStoredAside } from "./stored-by-sites.js";
 
 function scrubUrlForAxSnapshot(rawUrl: string): string {
   if (!rawUrl || rawUrl === "about:blank") return rawUrl;
@@ -50,6 +53,8 @@ export interface CompactAxNode {
   valuePreview?: string;
   disabled?: boolean;
   isSensitiveField?: boolean;
+  /** It is there and no scrolling brings it onto the screen: a menu or panel that is closed holds it. */
+  isAway?: boolean;
 }
 
 /** Hosts whose iframes hold card fields. Their contents are never read or operated. */
@@ -93,6 +98,8 @@ export interface PersistentProfileConnection {
   profileDir: string;
   /** Closes the persistent browser context cleanly without deleting saved cookies. */
   release: () => Promise<void>;
+  /** With `canTakeBack`: what sites write down for themselves is gone after the release, as if they had not been opened. */
+  takeBack: () => void;
 }
 
 const PROFILE_CHANNEL_FILE = ".webrail-channel";
@@ -125,7 +132,15 @@ async function lockProfile(profileDir: string, brief: boolean): Promise<() => vo
   const until = Date.now() + BRIEF_WAIT_MS;
   for (;;) {
     try {
-      return acquireProfileLock(profileDir, brief);
+      const unlock = acquireProfileLock(profileDir, brief);
+      try {
+        // Left by a program that ended before it could put this back. The browser is not opened with it.
+        if (!isBrowserIn(profileDir)) putStoredBack(profileDir);
+      } catch (why) {
+        unlock();
+        throw new Error(`PROFILE_NOT_READY: What a change that was not sent has left in the browser could not be taken out of ${profileDir}: ${why instanceof Error ? why.message : String(why)}`);
+      }
+      return unlock;
     } catch (err) {
       if (!(err instanceof ProfileBusy) || !err.briefly || Date.now() > until) throw err;
       await new Promise((r) => setTimeout(r, 250));
@@ -347,6 +362,106 @@ async function rememberUserAgent(page: Page, file: string): Promise<void> {
   }
 }
 
+/** How a kept browser is started, by whomever. */
+function switchesOf(profileDir: string, headless: boolean): { args: string[]; headless: boolean; chromiumSandbox: boolean; viewport: { width: number; height: number } } {
+  const disableSandbox = fs.existsSync("/.dockerenv") || process.env.WEBRAIL_CHROMIUM_NO_SANDBOX === "true";
+  const args = ["--disable-blink-features=AutomationControlled"];
+  // A sign-in made in a visible window is reused without one. The site must keep seeing the same
+  // browser, or it treats the session as moved to another device and ends it.
+  if (headless) {
+    try {
+      const saved = fs.readFileSync(path.join(profileDir, PROFILE_USER_AGENT_FILE), "utf-8").trim();
+      if (/^Mozilla\/[\x20-\x7e]{10,400}$/.test(saved)) args.push(`--user-agent=${saved}`);
+    } catch {
+      // not known yet
+    }
+  }
+  if (disableSandbox) args.push("--no-sandbox");
+  return { args, headless: headless || process.env.WEBRAIL_TEST_UNSEEN === "1", chromiumSandbox: !disableSandbox, viewport: { width: 1280, height: 860 } };
+}
+
+function pinnedChannelOf(profileDir: string): SupportedBrowserChannel | null {
+  try {
+    const raw = fs.readFileSync(path.join(profileDir, PROFILE_CHANNEL_FILE), "utf-8").trim();
+    return raw === "chromium" || raw === "chrome" || raw === "msedge" ? raw : null;
+  } catch {
+    return null;
+  }
+}
+
+export interface LentProfile {
+  /** What another program's Playwright has to be given so that the site sees the browser that it knows. */
+  how: { dir: string; options: Record<string, unknown>; first: string[] };
+  /** Gives the lock back, when the browser is gone. */
+  release: () => Promise<void>;
+}
+
+/** After the browser is closed: what sites have written down is undone. While it is still open, whoever opens it next does that. */
+async function undoStored(profileDir: string): Promise<void> {
+  for (const until = Date.now() + 5000; isBrowserIn(profileDir) && Date.now() < until; ) await new Promise((r) => setTimeout(r, 50));
+  if (!isBrowserIn(profileDir)) putStoredBack(profileDir);
+}
+
+/**
+ * The kept browser of the person for a program that opens it itself (`wrap/lend.ts`). Until `release` nobody else gets it.
+ * After a trial nothing stays of what sites have written down in it.
+ */
+export async function lendSavedProfile(opts: { headless?: boolean; isTrial?: boolean } = {}): Promise<LentProfile> {
+  const profileDir = getDefaultChromeProfileDir();
+  if (!hasSavedChromeProfile(profileDir)) throw new Error(`PROFILE_NOT_FOUND: No saved webrail browser profile found at ${profileDir}.`);
+  const releaseLock = await lockProfile(profileDir, false);
+  try {
+    if (opts.isTrial) setStoredAside(profileDir);
+    const egress = await startEgressProxy();
+    const { args, headless, chromiumSandbox, viewport } = switchesOf(profileDir, opts.headless ?? true);
+    const channel = pinnedChannelOf(profileDir) ?? "chromium";
+    return {
+      how: {
+        dir: profileDir,
+        options: {
+          // The browser file of webrail, for the other program may have brought another version of it.
+          ...(channel === "chromium" ? { executable_path: chromium.executablePath() } : { channel }),
+          args: [...args, ...(egress?.args ?? [])],
+          headless,
+          chromium_sandbox: chromiumSandbox,
+          viewport,
+          ...(egress ? { proxy: egress.proxy } : {}),
+        },
+        // See `introduceProxy`.
+        first: egress ? [egress.readyUrl, "about:blank"] : [],
+      },
+      release: async () => {
+        for (const until = Date.now() + 5000; isBrowserIn(profileDir) && Date.now() < until; ) await new Promise((r) => setTimeout(r, 100));
+        egress?.close();
+        if (opts.isTrial) await undoStored(profileDir).catch(() => {});
+        releaseLock();
+      },
+    };
+  } catch (err) {
+    releaseLock();
+    throw err;
+  }
+}
+
+/** Chromium leaves a link there that names its process, where links are known. */
+export function isBrowserIn(profileDir: string): boolean {
+  if (process.platform === "win32") {
+    try {
+      // Windows leaves this file to nobody else for writing as long as the browser runs, and it goes with it.
+      fs.closeSync(fs.openSync(path.join(profileDir, "lockfile"), "r+"));
+      return false;
+    } catch (err) {
+      return (err as NodeJS.ErrnoException).code !== "ENOENT";
+    }
+  }
+  try {
+    const pid = Number(fs.readlinkSync(path.join(profileDir, "SingletonLock")).split("-").at(-1));
+    return pid > 0 && isPidAlive(pid);
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Launches a Chromium persistent context backed by `~/.webrail/chrome-profile` (owner-only 0700).
  * Always uses the SAME full browser binary (`channel: "chromium"`, falling back to `"chrome"` / `"msedge"`,
@@ -363,11 +478,13 @@ export async function launchPersistentProfilePage(opts: {
   brief?: boolean;
   /** Whoever opens it waits for Ctrl+C and still has something to save and to say. Otherwise the browser ends the program. */
   endsItself?: boolean;
+  /** Whoever opens it may say afterwards that nothing was meant to happen. See stored-by-sites.ts. */
+  canTakeBack?: boolean;
 } = {}): Promise<PersistentProfileConnection> {
   const profileDir = opts.profileDir ? path.resolve(opts.profileDir) : getDefaultChromeProfileDir();
   if (opts.requireExisting && !hasSavedChromeProfile(profileDir)) {
     throw new Error(
-      `PROFILE_NOT_FOUND: No saved webrail browser profile found at ${profileDir}. Run \`npx webrail login [url]\` once in your terminal to sign in first.`,
+      `PROFILE_NOT_FOUND: No saved webrail browser profile found at ${profileDir}. Run \`${WEBRAIL} login [url]\` once in your terminal to sign in first.`,
     );
   }
   // Track whether the directory was absent or empty BEFORE launching so we NEVER auto-stamp
@@ -399,51 +516,24 @@ export async function launchPersistentProfilePage(opts: {
       // non-fatal marker write
     }
   }
-  const inContainer = fs.existsSync("/.dockerenv");
-  const disableSandbox = inContainer || process.env.WEBRAIL_CHROMIUM_NO_SANDBOX === "true";
-  const args = ["--disable-blink-features=AutomationControlled"];
-  // A sign-in made in a visible window is reused without one. The site must keep seeing the same
-  // browser, or it treats the session as moved to another device and ends it.
   const userAgentFile = path.join(profileDir, PROFILE_USER_AGENT_FILE);
-  if (opts.headless ?? true) {
-    try {
-      const saved = fs.readFileSync(userAgentFile, "utf-8").trim();
-      if (/^Mozilla\/[\x20-\x7e]{10,400}$/.test(saved)) args.push(`--user-agent=${saved}`);
-    } catch {
-      // not known yet
-    }
-  }
-  if (disableSandbox) {
-    args.push("--no-sandbox");
-  }
-  const baseLaunchOpts = {
-    headless: (opts.headless ?? true) || process.env.WEBRAIL_TEST_UNSEEN === "1",
-    chromiumSandbox: !disableSandbox,
-    viewport: { width: 1280, height: 860 },
-  };
+  const { args, ...baseLaunchOpts } = switchesOf(profileDir, opts.headless ?? true);
 
   // Pin the browser channel so headed `webrail login` and headless reuse always launch the exact same binary
   // (avoids Playwright's default headless-shell vs full-chromium cookie encryption mismatch!).
   const channelFile = path.join(profileDir, PROFILE_CHANNEL_FILE);
-  let pinnedChannel: SupportedBrowserChannel | null = null;
-  try {
-    const rawCh = fs.readFileSync(channelFile, "utf-8").trim();
-    if (rawCh === "chromium" || rawCh === "chrome" || rawCh === "msedge") {
-      pinnedChannel = rawCh;
-    }
-  } catch {
-    pinnedChannel = null;
-  }
+  const pinnedChannel = pinnedChannelOf(profileDir);
   const candidateChannels: SupportedBrowserChannel[] = pinnedChannel
     ? [pinnedChannel, ...(["chromium", "chrome", "msedge"] as const).filter((c) => c !== pinnedChannel)]
     : ["chromium", "chrome", "msedge"];
 
   let context: BrowserContext | null = null;
   let usedChannel: SupportedBrowserChannel | null = null;
-  let lastErr: unknown = null;
+  const failures: unknown[] = [];
   let page: Page;
   let egress: EgressProxy | null = null;
   try {
+    if (opts.canTakeBack) setStoredAside(profileDir);
     egress = await startEgressProxy();
     for (const channel of candidateChannels) {
       try {
@@ -458,7 +548,7 @@ export async function launchPersistentProfilePage(opts: {
         usedChannel = channel;
         break;
       } catch (chErr) {
-        lastErr = chErr;
+        failures.push(chErr);
         const chMsg = chErr instanceof Error ? chErr.message : String(chErr);
         if (/SingletonLock|profile.*in use|user data directory is already in use|ProcessSingleton/i.test(chMsg)) {
           throw new Error(
@@ -470,12 +560,7 @@ export async function launchPersistentProfilePage(opts: {
         }
       }
     }
-    if (!context) {
-      const msg = lastErr instanceof Error ? lastErr.message : String(lastErr ?? "");
-      throw new Error(
-        `No Chromium/Chrome browser found on this machine (${msg}). Install Google Chrome or run: npx playwright install chromium`,
-      );
-    }
+    if (!context) throw noBrowserStarted(failures);
     const isOwnedDir =
       wasEmptyOrNew || fs.existsSync(path.join(profileDir, PROFILE_MARKER_FILE));
     if (usedChannel && usedChannel !== pinnedChannel && isOwnedDir) {
@@ -498,6 +583,7 @@ export async function launchPersistentProfilePage(opts: {
   }
 
   let released = false;
+  let isTakenBack = false;
   const release = async () => {
     if (released) return;
     released = true;
@@ -518,12 +604,14 @@ export async function launchPersistentProfilePage(opts: {
         if (flushTimer) clearTimeout(flushTimer);
       }
       await context!.close().catch(() => {});
+      if (isTakenBack) await undoStored(profileDir);
+      else if (opts.canTakeBack) forgetStoredAside(profileDir);
     } finally {
       releaseLock();
     }
   };
 
-  return { context, page, profileDir, release };
+  return { context, page, profileDir, release, takeBack: () => void (isTakenBack = opts.canTakeBack === true) };
 }
 
 export type InteractiveProfileCloseReason =
@@ -1026,10 +1114,22 @@ function collectAxNodes({
     "[role='option']",
     "[onclick]",
     "label",
+    "[contenteditable]:not([contenteditable='false'])",
   ].join(",");
+  /** An editor with bold and lists is a box one can write in. The field it writes for stays in the form, unseen. */
+  const isEditor = (el: Element): boolean => (el as HTMLElement).isContentEditable && !/^(?:INPUT|TEXTAREA|SELECT)$/.test(el.tagName);
+  const writesFor = (el: Element): HTMLTextAreaElement | null => {
+    for (let box = el.parentElement, i = 0; box && i < 6; box = box.parentElement, i++) {
+      const fields = [...box.querySelectorAll("textarea")].filter((t) => !t.checkVisibility());
+      if (fields.length === 0) continue;
+      const editors = [...box.querySelectorAll("[contenteditable]")].filter((e) => isEditor(e) && !e.parentElement?.isContentEditable);
+      return fields.length === 1 && editors.length === 1 ? fields[0]! : null;
+    }
+    return null;
+  };
 
   const SENSITIVE_FIELD_RE =
-    /(?:cc-number|cc-csc|cc-exp|cc[_-]?num|card[-_ ]?num|credit[-_ ]?card|debit[-_ ]?card|cardholder|cvv|cvc|(?:^|[^a-z])csc(?:$|[^a-z])|card[_-]?csc|verification[_-]?value|security[-_ ]?code|\bpan\b|expir(?:ation|y)|password|passwd|passcode|otp|totp|ssn|token|api[-_ ]?key|secret|cookie|session|auth|bearer|카드\s*번호|보안\s*코드|유효\s*기간|카드\s*비밀번호|カード番号|セキュリティコード|卡号|安全码)/i;
+    /(?:cc-number|cc-csc|cc-exp|cc[_-]?num|card[-_ ]?num|credit[-_ ]?card|debit[-_ ]?card|cardholder|cvv|cvc|(?:^|[^a-z])csc(?:$|[^a-z])|card[_-]?csc|verification[_-]?value|security[-_ ]?code|\bpan\b|expir(?:ation|y)|password|passwd|passcode|otp|totp|ssn|token|api[-_ ]?key|secret|cookie|session|auth|bearer|\uCE74\uB4DC\s*\uBC88\uD638|\uBCF4\uC548\s*\uCF54\uB4DC|\uC720\uD6A8\s*\uAE30\uAC04|\uCE74\uB4DC\s*\uBE44\uBC00\uBC88\uD638|\u30AB\u30FC\u30C9\u756A\u53F7|\u30BB\u30AD\u30E5\u30EA\u30C6\u30A3\u30B3\u30FC\u30C9|\u5361\u53F7|\u5B89\u5168\u7801)/i;
 
   const results: Array<{
     ref: string;
@@ -1042,14 +1142,32 @@ function collectAxNodes({
     valuePreview?: string;
     disabled?: boolean;
     isSensitiveField?: boolean;
+    isAway?: boolean;
   }> = [];
+  const isAway = (el: Element): boolean => {
+    const r = el.getBoundingClientRect();
+    if (r.right + window.scrollX <= 0 || r.bottom + window.scrollY <= 0) return true;
+    for (let box = el.parentElement; box && box !== document.body; box = box.parentElement) {
+      const style = getComputedStyle(box);
+      if (style.position === "fixed" && (r.top >= innerHeight || r.bottom <= 0 || r.left >= innerWidth || r.right <= 0)) return true;
+      if (/hidden|clip/.test(style.overflow) && (box.clientHeight < 2 || box.clientWidth < 2)) return true;
+    }
+    return false;
+  };
   const seen = new Set<string>();
+  // What a person knows by the hand that the mouse becomes: it can be pressed, though the page calls it nothing.
+  const isPointed = (el: Element): boolean =>
+    el instanceof HTMLElement && getComputedStyle(el).cursor === "pointer" && el.parentElement !== null && getComputedStyle(el.parentElement).cursor !== "pointer" && !el.closest(selector) && !el.querySelector(selector);
+  // The field for a file is often hidden under a button of its own. A file can be put into it all the same.
+  const isFileField = (el: Element): boolean => el.matches("input[type='file']:not([disabled])");
   // Controls can be part of components with a tree of their own.
   const inTree = (root: Document | ShadowRoot): HTMLElement[] => {
     const all = [...root.querySelectorAll<HTMLElement>("*")];
-    return all.flatMap((el) => [...(el.matches(selector) ? [el] : []), ...(el.shadowRoot ? inTree(el.shadowRoot) : [])]);
+    return all.flatMap((el) => [...(el.matches(selector) || isPointed(el) ? [el] : []), ...(el.shadowRoot ? inTree(el.shadowRoot) : [])]);
   };
   let els = inTree(document).slice(0, 4_000).filter((el) => {
+    // What stands inside an editor is its text.
+    if (el.parentElement?.isContentEditable && !el.matches("a[href], button, input, select, textarea, [role='button']")) return false;
     // The words of an option stand for it where the option itself is hidden. Other labels are no controls.
     if (el.tagName === "LABEL") {
       const option = (el as HTMLLabelElement).control as HTMLInputElement | null;
@@ -1057,6 +1175,7 @@ function collectAxNodes({
       const size = option.getBoundingClientRect();
       if (size.width >= 2 && size.height >= 2 && option.checkVisibility({ opacityProperty: true, visibilityProperty: true })) return false;
     }
+    if (isFileField(el)) return true;
     const style = window.getComputedStyle(el);
     if (style.display === "none" || style.visibility === "hidden" || parseFloat(style.opacity || "1") === 0) return false;
     const rect = el.getBoundingClientRect();
@@ -1065,7 +1184,7 @@ function collectAxNodes({
   const wanted = find.toLowerCase().split(/\s+/).filter(Boolean);
   if (wanted.length > 0) {
     els = els.filter((el) => {
-      const said = [el.innerText ?? el.textContent, el.getAttribute("aria-label"), el.getAttribute("title"), el.getAttribute("placeholder"), ...[...((el as HTMLInputElement).labels ?? [])].map((l) => l.innerText), el.getAttribute("href"), (el as HTMLInputElement).type === "password" ? "" : (el as HTMLInputElement).value, ...[...el.querySelectorAll("img[alt]")].slice(0, 3).map((i) => i.getAttribute("alt"))].join(" ").toLowerCase();
+      const said = [el.innerText ?? el.textContent, ...(isEditor(el) ? [...(writesFor(el)?.labels ?? [])].map((l) => l.textContent) : []), el.getAttribute("aria-label"), el.getAttribute("title"), el.getAttribute("placeholder"), ...[...((el as HTMLInputElement).labels ?? [])].map((l) => l.innerText), el.getAttribute("href"), (el as HTMLInputElement).type === "password" ? "" : (el as HTMLInputElement).value, ...[...el.querySelectorAll("img[alt]")].slice(0, 3).map((i) => i.getAttribute("alt"))].join(" ").toLowerCase();
       return wanted.every((word) => said.includes(word));
     });
   }
@@ -1122,11 +1241,14 @@ function collectAxNodes({
         else if (t === "search") role = "searchbox";
         else if (t === "checkbox") role = "checkbox";
         else if (t === "radio") role = "radio";
+        else if (t === "file") role = "file field";
         else role = "textbox";
       } else if (tag === "textarea") role = "textbox";
       else if (tag === "select") role = "combobox";
       else if (/^h[1-3]$/.test(tag)) role = "heading";
       else if (tag === "label") role = ((el as HTMLLabelElement).control as HTMLInputElement).type;
+      else if (isEditor(el)) role = "textbox";
+      else if (!el.matches(selector)) role = "clickable";
     } else if (tag === "input") {
       inputType = (el.getAttribute("type") || "text").trim().toLowerCase();
     }
@@ -1152,7 +1274,9 @@ function collectAxNodes({
       .trim();
     const ariaLabel = elsewhere || el.getAttribute("aria-label") || behind?.getAttribute("aria-label") || "";
     const placeholder = el.getAttribute("placeholder") || "";
-    const inner = (el.innerText || el.textContent || "").replace(/\s+/g, " ").trim();
+    const written = isEditor(el) && role === "textbox";
+    const inner = written ? "" : (el.innerText || el.textContent || "").replace(/\s+/g, " ").trim();
+    if (written && !labelText) labelText = (writesFor(el)?.labels?.[0]?.textContent || el.getAttribute("data-placeholder") || "").replace(/\s+/g, " ").trim();
     const inputValueLabel =
       tag === "input" &&
       (inputType === "submit" ||
@@ -1201,6 +1325,7 @@ function collectAxNodes({
 
     let valuePreview: string | undefined;
     if (tag === "label") valuePreview = ((el as HTMLLabelElement).control as HTMLInputElement).checked ? "checked" : "unchecked";
+    if (written && !isSensitiveField) valuePreview = (el.innerText || "").replace(/\s+/g, " ").trim().slice(0, 48) || undefined;
     if (tag === "input" || tag === "textarea" || tag === "select") {
       if (inputType === "checkbox" || inputType === "radio") {
         valuePreview = (el as HTMLInputElement).checked ? "checked" : "unchecked";
@@ -1253,15 +1378,58 @@ function collectAxNodes({
       ...(valuePreview ? { valuePreview } : {}),
       ...(disabled ? { disabled } : {}),
       ...(isSensitiveField ? { isSensitiveField } : {}),
+      ...(isInteractive && !isFileField(el) && isAway(el) ? { isAway: true } : {}),
     });
   }
 
   const mainRoot =
     (document.querySelector("main, [role='main'], [role='status'], [role='alert']") as HTMLElement | null) ||
     document.body;
-  const visibleTextSnippet = ((mainRoot?.innerText || "").replace(/\s+/g, " ").trim()).slice(0, textChars);
+  const wholeText = (mainRoot?.innerText || "").replace(/\s+/g, " ").trim();
+  const visibleTextSnippet = wholeText.slice(0, textChars);
 
-  return { nodes: results, visibleTextSnippet, more: Math.max(0, total - els.length) };
+  // A record, a price or a date is no control. Read what stands on one line of the screen, as an eye does: a table can be made of two.
+  const rows: string[] = [];
+  if (wanted.length > 0) {
+    const pieces: Array<{ text: string; top: number; bottom: number; left: number; cell: HTMLTableCellElement | null }> = [];
+    const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+    const range = document.createRange();
+    for (let node = walker.nextNode(), n = 0; node && n < 20_000; node = walker.nextNode(), n++) {
+      const text = (node.nodeValue ?? "").replace(/\s+/g, " ").trim();
+      const parent = node.parentElement;
+      if (!text || !parent || parent.closest("script, style, noscript, textarea, select, option")) continue;
+      if (!parent.checkVisibility({ opacityProperty: true, visibilityProperty: true })) continue;
+      range.selectNodeContents(node);
+      const r = range.getBoundingClientRect();
+      if (r.width < 2 || r.height < 2) continue;
+      pieces.push({ text, top: r.top, bottom: r.bottom, left: r.left, cell: parent.closest("td, th") });
+    }
+    const used = new Set<number>();
+    for (let i = 0; i < pieces.length && rows.length < 12; i++) {
+      const at = pieces[i]!;
+      if (used.has(i) || !wanted.some((word) => at.text.toLowerCase().includes(word))) continue;
+      const middle = (at.top + at.bottom) / 2;
+      const line = pieces
+        .map((p, k) => ({ p, k }))
+        .filter(({ p }) => p === at || (p.top <= middle && p.bottom >= middle && p.bottom - p.top <= 3 * (at.bottom - at.top)))
+        .sort((a, b) => a.p.left - b.p.left);
+      const said = line.map(({ p }) => p.text).join(" ").toLowerCase();
+      if (!wanted.every((word) => said.includes(word))) continue;
+      for (const { k } of line) used.add(k);
+      rows.push(
+        line
+          .map(({ p }) => {
+            const table = p.cell?.closest("table");
+            const head = p.cell?.tagName === "TD" ? (table?.tHead?.rows[table.tHead.rows.length - 1]?.cells[p.cell.cellIndex]?.innerText ?? "").replace(/\s+/g, " ").trim().slice(0, 24) : "";
+            return `${head && head !== p.text ? `${head}: ` : ""}${p.text.slice(0, 160)}`;
+          })
+          .join(" | ")
+          .slice(0, 400),
+      );
+    }
+  }
+
+  return { nodes: results, visibleTextSnippet, rows, moreText: Math.max(0, wholeText.length - textChars), more: Math.max(0, total - els.length) };
 }
 
 /** What a picture is made of can carry a key, as an address of it or as the name of a button that copies one. */
@@ -1293,7 +1461,7 @@ function cleanAxNode({ visibleText, ...n }: CompactAxNode & { visibleText?: stri
 function formatAxNode(n: CompactAxNode): string {
   const extra = n.href ? ` (${n.href})` : n.inputType ? ` [${n.inputType}]` : "";
   const val = n.valuePreview ? ` = "${n.valuePreview}"` : "";
-  return `[${n.ref}] ${n.role}: ${n.hint ? `(${n.hint})` : n.name}${extra}${val}${n.disabled ? " [disabled]" : ""}`;
+  return `[${n.ref}] ${n.role}: ${n.hint ? `(${n.hint})` : n.name}${extra}${val}${n.disabled ? " [disabled]" : ""}${n.isAway ? " [not on the screen]" : ""}`;
 }
 
 /** The frames that a person sees, as far as they have an address of their own. */
@@ -1393,8 +1561,10 @@ export async function captureCompactAxTree(
 
   const rawData = await page
     .evaluate(collectAxNodes, { limit: maxNodes, firstRef: 1, textChars: 280, keep: !opts.includeFrames, ...(opts.find ? { find: opts.find } : {}) })
-    .catch(() => ({ nodes: [] as CompactAxNode[], visibleTextSnippet: "", more: 0 }));
+    .catch(() => ({ nodes: [] as CompactAxNode[], visibleTextSnippet: "", rows: [] as string[], moreText: 0, more: 0 }));
 
+  // Half a page looks to a reader like a page that has nothing on it.
+  const isLoading = await page.evaluate(() => document.readyState !== "complete").catch(() => true);
   const given = new Set<string>();
   const nodes: CompactAxNode[] = cleanAxNodes(rawData.nodes, given);
   const visibleTextSnippet = cleanAxText(rawData.visibleTextSnippet) || undefined;
@@ -1408,7 +1578,11 @@ export async function captureCompactAxTree(
     `# ${title || url}`,
     `url: ${url}`,
     ...(visibleTextSnippet ? [`text: ${visibleTextSnippet}`] : []),
+    ...(rawData.moreText > 0 && !opts.find ? [`(${rawData.moreText} more characters of text are not shown. To read the lines and table rows with certain words, take a snapshot with find)`] : []),
+    ...rawData.rows.map((row) => `line: ${withoutSecrets(cleanAxText(row))}`),
     ...nodes.map(formatAxNode),
+    ...(nodes.some((n) => n.role === "file field") ? ["(file field: put a file into it with action='attach', this ref and file, the path)"] : []),
+    ...(nodes.some((n) => n.isAway) ? ["([not on the screen]: a menu or panel that is closed holds it. Press what opens that first.)"] : []),
     ...(rawData.more > 0 ? [`(${rawData.more} more, mostly links of menus and lists, are not shown. Take a snapshot with find to see those with certain words, such as find: "cart")`] : []),
     ...frames.flatMap((f) => [
       `iframe: ${f.url}`,
@@ -1416,6 +1590,7 @@ export async function captureCompactAxTree(
       ...f.nodes.map(formatAxNode),
     ]),
     // Without this an agent looks for a form that a person has before their eyes, and is never told where it is.
+    ...(isLoading ? ["(The page is still loading, and more may come. When something is missing here, take a snapshot: it waits for the page.)"] : []),
     ...unread.map(({ ref, url }) => `[${ref}] iframe: ${url} (a page inside this page; its content is not listed here. To work in it, open it with action='open', this sessionId and this ref)`),
   ];
   const compactText = lines.join("\n");

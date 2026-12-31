@@ -1,4 +1,5 @@
 import { parseArgs, type ParseArgsConfig } from "node:util";
+import { WEBRAIL } from "../config/own-command.js";
 import { isOfflineEnv, normalizeRegistryOrigin, resolveRuntimeConnection } from "../config/user-config.js";
 
 /** An error with a stable code for `--json` and a next step for people. */
@@ -28,7 +29,7 @@ export function connectAccount(): AccountConnection {
     throw new CliError(
       "No account is connected on this machine.",
       "AUTH_NOT_CONFIGURED",
-      "Run `npx webrail init --key <apiKey>` with a key from your organisation, or `npx webrail init` for a new account.",
+      `Run \`${WEBRAIL} init --key <apiKey>\` with a key from your organisation, or \`${WEBRAIL} init\` for a new account.`,
     );
   }
   const base = registryUrl.replace(/\/+$/, "");
