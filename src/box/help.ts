@@ -1,10 +1,33 @@
+import { WEBRAIL } from "../config/own-command.js";
+import { compilerAgent } from "./ask-model.js";
 import { hasDone } from "./first-job.js";
-import { keepWithNewCheck, repairCode, whetherItStands, type Why } from "./repair-code.js";
+import { keepWithNewCheck, placeOf, repairCode, whetherItStands, whyItFailed, WHY_NOT, type Why } from "./repair-code.js";
+import { learnFrom, runSaved } from "./run-saved.js";
 import { findCode, putBack, runCode, type CodeParams, type CodeRun, type RunCodeOptions, type SavedCode } from "./saved-code.js";
+import { signInNow, type SignInNow } from "./sign-in-again.js";
 
 export interface Helped {
   run: CodeRun;
   repair: Record<string, unknown>;
+}
+
+const signedOut = (saved: SavedCode, run: CodeRun, now: Extract<SignInNow, { is: "ended" }>, profile?: string): Helped => ({
+  run: { ...run, errorCode: "AUTH_REQUIRED", error: `${saved.domain} has signed the user out, and webrail could not sign in again by itself.${now.say ? ` ${now.say}` : ""}` },
+  repair: { repaired: false, why: `the sign-in has ended. The user signs in again with: ${WEBRAIL} login https://${saved.domain}${profile && profile !== "default" ? ` --profile ${profile}` : ""}` },
+});
+
+/**
+ * The function needs the sign-in of the person, and nothing has been sent. Whether that has ended is asked of the site before
+ * anybody looks for a fault in the function, and before the same is waited for once more.
+ */
+async function afterTheSignIn(saved: SavedCode, params: CodeParams, stuck: CodeRun, opts: RunCodeOptions, isSeen: boolean): Promise<Helped | { run: CodeRun; isOther: true }> {
+  const now = await signInNow(saved, opts, isSeen);
+  if (now.is === "ended") return signedOut(saved, stuck, now, opts.profile);
+  if (stuck.began || (now.is === "other" && !stuck.ranOut)) return { run: stuck, isOther: true };
+  const again = await runSaved(saved, params, opts);
+  const run: CodeRun = { ...again, ms: stuck.ms + again.ms, ...(now.is === "back" ? { signedInAgain: true as const } : { first: stuck.error ?? "no answer" }) };
+  learnFrom(saved, run, params, opts.profile);
+  return run.ok ? { run, repair: {} } : { run, isOther: true };
 }
 
 /**
@@ -15,24 +38,40 @@ export async function helpWith(saved: SavedCode, params: CodeParams, stuck: Code
   let run = stuck;
   let repair: Record<string, unknown> = { repaired: false };
   let sentBy = saved;
+  if (why === "ask-the-site") {
+    // That this page asks for a sign-in somebody has seen before.
+    const isSeen = run.page !== undefined && saved.signedOutAt === placeOf(run.page.url);
+    const r = await afterTheSignIn(saved, params, run, opts, isSeen);
+    if (!("isOther" in r)) return r;
+    run = r.run;
+    saved = findCode(saved.domain, saved.intent) ?? saved;
+    sentBy = saved;
+    why = await whyItFailed(saved, params, run, opts);
+    if (why === "input" || why === "site" || why === "sign-in") return { run, repair: { repaired: false, why: WHY_NOT[why] } };
+    if (!compilerAgent()) return { run, repair: {} };
+  }
   const later: (() => Promise<unknown>)[] = [];
   if (why === "changed" || why === "not-sure") {
     const r = await repairCode(saved, params, run, opts);
     repair = { repaired: r.repaired, why: r.why, ...(r.proof ? { proof: r.proof } : {}), seconds: Math.round(r.ms / 1000) };
     if (r.run) run = r.run;
     if (r.sentBy) sentBy = r.sentBy;
-    if (r.isSignedOut) run = { ...run, errorCode: "AUTH_REQUIRED" };
+    if (r.isSignedOut) {
+      const back = await afterTheSignIn(findCode(saved.domain, saved.intent) ?? saved, params, run, opts, true);
+      if (!("isOther" in back)) return back;
+      run = back.run;
+    }
     if (r.afterwards) later.push(r.afterwards);
   }
   // Something was sent, and nobody saw whether it was done. Before a person is called an AI goes and looks.
   if (!run.ok && run.sent) {
-    const look = await whetherItStands(saved, params, run);
+    const look = await whetherItStands(saved, params, run, opts.profile);
     repair = { ...repair, looked: look.because, ...(look.stands === false ? { sentAgain: true } : {}) };
     if (look.stands === true) {
       // Otherwise an AI would have to look each time.
       const sent = run;
       if (sent.errorCode === "SENT_NOT_SEEN") later.push(async () => {
-        if ((await keepWithNewCheck(sentBy, params, look, sent)) !== null) return;
+        if ((await keepWithNewCheck(sentBy, params, look, sent, opts.profile)) !== null) return;
         const now = findCode(saved.domain, saved.intent);
         if (now) hasDone(now, sent, params, true);
       });

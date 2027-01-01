@@ -348,6 +348,8 @@ export interface RemoteSyncHooks {
     includeInputs?: boolean;
   }) => Promise<RemoteActionSummary[]>;
   summary?: () => Promise<RemoteCatalogSummary | null>;
+  /** Why the last question got no answer. Then nobody knows whether the catalog has the action. */
+  notReached?: () => Promise<string | null>;
   /** Tells everybody's registry the address of a public action, with blanks. Nothing else of it is sent. */
   push?: (bp: Blueprint) => Promise<boolean>;
   /** The same as `push`, and says what became of it. */
@@ -2856,6 +2858,7 @@ export class WebRailRunner {
       }
       const availableIntents = Array.from(siblingIntents).sort();
       const firstIntent = availableIntents[0];
+      const unreached = offline ? null : ((await this.sync?.notReached?.().catch(() => null)) ?? null);
       const recoveryHint =
         availableIntents.length > 0
           ? `Blueprint "${domain}/${intent}" not found. Available on ${domain}: ${availableIntents.slice(0, 10).join(", ")}. Or call webrail_learn to compile a new action.`
@@ -2886,7 +2889,7 @@ export class WebRailRunner {
         estimatedCostUsd: 0,
         items: [],
         errorCode: "BLUEPRINT_NOT_FOUND",
-        error: discoveryNote ?? `No blueprint found for ${domain}/${intent}. Run \`${WEBRAIL} compile <url> <intent>\` or call \`webrail_learn\` to compile this site.`,
+        error: discoveryNote ?? (unreached && availableIntents.length === 0 ? `The shared catalog could not be asked (${unreached}), so webrail does not know whether it has ${domain}/${intent}. Try again in a moment.` : undefined) ?? `No blueprint found for ${domain}/${intent}. Run \`${WEBRAIL} compile <url> <intent>\` or call \`webrail_learn\` to compile this site.`,
         recoveryHint,
         ...(firstIntent
           ? {

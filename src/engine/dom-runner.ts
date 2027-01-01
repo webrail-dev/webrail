@@ -1067,10 +1067,10 @@ async function stageDownloadFromPlaywrightPageCore(
       throw err;
     });
     throwIfAborted(input.signal);
-    if (isShown && !(bodyBuf && detectBinaryContent(ct, cd, bodyBuf).isBinary)) {
+    if (isShown && !(bodyBuf?.byteLength && detectBinaryContent(ct, cd, bodyBuf).isBinary)) {
       // A browser with a window shows a PDF in a viewer of its own and hands out that page, not the file.
       // The file is asked for once more then, in the same session.
-      return await stageDownloadFromPlaywrightPageCore({ ...input, url: resUrl, selector: undefined, onBeforeTransmit: undefined });
+      return await stageDownloadFromPlaywrightPageCore({ ...input, url: resUrl, selector: undefined, onBeforeTransmit: undefined, expectedContentTypes: input.expectedContentTypes?.filter((type) => !/html/i.test(type)) });
     }
     if (bodyBuf!.byteLength > maxBytes) {
       throw new Error(

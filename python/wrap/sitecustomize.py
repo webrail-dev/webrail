@@ -559,6 +559,47 @@ class Lent:
             pass
 
 
+def keeps_bound_sign_ins(folder):
+    """Where the browser ties a sign-in to itself it writes the site of it into this file."""
+    for inner in ("", "Network"):
+        try:
+            with open(os.path.join(folder, "Default", inner, "Device Bound Sessions"), "rb") as f:
+                if b"https://" in f.read():
+                    return True
+        except OSError:
+            pass
+    return False
+
+
+def wait_out_proofs(context, page, folder):
+    """Beside such a sign-in stands a proof that ends soon and that the browser renews. A page that is opened in its last
+    moment would come too late with it, and a strict site ends the sign-in. As `bound-sign-in.ts` does it."""
+    import time
+
+    if not keeps_bound_sign_ins(folder):
+        return
+    try:
+        cdp = yield context.new_cdp_session(page)
+        known = []
+        cdp.on("Network.deviceBoundSessionsAdded", lambda e: known.extend(e.get("sessions") or []))
+        yield cdp.send("Network.enable")
+        yield cdp.send("Network.enableDeviceBoundSessions", {"enable": True})
+        for _ in range(40):
+            if known:
+                break
+            yield page.wait_for_timeout(50)
+        proofs = {(c["name"], c["domain"].lstrip("."), c["path"]) for s in known for c in s.get("cookieCravings") or []}
+        cookies = yield context.cookies()
+        left = [c["expires"] - time.time() for c in cookies if (c["name"], c["domain"].lstrip("."), c["path"]) in proofs]
+        left = [seconds for seconds in left if 0 < seconds < 5]
+        if left:
+            yield page.wait_for_timeout(max(left) * 1000 + 50)
+        yield cdp.detach()
+    except Exception:
+        # an older browser does not know the question
+        pass
+
+
 def opening(watch, kind, start, headless):
     """The steps of opening it, for both forms of Playwright. Each `yield` is something to wait for."""
     lent = yield lambda: Lent(watch.plan, headless)
@@ -567,6 +608,7 @@ def opening(watch, kind, start, headless):
         watch.is_opening = True
         context = yield start(kind, lent.how["dir"], **lent.how["options"])
         page = context.pages[0] if context.pages else (yield context.new_page())
+        yield from wait_out_proofs(context, page, lent.how["dir"])
         for url in lent.how["first"]:
             try:
                 yield page.goto(url, wait_until="commit", timeout=5000)

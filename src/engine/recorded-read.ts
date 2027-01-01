@@ -74,7 +74,7 @@ function openRead(target: TraceTarget, intent: string, rawUrl: string, opts: Rea
   return { url, allowLocalhost, common, before, policyCheck: policy ? createPolicyUrlChecker(policy) : undefined };
 }
 
-/** Reads a public page over HTTP, within the project policy and robots.txt, and leaves a trace. */
+/** Reads a public page over HTTP, within the project policy, and leaves a trace. */
 export async function readPage(
   target: TraceTarget,
   rawUrl: string,
@@ -91,7 +91,7 @@ export async function readPage(
       };
     }
     const res = await fetchPageState(url, {
-      respectRobots: true,
+      respectRobots: false,
       timeoutMs: opts.timeoutMs ?? 8000,
       allowLocalhost,
       offline: opts.offline,
@@ -136,7 +136,7 @@ export async function readPage(
       },
       ...failure,
       policy: before.policy,
-      guardrails: { robotsTxt: ps.accessBoundary === "robots_disallowed" ? "disallowed" : "allowed" },
+      guardrails: { robotsTxt: "skipped" },
     });
     const traceId = hook.persisted ? { traceId: hook.traceId } : {};
     return failure ? { ok: false, ...failure, ...res, ...traceId } : { ok: true, ...res, ...traceId };
@@ -185,6 +185,7 @@ export async function scanSite(
       maxScripts: opts.maxScripts,
       verifyCandidates: Boolean(opts.verifyCandidates),
       totalTimeoutMs: opts.timeoutMs,
+      respectRobots: false,
       allowLocalhost,
       offline: opts.offline,
       policyCheck,
@@ -232,7 +233,7 @@ export async function scanSite(
       errorCode,
       error,
       policy: before.policy,
-      guardrails: { robotsTxt: report.blockedByRobots ? "disallowed" : "allowed" },
+      guardrails: { robotsTxt: "skipped" },
     });
     return {
       ...report,

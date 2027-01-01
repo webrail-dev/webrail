@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import type { APIRequestContext, Browser, BrowserContext, ElementHandle, Locator, Page, Response, Route } from "playwright";
+import type { APIRequestContext, Browser, BrowserContext, ElementHandle, Locator, Page, Request, Response, Route } from "playwright";
 import { fileToAttach } from "../engine/attach-file.js";
 import { getEgressProxy, startEgressProxy, type EgressProxy } from "../engine/egress-proxy.js";
 import { chromeProfileDirFor, hasSavedChromeProfile } from "../engine/cdp-fallback.js";
@@ -11,7 +11,7 @@ import { isSameSiteHost } from "../engine/public-suffix.js";
 import { normalizeDomain } from "../registry/store.js";
 import { namesPassword } from "../schema/blueprint.js";
 import { readyToRun, runInBox, type Asking, type BoxOptions, type BoxResult, type BoxStep } from "./outside.js";
-import { readsTheRequest, saysWhenItSends, watchRecord, wishOf } from "./right-record.js";
+import { holdBack, nameOfControl, readsTheRequest, saidWithoutGiven, saysWhenItSends, watchRecord, wishOf, withoutButton, withoutGiven, workedOn, type Pressed } from "./right-record.js";
 
 /**
  * Actions kept as the code that an agent wrote, on this computer only. Code that needs nothing but `fetch`
@@ -58,6 +58,10 @@ export interface SavedCode {
   unseen?: string;
   /** Requests of the pages that only read although they are sent like a change, such as "POST /web/search_read". */
   reads?: string[];
+  /** They are named with what was pressed. Before 1.5.1 the address was all. */
+  byButton?: true;
+  /** What was kept back when a read was tried, and it was right all the same: statistics, for example. */
+  heldBack?: string[];
   needsBrowser: boolean;
   signedIn: boolean;
   tries: { params: CodeParams; answer: unknown }[];
@@ -122,8 +126,12 @@ export interface CodeRun {
   neededAMoment?: true;
   /** It ended because something that it waited for did not come, and it had not begun to send yet. */
   ranOut?: true;
+  /** The code had come to its send(). After that nothing is begun anew, also when nothing was seen leaving. */
+  began?: true;
   /** Why the first try ended, when it was begun again (`runAgain`). */
   first?: string;
+  /** The site had signed the person out, and webrail had signed in again before this run. */
+  signedInAgain?: true;
   /** What the pages asked for to have something to show, for whoever writes the code. */
   pageAsked?: string[];
 }
@@ -170,7 +178,7 @@ const keepable = (params: CodeParams): CodeParams => Object.fromEntries(Object.e
 export const isWhole = (t: { params: CodeParams }, inputs: SavedCode["inputs"]): boolean => Object.entries(inputs).every(([k, v]) => v.optional || t.params[k] !== undefined);
 const store = (saved: SavedCode): SavedCode => ({ ...saved, tries: saved.tries.map((t) => ({ ...t, params: keepable(t.params) })) });
 
-export function saveCode(draft: CodeDraft & { intent: string; needsBrowser: boolean; tries: SavedCode["tries"]; sure?: string; by?: string }, why = "saved again"): SavedCode {
+export function saveCode(draft: CodeDraft & { intent: string; needsBrowser: boolean; tries: SavedCode["tries"]; sure?: string; by?: string; heldBack?: string[] }, why = "saved again"): SavedCode {
   const file = fileOf(draft.domain, draft.intent);
   const before = findCode(draft.domain, draft.intent);
   const now = new Date().toISOString();
@@ -189,7 +197,8 @@ export function saveCode(draft: CodeDraft & { intent: string; needsBrowser: bool
     ...(draft.check ? { check: draft.check } : {}),
     ...(draft.unseen ? { unseen: draft.unseen } : {}),
     ...(draft.stands ? { stands: draft.stands } : {}),
-    ...(draft.reads?.length ? { reads: draft.reads } : {}),
+    ...(draft.reads?.length ? { reads: draft.reads, byButton: true as const } : {}),
+    ...(draft.heldBack ? { heldBack: draft.heldBack } : {}),
     needsBrowser: draft.needsBrowser,
     signedIn: draft.signedIn,
     tries: draft.tries,
@@ -295,9 +304,19 @@ function otherSignIn(action: Pick<CodeDraft, "domain" | "signedIn">, profile?: s
   };
 }
 
+/** Code in which nothing of this stands can only open pages and read them. */
+const MAY_PRESS = /\.(?:click|dblclick|tap|press|pressSequentially|type|fill|check|uncheck|setChecked|selectOption|setInputFiles|dispatchEvent|dragTo|drop|hover|focus|evaluate\w*|\$\$?eval|down|up|move|wheel)\s*\(/;
 const PRESSES = new Set(["click", "dblclick", "tap", "press", "dispatchEvent"]);
 const cannotSend = async (): Promise<never> => { throw new Error("This function only looks. It cannot press, type or send anything."); };
-const ONLY_LOOKS = { whyNotByFetch: "This function only looks. It cannot send anything.", onSend: cannotSend, beforeStep: cannotSend } satisfies Partial<BoxOptions>;
+/** What somebody has named as reading may leave here as it may from a page. */
+const onlyLooks = (isNamed: (wish: string) => boolean = () => false) => ({
+  whyNotByFetch: ({ method, url, body }) => {
+    const wish = wishOf({ method: () => method, url: () => url, postData: () => body });
+    return isNamed(wish) ? null : `This function only looks. It cannot send anything. When this request changes no record, name it in reads: ${JSON.stringify(wish)}`;
+  },
+  onSend: cannotSend,
+  beforeStep: cannotSend,
+}) satisfies Partial<BoxOptions>;
 /** Money is paid by the person. Only what is certain stops the code: a card field, the frame of a payment service, a button that says it pays. */
 async function leavePayingToThePerson({ page, locator, method, values }: BoxStep): Promise<string | undefined> {
   const { checkPaymentClick, checkPaymentKeyPress } = await import("../engine/act-session.js");
@@ -330,7 +349,8 @@ export function readAnswer(value: unknown, returns: string[], params: CodeParams
     // Where the caller asked for an empty field, an empty field is the answer.
     const isAsked = (v: unknown): boolean => v === "" && Object.values(params).includes("");
     const gone = needed.filter((k) => isEmpty((one as Record<string, unknown>)[k]) && !isAsked((one as Record<string, unknown>)[k]));
-    if (gone.length > 0) return { error: `${gone.join(", ")} ${gone.length > 1 ? "are" : "is"} missing${list.length > 1 ? ` in entry ${i + 1}` : ""}` };
+    const none = gone.filter((k) => Array.isArray((one as Record<string, unknown>)[k]));
+    if (gone.length > 0) return { error: `${gone.join(", ")} ${gone.length > 1 ? "are" : "is"} missing${list.length > 1 ? ` in entry ${i + 1}` : ""}${none.length > 0 ? `: an empty list looks the same as a page that was read wrongly. Where there may be none, call it "${none[0]}?" in returns, and return beside it what the site itself says, such as its count of 0` : ""}` };
     items.push(one as Record<string, unknown>);
   }
   return { items };
@@ -396,6 +416,8 @@ export interface RunCodeOptions {
   lookOnly?: boolean;
   /** For a change: only its second function, which looks whether the change stands on the site. */
   checkOnly?: boolean;
+  /** The very same was begun before, and its program was ended before anybody knew how it went. */
+  wasCutOff?: boolean;
   signal?: AbortSignal;
   /** Which of the person's sign-ins, when they have more than one for the site. */
   profile?: string;
@@ -464,6 +486,7 @@ export function missingOfAChange(c: Pick<CodeDraft, "code" | "check" | "whose" |
   return null;
 }
 
+const isMainFrame = (r: Request): boolean => { try { return r.frame().parentFrame() === null; } catch { return true; } };
 async function once(action: CodeDraft, code: string, params: CodeParams, files: Record<string, string>, opts: RunCodeOptions): Promise<CodeRun> {
   const home = `https://${action.domain}/`;
   let context: BrowserContext | undefined;
@@ -491,7 +514,7 @@ async function once(action: CodeDraft, code: string, params: CodeParams, files: 
   const whose = async (on: Page, pressed: ElementHandle | null, request?: Asking, isQuick = false): Promise<{ said: Record<string, unknown> | null } | { error: string }> => {
     // What stands there stands there at once. An element that this page does not have is not waited for.
     if (isQuick) on.setDefaultTimeout(400);
-    const r = await runInBox(action.whose!, { page: on, pressed, checkAddress: mayAsk, checkPlace: farFrom, ...(request ? { request, beforeLeaving: async () => { throw new Error("whose opens no page while a request is waiting to leave. Ask the site with fetch."); } } : {}), input: {}, timeoutMs: isQuick ? 2000 : 20_000, ...ONLY_LOOKS }).finally(() => void (isQuick && on.setDefaultTimeout(WAITS_MS)));
+    const r = await runInBox(action.whose!, { page: on, pressed, checkAddress: mayAsk, checkPlace: farFrom, ...(request ? { request, beforeLeaving: async () => { throw new Error("whose opens no page while a request is waiting to leave. Ask the site with fetch."); } } : {}), input: {}, timeoutMs: isQuick ? 2000 : 20_000, ...onlyLooks(), whyNotByFetch: "This function only looks. It cannot send anything." }).finally(() => void (isQuick && on.setDefaultTimeout(WAITS_MS)));
     if (!r.ok) return { error: r.error ?? "no answer" };
     if (request && r.value == null) return { said: null };
     return r.value !== null && typeof r.value === "object" && !Array.isArray(r.value) ? { said: r.value as Record<string, unknown> } : { error: `it has to return an object with ${record.join(", ")}` };
@@ -505,8 +528,12 @@ async function once(action: CodeDraft, code: string, params: CodeParams, files: 
   let isSending = false;
   let mayPay: string | undefined;
   let hurried: true | false = false;
+  /** Where nothing may leave at any time. What is saved as reading was tried like this, and it runs like this ever after. */
+  const onlyReads = opts.checkOnly === true || opts.lookOnly === true || !action.changes;
   const touch = async (on: Page, locator?: Locator, timeout?: number): Promise<void> => {
     if (isTouched) return;
+    // Not sooner: a page that is only opened loads faster when nobody stands between.
+    if (onlyReads && !action.check) await context?.route("**/*", (route) => void onlyLook(route));
     // What is there to be touched is there because the page has done all that.
     if (locator) await locator.first().waitFor({ state: "attached", ...(timeout !== undefined ? { timeout } : {}) });
     else if (opts.teaching || action.isPatient) await on.waitForLoadState("networkidle", { timeout: 3000 }).catch(() => {});
@@ -517,22 +544,63 @@ async function once(action: CodeDraft, code: string, params: CodeParams, files: 
     const no = profileDomainRefusal(home);
     return { ok: false, items: [], errorCode: no.errorCode, error: `${no.error} ${no.hint}`, logs: [], files: [], steps: [], ms: 0, usedBrowser: false };
   }
-  const guard = isMarked ? watchRecord({ meant, whose, byRequest: readsTheRequest(action.whose), isUntouched: () => !isTouched, rehearse: opts.rehearse === true, reads: action.reads ?? [], mustSend: !action.check, isPlain: opts.isPlain === true, given: params, ...(opts.sends ? { sends: opts.sends } : {}), ...(opts.accepted ? { accepted: opts.accepted } : {}), pays: (url) => {
+  /** Named in `reads`, for the record of a try or for this one. What was named before the button stood in a name goes on as it was. */
+  const isOld = !opts.teaching && !(action as Partial<SavedCode>).byButton;
+  const named = new Set((action.reads ?? []).flatMap((r) => [r, ...((action as Partial<SavedCode>).tries ?? []).map((t) => withoutGiven(r, t.params))]));
+  const isNamed = (wish: string): boolean => [wish, withoutGiven(wish, params)].some((w) => named.has(w) || (isOld && named.has(withoutButton(w))));
+  /** What was pressed or filled in last. */
+  let pressed: Pressed = { said: "", marks: "" };
+  const words = (text: string): string => text.toLowerCase().replace(/\s+/g, " ");
+  const written = words([action.code, action.browserCode, action.check].filter(Boolean).join(" "));
+  const isWritten = (text: string): boolean => text.length > 1 && written.includes(words(text));
+  /** Where the code says it stands. */
+  let place = "";
+  /**
+   * A button is called by what it says, and so is everything whose name the code was given or says itself. What it does not
+   * say, such as the first one that was found, is another one the next time. That is called by the line that presses it.
+   */
+  const nameOf = (r: Request): string => {
+    const said = wishOf(r, pressed.said.replace(/\d+/g, "#"));
+    if (isNamed(said)) return said;
+    const plain = saidWithoutGiven(pressed, params);
+    return wishOf(r, !place || pressed.isButton || plain !== pressed.said || isWritten(pressed.said) ? plain.replace(/\d+/g, "#") : saidWithoutGiven({ said: place, marks: "" }, params));
+  };
+  const notePressed = async (step: BoxStep): Promise<void> => {
+    // What is not there in time cannot be pressed either.
+    if (step.locator) await step.locator.first().waitFor({ state: "attached", ...(step.timeoutMs !== undefined ? { timeout: step.timeoutMs } : {}) });
+    const on = await workedOn(step.locator ? { ...step, locator: step.locator.first() } : step).catch(() => null);
+    const now = await on?.evaluate(nameOfControl).catch(() => null);
+    pressed = now?.said ? now : { said: step.method, marks: "" };
+    place = step.target ?? "";
+  };
+  const noteScript = (onlyWaits?: boolean, script?: { words: string; given: unknown[] }): void => {
+    if (onlyWaits || !script) return;
+    // One helper presses whatever it is told. What the code tells it stands in the code, and the rest comes from the site.
+    const told: string[] = [];
+    JSON.stringify(script.given, (_key, v: unknown) => (typeof v === "string" && told.push(isWritten(v) ? v : "#"), v));
+    pressed = { said: [...told, script.words.replace(/\s+/g, " ").trim()].join(" "), marks: "" };
+    place = "";
+  };
+  const guard = isMarked ? watchRecord({ meant, whose, byRequest: readsTheRequest(action.whose), isUntouched: () => !isTouched, rehearse: opts.rehearse === true, isNamed, nameOf, mustSend: !action.check, isPlain: opts.isPlain === true, given: params, ...(opts.sends ? { sends: opts.sends } : {}), ...(opts.accepted ? { accepted: opts.accepted } : {}), pays: (url) => {
     const p = paysAt?.(url);
     if (p === "may pay") mayPay ??= url;
     return p === "pays" ? `PAYMENT_LEFT_TO_THE_PERSON: a request to ${url.split("?")[0]} spends money, and that is done by the person. Nothing was sent` : null;
   }, ...(opts.beforeSending ? { beforeSending: opts.beforeSending } : {}) }) : null;
   const { paysAt, offersPaying } = isMarked ? await import("../engine/act-session.js") : { paysAt: undefined, offersPaying: undefined };
   /** From when on nothing may change the site any more, because it is only looked at. */
-  let isLooking = opts.checkOnly === true || opts.lookOnly === true;
+  let isLooking = onlyReads;
   const heldBack: string[] = [];
+  const keepBack = (wish: string): void => void (heldBack.length < 20 && !heldBack.includes(wish) && heldBack.push(wish));
   /** Requests that are being refused at this moment. */
   const refusing = new Set<Promise<void>>();
+  /** A page that the code wanted to open, and that nobody has seen being kept back when it was saved. What is read afterwards stands on the page before. */
+  let notOpened: string | undefined;
   const onlyLook = async (route: Route): Promise<void> => {
     const r = route.request();
-    if (!isLooking || !isTouched || /^(?:GET|HEAD|OPTIONS)$/.test(r.method()) || action.reads?.includes(wishOf(r))) return route.fallback().catch(() => {});
-    if (heldBack.length < 20 && !heldBack.includes(wishOf(r))) heldBack.push(wishOf(r));
-    const refused = route.abort().catch(() => {});
+    if (!isLooking || !isTouched || /^(?:GET|HEAD|OPTIONS)$/.test(r.method()) || isNamed(nameOf(r))) return route.fallback().catch(() => {});
+    keepBack(nameOf(r));
+    if (r.isNavigationRequest() && !opts.teaching && !opts.lookOnly && !(action as Partial<SavedCode>).heldBack?.includes(nameOf(r)) && isMainFrame(r)) notOpened ??= nameOf(r);
+    const refused = holdBack(route);
     refusing.add(refused);
     await refused;
     refusing.delete(refused);
@@ -583,12 +651,13 @@ async function once(action: CodeDraft, code: string, params: CodeParams, files: 
   const open = async (): Promise<Page> => {
     if (action.signedIn) {
       const { openSavedBrowser } = await import("../engine/session-browser.js");
-      const conn = await openSavedBrowser(home, { headless: true, brief: true, canTakeBack: isMarked || isLooking, ...(opts.profile ? { profile: opts.profile } : {}) });
+      const conn = await openSavedBrowser(home, { headless: true, brief: true, canTakeBack: isMarked || opts.checkOnly === true || opts.lookOnly === true || (isLooking && MAY_PRESS.test(code)), ...(opts.profile ? { profile: opts.profile } : {}) });
       ({ context, page } = conn);
       release = async () => {
         // A page can have kept a change that did not leave, to send it when it is opened the next time. Whether it has done so
         // nobody sees, so only a change that was meant and has left leaves anything behind.
-        if (guard ? guard.sent() === 0 || guard.stopped() : isTouched) conn.takeBack();
+        // A read that is done every day leaves what the site keeps for itself, unless something was kept back.
+        if (guard ? guard.sent() === 0 || guard.stopped() : isTouched && (opts.checkOnly || opts.lookOnly || heldBack.length > 0)) conn.takeBack();
         await goQuiet();
         await conn.release();
       };
@@ -608,14 +677,14 @@ async function once(action: CodeDraft, code: string, params: CodeParams, files: 
     page.setDefaultTimeout(WAITS_MS);
     page.setDefaultNavigationTimeout(30_000);
     await guard?.watch(context);
-    if (action.check || opts.lookOnly) await context.route("**/*", (route) => void onlyLook(route));
+    if (action.check) await context.route("**/*", (route) => void onlyLook(route));
     // A page can also say it on a line that it keeps open. In a rehearsal the guard sees to that.
     if (!guard && isLooking) await context.routeWebSocket(/.*/, (line) => {
       const site = line.connectToServer();
       line.onMessage((said) => {
         const wish = wishOf({ method: () => "WEBSOCKET", url: () => line.url(), postData: () => String(said) });
-        if (!isTouched || action.reads?.includes(wish)) return site.send(said);
-        if (heldBack.length < 20 && !heldBack.includes(wish)) heldBack.push(wish);
+        if (!isTouched || isNamed(wish)) return site.send(said);
+        keepBack(wish);
       });
     });
     return page;
@@ -639,6 +708,7 @@ async function once(action: CodeDraft, code: string, params: CodeParams, files: 
       beforeStep: async (step) => {
         await opts.beforeStep?.(step);
         await touch(step.page, step.locator, step.timeoutMs);
+        await notePressed(step);
         await guard?.beforeStep(step);
         mayPay = (await leavePayingToThePerson(step)) ?? mayPay;
       },
@@ -647,19 +717,25 @@ async function once(action: CodeDraft, code: string, params: CodeParams, files: 
         if (when === "begin" && (await offersPaying?.(on))) mayPay ??= on.url();
         await guard!.onSend(when, on);
       } } : { onSend: async () => { throw new Error("send() belongs to code that is saved with changes: true"); } }),
-      beforeScript: async (on, onlyWaits) => {
+      beforeScript: async (on, onlyWaits, script) => {
         await touch(on);
+        noteScript(onlyWaits, script);
         await guard?.beforeScript(on, onlyWaits);
       },
       ...(guard ? { afterStep: guard.afterStep, beforeLeaving: guard.beforeLeaving, beforeAsking: guard.beforeAsking } : {}),
-      ...(opts.checkOnly || opts.lookOnly ? { whyNotByFetch: ONLY_LOOKS.whyNotByFetch } : {}),
+      ...(onlyReads ? { whyNotByFetch: (asked) => {
+        const no = onlyLooks(isNamed).whyNotByFetch(asked);
+        // The code can go on as if it had been sent. So it is named like what a page wanted to send.
+        if (no) keepBack(wishOf({ method: () => asked.method, url: () => asked.url, postData: () => asked.body }));
+        return no;
+      } } : {}),
       ...(opts.signal ? { signal: opts.signal } : {}),
       ...(opts.heard ? { heard: (url, r) => void hearing.push(r.text().then((body) => hear(url, body), () => {})) } : {}),
     };
     /** For the function that only looks: the same box without anything that could send. */
     const lookingAt = (on: Page): BoxOptions => {
       const { afterStep: _a, beforeLeaving: _l, beforeAsking: _q, ...plain } = box;
-      return { ...plain, page: on, timeoutMs: 45_000, whyNotByFetch: ONLY_LOOKS.whyNotByFetch, onSend: ONLY_LOOKS.onSend, beforeScript: async (p) => touch(p), beforeStep: async (step) => { await touch(step.page, step.locator, step.timeoutMs); await leavePayingToThePerson(step); } };
+      return { ...plain, page: on, timeoutMs: 45_000, whyNotByFetch: onlyLooks(isNamed).whyNotByFetch, onSend: cannotSend, beforeScript: async (p, onlyWaits, script) => { await touch(p); noteScript(onlyWaits, script); }, beforeStep: async (step) => { await touch(step.page, step.locator, step.timeoutMs); await notePressed(step); await leavePayingToThePerson(step); } };
     };
     // Looked at before as well. What is set already need not be set again. What is added may be wished for as often as somebody
     // likes, such as the same note every day: then it is counted, and one more has to be there afterwards.
@@ -673,6 +749,7 @@ async function once(action: CodeDraft, code: string, params: CodeParams, files: 
       before = lookOf(first, action.returns, params);
       const now = { logs: first.logs, files: [], steps: [], ms: first.ms, usedBrowser: true, sent: 0, ...(heldBack.length > 0 ? { heldBack } : {}), ...(hurried ? { hurried } : {}) };
       if (before.is) return without({ ok: true, items: opts.rehearse ? [] : [before.is], ...(opts.rehearse ? { rehearsed: true } : {}), alreadySo: true, ...now }, await secretsOf(context, signed));
+      if (opts.wasCutOff && before.all?.length) return without({ ok: false, items: before.all, errorCode: "WRITE_OUTCOME_UNCERTAIN", error: "webrail had begun this very task a moment ago, and its program was ended before it had an answer. One like it stands on the site, so it may be done. Ask for it again only when it is to be there once more. Nothing was sent now.", ...now }, await secretsOf(context, signed));
       // Who cannot read it before could not say afterwards whether it was done. So nothing is sent, and it can be put right first.
       if (before.error) return without({ ok: false, items: [], errorCode: "CHECK_FAILED", error: `NOT_SENT: before anything was sent, check could not read the site: ${before.error}`, ...now, ...ranOut(first), page: await seen(page!) }, await secretsOf(context, signed));
     }
@@ -707,6 +784,7 @@ async function once(action: CodeDraft, code: string, params: CodeParams, files: 
       }
     }
     const secrets = await secretsOf(context, signed);
+    if (r.ok && notOpened && !action.changes) Object.assign(r, { ok: false, error: `KEPT_BACK: ${notOpened} was to open the next page and was kept back, so nothing of it could be read. When it only reads, name it in reads. When it changes something, save that as a change of its own.` });
     const read = !r.ok ? { error: r.error ?? "no answer" } : opts.checkOnly && (r.value == null || (Array.isArray(r.value) && r.value.length === 0)) ? { error: "it is not so there" } : readAnswer(r.value, action.returns, params);
     const run: CodeRun = {
       ok: "items" in read,
@@ -714,6 +792,7 @@ async function once(action: CodeDraft, code: string, params: CodeParams, files: 
       ...("error" in read ? { errorCode: r.ok ? "ANSWER_INCOMPLETE" : r.errorName === "RecordNotSure" ? "RECORD_NOT_SURE" : r.errorName === "SentNotSeen" ? "SENT_NOT_SEEN" : r.errorName === "SyntaxError" ? "CODE_NOT_READABLE" : "CODE_FAILED", error: read.error } : {}),
       ...(r.line ? { line: r.line } : {}),
       ...("error" in read ? ranOut(r) : {}),
+      ...(isSending ? { began: true as const } : {}),
       logs: r.logs,
       files: r.files,
       steps: r.steps,

@@ -610,6 +610,8 @@ const LOGIN_HELP = help({
     "Sign in to a site once in a local browser window. Close the window when you are done.",
     "Later runs use that sign-in with --session. It stays on this computer, encrypted.",
     "webrail learns how the site keeps you signed in, and looks after the sign-in from then on.",
+    "For that it remembers which buttons you press and which fields you fill in, on this computer only. It does not record what you type, except with --save-password.",
+    "Agents may use a sign-in only on sites you signed in to this way. Run it once per site.",
   ],
   options: [
     ["--profile <name>", "Name for this sign-in, when you have several accounts (default: default)"],
@@ -659,6 +661,24 @@ export const CHROME_HELP = help({
   options: [["--json", "Print the result as JSON"]],
   notes: ["The page is read signed in as you, and the agent that asked gets what it says.", "Some sites can only be read this way. They do not work while it is off."],
   examples: ["webrail chrome on", "webrail chrome on shop.example.com", "webrail chrome off"],
+});
+
+export const CODES_HELP = help({
+  usage: ["webrail codes [on | off | allow <site> <sender>] [--json]"],
+  about: ["Let webrail take the sign-in codes that sites send by mail out of your mailbox. Off until you turn it on."],
+  body: [
+    "  webrail codes                         Whether it is on, and each time it was used",
+    "  webrail codes on                      Turn it on and sign in to your mailbox. Only a person at a terminal can do that",
+    "  webrail codes off                     Sign out of the mailbox on this computer and forget it",
+    "  webrail codes allow <site> <sender>   Also take codes for <site> from another domain that it writes from",
+  ],
+  options: [["--json", "Print the result as JSON"]],
+  notes: [
+    "The mailbox is opened only while a site is asking for a code, and only on this computer.",
+    "A new message is opened only when it seems to come from that site, which marks it as read.",
+    "No mail and no code goes to your agent, to an AI, or to webrail's server.",
+  ],
+  examples: ["webrail codes on", "webrail codes", "webrail codes allow example.com examplemail.com"],
 });
 
 export const ANSWER_HELP = help({
@@ -1311,6 +1331,12 @@ const COMMANDS: Readonly<Record<string, CommandHelp>> = {
     usage: "chrome <on|off|status>",
     summary: "Let sites that refuse everything else be read in your own Chrome (Mac)",
     text: CHROME_HELP,
+  },
+  codes: {
+    group: "Use actions",
+    usage: "codes <on|off>",
+    summary: "Take sign-in codes from your mailbox (off until you turn it on)",
+    text: CODES_HELP,
   },
   answer: {
     group: "Use actions",

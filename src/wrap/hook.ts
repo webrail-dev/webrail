@@ -11,6 +11,7 @@ import path from "node:path";
 import readline from "node:readline";
 import { fileURLToPath } from "node:url";
 import type { APIRequestContext, APIResponse, Browser, BrowserContext, BrowserType, CDPSession, Cookie, Frame, Page, Request as PageRequest, Route, WebSocketRoute } from "playwright";
+import { waitOutProofs } from "../engine/bound-sign-in.js";
 import { loadPlaywrightOf, type HeardThere, type HookPlan, type HookReport } from "./plan.js";
 
 /**
@@ -533,6 +534,7 @@ async function openForThePerson(headless: boolean | undefined): Promise<{ contex
     const { executable_path: executablePath, chromium_sandbox: chromiumSandbox, ...more } = o;
     context = await notTheScript.run(true, () => chromium.launchPersistentContext(dir, { ...more, chromiumSandbox, ...(executablePath ? { executablePath } : {}) } as object));
     page = context.pages()[0] ?? (await context.newPage());
+    await waitOutProofs(context, page, dir);
     for (const url of first) await page.goto(url, { waitUntil: "commit", timeout: 5000 }).catch(() => {});
     const { add } = (await lent.ask({ cookies: await context.cookies() })) as { add: Cookie[] };
     if (add.length > 0) await context.addCookies(add);

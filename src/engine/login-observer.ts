@@ -480,6 +480,8 @@ export function observeLogin(
   let hasLeft = false;
   /** What was pressed, in its order. */
   const presses: PressOnTheWay[] = [];
+  /** The field at each host that the password was typed into. */
+  const typedInto = new Map<string, string>();
   /** What was typed last into other fields that hide it, by the field. Never leaves this process. */
   const others = new Map<string, string>();
   /** Of what was typed at several hosts, what let the person in. Whoever came in through a provider did not do so with what was typed at the site before. */
@@ -825,8 +827,10 @@ export function observeLogin(
         }
         if (!opts.collectCredentials) return;
         if (m.t === "text") typedName = m.value;
-        // Password fields that appear after the sign-in, as on a settings page, are something else.
-        const afterSignIn = typed.has(m.host) && formSeenAt !== undefined && Date.now() - formSeenAt > 5000;
+        // Password fields that appear after the sign-in, as on a settings page, are something else. The one that was typed into
+        // before is not, however long the person or a busy computer takes: half a password would be wrong each time.
+        const place = JSON.stringify([m.field, m.page]);
+        const afterSignIn = typed.has(m.host) && (cameIn || typedInto.get(m.host) !== place) && formSeenAt !== undefined && Date.now() - formSeenAt > 5000;
         // Some sites make whoever has signed in choose a new password first. That is typed twice, and a code
         // is not. A single digit in a field of its own can be there twice by chance.
         const isChosen = isOther && m.t === "password" && m.value.length > 3 && [...others].some(([at, value]) => at !== m.field && value === m.value);
@@ -834,6 +838,7 @@ export function observeLogin(
         if (m.t === "password" && m.value && (isOther ? isChosen : !afterSignIn)) {
           const username = m.near || typedName;
           typed.set(m.host, { password: m.value, host: m.host, ...(username ? { username } : {}) });
+          typedInto.set(m.host, place);
         }
       });
       await cdp.send("Runtime.enable");

@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { chromium, type Browser, type BrowserContext, type CDPSession, type Frame, type Page } from "playwright";
 import { WEBRAIL } from "../config/own-command.js";
+import { waitOutProofs } from "./bound-sign-in.js";
 import { noBrowserStarted } from "./browser-start.js";
 import { getEgressProxy, introduceProxy, startEgressProxy, type EgressProxy } from "./egress-proxy.js";
 import {
@@ -128,11 +129,27 @@ class ProfileBusy extends Error {
   }
 }
 
-async function lockProfile(profileDir: string, brief: boolean): Promise<() => void> {
+/** Longer than anybody takes to sign in. A window that is forgotten behind the others must not keep a sign-in from being looked after. */
+const LEFT_ALONE_MS = 30 * 60_000;
+/**
+ * Whether the browser of the person is open with this site. Many sites give a new cookie with each answer, so whoever asks
+ * the site beside it takes the sign-in away from the window, where somebody may be signing in at this moment.
+ */
+export function isOpenFor(domain: string, sessionProfile = "default"): boolean {
+  try {
+    const lock = JSON.parse(fs.readFileSync(path.join(chromeProfileDirFor(sessionProfile), PROFILE_LOCK_FILE), "utf-8")) as { pid?: number; at?: number; site?: string };
+    if (!lock.pid || !isPidAlive(lock.pid) || Date.now() - (lock.at ?? 0) > LEFT_ALONE_MS) return false;
+    return !lock.site || isSameSiteHost(lock.site, domain);
+  } catch {
+    return false;
+  }
+}
+
+async function lockProfile(profileDir: string, brief: boolean, site?: string): Promise<() => void> {
   const until = Date.now() + BRIEF_WAIT_MS;
   for (;;) {
     try {
-      const unlock = acquireProfileLock(profileDir, brief);
+      const unlock = acquireProfileLock(profileDir, brief, site);
       try {
         // Left by a program that ended before it could put this back. The browser is not opened with it.
         if (!isBrowserIn(profileDir)) putStoredBack(profileDir);
@@ -148,10 +165,10 @@ async function lockProfile(profileDir: string, brief: boolean): Promise<() => vo
   }
 }
 
-function acquireProfileLock(profileDir: string, brief: boolean): () => void {
+function acquireProfileLock(profileDir: string, brief: boolean, site?: string): () => void {
   const lockPath = path.join(profileDir, PROFILE_LOCK_FILE);
   const nonce = crypto.randomBytes(8).toString("hex");
-  const payload = JSON.stringify({ pid: process.pid, nonce, at: Date.now(), ...(brief ? { brief: true } : {}) });
+  const payload = JSON.stringify({ pid: process.pid, nonce, at: Date.now(), ...(brief ? { brief: true } : {}), ...(site ? { site } : {}) });
 
   // Atomic publish: write full PID+nonce payload to a private temp file first, then link()
   // into lockPath so no concurrent caller ever observes an empty/partial lock file.
@@ -406,10 +423,10 @@ async function undoStored(profileDir: string): Promise<void> {
  * The kept browser of the person for a program that opens it itself (`wrap/lend.ts`). Until `release` nobody else gets it.
  * After a trial nothing stays of what sites have written down in it.
  */
-export async function lendSavedProfile(opts: { headless?: boolean; isTrial?: boolean } = {}): Promise<LentProfile> {
+export async function lendSavedProfile(opts: { headless?: boolean; isTrial?: boolean; site?: string } = {}): Promise<LentProfile> {
   const profileDir = getDefaultChromeProfileDir();
   if (!hasSavedChromeProfile(profileDir)) throw new Error(`PROFILE_NOT_FOUND: No saved webrail browser profile found at ${profileDir}.`);
-  const releaseLock = await lockProfile(profileDir, false);
+  const releaseLock = await lockProfile(profileDir, false, opts.site);
   try {
     if (opts.isTrial) setStoredAside(profileDir);
     const egress = await startEgressProxy();
@@ -476,6 +493,8 @@ export async function launchPersistentProfilePage(opts: {
   requireExisting?: boolean;
   /** For a check of a few seconds: whoever needs the browser meanwhile waits for it instead of failing. */
   brief?: boolean;
+  /** The host that it is opened for. */
+  site?: string;
   /** Whoever opens it waits for Ctrl+C and still has something to save and to say. Otherwise the browser ends the program. */
   endsItself?: boolean;
   /** Whoever opens it may say afterwards that nothing was meant to happen. See stored-by-sites.ts. */
@@ -501,7 +520,7 @@ export async function launchPersistentProfilePage(opts: {
     // ignore on platforms without POSIX chmod
   }
 
-  const releaseLock = await lockProfile(profileDir, opts.brief === true);
+  const releaseLock = await lockProfile(profileDir, opts.brief === true, opts.site);
   if (wasEmptyOrNew) {
     try {
       const markerPath = path.join(profileDir, PROFILE_MARKER_FILE);
@@ -573,6 +592,7 @@ export async function launchPersistentProfilePage(opts: {
     page = context.pages()[0] ?? (await context.newPage());
     if (egress) await introduceProxy(page, egress);
     if (isOwnedDir) await rememberUserAgent(page, userAgentFile);
+    await waitOutProofs(context, page, profileDir);
   } catch (err) {
     if (context) {
       await context.close().catch(() => {});

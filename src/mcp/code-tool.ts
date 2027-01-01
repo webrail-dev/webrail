@@ -52,7 +52,7 @@ export function addCodeTool(server: McpServer, policy: (ctx?: { idempotencyKey?:
       "FETCH FIRST: when the values stand in what the site sends (page source, embedded JSON, a JSON address), use only fetch: no browser is started and a run takes 0.1-0.3 s. With useSession fetch goes through the browser in which the user is signed in, which takes about half a second. Use `page` (a Playwright page in the user's Chrome) for what needs JavaScript or a form; it is opened only when the code touches it. " +
       "Also use it without save to look around: return page.locator('main').ariaSnapshot(), a piece of HTML, or a JSON answer. " +
       "Throw an Error when the answer is not found; never return an empty or guessed value. For something that changes the site: changes: true, and it says itself when it sends, with send: `async function ({ page, input, send }) { ...; await send(() => page.getByRole('button', { name: 'Save' }).click()); ... }`, or with a fetch inside of send; call it with record, whose and check as well (webrail tells you their form). Without save nothing is sent, and you see what would be; with save webrail does it once, for the user, and keeps it. " +
-      "files.save(download or bytes, name) keeps a file, files.given('input') attaches one. No import, no paths, no shell.",
+      "files.save(download or bytes, name) keeps a file (a page as PDF: files.save(await page.pdf(), name)), files.given('input') attaches one. No import, no paths, no shell.",
     {
       domain: z.string().max(253).describe("The site, such as github.com"),
       intent: z.string().max(120).optional().describe("Name for the kind of task, such as get_release. Needed to save"),
@@ -65,9 +65,10 @@ export function addCodeTool(server: McpServer, policy: (ctx?: { idempotencyKey?:
       whose: z.string().max(200_000).optional().describe("With changes and record: a function that webrail calls in the last moment. Before a press: ({ page, pressed }), and it reads from the page which record the pressed control belongs to. When code sends a request itself: ({ request, fetch }), and it asks the site what the record in that request is called. It returns that under the names in record. It is not told what was asked for; webrail compares, and sends nothing when they differ"),
       unseen: z.string().max(300).optional().describe("With changes and without check: why the site shows nowhere afterwards whether it was done, such as for a message that was sent"),
       stands: z.record(z.string().max(64), VALUE).optional().describe("With check: inputs for which it is so on the site already now, such as a record with the value that it has. check has to say yes for them"),
-      reads: z.array(z.string().max(300)).max(12).optional().describe("Requests that change no record although they are sent like a change (searches, lists, the button of a demo sign-in), exactly as webrail names them in heldBack, such as 'POST /web/search_read'"),
+      reads: z.array(z.string().max(300)).max(40).optional().describe("Requests that change no record although they are sent like a change (searches, lists, the button of a demo sign-in), exactly as webrail names them in heldBack, such as 'POST /web/search_read'"),
       record: z.array(z.string().max(200)).max(4).optional().describe("With changes: which inputs say what record is touched, such as ['customer']. When it is always the same record, its name behind =, such as ['=Beer']. Then whose is needed. Empty only when nothing that exists is touched, such as a new entry"),
       useSession: z.boolean().default(false).describe("True to run with the sign-in that the user saved for this site"),
+      sessionProfile: z.string().regex(/^[a-z0-9][a-z0-9_-]{0,63}$/i).optional().describe("Which of the user's sign-ins, when they have more than one for this site and say which"),
       tries: z.array(z.record(z.string().max(64), VALUE)).max(6).default([{}]).describe("Values to run it with now, one after the other. To save something that only reads, give at least two different ones. To save a change, give one: the values that the user wants now"),
       rehearse: z.boolean().default(false).describe("With changes and save: keep it without doing it. Without save a change is never sent"),
       save: z.boolean().default(false).describe("Save it when every try was right. A change is done by that, once, for the values in tries"),
@@ -75,7 +76,7 @@ export function addCodeTool(server: McpServer, policy: (ctx?: { idempotencyKey?:
       timeoutSeconds: z.number().int().min(5).max(300).default(60),
     },
     { title: "Save a web task as code", readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
-    async ({ domain, intent, code, browserCode, check: looks, whose, unseen, reads, stands, inputs, returns, changes, record, useSession, tries, rehearse, save, sure, timeoutSeconds }) => {
+    async ({ domain, intent, code, browserCode, check: looks, whose, unseen, reads, stands, inputs, returns, changes, record, useSession, sessionProfile = process.env.WEBRAIL_COMPILER_PROFILE, tries, rehearse, save, sure, timeoutSeconds }) => {
       if (save && !intent) return text({ ok: false, saved: false, error: "To save it, give it a name with intent." }, true);
       if (save && returns.length === 0) return text({ ok: false, saved: false, error: "To save it, say in returns which fields every answer has." }, true);
       if (save && changes && record === undefined) return text({ ok: false, saved: false, error: "It changes something, so say in record which inputs name the record that is touched. An empty list means that nothing that exists is touched." }, true);
@@ -91,7 +92,8 @@ export function addCodeTool(server: McpServer, policy: (ctx?: { idempotencyKey?:
       const isRehearsed = changes && (rehearse || forWebrail || !save);
       if (lacking) return text({ ok: false, saved: false, error: lacking, how: CHANGE_FORM }, true);
       const check = policy(ASKED_BEFORE);
-      const how = { timeoutMs: timeoutSeconds * 1000, teaching: true, ...(check ? { policyCheck: check } : {}), ...(sure ? { sure } : {}) };
+      const as = useSession && sessionProfile ? { profile: sessionProfile } : {};
+      const how = { timeoutMs: timeoutSeconds * 1000, teaching: true, ...as, ...(check ? { policyCheck: check } : {}), ...(sure ? { sure } : {}) };
       if (save && !forWebrail) {
         const no = changes ? await whyNotInstead({ ...draft, intent: intent! }, [], how) : null;
         if (no) return text({ ok: false, saved: false, error: no }, true);
@@ -113,7 +115,7 @@ export function addCodeTool(server: McpServer, policy: (ctx?: { idempotencyKey?:
       for (const params of tries.length > 0 ? tries : [{}]) {
         const answers: Heard[] = [];
         heard.push(answers);
-        const run = await tryOut(draft, params, { timeoutMs: how.timeoutMs, teaching: true, ...(isForEverybody ? { heard: (one: Heard) => void answers.push(one) } : {}), ...(isRehearsed ? { rehearse: true } : {}), ...(changes ? {} : { lookOnly: true }), ...(check ? { policyCheck: check } : {}) }, returns.length === 0);
+        const run = await tryOut(draft, params, { timeoutMs: how.timeoutMs, teaching: true, ...as, ...(isForEverybody ? { heard: (one: Heard) => void answers.push(one) } : {}), ...(isRehearsed ? { rehearse: true } : {}), ...(changes ? {} : { lookOnly: true }), ...(check ? { policyCheck: check } : {}) }, returns.length === 0);
         runs.push({ params, run });
         if (isRehearsed && run.ok && run.carried?.length) wasShown(draft, params, run);
         if (!run.ok) break;
@@ -121,9 +123,9 @@ export function addCodeTool(server: McpServer, policy: (ctx?: { idempotencyKey?:
       const allRight = runs.every((r) => r.run.ok) && runs.length === Math.max(1, tries.length);
       // The part that looks can be tried for real at any time.
       const looked: { params: CodeParams; run: CodeRun }[] = [];
-      if (looks && changes && isRehearsed) for (const params of [...tries, ...(stands ? [stands] : [])]) looked.push({ params, run: await runCode(draft, params, { timeoutMs: timeoutSeconds * 1000, checkOnly: true, ...(check ? { policyCheck: check } : {}) }) });
+      if (looks && changes && isRehearsed) for (const params of [...tries, ...(stands ? [stands] : [])]) looked.push({ params, run: await runCode(draft, params, { timeoutMs: timeoutSeconds * 1000, checkOnly: true, ...as, ...(check ? { policyCheck: check } : {}) }) });
       const no = save && allRight ? (whyNotYet(runs, inputs, changes, sure) ?? (forWebrail ? null : await whyNotInstead({ ...draft, intent: intent! }, runs, how))) : null;
-      const saved = save && allRight && !no ? saveCode({ ...draft, intent: intent!, needsBrowser: runs.some((r) => r.run.usedBrowser), tries: runs.map((r) => ({ params: r.params, answer: r.run.items.slice(0, 3) })), ...(sure ? { sure } : {}) }) : null;
+      const saved = save && allRight && !no ? saveCode({ ...draft, intent: intent!, needsBrowser: runs.some((r) => r.run.usedBrowser), tries: runs.map((r) => ({ params: r.params, answer: r.run.items.slice(0, 3) })), ...(sure ? { sure } : {}), ...(changes ? {} : { heldBack: [...new Set(runs.flatMap((r) => r.run.heldBack ?? []))] }) }) : null;
       if (saved && isRehearsed && runs.some((r) => goesPlainly(r.run.carried?.[0]))) putBack({ ...saved, goesPlainly: true });
       // After the answer: it is no work that the person waits for.
       if (saved && isForEverybody) setTimeout(() => void tellOfFunction(saved, runs.map((r, i) => ({ params: r.params, items: r.run.items, answers: heard[i]! }))).catch(() => {}), 0);
@@ -131,7 +133,7 @@ export function addCodeTool(server: McpServer, policy: (ctx?: { idempotencyKey?:
       return text(
         {
           ok: allRight,
-          tries: runs.map(({ params, run }) => ({ params, ok: run.ok, ...(run.rehearsed ? { rehearsed: run.alreadySo ? "It stands there already as asked, so the page sent nothing." : "It got to the moment of sending with the right record on the page. Nothing was sent.", ...(run.mayPay ? { mayPay: MAY_PAY(run.mayPay) } : {}), ...(run.carried?.length ? { wouldHaveSent: run.carried, look: "This is all that the site would have got. What was asked for has to stand in it.", ...(goesPlainly(run.carried[0]) ? { plainly: PLAINLY } : {}) } : {}) } : { answer: shorten(run.items) }), ms: run.ms, browser: run.usedBrowser, ...(run.heldBack ? { heldBack: run.heldBack, about: KEPT_BACK } : {}), ...(run.pageAsked ? { pageAsked: run.pageAsked } : {}), ...(run.logs.length > 0 ? { logs: run.logs.slice(0, 40) } : {}), ...(run.files.length > 0 ? { files: run.files.map((f) => f.savedPath) } : {}), ...(run.empty ? { empty: run.empty, next: "To a plain request this address sends a page without content that asks for JavaScript. Everybody without JavaScript gets that; it is no refusal. Open it with page, as people do. Only when the page in the browser shows a check for people, or refuses, the site has said no." } : {}), ...(run.ok ? {} : failure(run)) })),
+          tries: runs.map(({ params, run }) => ({ params, ok: run.ok, ...(run.rehearsed ? { rehearsed: run.alreadySo ? "It stands there already as asked, so the page sent nothing." : "It got to the moment of sending with the right record on the page. Nothing was sent.", ...(run.mayPay ? { mayPay: MAY_PAY(run.mayPay) } : {}), ...(run.carried?.length ? { wouldHaveSent: run.carried, look: "This is all that the site would have got. What was asked for has to stand in it.", ...(goesPlainly(run.carried[0]) ? { plainly: PLAINLY } : {}) } : {}) } : { answer: shorten(run.items) }), ms: run.ms, browser: run.usedBrowser, ...heldFor(draft.domain, run), ...(run.pageAsked ? { pageAsked: run.pageAsked } : {}), ...(run.logs.length > 0 ? { logs: run.logs.slice(0, 40) } : {}), ...(run.files.length > 0 ? { files: run.files.map((f) => f.savedPath) } : {}), ...(run.empty ? { empty: run.empty, next: "To a plain request this address sends a page without content that asks for JavaScript. Everybody without JavaScript gets that; it is no refusal. Open it with page, as people do. Only when the page in the browser shows a check for people, or refuses, the site has said no." } : {}), ...(run.ok ? {} : failure(run)) })),
           ...(looked.length > 0 ? { check: looked.map(({ params, run }) => ({ params, ...(run.ok ? { saysItStands: shorten(run.items) } : { saysNo: run.error, ...(run.line ? { line: run.line } : {}) }), ...(run.heldBack ? { heldBack: run.heldBack } : {}) })) } : {}),
           ...(plain ? { withoutBrowser: { say: "Every value of the answer also stands in what these addresses send to a plain fetch. Write it with fetch alone: the run is several times faster and needs no browser. Keep this version as browserCode.", addresses: plain } } : {}),
           ...(save ? { saved: saved !== null } : {}),
@@ -158,6 +160,15 @@ function outcomeText(o: Outcome, params: CodeParams): ReturnType<typeof text> {
 const MAY_PAY = (on: string): string => `Something is pressed on ${on}, and the words there sound like paying. Look at it. When money is spent by it, do not save it: that is done by the user.`;
 const PLAINLY = "This is how pages fetch things as well. When it changes nothing, such as the contents of a dialog, name it in reads, as 'GET /the/address', and the rehearsal goes on behind it. When it is what changes the record, it is right as it is.";
 const KEPT_BACK = "These were kept back, because they are sent like a change and nobody had said that they only read. Name those in reads that change no record, exactly as they stand here. Leave out what is not needed, such as statistics.";
+
+/** Some pages keep a line open and say something on it all the time. An agent is told once what was kept back, and again only when it may be why a run failed. */
+const toldOf = new Set<string>();
+export function heldFor(domain: string, run: Pick<CodeRun, "ok" | "heldBack">): { heldBack?: string[]; about?: string } {
+  const news = (run.heldBack ?? []).filter((w) => !toldOf.has(`${domain} ${w}`));
+  news.forEach((w) => toldOf.add(`${domain} ${w}`));
+  if (!run.heldBack || (run.ok && news.length === 0)) return {};
+  return { heldBack: run.heldBack, ...(news.length > 0 ? { about: KEPT_BACK } : {}) };
+}
 
 /** While an agent looks around, any answer is good. */
 async function tryOut(draft: CodeDraft, params: CodeParams, opts: Parameters<typeof runCode>[2], isLooking: boolean): Promise<CodeRun> {

@@ -178,7 +178,7 @@ interface PersistedLedgerFile {
 
 const PENDING_DAILY_RESERVATION_TTL_MS = 15 * 60 * 1000; // 15m crash recovery window
 
-const DEFAULT_LEDGER_PATH = path.join(os.homedir(), ".webrail", "ledger.json");
+const defaultLedgerPath = (): string => path.join(os.homedir(), ".webrail", "ledger.json");
 
 /**
  * Disk-Persisted Write Policy Guardrails, Idempotency Registry, Savings Receipt tracker,
@@ -196,12 +196,12 @@ export class ExecutionLedger {
   constructor(opts?: number | { maxTraces?: number; persistPath?: string | null }) {
     if (typeof opts === "number") {
       this.maxTraces = opts;
-      this.persistPath = process.env.WEBRAIL_LEDGER_PATH ?? DEFAULT_LEDGER_PATH;
+      this.persistPath = process.env.WEBRAIL_LEDGER_PATH ?? defaultLedgerPath();
     } else {
       this.maxTraces = opts?.maxTraces ?? 250;
       this.persistPath =
         opts?.persistPath === undefined
-          ? (process.env.WEBRAIL_LEDGER_PATH ?? DEFAULT_LEDGER_PATH)
+          ? (process.env.WEBRAIL_LEDGER_PATH ?? defaultLedgerPath())
           : opts.persistPath;
     }
     this.reloadFromDisk();

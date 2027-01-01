@@ -140,7 +140,9 @@ function markLoginField(deepAll: DeepAll, want: FieldWanted): { isMasked: boolea
   } else if (kind === "password") {
     hit = passwords.find((el) => !asksForCode(el));
   } else if (kind === "totp") {
-    hit = inputs.find((el) => el.autocomplete === "one-time-code") ?? inputs.find(asksForCode);
+    // Some pages have a box for each digit, and only the first one or none at all says what it is for.
+    const boxes = textual.filter((el) => el.maxLength === 1);
+    hit = inputs.find((el) => el.autocomplete === "one-time-code") ?? inputs.find(asksForCode) ?? (boxes.length >= 4 && boxes.length <= 10 && boxes.length === textual.length ? boxes[0] : undefined);
   } else {
     const nameRe = /user|e-?mail|login|account|identifier|member|customer|\bid\b/;
     const pool = textual.filter((el) => !/search|query|coupon|promo|newsletter/.test(describe(el)));
@@ -431,6 +433,18 @@ export async function wantsOnlyCode(frame: Frame): Promise<boolean> {
     // Some pages have a box for each digit.
     return fields.length === 1 || fields.some((el) => el.autocomplete === "one-time-code") || (fields.length > 1 && fields.every((el) => el.maxLength === 1));
   }).catch(() => false);
+}
+
+/** What a page says about the code it wants: how long it is, and whether each digit has a box of its own. */
+export async function codeWanted(frame: Frame): Promise<{ length?: number; digitsOnly: boolean; hasBoxes: boolean }> {
+  return runInPage(frame, (deepAll) => {
+    const field = deepAll('[data-wr-login="totp"]')[0] as HTMLInputElement | undefined;
+    const boxes = (deepAll("input") as HTMLInputElement[]).filter((el) => el.maxLength === 1 && deepAll.isShown(el)).length;
+    const hasBoxes = field?.maxLength === 1 && boxes > 1;
+    const length = hasBoxes ? boxes : field && field.maxLength >= 4 && field.maxLength <= 10 ? field.maxLength : undefined;
+    const digitsOnly = field ? /^(?:number|tel)$/.test(field.type) || field.inputMode === "numeric" || /^\^?(?:\[0-9\]|\\d)/.test(field.pattern) : false;
+    return { ...(length ? { length } : {}), digitsOnly, hasBoxes };
+  }).catch(() => ({ digitsOnly: false, hasBoxes: false }));
 }
 
 /** True when a field says itself that it is for the name of an account. */

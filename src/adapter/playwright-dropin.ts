@@ -361,11 +361,14 @@ export interface AcceleratedPage {
       baselineCookieKeys?: string[];
     },
   ): Promise<{ metadata: SessionMetadata; capturedCount: number; deletedCount: number; liveCookieCount: number }>;
-  /** Injects persisted unexpired cookies for `domain` from the encrypted session store into this Playwright page's context. */
+  /**
+   * Puts the saved sign-in of `domain` into the browser of this page: its cookies and what its pages had stored, in the place of
+   * older values of the same name. The site need not be opened for it, and the browser may be left right afterwards.
+   */
   restoreSession(
     domain: string,
     opts?: { profile?: string },
-  ): Promise<{ injectedCount: number; injectedCookieKeys: string[]; revision: number }>;
+  ): Promise<{ injectedCount: number; injectedCookieKeys: string[]; revision: number; notCopied?: string }>;
   /** Stateful interactive first-run browser act manager (interactive browser elements + auto-compile on finish). */
   act: ActSessionManager;
   /** Capture an ultra-compact [e1]..[e80] accessibility snapshot (~500-1500 tokens) of this Playwright page. */
@@ -2079,6 +2082,7 @@ export function accelerate(
         page.context(),
         domain,
         profile,
+        { inPlace: true },
       );
       restoredCookieBaselines.set(`${normalizeDomain(domain)}::${profile}`, {
         keys: res.injectedCookieKeys,

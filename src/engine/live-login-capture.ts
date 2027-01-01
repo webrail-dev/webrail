@@ -336,7 +336,7 @@ export function createLiveBrowserSessionCapture(opts: {
   /** A login form was there and then gave way to the site. */
   let signedInHere = false;
   /** What the browser had when somebody was signed in here in this window. */
-  let heldThen: { domain: string; keys: string[] } | undefined;
+  let heldThen: { domain: string; agreed: Map<string, string> } | undefined;
   let hasSignedOut = false;
   let formSeen = false;
   /** No login form appeared yet, and the page still offers to sign in: this is a visitor. */
@@ -474,7 +474,7 @@ export function createLiveBrowserSessionCapture(opts: {
           // the form had none of it in this window, and keeps the old one.
           if (!hasSignedOut) opts.observer?.noteSignedOut();
           hasSignedOut = true;
-          await opts.sessionManager.takeHome(opts.context, targetDomain, opts.profile, heldThen.keys);
+          await opts.sessionManager.takeHome(opts.context, targetDomain, opts.profile, heldThen.agreed);
         }
         if (loginFormOpen || onlyVisiting || unfinishedAt || (humanCheck && !signedInHere)) {
           // Visitor cookies are not a session. Nothing is saved while the site asks to log in, and
@@ -490,6 +490,8 @@ export function createLiveBrowserSessionCapture(opts: {
             profile: opts.profile,
             verify: false,
             reconcileDeletions: true,
+            ownBrowser: true,
+            keepalive: true,
           }),
           new Promise<null>((r) => {
             const t = setTimeout(() => r(null), 1500);
@@ -502,7 +504,7 @@ export function createLiveBrowserSessionCapture(opts: {
           if (movedTo && targetDomain === movedTo && isUnsure(movedTo)) opts.sessionManager.keepOnlyForSso(targetDomain, opts.profile);
           if (cap.signedIn) {
             hasSignedOut = false;
-            heldThen = { domain: targetDomain, keys: await opts.sessionManager.storedKeysIn(opts.context, targetDomain, opts.profile) };
+            heldThen = { domain: targetDomain, agreed: await opts.sessionManager.storedIn(opts.context, targetDomain, opts.profile) };
             if (formSeen) signedInHere = true;
             const visitor = asVisitor;
             if (visitor && [...(await opts.sessionManager.signInCookiesIn(opts.context, targetDomain))].some((c) => !visitor.has(c))) {

@@ -1,4 +1,5 @@
 import { isOfflineEnv } from "../config/user-config.js";
+import { isOpenFor } from "./cdp-fallback.js";
 import type { KeepaliveResult, SessionManager, SessionMetadata } from "./session-manager.js";
 
 export interface SessionAutopilotHandle {
@@ -75,7 +76,7 @@ export function startSessionAutopilot(opts: {
     }
     for (const meta of list) {
       if (!running) break;
-      if (meta.config.ssoOnly || !isDue(meta, Date.now())) continue;
+      if (meta.config.ssoOnly || !isDue(meta, Date.now()) || isOpenFor(meta.domain, meta.profile)) continue;
       try {
         const due = (m: SessionMetadata) => isDue({ ...m, status: meta.status }, Date.now());
         if (!opts.sessions.claimKeepalive(meta.domain, meta.profile, due)) continue;

@@ -1,2 +1,2 @@
 /** The released version. `tests/version.test.ts` fails when it differs from package.json. */
-export const VERSION = "1.5.0";
+export const VERSION = "1.5.1";

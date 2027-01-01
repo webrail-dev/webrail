@@ -18,7 +18,7 @@ const [site = "", shown, how] = process.argv.slice(2);
 async function take(): Promise<LentProfile> {
   for (const until = Date.now() + 60_000; ; await new Promise((r) => setTimeout(r, 500))) {
     try {
-      return await lendSavedProfile({ headless: shown !== "window", isTrial: how === "trial" });
+      return await lendSavedProfile({ headless: shown !== "window", isTrial: how === "trial", ...(URL.canParse(site) ? { site: new URL(site).hostname } : {}) });
     } catch (err) {
       if (!/PROFILE_IN_USE/.test(String(err)) || Date.now() > until) throw err;
     }
@@ -51,7 +51,8 @@ try {
   try {
     for await (const line of readline.createInterface({ input: process.stdin })) {
       const said = JSON.parse(line) as { cookies: Cookie[]; end?: boolean; isCut?: boolean };
-      now = said.cookies;
+      // What was not handed over yet is newer than what the script has.
+      now = [...said.cookies.filter((c) => !add.some((a) => a.name === c.name && a.domain === c.domain && a.path === c.path)), ...add];
       if (said.end) {
         await takeHome?.();
         if (said.isCut) await writeDown(lent, now).catch(() => {});

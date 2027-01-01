@@ -4,10 +4,9 @@ import { oneAtATime } from "./one-at-a-time.js";
 import { compilerAgent } from "./ask-model.js";
 import type { Done } from "./first-job.js";
 import type { Helped } from "./help.js";
-import { CHANGE_FORM } from "./repair-code.js";
-import { goesPlainly, learnt, withForm } from "./right-record.js";
+import { CHANGE_FORM, WHY_NOT } from "./repair-code.js";
 import { asSaved, askWhatWasTakenBack, findShared, runKept } from "./shared-code.js";
-import { findCode, putBack, runAgain, runCode, siteOf, type CodeParams, type CodeRun, type RunCodeOptions, type SavedCode } from "./saved-code.js";
+import { findCode, putBack, runAgain, siteOf, type CodeParams, type CodeRun, type RunCodeOptions, type SavedCode } from "./saved-code.js";
 
 /** What a run says: `body` for an agent, the rest for programs. */
 export interface OwnAnswer {
@@ -31,11 +30,14 @@ const WAIT_MS = 50_000;
 export const stillWorking = (): OwnAnswer => answer({ status: "working", next: "webrail is doing it. This takes one to three minutes in all. The user has no answer before that: call the same tool again now, with exactly the same arguments, until you get it. Do not do it in another way meanwhile, or it is done twice." });
 
 /** The answer of a job that an AI has done, whether there was code for it or not. */
-export function answerText(r: Done | Helped, asked: { domain: string; intent: string; given: CodeParams }): OwnAnswer {
-  if ("run" in r) return report(findCode(asked.domain, asked.intent), `${siteOf(asked.domain)}/${asked.intent}`, r.run, r.repair);
+export function answerText(r: Done | Helped, asked: { domain: string; intent: string; given: CodeParams; profile?: string }): OwnAnswer {
+  if ("run" in r) return report(findCode(asked.domain, asked.intent), `${siteOf(asked.domain)}/${asked.intent}`, r.run, r.repair, asked.profile);
   if (!r.ok) return answer({ ok: false, done: false, why: r.why, ...(r.sent > 0 ? { careful: "Something was sent. Look on the site before it is done again." } : { next: "Nothing was changed. You can try it yourself with webrail_act, or tell the user why it cannot be done." }) }, true);
   return answer({ ok: true, done: true, items: r.items, seconds: Math.round(r.ms / 1000), saved: { tool: "webrail_run", domain: r.saved!.domain, intent: r.saved!.intent, params: asked.given }, note: "The task is done. Tell the user the answer. The next time call webrail_run with other params." });
 }
+
+/** The computer was switched off in the middle, or somebody has ended the program. */
+export const cutOff = (id: string): OwnAnswer => answer({ ok: false, id, errorCode: "WRITE_OUTCOME_UNCERTAIN", error: "webrail had begun this very task a moment ago, and its program was ended before it had an answer. It is not known whether it was done. Look on the site, and call this again only when it is not there. Nothing was sent now." }, true);
 
 /** What is on its way. The same call once more, while the first is still at work, gets the same answer and sends nothing. */
 const underWay = new Map<string, Promise<OwnAnswer | null>>();
@@ -68,7 +70,7 @@ const only = <K extends string, V>(name: K, value: V | undefined): { [k in K]?: 
 
 async function runNow(domain: string, intent: string, params: CodeParams, opts: RunOwnOptions): Promise<OwnAnswer | null> {
   const until = Date.now() + WAIT_MS;
-  const job = { domain, intent, given: params };
+  const job = { domain, intent, given: params, ...only("profile", opts.profile) };
   if (opts.ownProcess && !opts.dryRun) {
     const { answerOf, jobFor } = await import("./jobs.js");
     const asked = jobFor(job);
@@ -89,6 +91,18 @@ async function runNow(domain: string, intent: string, params: CodeParams, opts: 
     if (!saved && c.ended) return answer({ ok: false, id: `${domain}/${intent}`, errorCode: "NOT_KEPT", error: `No version passed the test, so none was kept: ${c.ended.why}` }, true);
   }
   if (!saved) return runOfWebrail(domain, intent, params, opts);
+  // Where the site shows whether it was done, the function looks there first, and nothing is done twice.
+  const wasCutOff = saved.changes && !opts.dryRun && (await import("./jobs.js")).takeCutOff(job);
+  if (wasCutOff && !saved.check) return cutOff(`${saved.domain}/${saved.intent}`);
+  // An agent has asked for this very change, and its process is still at it.
+  if (saved.changes && !opts.ownProcess && !opts.dryRun) {
+    const { answerOf, atWork } = await import("./jobs.js");
+    const asked = atWork(job);
+    if (asked) {
+      const r = await answerOf(asked, WAIT_MS);
+      return r ? answerText(r, job) : stillWorking();
+    }
+  }
   const id = `${saved.domain}/${saved.intent}`;
   if (saved.changes && opts.dryRun && !opts.onlyReads) return answer({ ok: true, id, dryRun: true, items: [], would: saved.code, note: "Nothing was done. This is the code that would run." });
   if (opts.profile && !/^[a-z0-9][a-z0-9_-]{0,63}$/i.test(opts.profile)) return answer({ ok: false, id, errorCode: "INVALID_PARAMS", error: "That is no name of a saved sign-in." }, true);
@@ -96,33 +110,23 @@ async function runNow(domain: string, intent: string, params: CodeParams, opts: 
   if (stopped) return { ...answer({ ok: stopped.ok, id, version: saved.version, actionKind: saved.changes ? "write" : "read", mode: "blocked", items: stopped.items, ...(stopped.isRepeat ? { idempotentReplay: true, note: "This was done already with the same key, so nothing was sent." } : { errorCode: stopped.errorCode, error: stopped.error }) }, !stopped.ok), run: stopped, saved };
   const policyCheck = opts.policyCheck ?? addressRules(opts);
   const how = { ...(policyCheck ? { policyCheck } : {}), ...(opts.profile ? { profile: opts.profile } : {}), ...(opts.timeoutMs ? { timeoutMs: opts.timeoutMs } : {}) };
-  const { hasDone, lookLater, newcomer } = await import("./first-job.js");
-  const { isNew } = await import("./repair-code.js");
+  const { learnFrom, runSaved } = await import("./run-saved.js");
   const kept = saved;
-  const run = await runAgain(() => runCode(kept, params, { ...how, ...newcomer(kept, params), isPlain: kept.goesPlainly === true || (kept.accepted?.some(goesPlainly) ?? false), ...(kept.sends ? { sends: kept.sends } : {}), ...(kept.accepted ? { accepted: kept.accepted } : {}) }), until);
-  if (run.ok && run.sent && run.left?.length) {
-    const sends = learnt(saved.sends, run.left);
-    if (JSON.stringify(sends) !== JSON.stringify(saved.sends)) putBack((saved = { ...saved, sends }));
-  }
-  // Somebody has looked at another form before it was sent. Nobody has to do so again.
-  const accepted = run.ok && saved.accepted ? withForm(saved.accepted, run.form, params) : saved.accepted;
-  if (accepted !== saved.accepted) putBack((saved = { ...saved, accepted }));
-  if (run.neededAMoment) putBack((saved = { ...saved, isPatient: true }));
-  // The person has the answer. While the function is new, somebody looks at the site once more on their own.
-  if (run.ok && isNew(saved)) {
-    if (run.sent && saved.check && compilerAgent()) lookLater({ domain: saved.domain, intent: saved.intent, params, answer: run.items, ...(run.carried ? { carried: run.carried } : {}) });
-    saved = hasDone(saved, run, params);
-  }
+  // Where the sign-in may have ended, that is asked before the same is done once more (`helpWith`).
+  const run = await runAgain(() => runSaved(kept, params, { ...how, ...(wasCutOff ? { wasCutOff } : {}) }), saved.signedIn ? 0 : until);
+  if (run.errorCode === "WRITE_OUTCOME_UNCERTAIN") return report(saved, id, run, undefined, opts.profile);
+  saved = learnFrom(saved, run, params, opts.profile);
   let repair: Record<string, unknown> | undefined;
   if (!run.ok) {
     const { whyItFailed } = await import("./repair-code.js");
-    const why = await whyItFailed(saved, params, run, how);
-    if (why === "input" || why === "site" || why === "sign-in") repair = { repaired: false, why: { input: "with other inputs it still works, or this record is not there", site: "the site does not answer", "sign-in": `the sign-in has ended. The person signs in again with: ${WEBRAIL} login` }[why] };
+    const { mayBeSignedOut } = await import("./sign-in-again.js");
+    const why = mayBeSignedOut(saved, run) ? "ask-the-site" : await whyItFailed(saved, params, run, how);
+    if (why === "input" || why === "site" || why === "sign-in") repair = { repaired: false, why: WHY_NOT[why] };
     // Without a writer of its own webrail hands it to the agent that has asked: what it needs for that stands in the answer.
-    else if (!compilerAgent()) repair = undefined;
+    else if (why !== "ask-the-site" && !compilerAgent()) repair = undefined;
     else if (opts.ownProcess) {
       const { answerOf, startJob } = await import("./jobs.js");
-      const r = await answerOf(startJob({ ...job, stuck: run, why }), Math.max(5_000, until - Date.now()));
+      const r = await answerOf(startJob({ ...job, stuck: run, why, ...only("cwd", opts.cwd), ...only("policyPath", opts.policyPath), ...only("timeoutMs", opts.timeoutMs) }), Math.max(5_000, until - Date.now()));
       if (r && "run" in r) noteRun(saved, r.run, opts);
       return r ? answerText(r, job) : stillWorking();
     } else {
@@ -130,18 +134,24 @@ async function runNow(domain: string, intent: string, params: CodeParams, opts: 
       const r = await helpWith(saved, params, run, why, how);
       await r.afterwards?.();
       noteRun(saved, r.run, opts);
-      return report(findCode(saved.domain, saved.intent) ?? saved, id, r.run, r.repair);
+      return report(findCode(saved.domain, saved.intent) ?? saved, id, r.run, r.repair, opts.profile);
     }
   }
   noteRun(saved, run, opts);
-  return report(saved, id, run, repair);
+  return report(saved, id, run, repair, opts.profile);
 }
 
-function report(saved: SavedCode | null, id: string, run: CodeRun, repair?: Record<string, unknown>): OwnAnswer {
+/** What a read wanted to send, and did not when it was saved. The code may have gone on as if it were done. */
+const NOT_SENT = "This is saved as a function that only reads, so these requests were kept back and nothing was changed. When one of them was meant to change something, it has not been done: save that as a change of its own with webrail_code. When one of them only reads, save the function again and name it in reads.";
+function report(saved: SavedCode | null, id: string, run: CodeRun, repair?: Record<string, unknown>, profile?: string): OwnAnswer {
   if (run.ok && saved?.signedOutAt) {
     const { signedOutAt: _was, ...now } = findCode(saved.domain, saved.intent) ?? saved;
     putBack(now);
   }
+  const strange = saved?.changes === false ? (run.heldBack ?? []).filter((w) => !saved.heldBack?.includes(w)) : [];
+  // One from before this was noted: it is told once, and then it is known, such as the statistics of a page.
+  const own = saved && saved.heldBack === undefined && strange.length > 0 ? findCode(saved.domain, saved.intent) : null;
+  if (own && own.version === saved!.version) putBack({ ...own, heldBack: strange });
   const said = answer(
     {
       ok: run.ok,
@@ -151,19 +161,21 @@ function report(saved: SavedCode | null, id: string, run: CodeRun, repair?: Reco
       latencyMs: run.ms,
       llmTokensUsed: 0,
       items: run.items,
+      ...(strange.length > 0 ? { heldBack: strange, careful: NOT_SENT } : {}),
       ...(run.files.length > 0 ? { files: run.files.map((f) => ({ file: f.savedPath, name: f.filename, bytes: f.bytes })) } : {}),
-      ...(repair ? { repair } : {}),
+      ...(repair && Object.keys(repair).length > 0 ? { repair } : {}),
       ...(run.alreadySo ? { already: true, note: "It stood there already as asked, so nothing was sent." } : {}),
+      ...(run.signedInAgain ? { signedInAgain: "The site had signed the user out. webrail signed in again and then did it." } : {}),
       ...(run.first ? { begunAgain: `The first try sent nothing and ended with: ${run.first.split("\n")[0]}` } : {}),
       ...(run.fellBack ? { fellBack: `Without a browser it failed (${run.fellBack}), so it ran in the browser.` } : {}),
-      ...(run.ok ? {} : failure(run, saved ?? undefined)),
+      ...(run.ok ? {} : failure(run, saved ?? undefined, profile)),
     },
     !run.ok,
   );
   return { ...said, run, ...(saved ? { saved } : {}), ...(repair?.repaired === true ? { isRepaired: true as const } : {}) };
 }
 
-export function failure(run: CodeRun, saved?: SavedCode): Record<string, unknown> {
+export function failure(run: CodeRun, saved?: SavedCode, profile?: string): Record<string, unknown> {
   // What left is counted. Where nobody counts, a press may have changed something.
   const mayHaveChanged = run.sent !== undefined ? run.sent > 0 : saved?.changes === true && run.steps.length > 0;
   return {
@@ -176,7 +188,7 @@ export function failure(run: CodeRun, saved?: SavedCode): Record<string, unknown
     ...(run.refused && !run.usedBrowser ? { next: "That is about these addresses and a plain request, not about the site. The page that people open is another matter: read it with fetch, or with page when it needs a browser. Only when that page itself refuses, or shows a check for people, the site has said no." } : {}),
     ...(run.page ? { page: run.page } : {}),
     ...(mayHaveChanged ? { stepsDone: run.steps, careful: "Something may have been changed already. Look at the record before anything is repeated." } : {}),
-    ...(saved && run.errorCode !== "WRONG_INPUTS" ? { toRepair: { how: toRepair(saved), saved: asWritten(saved), ...(saved.changes ? { form: CHANGE_FORM } : {}) } } : {}),
+    ...(saved && !/^(?:WRONG_INPUTS|AUTH_REQUIRED|WRITE_OUTCOME_UNCERTAIN)$/.test(run.errorCode ?? "") ? { toRepair: { how: toRepair(saved), saved: { ...asWritten(saved), ...(profile && profile !== "default" ? { sessionProfile: profile } : {}) }, ...(saved.changes ? { form: CHANGE_FORM } : {}) } } : {}),
   };
 }
 

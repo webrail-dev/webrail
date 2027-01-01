@@ -17,7 +17,7 @@ import threading
 from typing import Any
 
 # The npm package that is started when `webrail` is not installed.
-NPM_PACKAGE = "webrail@^1.5.0"
+NPM_PACKAGE = "webrail@^1.5.1"
 # Where the installer for computers without Node.js puts the command. Not every shell looks there.
 OWN_FOLDER = os.path.join("~", ".local", "bin")
 

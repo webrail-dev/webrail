@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import type { BrowserContext, ElementHandle, Page, Request, Route } from "playwright";
 import type { Asking, BoxStep } from "./outside.js";
 
@@ -25,14 +26,83 @@ const same = (a: unknown, b: unknown): boolean => {
   return plain(a) !== "" && plain(a) === plain(b);
 };
 
-/** What a request is called where everything goes to one address, as GraphQL and JSON-RPC say it. */
+/** What a request is called where everything goes to one address, as GraphQL and JSON-RPC say it. Several questions can go out in one request, and each of them counts. */
 function calledIn(body: string): string {
+  if (/^\s*\[/.test(body)) {
+    try {
+      const all = JSON.parse(body) as unknown[];
+      if (all.length > 1) return [...new Set(all.map((one) => calledIn(JSON.stringify(one)) + (/^\s*mutation\b/.test(String((one as { query?: unknown } | null)?.query ?? "")) ? " mutation" : "")))].filter(Boolean).join(" + ");
+    } catch {
+      // No JSON: the first name says it.
+    }
+  }
   const said = (key: string): string | undefined => new RegExp(`^\\s*[[{][^]{0,300}?"${key}"\\s*:\\s*"([\\w.$/-]{1,80})"`).exec(body)?.[1];
   return said("operationName") ?? (/"(?:jsonrpc|params)"\s*:/.test(body) ? said("method") : undefined) ?? "";
 }
 
-/** What a request is, without the numbers of the record it is about, for a site can have many: "POST /api/orders/#". */
-export function wishOf(r: { method(): string; url(): string; postData(): string | null }): string {
+/**
+ * The page stays as it is. After a plain abort of a form the browser puts a page of its own there, which says that the site
+ * cannot be reached. What a script has asked for is ended plainly: only then the script hears that nothing came of it.
+ */
+export const holdBack = (route: Route): Promise<void> => route.abort(route.request().isNavigationRequest() ? "aborted" : undefined).catch(() => {});
+
+/** What was pressed: what it says, and what it is in the page, whatever it says. */
+export interface Pressed {
+  said: string;
+  marks: string;
+  isButton?: boolean;
+}
+/**
+ * What a person would call the thing they press or fill in. Older systems send every form to one address, also the one that
+ * searches and the one that approves, and only the button says which it was. Runs in the page and uses nothing from outside.
+ */
+export function nameOfControl(found: unknown): Pressed {
+  let el = found as HTMLElement | null;
+  // The keyboard writes into a frame, and there into something.
+  for (let deep = 0; deep < 5 && el?.tagName === "IFRAME"; deep++) {
+    let inside: Element | null | undefined;
+    try { inside = (el as HTMLIFrameElement).contentDocument?.activeElement; } catch { inside = null; }
+    if (!inside) break;
+    el = inside as HTMLElement;
+  }
+  if (!el || typeof el !== "object" || el.nodeType !== 1) return { said: "", marks: "" };
+  const at = el.closest<HTMLElement>("button, a, input, select, textarea, label, [role=button], [onclick]") ?? el;
+  const field = at as HTMLInputElement;
+  const isButton = at.tagName === "INPUT" && /^(?:submit|button|image|reset)$/.test(field.type);
+  const isField = !isButton && /^(?:INPUT|SELECT|TEXTAREA)$/.test(at.tagName);
+  const said = isField ? "" : isButton ? field.value || field.alt : at.innerText;
+  const name = at.getAttribute("name");
+  const href = at.getAttribute("href") ?? "";
+  const marks = [name && (isField ? name : `${name}=${field.value ?? ""}`), at.id, at.getAttribute("onclick"), /^javascript:/i.test(href) ? href : ""].filter(Boolean).join(" ");
+  const plain = (text: string, most: number): string => text.replace(/\s+/g, " ").trim().slice(0, most);
+  // What a button sends stands in its name as well: two can say the same.
+  const label = plain(said || at.getAttribute("aria-label") || at.title, 60) || plain(marks, 120) || at.tagName;
+  const isPressed = isButton || at.tagName === "BUTTON" || at.getAttribute("role") === "button";
+  const sends = isPressed && name ? plain(`${name}=${field.value ?? ""}`, 80) : "";
+  return { said: sends && !label.includes(sends) ? `${label} ${sends}` : label, marks: plain(marks, 120), isButton: isPressed || isField };
+}
+/** The name of a link can be the name of the record that this job was given. Then the next one is called differently and is the same link. */
+export function saidWithoutGiven({ said, marks }: Pressed, given: Record<string, unknown>): string {
+  const values = Object.values(given).map(String).filter((v) => v.length > 1).sort((a, b) => b.length - a.length);
+  const plain = values.reduce((text, v) => text.replace(new RegExp(v.replace(/[\\^$.*+?()[\]{}|/]/g, "\\$&").replace(/\s+/g, "\\s+"), "giu"), "#"), said);
+  return plain === said ? said : [plain, marks].filter(Boolean).join(" ");
+}
+const BY = / by (?=")/;
+/** The name of a request as it was before the button stood in it. */
+export const withoutButton = (wish: string): string => wish.split(BY)[0]!;
+
+/** The same with what this job was given taken out of the address: the name of a project says no more there than its number. */
+export function withoutGiven(wish: string, given: Record<string, unknown>): string {
+  const values = new Set(Object.values(given).map((v) => String(v).toLowerCase()).filter((v) => v.length > 1));
+  const plain = (part: string): string => { try { return decodeURIComponent(part).toLowerCase(); } catch { return part.toLowerCase(); } };
+  return wish.replace(/^(\S+ )(\S+)/, (_all, method: string, at: string) => method + at.split("/").map((part) => (values.has(plain(part)) ? "#" : part)).join("/"));
+}
+
+/**
+ * What a request is, without the numbers of the record it is about, for a site can have many: "POST /api/orders/#". What is
+ * sent as a form is called by its button too: `POST /desk.aspx by "Search"`.
+ */
+export function wishOf(r: { method(): string; url(): string; postData(): string | null; headers?(): Record<string, string> }, pressed = ""): string {
   const path = new URL(r.url()).pathname.replace(/\/[^/]*\d[^/]*(?=\/|$)/g, "/#");
   const called = calledIn(r.postData() ?? "");
   let name = called && ` ${called}`;
@@ -42,7 +112,10 @@ export function wishOf(r: { method(): string; url(): string; postData(): string 
   } catch {
     // Not JSON: the address says enough.
   }
-  return `${r.method()} ${path}${name}`;
+  // A long script is called by its beginning and by all of it.
+  const short = pressed.length <= 160 ? pressed : `${pressed.slice(0, 120)} ${createHash("sha256").update(pressed).digest("hex").slice(0, 10)}`;
+  const isForm = pressed !== "" && /form/.test(r.headers?.()["content-type"] ?? "");
+  return `${r.method()} ${path}${name}${isForm ? ` by ${JSON.stringify(short)}` : ""}`;
 }
 
 /** A request with all that it carries, as somebody can read it: a page may send something else than what was typed into it. */
@@ -210,7 +283,9 @@ export interface RecordOptions {
   byRequest?: boolean;
   rehearse: boolean;
   /** Requests that change no record although they are sent like a change. */
-  reads: string[];
+  /** Whether somebody has said that a request of this name changes no record. */
+  isNamed: (wish: string) => boolean;
+  nameOf: (r: Request) => string;
   /** Is shown what is about to leave, once, and says why it may not. */
   beforeSending?: (carried: string, page: Page | null, form: string) => Promise<string | null>;
   /** Nothing has been pressed, typed or run yet: what leaves then is what the site does for everybody who opens it. */
@@ -248,7 +323,8 @@ type Told = Pick<Request, "method" | "url" | "postData" | "headers">;
 const ONLY_WRITES = /^(?:fill|clear|type|pressSequentially|hover|focus|blur|selectText|mouse\.(?:move|wheel)|keyboard\.(?:type|insertText))$/;
 
 /** What a step works on: its element, what stands at the place of the mouse, or where the keyboard writes. Null when nobody can say. */
-async function workedOn({ page, locator, method, values }: BoxStep): Promise<ElementHandle | null> {
+export async function workedOn({ page, locator, element, method, values }: BoxStep): Promise<ElementHandle | null> {
+  if (element) return element;
   if (locator) return locator.elementHandle({ timeout: 10_000 });
   const [x, y] = (values ?? []).map(Number);
   if (/^mouse\.(?:dbl)?click$/.test(method) && Number.isFinite(x) && Number.isFinite(y)) return (await page.evaluateHandle(([a, b]) => document.elementFromPoint(a!, b!), [x!, y!]).catch(() => null))?.asElement() ?? null;
@@ -257,7 +333,7 @@ async function workedOn({ page, locator, method, values }: BoxStep): Promise<Ele
 }
 
 /** The code marks the moment itself, with `await send(() => save.click())`. */
-export function watchRecord({ meant, whose, rehearse, reads, beforeSending, byRequest, isUntouched, mustSend, isPlain, pays, given, sends, accepted }: RecordOptions): RecordWatch {
+export function watchRecord({ meant, whose, rehearse, isNamed, nameOf, beforeSending, byRequest, isUntouched, mustSend, isPlain, pays, given, sends, accepted }: RecordOptions): RecordWatch {
   let held: WrongRecord | null = null;
   let phase: "before" | "asking" | "sending" | "after" = "before";
   let count = 0;
@@ -323,7 +399,8 @@ export function watchRecord({ meant, whose, rehearse, reads, beforeSending, byRe
    * of the job says how long that takes to tell.
    */
   const isThrough = (): boolean => {
-    const isQuiet = (ms: number): boolean => quietFor() > Math.max(ms, 2 * rest);
+    // A page that rests between two lines rests longer on a slow computer. A line that is missing is far worse than a wait.
+    const isQuiet = (ms: number): boolean => quietFor() > Math.max(ms, 4 * rest);
     if (sends && !isLess()) return isQuiet(AT_ONCE_MS);
     return isLastPressSent() && missing().length === 0 && isQuiet(sends ? SENDS_WITHIN * 100 : QUIET_MS);
   };
@@ -452,33 +529,33 @@ export function watchRecord({ meant, whose, rehearse, reads, beforeSending, byRe
   const onRoute = async (route: Route): Promise<void> => {
     const r = route.request();
     if (!/^https?:/.test(r.url())) return route.continue().catch(() => {});
-    if (held) return route.abort().catch(() => {});
+    if (held) return holdBack(route);
     const isRead = /^(?:GET|HEAD|OPTIONS)$/.test(r.method());
-    const wish = wishOf(r);
+    const wish = nameOf(r);
     // Before anybody is asked about it, for that takes a while.
     const comesNext = isNext();
     const isOwn = !isRead && isBeside(r);
-    const isOpening = isRead && r.isNavigationRequest() && !reads.includes(wish);
-    const isPlainAsk = isRead && !r.isNavigationRequest() && /^(?:fetch|xhr)$/.test(r.resourceType()) && !reads.includes(wish);
+    const isOpening = isRead && r.isNavigationRequest() && !isNamed(wish);
+    const isPlainAsk = isRead && !r.isNavigationRequest() && /^(?:fetch|xhr)$/.test(r.resourceType()) && !isNamed(wish);
     if (isPlainAsk && isInside() && rehearse) {
       await wait(r, () => pageOf(r));
-      return route.abort().catch(() => {});
+      return holdBack(route);
     }
     const no = !isRead && isInside() ? pays?.(r.url()) : null;
     if (no) {
       held ??= new WrongRecord(no);
-      return route.abort().catch(() => {});
+      return holdBack(route);
     }
     // Where this change is known to go out as a plain request, such a request is asked about like any other.
-    if (phase === "asking" && isUnderWay && (isRead ? isOpening || (isPlain && isPlainAsk) : !reads.includes(wish))) {
+    if (phase === "asking" && isUnderWay && (isRead ? isOpening || (isPlain && isPlainAsk) : !isNamed(wish))) {
       const isAboutIt = await askAbout(r, pageOf(r)).catch(() => false);
       if (!isAboutIt) {
         if (!held) keepBack(wish);
-        return route.abort().catch(() => {});
+        return holdBack(route);
       }
     } else if (isPlain && (isOpening || isPlainAsk) && isInside() && who && byRequest && plainly.length > 0) {
       await askOnceMore(r, pageOf(r));
-      if (held) return route.abort().catch(() => {});
+      if (held) return holdBack(route);
     }
     if ((isOpening || isPlainAsk) && isInside() && !rehearse) {
       plainly.push(wish);
@@ -489,25 +566,25 @@ export function watchRecord({ meant, whose, rehearse, reads, beforeSending, byRe
     }
     if (phase === "sending" && rehearse && isOwn) {
       onlyThat ??= r;
-      return route.abort().catch(() => {});
+      return holdBack(route);
     }
-    if (phase === "sending" && rehearse && (isRead ? isOpening : !reads.includes(wish))) {
+    if (phase === "sending" && rehearse && (isRead ? isOpening : !isNamed(wish))) {
       // A rehearsal ends where the change would have left the page.
       isRehearsed = true;
       carry(r);
       held = new WrongRecord("REHEARSED: everything was done up to the moment of sending, and nothing was sent.");
-      return route.abort().catch(() => {});
+      return holdBack(route);
     }
     if (!isRead && !isInside()) byItself.add(formOf(r));
-    if (phase === "sending" && comesNext && !(isRead && isPlain) && (isRead || isOwn || reads.includes(wish)) && /^(?:fetch|xhr)$/.test(r.resourceType())) followBetween(r);
-    if (isRead || reads.includes(wish)) return route.continue().catch(() => {});
+    if (phase === "sending" && comesNext && !(isRead && isPlain) && (isRead || isOwn || isNamed(wish)) && /^(?:fetch|xhr)$/.test(r.resourceType())) followBetween(r);
+    if (isRead || isNamed(wish)) return route.continue().catch(() => {});
     if (phase !== "sending" && isUntouched?.()) return route.continue().catch(() => {});
     if (phase === "sending" && beforeSending && count === besides.length && !isOwn) {
       asked ??= beforeSending(carriedBy(r), pageOf(r), shapeOf(carriedBy(r, Infinity), given, true)).catch(() => null);
       const no = await asked;
       if (no) {
         held ??= new WrongRecord(`NOT_SENT: ${no}. Nothing was sent.`);
-        return route.abort().catch(() => {});
+        return holdBack(route);
       }
     }
     if ((phase === "sending" || phase === "after") && who && count > 0) {
@@ -518,7 +595,7 @@ export function watchRecord({ meant, whose, rehearse, reads, beforeSending, byRe
         const said = "error" in answer ? null : answer.said;
         if (!said || Object.keys(meant).some((k) => !same(said[k], meant[k]))) held ??= new WrongRecord(`WRONG_RECORD: the first part went to ${first}, and a script or a field wants to send the same to ${r.url()}, which whose does not know as the record that was meant. That one was not sent. Press with a locator, so that whose sees the control.`);
       }
-      if (held) return route.abort().catch(() => {});
+      if (held) return holdBack(route);
     }
     if (phase === "sending" || phase === "after") {
       count++;
@@ -535,7 +612,7 @@ export function watchRecord({ meant, whose, rehearse, reads, beforeSending, byRe
       return route.continue().catch(() => {});
     }
     keepBack(wish);
-    await route.abort().catch(() => {});
+    await holdBack(route);
   };
 
   return {
@@ -566,14 +643,14 @@ export function watchRecord({ meant, whose, rehearse, reads, beforeSending, byRe
           };
           line.onMessage((message) => {
             const m = told(line.url(), message);
-            if (!isInside() || reads.includes(wishOf(m))) return void (held || site.send(message));
+            if (!isInside() || isNamed(wishOf(m))) return void (held || site.send(message));
             void (rehearse ? wait(m, () => own!.pages()[0]!) : leave(m, message));
           });
         });
       } else {
         const listen = (p: Page): void => void p.on("websocket", (line) => void line.on("framesent", ({ payload }) => {
           const m = told(line.url(), payload);
-          if (!isInside() || reads.includes(wishOf(m))) return;
+          if (!isInside() || isNamed(wishOf(m))) return;
           plainly.push(wishOf(m));
         }));
         context.pages().forEach(listen);
@@ -625,7 +702,7 @@ export function watchRecord({ meant, whose, rehearse, reads, beforeSending, byRe
       if (held) throw held;
       const told: Told = { method: () => r.method, url: () => r.url, postData: () => r.body, headers: () => r.headers };
       const wish = wishOf(told);
-      if (reads.includes(wish)) return () => {};
+      if (isNamed(wish)) return () => {};
       if (phase === "before") {
         keepBack(wish);
         throw new Error(`KEPT_BACK: ${wish} is sent like a change and goes out before send(). When it changes no record, name it in reads. Otherwise it belongs into send().`);

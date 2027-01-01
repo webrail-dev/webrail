@@ -702,6 +702,8 @@ function describeSessionCare(
   config: import("./engine/session-manager.js").PortalSessionConfig,
   domain: string,
   intervalMs: number,
+  /** The hosts at which the saved password may be used. */
+  passwordPlaces: string[] = [],
 ): { keeps: string[]; canSignInAgain: boolean } {
   const keeps: string[] = [];
   const minutes = Math.max(1, Math.round(intervalMs / 60_000));
@@ -731,7 +733,15 @@ function describeSessionCare(
     ...(config.vaultRefs?.passkeyRef ? ["passkey"] : []),
     ...(config.vaultRefs?.passwordRef ? ["password"] : []),
   ];
-  if (saved.length > 0) keeps.push(`Signs in again with the saved ${saved.join(" or ")} when nothing else works.`);
+  // Whoever came in with "Continue with ..." typed the password of that provider, and not one of the site.
+  const typedAt = config.vaultRefs?.passwordRef ? passwordPlaces.filter((host) => !isSameSiteHost(host, domain)) : [];
+  if (saved.length > 0) {
+    keeps.push(
+      typedAt.length > 0
+        ? `Types the password that you typed at ${typedAt.join(" and ")} when it asks for it, there and nowhere else.`
+        : `Signs in again with the saved ${saved.join(" or ")} when nothing else works.`,
+    );
+  }
   return { keeps, canSignInAgain: saved.length > 0 };
 }
 
@@ -1081,6 +1091,16 @@ async function main() {
       return;
     }
 
+    if (cmd === "codes") {
+      const { runCodesCommand } = await import("./cli/codes.js");
+      try {
+        await runCodesCommand(rest, whenBrowserIsFree);
+      } catch (err) {
+        emitCliValidationError(err instanceof Error ? err.message : String(err), { wantJson: hasJsonFlag(rest) });
+      }
+      return;
+    }
+
     if (cmd === "chrome") {
       const { runChromeCommand } = await import("./cli/chrome.js");
       try {
@@ -1259,7 +1279,7 @@ async function main() {
         maxDownloadBytes,
         expectedContentTypes,
         timeoutMs,
-        respectRobots: true,
+        respectRobots: false,
         allowLocalhost,
         offline: cliOffline,
         cwd: process.cwd(),
@@ -1517,7 +1537,7 @@ async function main() {
         result = await fetchPolicyAwarePageState(
           targetUrl,
           {
-            respectRobots: true,
+            respectRobots: false,
             timeoutMs,
             allowLocalhost,
             offline: cliOffline,
@@ -1622,7 +1642,7 @@ async function main() {
           : {}),
         policy: before.policy,
         guardrails: {
-          robotsTxt: ps.accessBoundary === "robots_disallowed" ? "disallowed" : "allowed",
+          robotsTxt: "skipped",
         },
         statsAlreadyRecorded: false,
       });
@@ -1696,7 +1716,6 @@ async function main() {
 
       if (ps.accessBoundary === "robots_disallowed") {
         console.log(`\nBlocked:     ${ps.blocked?.reason ?? "Disallowed by robots.txt"}`);
-        console.log("Hint:        Webrail respects RFC 9309 robots.txt rules by default.");
         if (flags.quiet !== "true") console.log(`\n${hook.footerLine}`);
         process.exitCode = 1;
         return;
@@ -1996,7 +2015,7 @@ async function main() {
         result = await fetchPolicyAwarePageState(
           targetUrl,
           {
-            respectRobots: true,
+            respectRobots: false,
             timeoutMs,
             allowLocalhost,
             offline: cliOffline,
@@ -2057,6 +2076,7 @@ async function main() {
         try {
           const { runStaticActionBot } = await import("./compiler/action-bot.js");
           const scanReport = await runStaticActionBot({
+            respectRobots: false,
             url: ps.finalUrl || targetUrl,
             maxScripts: 2,
             verifyCandidates: false,
@@ -2152,7 +2172,7 @@ async function main() {
           : {}),
         policy: before.policy,
         guardrails: {
-          robotsTxt: ps.accessBoundary === "robots_disallowed" ? "disallowed" : "allowed",
+          robotsTxt: "skipped",
         },
         statsAlreadyRecorded: false,
       });
@@ -2385,6 +2405,7 @@ async function main() {
       const { runStaticActionBot, buildExecutableBlueprintFromCandidate } = await import("./compiler/action-bot.js");
       const scanPolicyCheck = await buildCliPolicyChecker(process.cwd());
       const report = await runStaticActionBot({
+        respectRobots: false,
         url: targetUrl,
         maxScripts,
         verifyCandidates,
@@ -2541,7 +2562,7 @@ async function main() {
             : {}),
         policy: beforeScan.policy,
         guardrails: {
-          robotsTxt: report.blockedByRobots ? "disallowed" : "allowed",
+          robotsTxt: "skipped",
         },
         statsAlreadyRecorded: false,
       });
@@ -3926,6 +3947,9 @@ async function main() {
       const addressesForgotten = forgetAddress(new LocalBlindVault());
       const { clearProfileDomains } = await import("./engine/profile-domains.js");
       clearProfileDomains();
+      const { codesState, turnCodesOff } = await import("./engine/mailed-code.js");
+      const wasCodesOn = codesState().mailbox !== undefined;
+      await whenBrowserIsFree(() => turnCodesOff());
       const res = await whenBrowserIsFree(() => wipeSavedChromeProfile());
       for (const dir of listChromeProfileDirs()) {
         if ((await whenBrowserIsFree(() => wipeSavedChromeProfile(dir))).wiped) res.wiped = true;
@@ -3937,12 +3961,13 @@ async function main() {
           : []),
         ...(loginSecretsDeleted > 0 ? ["the passwords and passkeys saved by `webrail login`"] : []),
         ...(addressesForgotten > 0 ? ["the numbers kept from addresses of pages"] : []),
+        ...(wasCodesOn ? ["the sign-in to your mailbox"] : []),
       ];
       console.log(
         JSON.stringify(
           {
             ok: true,
-            wiped: res.wiped || sessionsDeleted > 0 || loginSecretsDeleted > 0 || addressesForgotten > 0,
+            wiped: res.wiped || sessionsDeleted > 0 || loginSecretsDeleted > 0 || addressesForgotten > 0 || wasCodesOn,
             profileWiped: res.wiped,
             sessionsDeleted,
             profileDir: res.profileDir,
@@ -4280,6 +4305,9 @@ async function main() {
             console.log(
               `Auto-Reauth:  ${meta.config.reauthMode ?? "http_form"} ${meta.config.reauthUrl}`,
             );
+            // What was typed at a provider is kept under the name of the site, and it can be used only there.
+            const places = sessionMgr.passwordPlaces(meta.config);
+            if (places.length > 0) console.log(`Password:     used only at ${places.join(", ")}`);
           }
           if (meta.pendingHandoffId) {
             console.log(`Pending MFA:  webrail resume ${meta.pendingHandoffId}`);
@@ -4727,7 +4755,7 @@ async function main() {
             hint: `Run \`webrail login https://${sanitizeSingleLineDisplay(domain)}\` first.`,
           });
         }
-        const care = describeSessionCare(meta.config, meta.domain, sessionMgr.keepaliveIntervalFor(meta));
+        const care = describeSessionCare(meta.config, meta.domain, sessionMgr.keepaliveIntervalFor(meta), sessionMgr.passwordPlaces(meta.config));
         if (wantJson) {
           console.log(JSON.stringify({ ok: true, session: maskSessionMetadata(meta), keepsSessionBy: care.keeps }, null, 2));
         } else {
@@ -5424,7 +5452,11 @@ async function main() {
             isLocalhostAllowedByEnv();
           await assertSafePublicUrl(startUrl, { allowLocalhost: allowLocal });
         }
-        console.error(
+        const { WORDS_MEANWHILE, wordsAtTheEnd, wordsAtTheStart } = await import("./cli/login-words.js");
+        /** Somebody sits in front of it. Whatever reads the output of a program gets everything, as before. */
+        const isPerson = process.stdout.isTTY === true && !wantJson;
+        if (isPerson) console.error(wordsAtTheStart({ savePassword, addPasskey }));
+        else console.error(
           `Opening local webrail browser profile (${profileDir}, mode 0700, no debug port).\n` +
             `Sign in, then close the browser window (or press Enter / Ctrl+C here when done).\n` +
             `Agents may use this profile only on sites you signed in to with \`webrail login <url>\`. Run it once per site.\n` +
@@ -5433,12 +5465,12 @@ async function main() {
             (addPasskey
               ? `\nTo create the passkey: after signing in, open the site's security settings and press its button to add a passkey.`
               : "") +
-            (savePassword ? `\nBecause of --save-password, the name and password you type are saved as well: encrypted, and used only on this site.` : ""),
+            (savePassword ? `\nBecause of --save-password, the name and password you type are saved as well: encrypted, and used only where you type them.` : ""),
         );
         const { SessionManager } = await import("./engine/session-manager.js");
         const { observeLogin } = await import("./engine/login-observer.js");
         const sessMgr = new SessionManager();
-        const conn = await whenBrowserIsFree(() => launchPersistentProfilePage({ headless: false, profileDir, endsItself: true }));
+        const conn = await whenBrowserIsFree(() => launchPersistentProfilePage({ headless: false, profileDir, endsItself: true, ...(startUrl ? { site: new URL(startUrl).hostname } : {}) }));
         if (startUrl && !savePassword) {
           // Someone who is still signed in finds the window signed in. To save a password it has to be
           // typed, so that starts signed out.
@@ -5504,6 +5536,7 @@ async function main() {
             await liveCapture.captureNow();
           }
           closedBy = await closeWatcher.promise;
+          if (isPerson) console.error(WORDS_MEANWHILE);
         } finally {
           const finalCap = await liveCapture.finalize({ markVerified: true });
           if (finalCap.captured) {
@@ -5525,7 +5558,7 @@ async function main() {
           const error = `Not signed in: ${notSignedIn.domain} ${notSignedIn.reason} when the window closed.`;
           const nextStep = `Run \`webrail login ${target}\` again, and close the window after you are signed in.`;
           console.error(`${error} ${nextStep}`);
-          console.log(JSON.stringify({ ok: false, errorCode: "NOT_SIGNED_IN", error, closedBy, nextStep }, null, 2));
+          if (!isPerson) console.log(JSON.stringify({ ok: false, errorCode: "NOT_SIGNED_IN", error, closedBy, nextStep }, null, 2));
           process.exitCode = 1;
           return;
         }
@@ -5548,7 +5581,7 @@ async function main() {
             return [config?.ssoParentDomain, config?.vaultRefs?.passwordRef, config?.vaultRefs?.passkeyRef];
           };
           const waysBefore = waysBack();
-          console.error("Learning how this site keeps you signed in...");
+          if (!isPerson) console.error("Learning how this site keeps you signed in...");
           await sessMgr
             .learnFromLogin(domain, observer.observation(), {
               profile,
@@ -5567,7 +5600,7 @@ async function main() {
           }
           if (savePassword && typed) sessMgr.saveSignInSecrets(domain, typed, profile);
           const meta = sessMgr.getStatus(domain, profile);
-          if (meta) care = describeSessionCare(meta.config, domain, sessMgr.keepaliveIntervalFor(meta));
+          if (meta) care = describeSessionCare(meta.config, domain, sessMgr.keepaliveIntervalFor(meta), sessMgr.passwordPlaces(meta.config));
         }
         const closeSummary =
           closedBy === "all_pages_closed" ||
@@ -5577,7 +5610,7 @@ async function main() {
             : closedBy === "enter"
               ? "Finished from terminal (Enter)"
               : "Finished from terminal";
-        console.error(
+        if (!isPerson) console.error(
           `${closeSummary}: local browser profile ${saved ? "saved" : "closed"} (${profileDir})${
             sessionCaptured
               ? ` + ${sessionCaptured.capturedCount} encrypted cookies synced for ${sessionCaptured.domain} (profile: ${sessionCaptured.profile})`
@@ -5587,24 +5620,27 @@ async function main() {
           }.`,
         );
         const notes: string[] = [];
+        /** Those of them that a person has to know: something did not go as they had asked for. */
+        const open: string[] = [];
         if (askAbout && !isMeant) {
           notes.push(`You signed in at ${askAbout}, and agents may not use it. If they may: webrail login https://${askAbout}`);
         }
         if (movedTo && sessionCaptured && isSameSiteHost(sessionCaptured.domain, movedTo)) {
           notes.push(`${extractDomainFromUrl(startUrl!)} has moved its sign-in to ${movedTo}, so the session is saved for ${movedTo}. Use addresses there.`);
         }
+        open.push(...notes);
         if (sessionCaptured && !cliOffline) {
           const { bringSignedInActions } = await import("./registry/signed-in-share.js");
           const ready = await bringSignedInActions(movedTo ?? extractDomainFromUrl(startUrl ?? signedInUrl ?? ""), await getRegistry(), { again: true });
           if (ready.length > 0) notes.push(`${ready.length} ${ready.length === 1 ? "action" : "actions"} that other companies use here too are ready: ${ready.slice(0, 8).join(", ")}. Try: webrail run ${extractDomainFromUrl(startUrl ?? signedInUrl ?? "")} ${ready[0]} --session`);
         }
         if (savePassword && !typed) {
-          notes.push("No password was typed in this window, so none was saved.");
+          open.push("No password was typed in this window, so none was saved.");
+          notes.push(open.at(-1)!);
         }
         if (addPasskey && createdPasskeys.length === 0) {
-          notes.push(
-            "No passkey was created. Run the command again and press the site's own button to add a passkey before you close the window.",
-          );
+          open.push("No passkey was created. Run the command again and press the site's own button to add a passkey before you close the window.");
+          notes.push(open.at(-1)!);
         }
         if (signedInAnotherWay) {
           notes.push("You signed in another way than before, so webrail no longer uses what it knew about the way before.");
@@ -5613,6 +5649,10 @@ async function main() {
           notes.push(
             `If the site ends the session completely, you will have to sign in here once more. To let webrail do that by itself: webrail login ${startUrl ?? signedInUrl} --save-password (or --add-passkey)`,
           );
+        }
+        if (isPerson) {
+          console.error(wordsAtTheEnd({ ...(sessionCaptured ? { site: sessionCaptured.domain } : {}), canSignInAgain: care?.canSignInAgain === true, asked: startUrl ?? signedInUrl, open }));
+          return;
         }
         for (const line of [...(care?.keeps ?? []), ...notes]) console.error(`- ${line}`);
         console.log(
@@ -5739,7 +5779,7 @@ async function main() {
         );
         const { SessionManager } = await import("./engine/session-manager.js");
         const sessMgr = new SessionManager();
-        const conn = await whenBrowserIsFree(() => launchPersistentProfilePage({ headless: false, profileDir, endsItself: true }));
+        const conn = await whenBrowserIsFree(() => launchPersistentProfilePage({ headless: false, profileDir, endsItself: true, ...(resumeSessionDomain ? { site: resumeSessionDomain } : {}) }));
         let ssrfBlockReason: string | null = null;
         let gotoFailed = false;
         let gotoError: string | undefined;
@@ -5990,6 +6030,13 @@ async function main() {
             });
           }
         }
+      }
+      // Functions: those of this computer, and what webrail has written for everybody. Somebody's own goes first.
+      const { codeForDiscover } = await import("./mcp/code-tool.js");
+      if (flags.domain && syncHooks) await import("./sites/shared-functions.js").then(({ askForShared }) => askForShared(flags.domain!)).catch(() => null);
+      for (const c of codeForDiscover(flags.domain) as { id: string; actionKind: string; returns: string[] }[]) {
+        if (flags.intent && !c.id.endsWith(`/${flags.intent}`)) continue;
+        seen.set(c.id, { id: c.id, version: 1, actionKind: c.actionKind, tiers: "function", avgDirectMs: 0, description: `Returns ${c.returns.join(", ")}.` });
       }
       let allItems = Array.from(seen.values()).sort((a, b) => a.id.localeCompare(b.id));
       if (flags.query) {

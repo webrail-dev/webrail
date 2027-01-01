@@ -29,6 +29,12 @@ function definitionPath(): string | null {
   return null;
 }
 
+/** The folder of a project goes one day, and what was installed in it with it. */
+const isInProject = (cli: string): boolean => {
+  const at = cli.indexOf(`${path.sep}node_modules${path.sep}`);
+  return at > 0 && fs.existsSync(path.join(cli.slice(0, at), "package.json"));
+};
+
 /** Command that keeps every saved session signed in. An npx cache can be emptied, so npx itself is used then. A starter outlives the version that it starts. */
 export function keeperCommand(cliPath = process.argv[1] ?? "", nodePath = process.execPath, starter = process.env.WEBRAIL_STARTER?.trim()): string[] {
   let real = cliPath;
@@ -39,8 +45,9 @@ export function keeperCommand(cliPath = process.argv[1] ?? "", nodePath = proces
   }
   const args = ["session", "keepalive", "--all", "--daemon"];
   if (starter) return [starter, ...args];
-  return /[\\/]_npx[\\/]/.test(real)
-    ? [path.join(path.dirname(nodePath), process.platform === "win32" ? "npx.cmd" : "npx"), "-y", "webrail", ...args]
+  const npx = path.join(path.dirname(nodePath), process.platform === "win32" ? "npx.cmd" : "npx");
+  return (/[\\/]_npx[\\/]/.test(real) || isInProject(real)) && fs.existsSync(npx)
+    ? [npx, "-y", "webrail", ...args]
     : [nodePath, real, ...args];
 }
 
@@ -75,6 +82,7 @@ export function systemdDefinition(command: string[]): string {
 Description=Keep saved webrail sessions signed in
 
 [Service]
+Environment="PATH=${path.dirname(command[0]!).replace(/%/g, "%%")}:/usr/local/bin:/usr/bin:/bin"
 ExecStart=${quoted}
 Restart=on-failure
 RestartSec=60
@@ -155,13 +163,36 @@ export function autostartState(): AutostartState {
   return file ? { supported: true, enabled: fs.existsSync(file), file } : { supported: false, enabled: false };
 }
 
+/** Of two programs that set it up at the same moment the later one waits, or the keeper of the first would stay beside it. */
+async function oneByOne<T>(work: () => Promise<T>): Promise<T> {
+  const lock = path.join(os.homedir(), ".webrail", "autostart.lock");
+  for (const until = Date.now() + 30_000; ; await new Promise((r) => setTimeout(r, 200))) {
+    try {
+      fs.mkdirSync(lock);
+      break;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
+      // Whoever held it was ended in the middle of it.
+      if (Date.now() > until) fs.rmSync(lock, { recursive: true, force: true });
+    }
+  }
+  try {
+    return await work();
+  } finally {
+    fs.rmSync(lock, { recursive: true, force: true });
+  }
+}
+
 export async function enableAutostart(command = keeperCommand()): Promise<AutostartState> {
   const file = definitionPath();
   if (!file) return { supported: false, enabled: false };
   const logDir = path.join(os.homedir(), ".webrail");
   fs.mkdirSync(path.dirname(file), { recursive: true });
   fs.mkdirSync(logDir, { recursive: true, mode: 0o700 });
-  const logFile = path.join(logDir, "sessions.log");
+  return oneByOne(() => setUp(file, command, path.join(logDir, "sessions.log")));
+}
+
+async function setUp(file: string, command: string[], logFile: string): Promise<AutostartState> {
   let started: { ok: boolean; output: string };
   if (process.platform === "win32") {
     // The scheduler reads the file as UTF-16, and only with the mark at its start.
@@ -186,7 +217,10 @@ export async function enableAutostart(command = keeperCommand()): Promise<Autost
   }
   if (!started.ok) {
     fs.rmSync(file, { force: true });
-    throw new Error(`AUTOSTART_FAILED: ${started.output || "The system refused to start the background check."}`);
+    const why = started.output || "The system refused to start the background check.";
+    // Often nobody is there who could read it (`replaceKeeper`).
+    fs.appendFileSync(logFile, `${new Date().toISOString()} The background check could not be started: ${why.replace(/\s+/g, " ").slice(0, 500)}\n`, { mode: 0o600 });
+    throw new Error(`AUTOSTART_FAILED: ${why}`);
   }
   return autostartState();
 }

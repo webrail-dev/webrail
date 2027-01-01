@@ -144,7 +144,7 @@ export async function doFirstJob(j: Job, opts: RunCodeOptions = {}): Promise<Don
     if (sent >= 3) return end(false, { why: `it was sent and does not stand on the site: ${run.error}` }, round);
     // Something new may stand there although nobody saw it. It is looked for before anything is sent again.
     if (run.sent && !now.check) {
-      const seen = await whetherItStands(now, j.given, run);
+      const seen = await whetherItStands(now, j.given, run, opts.profile);
       if (seen.stands === true) return end(true, { items: [seen.answer!], saved: now }, round);
       if (seen.stands !== false) return end(false, { why: `it was sent, and nobody can see whether it was done: ${seen.because}` }, round);
     }
@@ -198,6 +198,8 @@ export interface LookLater {
   answer: unknown;
   /** What was sent, and what the site answered. */
   carried?: string[];
+  /** Which of the person's sign-ins it was done with. */
+  profile?: string;
 }
 /** The person has the answer already. Somebody looks once more, in a process of its own. */
 export function lookLater(l: LookLater): void {
@@ -212,7 +214,7 @@ export function lookLater(l: LookLater): void {
 export async function lookAgain(l: LookLater): Promise<{ stands: boolean | "partly" | null; because: string }> {
   const saved = findCode(l.domain, l.intent);
   if (!saved) return { stands: null, because: "it is no longer saved" };
-  const seen = await whetherItStands(saved, l.params, { ok: true, items: [], logs: [], files: [], steps: [], ms: 0, usedBrowser: true, ...(l.carried ? { carried: l.carried } : {}), error: `nothing. It said that it was done, with ${JSON.stringify(l.answer)}. This is one of its first jobs, so somebody looks with their own eyes` });
+  const seen = await whetherItStands(saved, l.params, { ok: true, items: [], logs: [], files: [], steps: [], ms: 0, usedBrowser: true, ...(l.carried ? { carried: l.carried } : {}), error: `nothing. It said that it was done, with ${JSON.stringify(l.answer)}. This is one of its first jobs, so somebody looks with their own eyes` }, l.profile);
   if (seen.stands === false || seen.stands === "partly") {
     putBack({ ...saved, proven: 0 });
     const { updateSiteLog } = await import("../sites/site-log.js");

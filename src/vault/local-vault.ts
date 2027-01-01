@@ -287,7 +287,7 @@ function writeSecretFile(target: string, content: string): void {
   }
 }
 
-const DEFAULT_VAULT_DIR = path.join(os.homedir(), ".webrail");
+const defaultVaultDir = (): string => path.join(os.homedir(), ".webrail");
 
 /** Names of the passwords and passkeys saved by `webrail login`. Only a sign-in may read them. */
 export const SIGN_IN_REF_PREFIX = "webrail-login.";
@@ -314,7 +314,7 @@ export class LocalBlindVault {
     keychain?: Keychain | null;
   }) {
     this.keychain = opts?.keychain;
-    const dir = opts?.vaultPath ? path.dirname(opts.vaultPath) : DEFAULT_VAULT_DIR;
+    const dir = opts?.vaultPath ? path.dirname(opts.vaultPath) : defaultVaultDir();
     this.vaultPath =
       opts?.vaultPath ??
       process.env.WEBRAIL_VAULT_PATH ??

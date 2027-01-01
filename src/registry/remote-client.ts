@@ -237,12 +237,15 @@ export function createRemoteSyncHooks(
   const asOwnTeams = <T extends { visibility?: string; orgId?: string }>(action: T): T =>
     action.visibility === "private" && apiKey && !orgId ? { ...action, orgId: undefined } : action;
 
+  let unreached: string | null = null;
   const namesOf = async (domain: string): Promise<string[]> => {
+    unreached = "it did not answer";
     const res = await fetch(`${base}/v1/actions?${new URLSearchParams({ domain: normalizeDomain(domain), limit: "200" })}`, {
       headers: { accept: "application/json", ...lookupHeaders },
       redirect: "manual",
       signal: AbortSignal.timeout(8000),
     }).catch(() => null);
+    if (res) unreached = res.ok ? null : `HTTP ${res.status}`;
     const payload = res?.ok ? ((await res.json().catch(() => ({}))) as { actions?: RemoteActionSummary[] }) : {};
     return Array.isArray(payload.actions) ? payload.actions.map((action) => action.intent) : [];
   };
@@ -316,6 +319,10 @@ export function createRemoteSyncHooks(
       if (!res.ok) return [];
       const payload = (await res.json()) as { actions?: RemoteActionSummary[] };
       return Array.isArray(payload.actions) ? payload.actions.map(asOwnTeams) : [];
+    },
+
+    async notReached(): Promise<string | null> {
+      return unreached;
     },
 
     async summary(): Promise<RemoteCatalogSummary | null> {

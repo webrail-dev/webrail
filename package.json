@@ -1,7 +1,7 @@
 {
   "name": "webrail",
   "mcpName": "dev.webrail/webrail",
-  "version": "1.5.0",
+  "version": "1.5.1",
   "description": "Stop paying AI to click buttons. Once your agent knows a page, webrail runs it for $0 in about a second. When a site logs it out, webrail signs it back in.",
   "license": "MIT",
   "homepage": "https://webrail.dev",

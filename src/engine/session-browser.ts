@@ -119,7 +119,7 @@ export async function clearSignIn(context: BrowserContext, urls: readonly string
 
 /** Opens the browser that the person signed in with, for a page of a site that they signed in to there. */
 export async function openSavedBrowser(url: string, opts: { headless?: boolean; sessionManager?: SessionManager; brief?: boolean; profile?: string; canTakeBack?: boolean } = {}): Promise<PersistentProfileConnection> {
-  const conn = await launchPersistentProfilePage({ headless: opts.headless ?? true, requireExisting: true, ...(opts.brief ? { brief: true } : {}), ...(opts.canTakeBack ? { canTakeBack: true } : {}), ...(opts.profile ? { profileDir: chromeProfileDirFor(opts.profile) } : {}) });
+  const conn = await launchPersistentProfilePage({ headless: opts.headless ?? true, requireExisting: true, ...(URL.canParse(url) ? { site: new URL(url).hostname } : {}), ...(opts.brief ? { brief: true } : {}), ...(opts.canTakeBack ? { canTakeBack: true } : {}), ...(opts.profile ? { profileDir: chromeProfileDirFor(opts.profile) } : {}) });
   const store = opts.sessionManager ?? new (await import("./session-manager.js")).SessionManager();
   const takeHome = await store.lendForgotten(conn.context, url, opts.profile).catch(() => null);
   if (!takeHome) return conn;
@@ -256,6 +256,7 @@ export async function visitSignedIn(
         headless: true,
         requireExisting: true,
         brief: true,
+        site: opts.domain,
         profileDir: chromeProfileDirFor(opts.profile),
       });
       ({ context, page } = conn);
@@ -549,6 +550,8 @@ export async function visitSignedIn(
       baselineCookieKeys: injected.injectedCookieKeys,
       reconcileDeletions: injected.injectedCookieKeys.length > 0,
       sessionBorn: born,
+      hasAsked: true,
+      ...(opts.browser === "saved" ? { ownBrowser: true } : {}),
     });
     if (opts.parent && parentInjected && parentBorn) {
       await sessions.captureFromPlaywrightContext(context, opts.parent.domain, {

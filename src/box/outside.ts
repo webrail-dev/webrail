@@ -2,6 +2,7 @@ import { spawn } from "node:child_process";
 import type { APIRequestContext, APIResponse, ElementHandle, FrameLocator, Locator, Page } from "playwright";
 import { finalizePlaywrightDownload, writeBinaryFileSafely, type BinaryDownloadOptions, type DownloadedFile, type PlaywrightDownloadLike } from "../engine/binary-download.js";
 import { INSIDE } from "./inside.js";
+import { nameOfControl } from "./right-record.js";
 
 /**
  * The outer half of the box. The code that an agent wrote stands in a process without rights and can only
@@ -18,6 +19,8 @@ export interface BoxStep {
   values?: string[];
   /** The control itself, for whoever has to look at it before it is touched. */
   locator?: Locator;
+  /** The same where the code holds the element itself. */
+  element?: ElementHandle;
   /** How long the code itself wants to wait for the control. */
   timeoutMs?: number;
   page: Page;
@@ -47,14 +50,14 @@ export interface BoxOptions {
   /** Called before anything is pressed, typed or chosen. An error stops the run there. */
   beforeStep?: (step: BoxStep) => Promise<void>;
   afterStep?: (step: BoxStep) => Promise<void>;
-  /** Why something that changes the site may not be sent by a request of the code itself. */
-  whyNotByFetch?: string;
+  /** Why a request of the code itself that is sent like a change may not leave. Null when it may. */
+  whyNotByFetch?: string | ((r: Pick<Asking, "method" | "url" | "body">) => string | null);
   /** Called before a request of the code itself leaves that is sent like a change. An error keeps it back. What comes back is told the answer. */
   beforeAsking?: (r: Asking, page: Page) => Promise<(status: number, text: string) => void>;
   /** The request that is about to leave, for the function that reads whose it is. */
   request?: Asking;
   /** Called before a script of the code runs in the page, which can press things as well. */
-  beforeScript?: (page: Page, onlyWaits?: boolean) => Promise<void>;
+  beforeScript?: (page: Page, onlyWaits?: boolean, script?: { words: string; given: unknown[] }) => Promise<void>;
   /** Called before the code itself goes to another address. */
   beforeLeaving?: (page: Page) => Promise<void>;
   /** The files that the caller named, by input. */
@@ -101,7 +104,7 @@ const ACTS = words("click dblclick tap hover fill clear type press pressSequenti
 const ASKS_AT_ONCE = words("count allInnerTexts allTextContents isVisible isHidden evaluateAll elementHandles");
 const LOOKS = words("title content waitForSelector waitForLoadState waitForURL waitForTimeout waitForFunction evaluate $ $$ $eval $$eval innerText textContent innerHTML inputValue getAttribute isVisible isHidden isEnabled isDisabled isChecked isEditable");
 const ALLOWED: Record<Kind, Set<string>> = {
-  Page: new Set([...LOOKS, ...ACTS, ...words("goto reload goBack goForward waitForResponse waitForRequest waitForEvent on once setDefaultTimeout setDefaultNavigationTimeout setViewportSize bringToFront close screenshot ariaSnapshot opener keyboard.press keyboard.type keyboard.insertText keyboard.down keyboard.up mouse.click mouse.dblclick mouse.move mouse.down mouse.up mouse.wheel request.get request.post request.put request.patch request.delete request.fetch request.head context.newPage context.pages context.waitForEvent")]),
+  Page: new Set([...LOOKS, ...ACTS, ...words("goto reload goBack goForward waitForResponse waitForRequest waitForEvent on once setDefaultTimeout setDefaultNavigationTimeout setViewportSize bringToFront close screenshot pdf ariaSnapshot opener keyboard.press keyboard.type keyboard.insertText keyboard.down keyboard.up mouse.click mouse.dblclick mouse.move mouse.down mouse.up mouse.wheel request.get request.post request.put request.patch request.delete request.fetch request.head context.newPage context.pages context.waitForEvent")]),
   Frame: new Set([...LOOKS, ...ACTS, ...words("goto waitForNavigation")]),
   Response: words("json text body finished allHeaders headerValue") as Set<string>,
   Request: words("allHeaders headerValue postDataJSON response") as Set<string>,
@@ -347,6 +350,10 @@ export async function runInBox(code: string, opts: BoxOptions): Promise<BoxResul
       at = next.href;
     }
   };
+  const mayLeave = (r: Pick<Asking, "method" | "url" | "body">): void => {
+    const why = typeof opts.whyNotByFetch === "function" ? opts.whyNotByFetch(r) : opts.whyNotByFetch;
+    if (why) throw new Error(why);
+  };
   const mayUse = (...at: string[]): void => {
     for (const url of at) {
       const no = opts.checkPlace?.(url);
@@ -408,11 +415,13 @@ export async function runInBox(code: string, opts: BoxOptions): Promise<BoxResul
   const kept = (f: DownloadedFile): Data => { result.files.push(f); return { file: f.savedPath, name: f.filename, bytes: f.bytes, type: f.contentType }; };
   const keepDownload = async (d: PlaywrightDownloadLike, name?: unknown): Promise<Data> => kept(await finalizePlaywrightDownload(d, {}, downloads(name)));
 
-  const act = async (page: Page, method: string, target: string | undefined, raw: Data[], locator: Locator | undefined, go: () => Promise<unknown>): Promise<unknown> => {
+  /** What a script is called by: its own words, what it is given, and what it is run on. */
+  const scriptIn = ([script, ...given]: unknown[], on = ""): { words: string; given: unknown[] } => ({ words: [on, String(script)].filter(Boolean).join(" "), given });
+  const act = async (page: Page, method: string, target: string | undefined, raw: Data[], locator: Locator | undefined, go: () => Promise<unknown>, element?: ElementHandle): Promise<unknown> => {
     const values = raw.flatMap((x) => (typeof x === "string" || typeof x === "number" ? [String(x)] : Array.isArray(x) ? x.filter((y): y is string => typeof y === "string") : []));
     const last = raw.at(-1);
     const wait = last !== null && typeof last === "object" && !Array.isArray(last) && typeof last.timeout === "number" ? last.timeout : undefined;
-    const step: BoxStep = { method, ...(target ? { target } : {}), ...(values.length > 0 ? { values } : {}), ...(locator ? { locator } : {}), ...(wait !== undefined ? { timeoutMs: wait } : {}), page };
+    const step: BoxStep = { method, ...(target ? { target } : {}), ...(values.length > 0 ? { values } : {}), ...(locator ? { locator } : {}), ...(element ? { element } : {}), ...(wait !== undefined ? { timeoutMs: wait } : {}), page };
     result.steps.push({ method, ...(target ? { target } : {}) });
     await opts.beforeStep?.(step);
     const v = await go();
@@ -436,7 +445,7 @@ export async function runInBox(code: string, opts: BoxOptions): Promise<BoxResul
       if (method === "setInputFiles") filesOnly(m.a[0] ?? null);
       const args = withoutPaths(m.a.map(decode));
       const go = () => (locator as unknown as Record<string, (...a: unknown[]) => Promise<unknown>>)[method]!(...args);
-      if (method.startsWith("evaluate")) await opts.beforeScript?.(locator.page());
+      if (method.startsWith("evaluate")) await opts.beforeScript?.(locator.page(), false, scriptIn(args, told(m.t)));
       if (!ACTS.has(method)) {
         const v = await readHere(page, go);
         // Another place may have come into the frame meanwhile.
@@ -464,7 +473,7 @@ export async function runInBox(code: string, opts: BoxOptions): Promise<BoxResul
         const full = absolute(url, main);
         await mayAsk(full);
         const isRead = /^(?:GET|HEAD)$/i.test(o.method);
-        if (opts.whyNotByFetch && !isRead) throw new Error(opts.whyNotByFetch);
+        if (!isRead) mayLeave({ method: o.method.toUpperCase(), url: full, body: o.body === undefined ? null : typeof o.body === "string" ? o.body : o.body.toString("latin1") });
         const told = isRead || !opts.beforeAsking ? null : await opts.beforeAsking({ method: o.method.toUpperCase(), url: full, headers: lower(o.headers), body: o.body === undefined ? null : typeof o.body === "string" ? o.body : o.body.toString("latin1") }, await openPage());
         // Once a page is open its cookies belong to every request, as in a browser.
         const through = main ? main.context().request : await (opts.plainFetch ?? (async () => (await openPage()).context().request))();
@@ -505,7 +514,7 @@ export async function runInBox(code: string, opts: BoxOptions): Promise<BoxResul
         const o = (decode(m.a[1] ?? null) ?? {}) as { method?: string; headers?: Record<string, string>; data?: unknown; form?: Record<string, unknown>; multipart?: Record<string, unknown> };
         const wish = (o.method ?? (verb === ("fetch" as string) ? "GET" : verb)).toUpperCase();
         const isRead = wish === "GET" || wish === "HEAD";
-        if (opts.whyNotByFetch && !isRead) throw new Error(opts.whyNotByFetch);
+        if (!isRead) mayLeave({ method: wish, url: full, body: bodyOf(o).body });
         const told = isRead || !opts.beforeAsking ? null : await opts.beforeAsking({ method: wish, url: full, ...bodyOf(o) }, page);
         const r = await askThere(page.context().request, full, { ...(o as Sent), method: wish });
         told?.(r.status(), await r.text().catch(() => ""));
@@ -527,7 +536,7 @@ export async function runInBox(code: string, opts: BoxOptions): Promise<BoxResul
       const on = (part === "context" ? page.context() : part ? (page as unknown as Record<string, unknown>)[part] : thing) as Record<string, (...a: unknown[]) => Promise<unknown>>;
       const args = withoutPaths(m.a.map(decode));
       const go = () => on[name]!(...args);
-      if (/evaluate|eval$|^waitForFunction$/.test(method)) await opts.beforeScript?.(page, method === "waitForFunction");
+      if (/evaluate|eval$|^waitForFunction$/.test(method)) await opts.beforeScript?.(page, method === "waitForFunction", scriptIn(args));
       if (part === "keyboard" || part === "mouse") return act(page, method, undefined, m.a, undefined, go);
       if (!ACTS.has(method)) return NO_LOOK.test(method) ? go() : readHere(page, go);
       const selector = String(decode(m.a[0] ?? null));
@@ -542,7 +551,8 @@ export async function runInBox(code: string, opts: BoxOptions): Promise<BoxResul
     if ((kind === "FileChooser" && method === "setFiles") || method === "setInputFiles") filesOnly(m.a[0] ?? null);
     const args = withoutPaths(m.a.map(decode));
     const go = () => (thing as Record<string, (...a: unknown[]) => Promise<unknown>>)[method]!(...args);
-    if (kind === "FileChooser" || (kind === "ElementHandle" && ACTS.has(method))) return act(main!, method, kind, m.a, undefined, go);
+    if (kind === "FileChooser" || (kind === "ElementHandle" && ACTS.has(method))) return act(main!, method, kind, m.a, undefined, go, kind === "ElementHandle" ? (thing as ElementHandle) : undefined);
+    if (main && ((kind === "ElementHandle" || kind === "JSHandle") && /evaluate|eval$/.test(method) || (kind === "Dialog" && method === "accept"))) await opts.beforeScript?.(main, false, kind === "Dialog" ? undefined : scriptIn(args, await (thing as ElementHandle).evaluate(nameOfControl).then((c) => c.said, () => kind)));
     return go();
   };
 

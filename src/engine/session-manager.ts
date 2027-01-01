@@ -37,6 +37,7 @@ import {
 } from "./handoff-store.js";
 import { HttpTimeoutError } from "./singleflight.js";
 import { isSafeCssSelector } from "../schema/blueprint.js";
+import { areCodesOn, codeFromMailbox, wereCodesTurnedOnAfter } from "./mailed-code.js";
 import { generateTotp, parseTotpSecretOrUri } from "./totp.js";
 import { installPageSsrfGuards } from "./cdp-fallback.js";
 import {
@@ -61,6 +62,7 @@ import {
   waitForLoginField,
   type LoginFieldKind,
   type SignInFields,
+  codeWanted,
   wantsOnlyCode,
 } from "./login-form.js";
 import {
@@ -69,6 +71,7 @@ import {
   observeAuthHeaders,
   observedAuthHeaders,
   readWebStorage,
+  putWebStorage,
   seedWebStorage,
   type StoredAuthHeader,
   type WebStorage,
@@ -224,6 +227,11 @@ export interface SessionMetadata {
   status: SessionHealthStatus;
   /** Monotonically increasing revision bumped on every persisted write to prevent stale overwrites. */
   revision: number;
+  /**
+   * Up to which revision the browser of the person has these cookies. What is stored later came with an answer outside of
+   * it, and many sites give a new cookie each time and end the sign-in when the old one comes back.
+   */
+  browserRevision?: number;
   cookieCount: number;
   liveCookieCount: number;
   createdAt: string;
@@ -842,7 +850,7 @@ function asStored(c: Awaited<ReturnType<BrowserContext["cookies"]>>[number]): St
   };
 }
 
-function cookieKey(c: Pick<StoredSessionCookie, "name" | "domain" | "path">): string {
+export function cookieKey(c: Pick<StoredSessionCookie, "name" | "domain" | "path">): string {
   return `${c.name}\0${c.domain.replace(/^\.+/, "").toLowerCase()}\0${c.path || "/"}`;
 }
 
@@ -1583,7 +1591,7 @@ export class SessionManager {
       if (!isSameSite(candidate, cleanDomain)) continue;
       try {
         if (this.getStatus(candidate, cleanProfile)?.config.ssoOnly) continue;
-        const sel = this.selectCookiesForUrl(candidate, `https://${cleanDomain}/`, cleanProfile);
+        const sel = this.selectCookiesForUrl(candidate, `https://${cleanDomain}/`, cleanProfile, "look");
         const cookies = sel.cookieJar.filter(
           (c) =>
             !isNonAuthCookieName(c.name) &&
@@ -1717,6 +1725,7 @@ export class SessionManager {
         createdAt: existing?.metadata.createdAt ?? nowIso,
         updatedAt: nowIso,
         lastVerifiedAt: existing?.metadata.lastVerifiedAt,
+        browserRevision: existing?.metadata.browserRevision,
         lastKeepaliveAt: existing?.metadata.lastKeepaliveAt,
         lastReauthAt: existing?.metadata.lastReauthAt,
         earliestExpiryAt: health.earliestExpiryAt,
@@ -1763,6 +1772,8 @@ export class SessionManager {
       reconcileScopeDomains?: string[];
       reconcileIncludeSubdomains?: boolean;
       baselineCookieKeys?: string[];
+      hasAsked?: boolean;
+      ownBrowser?: boolean;
     },
   ): CookieUpsertResult;
   upsertCookies(
@@ -1785,6 +1796,8 @@ export class SessionManager {
       reconcileScopeDomains?: string[];
       reconcileIncludeSubdomains?: boolean;
       baselineCookieKeys?: string[];
+      hasAsked?: boolean;
+      ownBrowser?: boolean;
     },
   ): CookieUpsertNullableResult;
   upsertCookies(
@@ -1807,6 +1820,8 @@ export class SessionManager {
       reconcileScopeDomains?: string[];
       reconcileIncludeSubdomains?: boolean;
       baselineCookieKeys?: string[];
+      hasAsked?: boolean;
+      ownBrowser?: boolean;
     } = {},
   ): CookieUpsertNullableResult {
     const cleanDomain = normalizePortalDomain(domain);
@@ -1949,6 +1964,12 @@ export class SessionManager {
         }
       }
 
+      // The browser throws away the proof of a bound sign-in when it ends. That one is missing has to be known until there is a
+      // new one, or the rest would be sent without it (selectCookiesForUrl). A cookie of another name may be the new one.
+      if (payload.meta?.config.deviceBound && !opts.reauthed && !opts.hasAsked && ![...map].some(([key, c]) => c.httpOnly && !storedByKey.has(key))) {
+        for (const [key, c] of storedByKey) if (c.httpOnly && !map.has(key) && isCookieExpired(c, nowSec) && !isCookieExpired(c, nowSec - 7 * 86_400)) map.set(key, c);
+      }
+
       if (
         existing &&
         isStale &&
@@ -2031,6 +2052,8 @@ export class SessionManager {
         createdAt: existing?.metadata.createdAt ?? nowIso,
         updatedAt: nowIso,
         lastVerifiedAt: isVerifiedTransition ? nowIso : existing?.metadata.lastVerifiedAt,
+        // What somebody else has stored meanwhile, the browser does not have yet. A sign-in that was made elsewhere it has not seen at all.
+        browserRevision: opts.ownBrowser ? (isStale ? Math.max(observedRev!, existing?.metadata.browserRevision ?? 0) : nextRevision) : existing ? existing.metadata.browserRevision : 0,
         lastKeepaliveAt: opts.keepalive ? nowIso : existing?.metadata.lastKeepaliveAt,
         lastReauthAt: opts.reauthed ? nowIso : existing?.metadata.lastReauthAt,
         earliestExpiryAt: health.earliestExpiryAt,
@@ -2216,7 +2239,9 @@ export class SessionManager {
         sameSite: tc.sameSite ?? "Lax",
       });
     }
-    if (converted.length === 0) {
+    // Nothing of a bound sign-in was sent then, so the site has answered a visitor. That answer says nothing about the person.
+    const kept = converted.length > 0 ? this.readRawFile(cleanDomain, cleanProfile) : null;
+    if (converted.length === 0 || (kept && this.proofHasEnded(this.decryptPayload(kept, cleanDomain, cleanProfile)))) {
       const current = this.getStatus(cleanDomain, cleanProfile);
       return {
         metadata: current,
@@ -2255,6 +2280,10 @@ export class SessionManager {
     };
   }
 
+  private proofHasEnded(payload: EncryptedSessionPayload, nowSec = Math.floor(Date.now() / 1000)): boolean {
+    return payload.meta?.config.deviceBound === true && payload.cookies.some((c) => c.httpOnly && isCookieExpired(c, nowSec + 5));
+  }
+
   /**
    * Layer 1 Direct HTTP Bridge: returns RFC 6265-scoped `Cookie` header + secret redaction values
    * strictly for `targetUrl` (tuple-preserving, sorted by descending path length then creation order,
@@ -2264,8 +2293,8 @@ export class SessionManager {
     domain: string,
     targetUrl: string,
     profile = "default",
-    /** `sso`: read a sign-in that is kept only to renew other sites. Never set it for an agent's request. */
-    use: "site" | "sso" = "site",
+    /** `sso`: read a sign-in that is kept only to renew other sites. Never set it for an agent's request. `look`: only to know whose it is, and nothing is sent. */
+    use: "site" | "sso" | "look" = "site",
   ): {
     cookieHeader?: string;
     cookieJar: TransientCookie[];
@@ -2305,6 +2334,11 @@ export class SessionManager {
 
     const payload = this.decryptPayload(file, cleanDomain, cleanProfile);
     const nowSec = Math.floor(Date.now() / 1000);
+    // The proof beside a bound sign-in is over. Sent without it, the site would take the sign-in for stolen and end it, also in
+    // the browser where it belongs. Asked without any, it only says that somebody has to sign in, and that browser is opened.
+    if (use !== "look" && this.proofHasEnded(payload)) {
+      return { cookieJar: [], authHeaders: {}, redactionValues: payload.cookies.map((c) => c.value).filter((v) => v.length >= 4), revision: file.metadata.revision ?? 1, sessionExisted: true };
+    }
     const isHttps = parsedUrl.protocol === "https:";
     const targetHost = parsedUrl.hostname.toLowerCase();
     const targetPath = parsedUrl.pathname || "/";
@@ -2387,6 +2421,14 @@ export class SessionManager {
       baselineCookieKeys?: string[];
       expectedRevision?: number;
       sessionBorn?: string;
+      /** The browser has just asked the site for a page. It renews a proof before it does, so what is not there now was none. */
+      hasAsked?: boolean;
+      /** What this browser and the store have agreed on, by cookie. Then only what differs from it is taken home. */
+      agreed?: Map<string, string>;
+      /** This is the browser in which the person signed in, and not another one with copies of the cookies. */
+      ownBrowser?: boolean;
+      /** The site has been visited with them just now, so nobody else needs to do that for a while. */
+      keepalive?: boolean;
     } = {},
   ): Promise<{
     metadata: SessionMetadata;
@@ -2395,6 +2437,8 @@ export class SessionManager {
     liveCookieCount: number;
     /** False when only analytics or load balancer cookies were found, so nobody has signed in yet. */
     signedIn: boolean;
+    /** Somebody else has stored something since `expectedRevision`, and this browser does not have that yet. */
+    isBehind: boolean;
   }> {
     const cleanDomain = normalizePortalDomain(domain);
     const cleanProfile = sanitizeProfileName(opts.profile);
@@ -2421,7 +2465,8 @@ export class SessionManager {
           }) ||
           (opts.includeSubdomains !== false && isSameSite(cDom, d) && !isPublicSuffix(cDom)),
       );
-      if (!ok) continue;
+      // What this browser was given with the sign-in belongs to it, also where it stands at another site.
+      if (!ok && !opts.agreed?.has(cookieKey(asStored(c)))) continue;
       const exp =
         typeof c.expires === "number" && Number.isFinite(c.expires)
           ? clampCookieExpiresSec(c.expires)
@@ -2429,6 +2474,10 @@ export class SessionManager {
       if (exp >= 0 && exp <= nowSec) continue;
       matched.push(asStored(c));
     }
+    const { agreed } = opts;
+    const mine = new Set(matched.map(cookieKey));
+    const gone = agreed ? [...agreed.keys()].filter((key) => !mine.has(key)) : undefined;
+    const changed = agreed ? matched.filter((c) => agreed.get(cookieKey(c)) !== c.value) : matched;
     const accepts = (host: string) => allowedDomains.some((d) => isSameSite(host, d));
     const webStorage =
       typeof context.pages === "function"
@@ -2446,23 +2495,29 @@ export class SessionManager {
       verified: shouldVerify,
       reauthed: Boolean(opts.reauthed && holdsSignIn),
       clearPendingHandoff: shouldVerify,
-      reconcileDeletions: opts.reconcileDeletions !== false,
+      reconcileDeletions: gone ? gone.length > 0 : opts.reconcileDeletions !== false,
       reconcileScopeDomains: allowedDomains,
       reconcileIncludeSubdomains: opts.includeSubdomains,
-      baselineCookieKeys: opts.baselineCookieKeys,
+      baselineCookieKeys: gone ?? opts.baselineCookieKeys,
       expectedRevision: opts.expectedRevision,
+      ...(opts.hasAsked ? { hasAsked: true } : {}),
+      ...(opts.ownBrowser ? { ownBrowser: true } : {}),
+      ...(opts.keepalive && holdsSignIn ? { keepalive: true } : {}),
     };
     const res =
       opts.sessionBorn === undefined
-        ? this.upsertCookies(cleanDomain, matched, saved)
-        : this.upsertCookies(cleanDomain, matched, { ...saved, allowCreate: false, sessionBorn: opts.sessionBorn });
+        ? this.upsertCookies(cleanDomain, changed, saved)
+        : this.upsertCookies(cleanDomain, changed, { ...saved, allowCreate: false, sessionBorn: opts.sessionBorn });
     if (!res.metadata) throw new Error(`SESSION_DELETED: ${cleanDomain} was signed out meanwhile, so nothing was saved.`);
+    for (const c of changed) agreed?.set(cookieKey(c), c.value);
+    for (const key of gone ?? []) agreed?.delete(key);
     return {
       metadata: res.metadata,
       capturedCount: matched.length,
       deletedCount: res.deletedCount,
       liveCookieCount: res.liveCookieCount,
       signedIn: holdsSignIn,
+      isBehind: opts.expectedRevision !== undefined && (res.staleSkipped || res.revision > opts.expectedRevision + 1),
     };
   }
 
@@ -2481,8 +2536,10 @@ export class SessionManager {
       include?: (cookie: StoredSessionCookie) => boolean;
       /** Only cookies, and nothing of what pages keep for themselves. */
       isCookiesOnly?: boolean;
+      /** Somebody has asked for this sign-in in a browser that is open: what it finds there of an older one is replaced. */
+      inPlace?: boolean;
     } = {},
-  ): Promise<{ injectedCount: number; injectedCookieKeys: string[]; revision: number }> {
+  ): Promise<{ injectedCount: number; injectedCookieKeys: string[]; revision: number; notCopied?: string }> {
     const cleanDomain = normalizePortalDomain(domain);
     const cleanProfile = sanitizeProfileName(profile);
     const file = this.readRawFile(cleanDomain, cleanProfile);
@@ -2491,6 +2548,11 @@ export class SessionManager {
     }
     const payload = this.decryptPayload(file, cleanDomain, cleanProfile);
     const nowSec = Math.floor(Date.now() / 1000);
+    if (opts.inPlace && file.metadata.config.deviceBound) {
+      return { injectedCount: 0, injectedCookieKeys: [], revision: file.metadata.revision ?? 1, notCopied: `${cleanDomain} ties a sign-in to the browser it was made in. In another browser it would end within the hour, here and there, so it was left alone. Run this in the browser of webrail.` };
+    }
+    // `include` is how the browser of webrail itself is given what it lacks. Everybody else would send the sign-in without its proof.
+    if (!opts.include && this.proofHasEnded(payload)) return { injectedCount: 0, injectedCookieKeys: [], revision: file.metadata.revision ?? 1 };
     const live = payload.cookies.filter(
       (c) => !isCookieExpired(c, nowSec) && (opts.include?.(c) ?? true),
     );
@@ -2499,9 +2561,13 @@ export class SessionManager {
       await seedWebStorage(
         context as Pick<BrowserContext, "addInitScript">,
         payload.webStorage,
+        opts.inPlace,
       ).catch(() => 0);
     }
+    // After the cookies: a page that is open hears of a new token at once, and asks the site with the cookies that are there.
+    const inPlace = async (): Promise<void> => void (opts.inPlace && !opts.isCookiesOnly && payload.webStorage && (await putWebStorage(context as BrowserContext, payload.webStorage).catch(() => {})));
     if (live.length === 0) {
+      await inPlace();
       return { injectedCount: 0, injectedCookieKeys: [], revision: file.metadata.revision ?? 1 };
     }
 
@@ -2517,6 +2583,7 @@ export class SessionManager {
         sameSite: c.sameSite,
       })),
     );
+    await inPlace();
     return {
       injectedCount: live.length,
       injectedCookieKeys: live.map(cookieKey),
@@ -2530,9 +2597,10 @@ export class SessionManager {
   }
 
   /**
-   * The browser that the person signed in with forgets on closing what is meant for one visit, and for many sites that is
-   * the sign-in. The cookies that were stored of it are lent to the browser until it closes. Nothing that it still has is
-   * touched, and what it would have kept and no longer has was taken away by the site, so that stays away.
+   * There is one sign-in, and the browser that the person signed in with is not the only one who uses it. It gets the newest
+   * of it here. On closing it forgets what is meant for one visit, and for many sites that is the sign-in: those cookies are
+   * lent to it until it closes. And what a request outside of it was given since then is newer than what it has. Everything
+   * else stays as it is: what it would have kept and no longer has was taken away by the site.
    *
    * The answer takes them home again, as the site left them: with a new value, or gone when somebody signed out. While
    * they are out a note says so. When it is still there at the next visit, nobody knows what became of them, and an old
@@ -2547,67 +2615,133 @@ export class SessionManager {
     if (fs.existsSync(note)) {
       const last = JSON.parse(fs.readFileSync(note, "utf-8")) as { born?: string; at?: number };
       const provenAt = Date.parse(status.lastVerifiedAt ?? "") || 0;
+      // Nor is anything taken home then: what this browser has can be older than what is stored, and the site may take that away.
       if (last.born === status.createdAt && provenAt <= (last.at ?? Number.MAX_SAFE_INTEGER)) return null;
     }
-    const has = new Set((await context.cookies()).map((c) => cookieKey(asStored(c))));
-    const isForgotten = (c: StoredSessionCookie) => !(c.expires > 0) && !has.has(cookieKey(c));
+    const file = this.sessionFilePath(domain, profile);
+    const changedAt = (): number => fs.statSync(file, { throwIfNoEntry: false })?.mtimeMs ?? 0;
+    let seenAt = changedAt();
+    const has = new Map((await context.cookies()).map((c) => [cookieKey(asStored(c)), c]));
+    const known = status.browserRevision;
+    /**
+     * What this browser and the store have agreed on, by cookie. Only what differs from it has been changed by the site in
+     * this browser, and only that is taken home. So nothing old goes back in the place of something newer, at whatever moment
+     * somebody else stores it.
+     */
+    const agreed = new Map<string, string>();
+    const give = async (isWanted: (c: StoredSessionCookie, key: string) => boolean): Promise<number> => {
+      const given = new Map<string, string>();
+      const { revision } = await this.injectIntoPlaywrightContext(context, domain, profile, { isCookiesOnly: true, include: (c) => {
+        const key = cookieKey(c);
+        const isGiven = agreed.get(key) !== c.value && isWanted(c, key);
+        if (isGiven) given.set(key, c.value);
+        return isGiven;
+      } });
+      for (const [key, value] of given) agreed.set(key, value);
+      return revision;
+    };
+    /** Of some cookie nobody can say which of the two is newer. Then it is not written down either that this browser has all. */
+    let isUndecided = false;
     writeAtomicSecureFile(note, JSON.stringify({ born: status.createdAt, at: Date.now() }));
-    const lent = await this.injectIntoPlaywrightContext(context, domain, profile, { isCookiesOnly: true, include: isForgotten });
-    if (lent.injectedCount === 0) {
-      fs.rmSync(note, { force: true });
-      return null;
-    }
-    let revision = lent.revision;
+    let revision = await give((c, key) => {
+      const mine = has.get(key);
+      const value = mine?.value;
+      // A version from before did not write down what the browser has. Then the one that lasts longer was given later.
+      const longer = known === undefined && mine && c.expires > 0 && mine.expires > 0 ? c.expires - mine.expires : 0;
+      const isNewer = known !== undefined ? (c.rev ?? 0) > known : longer > 1;
+      // The same in both, or the browser has the newer one, which is taken home.
+      if (value !== undefined && (value === c.value || (known !== undefined ? !isNewer : longer < -1))) agreed.set(key, c.value);
+      else if (value !== undefined && !isNewer) isUndecided = true;
+      if (value === undefined) return !(c.expires > 0) || isNewer;
+      // What is tied to this browser can only be renewed by itself.
+      return value !== c.value && isNewer && !status.config.deviceBound;
+    });
+    if ([...agreed.keys()].every((key) => has.has(key))) fs.rmSync(note, { force: true });
+    if (agreed.size === 0) return null;
     let isHome = false;
     let last: Promise<void> = Promise.resolve();
     const bring = (isEnd: boolean) =>
       (last = last.catch(() => {}).then(async () => {
         if (isHome) return;
-        const saved = await this.takeHome(context, domain, profile, lent.injectedCookieKeys, { sessionBorn: status.createdAt, revision });
-        revision = saved ?? revision;
+        revision = (await this.takeHome(context, domain, profile, agreed, { sessionBorn: status.createdAt, revision, isEnd: isEnd && !isUndecided })) ?? revision;
         if (!isEnd) return;
         isHome = true;
         fs.rmSync(note, { force: true });
       }));
-    // Also on the way, because this program can be ended at any moment and others ask with the stored ones meanwhile.
+    // The browser can stand open for a while, and somebody else asks the site meanwhile: another program, or an older webrail
+    // that knows nothing of this one. What they are given is stored, and the browser gets it from there at once.
+    const handOver = async (): Promise<void> => {
+      const at = changedAt();
+      if (isHome || at === 0 || at === seenAt) return;
+      // Nothing, or an error, where the file is being replaced at this moment. It is looked at again then.
+      const now = this.getStatus(domain, profile);
+      if (!now) return;
+      if (now.createdAt === status.createdAt && now.revision > revision && !now.config.deviceBound) {
+        const since = revision;
+        revision = await give((c) => (c.rev ?? 0) > since);
+      }
+      seenAt = at;
+    };
+    let isLooking = false;
+    const follow = setInterval(() => {
+      if (isLooking || changedAt() === seenAt) return;
+      isLooking = true;
+      last = last.catch(() => {}).then(handOver).finally(() => (isLooking = false));
+      last.catch(() => {});
+    }, 250);
+    follow.unref();
+    // Also on the way, because this program can be ended at any moment and others ask with the stored ones meanwhile. An app
+    // that stays on its page is given new ones by what it asks for itself.
     let timer: NodeJS.Timeout | undefined;
     context.on("response", (res) => {
-      if (isHome || !res.request().isNavigationRequest()) return;
+      const isPage = res.request().isNavigationRequest();
+      if (isHome || (!isPage && !/^(?:xhr|fetch)$/.test(res.request().resourceType()))) return;
       clearTimeout(timer);
-      timer = setTimeout(() => void bring(false).catch(() => {}), 200);
+      if (isPage) void bring(false).catch(() => {});
+      timer = setTimeout(() => void bring(false).catch(() => {}), 200); // and what the page itself has set
       timer.unref();
     });
     return () => {
+      clearInterval(follow);
       clearTimeout(timer);
       return bring(true);
     };
   }
 
   /**
-   * The store gets of these cookies what the browser has now: another value, or that one is gone. No other cookie is
-   * added. Returns the new revision, or null when the sign-in was replaced or removed meanwhile.
+   * The store gets of these cookies what the site has changed in the browser: another value, or that one is gone. No other
+   * cookie is added. Returns up to which revision the browser has everything now, or null when the sign-in was replaced or
+   * removed meanwhile, or nothing was changed.
    */
-  async takeHome(context: Pick<BrowserContext, "cookies">, domain: string, profile: string, keys: readonly string[], opts: { sessionBorn?: string; revision?: number } = {}): Promise<number | null> {
+  async takeHome(context: Pick<BrowserContext, "cookies">, domain: string, profile: string, agreed: Map<string, string>, opts: { sessionBorn?: string; revision?: number; isEnd?: boolean } = {}): Promise<number | null> {
     let timer: NodeJS.Timeout | undefined;
     const now = await Promise.race([context.cookies(), new Promise<never>((_, no) => (timer = setTimeout(() => no(new Error("The browser did not say what it has.")), 1500)))]).finally(() => clearTimeout(timer));
-    const mine = now.map(asStored).filter((c) => keys.includes(cookieKey(c)));
-    const saved = this.upsertCookies(domain, mine, {
+    const mine = new Map(now.map(asStored).map((c) => [cookieKey(c), c]));
+    const changed = [...mine].filter(([key, c]) => agreed.has(key) && agreed.get(key) !== c.value).map(([, c]) => c);
+    const gone = [...agreed.keys()].filter((key) => !mine.has(key));
+    if (changed.length === 0 && gone.length === 0 && !opts.isEnd) return null;
+    const saved = this.upsertCookies(domain, changed, {
       profile,
       allowCreate: false,
       ...(opts.sessionBorn !== undefined ? { sessionBorn: opts.sessionBorn } : {}),
       ...(opts.revision !== undefined ? { expectedRevision: opts.revision } : {}),
-      reconcileDeletions: true,
-      baselineCookieKeys: [...keys],
+      reconcileDeletions: gone.length > 0,
+      baselineCookieKeys: gone,
+      // Not before it is closed: a browser that is ended by force has not written down what it got last.
+      ...(opts.isEnd ? { ownBrowser: true } : {}),
     });
-    return saved.metadata ? saved.revision : null;
+    if (!saved.metadata) return null;
+    for (const c of changed) agreed.set(cookieKey(c), c.value);
+    for (const key of gone) agreed.delete(key);
+    // Where something newer was stored meanwhile, the browser does not have everything up to this revision yet.
+    return opts.revision !== undefined && (saved.staleSkipped || saved.revision > opts.revision + 1) ? opts.revision : saved.revision;
   }
 
-  /** Which of the stored cookies a browser has now, by name, place and path. */
-  async storedKeysIn(context: Pick<BrowserContext, "cookies">, domain: string, profile: string): Promise<string[]> {
+  /** What a browser has now of the stored cookies, by name, place and path. */
+  async storedIn(context: Pick<BrowserContext, "cookies">, domain: string, profile: string): Promise<Map<string, string>> {
     const file = this.readRawFile(normalizePortalDomain(domain), sanitizeProfileName(profile));
-    if (!file) return [];
-    const stored = new Set(this.decryptPayload(file, normalizePortalDomain(domain), sanitizeProfileName(profile)).cookies.map(cookieKey));
-    return (await context.cookies()).map((c) => cookieKey(asStored(c))).filter((key) => stored.has(key));
+    const stored = new Set(file ? this.decryptPayload(file, normalizePortalDomain(domain), sanitizeProfileName(profile)).cookies.map(cookieKey) : []);
+    return new Map((await context.cookies()).map((c): [string, string] => [cookieKey(asStored(c)), c.value]).filter(([key]) => stored.has(key)));
   }
 
   /**
@@ -4229,7 +4363,8 @@ export class SessionManager {
         allowLocalhost: allowLocal,
         dir: this.handoffsDir,
       });
-      if (rec && !rec.resolvedAt) {
+      // Since then the person can have let webrail take the codes from their mailbox. That is worth another try.
+      if (rec && !rec.resolvedAt && !wereCodesTurnedOnAfter(rec.createdAt)) {
         return rec;
       }
     } catch {
@@ -4565,13 +4700,15 @@ export class SessionManager {
         policyCheck: opts.policyCheck,
         actionKind,
       });
-      this.ingestTransientCookies(cleanDomain, resp.ephemeralCookies, {
+      const isAlive = await this.judgeKeepaliveResponse(cleanDomain, cleanProfile, config, resp, opts, allowLocal);
+      // What the site gives to a guest is no newer sign-in.
+      if (isAlive !== false) this.ingestTransientCookies(cleanDomain, resp.ephemeralCookies, {
         profile: cleanProfile,
         expectedRevision: sel.revision,
         observedAt: sentAt,
         allowCreate: false,
       });
-      return await this.judgeKeepaliveResponse(cleanDomain, cleanProfile, config, resp, opts, allowLocal);
+      return isAlive;
     } catch {
       return null;
     }
@@ -5615,14 +5752,6 @@ export class SessionManager {
             policyCheck: opts.policyCheck,
             actionKind: "read",
           });
-          if (sel) {
-            this.ingestTransientCookies(cleanDomain, resp.ephemeralCookies, {
-              profile: cleanProfile,
-              expectedRevision: sel.revision,
-              observedAt: sentAt,
-              allowCreate: false,
-            });
-          }
           const contentType = resp.headers["content-type"] ?? "";
           const failure = classifyHttpResponseFailure({
             status: resp.status,
@@ -5641,6 +5770,15 @@ export class SessionManager {
               resp.status === 403 ||
               moved ||
               detectSignedOutJson(resp.body, contentType) !== null);
+          // What the site gives to a guest is no newer sign-in.
+          if (sel && failure?.kind !== "auth_required" && resp.status !== 401) {
+            this.ingestTransientCookies(cleanDomain, resp.ephemeralCookies, {
+              profile: cleanProfile,
+              expectedRevision: sel.revision,
+              observedAt: sentAt,
+              allowCreate: false,
+            });
+          }
           const usable = !failure && resp.status >= 200 && resp.status < 300;
           return { turnedAway, usable, html: isHtmlResponse(resp.body, contentType), hash: visibleTextHash(resp.body) };
         };
@@ -5884,6 +6022,11 @@ export class SessionManager {
       },
       cleanProfile,
     );
+  }
+
+  /** The hosts at which the saved password may be used: the site, or the provider where it was typed. */
+  passwordPlaces(config: PortalSessionConfig): string[] {
+    return config.vaultRefs?.passwordRef ? this.vault.getAllowedHosts(config.vaultRefs.passwordRef) : [];
   }
 
   /** Saves passkeys that a person created for webrail in their account settings on this site. */
@@ -6400,7 +6543,7 @@ export class SessionManager {
     const own =
       hasSavedBrowserFor(cleanDomain, cleanProfile) && (!opts.proactive || opts.ownBrowser)
         ? await saved
-            .launchPersistentProfilePage({ headless: true, requireExisting: true, brief: true, profileDir: saved.chromeProfileDirFor(cleanProfile) })
+            .launchPersistentProfilePage({ headless: true, requireExisting: true, brief: true, site: cleanDomain, profileDir: saved.chromeProfileDirFor(cleanProfile) })
             .catch(() => null)
         : null;
     const { launchChromiumWithFallback } = await import("./dom-runner.js");
@@ -6575,7 +6718,8 @@ export class SessionManager {
 
       const stepBudget = (stage: string, max = 8000) =>
         Math.min(assertWithinDeadline(opts.deadlineMs, `browser_form ${stage}`), max);
-      const refFor = (kind: LoginFieldKind) => config.vaultRefs?.[`${kind}Ref`] ?? "";
+      // A code that came by mail may go where the password may go, and nowhere else.
+      const refFor = (kind: LoginFieldKind) => config.vaultRefs?.[`${kind}Ref`] ?? (kind === "totp" ? config.vaultRefs?.passwordRef : undefined) ?? "";
       const accepts = (kind: LoginFieldKind) => (frame: Frame) => {
         try {
           this.assertCredentialDestination(refFor(kind), frameDocumentUrl(frame), reauthUrl);
@@ -6627,7 +6771,9 @@ export class SessionManager {
         }
         // Everything goes through the element and not the selector, and fails if the page has moved on since the check.
         if (kind === "totp") {
-          await field.fill(text, { timeout: budget });
+          // With a box for each digit the page itself moves on to the next one.
+          if ((await codeWanted(frame)).hasBoxes) await page.keyboard.type(text, { delay: 40 });
+          else await field.fill(text, { timeout: budget });
           return frame;
         }
         const typed = await typeLoginField(page, field, text, {
@@ -6686,6 +6832,28 @@ export class SessionManager {
           fields.totpSelector,
         );
       };
+      const startedAt = Date.now();
+      /** When the name and the password left for the site. It sends a code after that. */
+      let submittedAt = startedAt;
+      /** The field that a code from the mailbox went into, when the site asked for nothing else. */
+      let mailed: Frame | null = null;
+      const mailedCodes: string[] = [];
+      /** The site sends the code by mail, and the person lets webrail take it out of their mailbox. */
+      const fillMailedCode = async (): Promise<Frame | null> => {
+        const at = creds.totpSecret || ownFields || opts.proactive || mailedCodes.length > 1 || !areCodesOn() ? null : await findField("totp");
+        if (!at || (await findField("password")) || !(await wantsOnlyCode(at))) return null;
+        this.assertCredentialDestination(refFor("totp"), frameDocumentUrl(at), reauthUrl);
+        const { length, digitsOnly } = await codeWanted(at);
+        const site = new URL(frameDocumentUrl(at)).hostname;
+        // What comes after it, the answer of the site and the way back, takes some seconds as well.
+        const code = await codeFromMailbox({ site, since: submittedAt, until: opts.deadlineMs - 12_000, length, digitsOnly, name: creds.username, refused: mailedCodes });
+        if (!code) return null;
+        redactions.push(code);
+        mailedCodes.push(code);
+        // The mailbox took a while. It goes only into the page that asked for it.
+        const now = await findField("totp");
+        return now && new URL(frameDocumentUrl(now)).hostname === site ? fillField("totp", code) : null;
+      };
       /** The page shows such a field, and no click reaches it. */
       const isCovered = async (kind: LoginFieldKind) => !(await findField(kind)) && (await findLoginField(page, kind, accepts(kind))) !== null;
       /** The field that was covered on the known page, before the site's other pages were tried. */
@@ -6711,8 +6879,9 @@ export class SessionManager {
         };
       };
 
-      /** A site can remember that only the code is missing, and shows nothing else then. That takes the person. */
-      const noNameAsked = async (): Promise<SessionRecoveryResult> => {
+      /** A site can remember that only the code is missing, and shows nothing else then. That takes the person, or their mailbox. */
+      const noNameAsked = async (): Promise<SessionRecoveryResult | null> => {
+        if ((mailed = await fillMailedCode())) return null;
         const at = creds.totpSecret || ownFields ? null : await findField("totp");
         const onlyCode = at && !(await findField("username")) && !(await findField("password")) && (await wantsOnlyCode(at));
         if (!onlyCode) return missingField("username");
@@ -6825,9 +6994,13 @@ export class SessionManager {
           foundAt = reauthUrl;
           coveredAt = "";
         }
-        if (!foundAt && !chosen && !passkeys) return await noNameAsked();
+        const stop = !foundAt && !chosen && !passkeys ? await noNameAsked() : null;
+        if (stop) return stop;
       }
-      if (!ownFields && (await makesAccount())) return await noNameAsked();
+      if (!mailed && !ownFields && (await makesAccount())) {
+        const stop = await noNameAsked();
+        if (stop) return stop;
+      }
 
       // The site may show a login form of its own next to the button for the company sign-in.
       if (config.ssoButton && ((await showsLoginForm(page)) || (await offersSignIn(page)))) {
@@ -6864,12 +7037,13 @@ export class SessionManager {
 
       // Tracks which field was filled last, because that field's form is the one to submit.
       let lastField: { kind: LoginFieldKind; frame: Frame } | null = null;
-      if (creds.username && !passkeyUsed) {
+      if (creds.username && !passkeyUsed && !mailed) {
         const frame = await fillField("username", creds.username, fields.usernameSelector);
-        if (!frame) return await noNameAsked();
-        lastField = { kind: "username", frame };
+        const stop = frame ? null : await noNameAsked();
+        if (stop) return stop;
+        if (frame) lastField = { kind: "username", frame };
       }
-      if (creds.password && !passkeyUsed) {
+      if (creds.password && !passkeyUsed && !mailed) {
         const passwordVisible = fields.passwordSelector
           ? await page.isVisible(fields.passwordSelector).catch(() => false)
           : (await open("password", 0)) !== null;
@@ -6878,6 +7052,7 @@ export class SessionManager {
           if (!fields.usernameSelector || (await findField("username"))) {
             await keepFilled();
             if (await makesAccount((await findField("username")) ?? lastField.frame)) return missingField("password");
+            submittedAt = Date.now();
             await submitLoginStep((await findField("username")) ?? lastField.frame, "username", stepBudget("identifier step"));
           }
           // After the name a site can offer to send a code, with the password as another way.
@@ -6888,7 +7063,8 @@ export class SessionManager {
             // again would only send the person more mail.
             const late = asked || (await waitForField(["password"], stepBudget("password step", way ? 6000 : 3000)));
             if (wouldShow) return missingField("password");
-            if (!late || (await makesAccount(late.frame))) {
+            if (!late) mailed = await fillMailedCode();
+            if (!mailed && (!late || (await makesAccount(late.frame)))) {
               return {
                 ok: false,
                 domain: cleanDomain,
@@ -6902,14 +7078,15 @@ export class SessionManager {
           }
         }
         // The name shows whether the page listens by now, so that the password is filled in only once.
-        if (!ownFields && filled.size > 0) {
+        if (!mailed && !ownFields && filled.size > 0) {
           await page.waitForLoadState("networkidle", { timeout: stepBudget("login page", 1500) }).catch(() => {});
           await keepFilled();
         }
-        const frame = await fillField("password", creds.password, fields.passwordSelector);
-        if (!frame) return missingField("password");
-        lastField = { kind: "password", frame };
+        const frame = mailed ? null : await fillField("password", creds.password, fields.passwordSelector);
+        if (!frame && !mailed) return missingField("password");
+        if (frame) lastField = { kind: "password", frame };
       }
+      if (mailed) lastField = { kind: "totp", frame: mailed };
       let totpFilled = false;
       if (creds.totpSecret && !passkeyUsed) {
         const totpVisible = fields.totpSelector
@@ -6931,6 +7108,7 @@ export class SessionManager {
       let puzzle = false;
       let newAccount = false;
       const settle = async (frame: Frame | null, kind: LoginFieldKind | null) => {
+        if (kind === "password") submittedAt = Date.now();
         const navP = page
           .waitForNavigation({ waitUntil: "domcontentloaded", timeout: stepBudget("navigation", 4000) })
           .catch(() => null);
@@ -6969,6 +7147,11 @@ export class SessionManager {
       };
       // A one-time code can be asked for on its own page after the password was accepted.
       const completeTotpStep = async () => {
+        if (!creds.totpSecret && areCodesOn() && !opts.proactive && !puzzle) {
+          // A site that asks again has turned the code down. There can be a newer one.
+          for (let frame: Frame | null; (await waitForField(["totp"], stepBudget("code step", 2500))) && (frame = await fillMailedCode()); ) await settle(frame, "totp");
+          return;
+        }
         if (!creds.totpSecret || totpFilled) return;
         const asked = fields.totpSelector
           ? await page
@@ -7141,7 +7324,8 @@ export class SessionManager {
             `Browser auto-reauth for ${cleanDomain} hit MFA/human verification (${mfa.reason}).` +
             (creds.passkeys?.length || creds.totpSecret
               ? ""
-              : ` If the site has passkeys, \`${WEBRAIL} login ${redactUrlForLog(reauthUrl)} --add-passkey\` once lets webrail in without a code.`),
+              : (areCodesOn() ? ` \`${WEBRAIL} codes\` says why the mailbox gave no code.` : ` If it comes by mail, \`${WEBRAIL} codes on\` lets webrail take it from your mailbox.`) +
+                ` With a passkey none is asked: \`${WEBRAIL} login ${redactUrlForLog(reauthUrl)} --add-passkey\`.`),
           webhookUrl: opts.webhookUrl ?? config.webhookUrl,
           webhookFormat: config.webhookFormat,
           allowLocalhost: allowLocal,
@@ -7283,6 +7467,7 @@ export class SessionManager {
         verify: false,
         reconcileDeletions: true,
         baselineCookieKeys: injected.injectedCookieKeys,
+        ...(own ? { ownBrowser: true } : {}),
         ...(opts.sessionBorn !== undefined ? { sessionBorn: opts.sessionBorn } : {}),
       });
       const isAlive = await this.probeSessionAlive(cleanDomain, cleanProfile, config, opts, allowLocal);

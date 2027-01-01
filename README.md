@@ -496,6 +496,16 @@ npx -y webrail login https://app.example.com --save-password   # also keeps what
 npx -y webrail login https://app.example.com --add-passkey     # creates a passkey for webrail in your account settings
 ```
 
+Some sites also send a code by mail. webrail asks you for it, unless you let it take the code out of your mailbox:
+
+```bash
+npx -y webrail codes on      # asks first, then you sign in to your mailbox in the window that opens
+npx -y webrail codes         # whether it is on, and each time it was used
+npx -y webrail codes off     # signs out of the mailbox on this computer and forgets it
+```
+
+It is off until you turn it on in a terminal and sign in to the mailbox yourself, and webrail gives that sign-in to no agent. The mailbox is opened only while a site is asking for a code, in a hidden browser on your computer. webrail reads the list of messages and opens a new one only when it seems to come from that site, which marks it as read. The code is typed into the page of that site, and webrail saves neither the code nor any mail. No mail and no code goes to your agent, to an AI or to webrail's server.
+
 ```bash
 npx -y webrail session status app.example.com         # state, next check, and what was learned about the site
 npx -y webrail session autostart on                   # keep sessions alive while no agent is running (macOS, Linux, and new on Windows)
@@ -580,7 +590,7 @@ Good to know:
 | Plan | Price | Included |
 |---|---|---|
 | **Free** | **$0 / mo forever** | Unlimited local & self-hosted runs (MIT), public sites & hosted Remote MCP (5,000 hosted units/day fair-use cap per org and per IP; 120 catalog req/min and 30 hosted exec units/min per API key; multi-domain `webrail_fanout` is weighted by target domain count, e.g. 5-domain fan-out = 5 hosted units; 1 active owner key), Claude Code, Cursor, Playwright SDK, `webrail studio`, 1,070+ live sites, Git lockfiles & offline CI. |
-| **Enterprise** | **Custom** | We connect the portals your team uses. Unlimited private workflows & custom team seats, self-hosted registry control plane (SSO, RBAC, full CSV/JSON audit exports), dedicated engineering support, and contractual SLA. Email hello@webrail.dev. |
+| **Enterprise** | **From $500 / mo** | We set up your first 3 portals with you and fix what webrail can't fix by itself. First month back if it doesn't work for you. Unlimited private workflows. SSO, roles, audit exports and self-hosting for bigger teams. Email hello@webrail.dev. |
 
 Want to test webrail on your company's portals? Email hello@webrail.dev.
 

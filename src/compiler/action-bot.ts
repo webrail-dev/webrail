@@ -70,7 +70,11 @@ export interface ActionBotOptions {
   offline?: boolean;
   /** Optional policy hook enforced BEFORE initial connect and every redirect/script/probe hop. */
   policyCheck?: (url: string, actionKind: "read" | "write") => void;
+  /** False for a page that a person or their agent asks for on their own computer: it is read like any page they open. */
+  respectRobots?: boolean;
 }
+
+const nobodyAsked: typeof checkRobotsAllowed = async () => ({ allowed: true, fetchMs: 0 }) as CheckRobotsResult;
 
 export interface DetectedPlatform {
   name: string;
@@ -2509,9 +2513,10 @@ async function verifyReadCandidatesLive(
     maxVerify?: number;
     byteBudget: ByteBudget;
     policyCheck?: (url: string, actionKind: "read" | "write") => void;
+    mayAsk: typeof checkRobotsAllowed;
   },
 ): Promise<void> {
-  const { allowLocalhost, signal, deadlineMs, startMs, maxVerify = HARD_MAX_VERIFY_CANDIDATES, byteBudget, policyCheck } = opts;
+  const { allowLocalhost, signal, deadlineMs, startMs, maxVerify = HARD_MAX_VERIFY_CANDIDATES, byteBudget, policyCheck, mayAsk } = opts;
   const effectiveMax = Math.max(0, Math.min(Number(maxVerify) || 0, HARD_MAX_VERIFY_CANDIDATES));
   let verifiedAttempts = 0;
   for (const cand of candidates) {
@@ -2537,7 +2542,7 @@ async function verifyReadCandidatesLive(
 
     try {
       policyCheck?.(probeUrl, "read");
-      const robots = await checkRobotsAllowed(probeUrl, {
+      const robots = await mayAsk(probeUrl, {
         timeoutMs: Math.min(1000, remaining / 2),
         allowLocalhost,
         byteBudget,
@@ -2572,7 +2577,7 @@ async function verifyReadCandidatesLive(
         policyCheck,
         coalesce: false,
         onBeforeRedirect: async (nextUrl, _prevOrigin, _nextOrigin, ctx) => {
-          const rr = await checkRobotsAllowed(nextUrl, {
+          const rr = await mayAsk(nextUrl, {
             timeoutMs: Math.min(1000, ctx?.remainingMs ?? 1000),
             allowLocalhost,
             byteBudget,
@@ -2906,6 +2911,7 @@ export async function runStaticActionBot(
   const allowLocalhost = Boolean(opts.allowLocalhost);
 
   const start = performance.now();
+  const mayAsk = opts.respectRobots === false ? nobodyAsked : checkRobotsAllowed;
   const totalTimeoutMs = Math.max(1500, Math.min(opts.totalTimeoutMs ?? 5500, 15_000));
   const maxScripts = Math.max(0, Math.min(opts.maxScripts ?? 5, 8));
   const maxBytesPerScript = Math.min(opts.maxBytesPerScript ?? 512 * 1024, 512 * 1024);
@@ -3002,7 +3008,7 @@ export async function runStaticActionBot(
     // Enforce policy BEFORE robots.txt lookup or any TCP connect
     opts.policyCheck?.(targetUrl, "read");
     const r0Start = performance.now();
-    const robots = await checkRobotsAllowed(targetUrl, {
+    const robots = await mayAsk(targetUrl, {
       timeoutMs: Math.min(computeRobotsTimeoutMs(totalTimeoutMs), Math.floor(totalTimeoutMs * 0.5)),
       allowLocalhost,
       offline: opts.offline,
@@ -3048,7 +3054,7 @@ export async function runStaticActionBot(
         coalesce: false,
         onBeforeRedirect: async (nextUrl, _prevOrigin, _nextOrigin, ctx) => {
           const hopStart = performance.now();
-          const hopRobots = await checkRobotsAllowed(nextUrl, {
+          const hopRobots = await mayAsk(nextUrl, {
             timeoutMs: Math.min(
               2500,
               ctx?.remainingMs ?? Math.max(50, totalTimeoutMs - (performance.now() - start)),
@@ -3290,7 +3296,7 @@ export async function runStaticActionBot(
           if (primed && !primed.allowed && primed.reason && /^robots_/i.test(primed.reason)) {
             return { ...primed, fetchMs: 0 };
           }
-          return checkRobotsAllowed(scriptUrl, {
+          return mayAsk(scriptUrl, {
             timeoutMs: 1200,
             allowLocalhost,
             byteBudget,
@@ -3300,7 +3306,7 @@ export async function runStaticActionBot(
           });
         }
         const rsStart = performance.now();
-        const primePromise = checkRobotsAllowed(scriptUrl, {
+        const primePromise = mayAsk(scriptUrl, {
           timeoutMs: 1200,
           allowLocalhost,
           byteBudget,
@@ -3350,7 +3356,7 @@ export async function runStaticActionBot(
               coalesce: false,
               onBeforeRedirect: async (nextUrl, _prevOrigin, _nextOrigin, ctx) => {
                 const rrStart = performance.now();
-                const rr = await checkRobotsAllowed(nextUrl, {
+                const rr = await mayAsk(nextUrl, {
                   timeoutMs: Math.min(1000, ctx?.remainingMs ?? 1000),
                   allowLocalhost,
                   byteBudget,
@@ -3407,6 +3413,7 @@ export async function runStaticActionBot(
         maxVerify: opts.maxVerifyCandidates ?? HARD_MAX_VERIFY_CANDIDATES,
         byteBudget,
         policyCheck: opts.policyCheck,
+        mayAsk,
       });
     }
 

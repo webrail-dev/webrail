@@ -210,35 +210,100 @@ export async function readWebStorage(
   return out;
 }
 
+/** How often a sign-in was put into this browser. What was put in last goes before what was put in earlier, also in new tabs. */
+const timesPut = new WeakMap<object, number>();
+
 /** Restores saved web storage before any page script runs, without undoing a later sign-out. */
 export async function seedWebStorage(
   context: Pick<BrowserContext, "addInitScript"> & Partial<Pick<BrowserContext, "pages">>,
   storage: WebStorage,
+  isNewer = false,
 ): Promise<number> {
   const origins = Object.keys(storage);
   if (origins.length === 0) return 0;
-  const seed = ({ data, marker }: { data: WebStorage; marker: string }) => {
+  const nth = Math.max(1, (timesPut.get(context) ?? 0) + (isNewer ? 1 : 0));
+  timesPut.set(context, nth);
+  const seed = ({ data, marker, nth }: { data: WebStorage; marker: string; nth: number }) => {
     try {
       const saved = data[location.origin];
-      if (!saved || sessionStorage.getItem(marker)) return;
+      const before = Number(sessionStorage.getItem(marker) ?? 0);
+      if (!saved || before >= nth) return;
       for (const [k, v] of Object.entries(saved.local ?? {})) {
         if (localStorage.getItem(k) === null) localStorage.setItem(k, v);
       }
       for (const [k, v] of Object.entries(saved.session ?? {})) {
-        if (sessionStorage.getItem(k) === null) sessionStorage.setItem(k, v);
+        if (before > 0 || sessionStorage.getItem(k) === null) sessionStorage.setItem(k, v);
       }
-      sessionStorage.setItem(marker, "1");
+      sessionStorage.setItem(marker, String(nth));
     } catch {
       // storage is unavailable in this document
     }
   };
-  const arg = { data: storage, marker: SEEDED_MARKER };
+  const arg = { data: storage, marker: SEEDED_MARKER, nth };
   await context.addInitScript(seed, arg);
   for (const page of context.pages?.() ?? []) {
     if (page.isClosed()) continue;
     if (origins.includes(originOf(page.url()) ?? "")) await page.evaluate(seed, arg).catch(() => {});
   }
   return origins.length;
+}
+
+/** A tab in the same place as the others, behind the one that somebody may be looking at. */
+async function tabBehind(context: BrowserContext): Promise<Page> {
+  const [open, browser] = [context.pages()[0], context.browser()];
+  if (open && browser) {
+    try {
+      const of = async (page: Page) => {
+        const cdp = await context.newCDPSession(page);
+        const { targetInfo } = await cdp.send("Target.getTargetInfo");
+        await cdp.detach();
+        return targetInfo;
+      };
+      const { browserContextId } = await of(open);
+      const all = await browser.newBrowserCDPSession();
+      const { targetId } = await all.send("Target.createTarget", { url: "about:blank", background: true, ...(browserContextId ? { browserContextId } : {}) });
+      await all.detach();
+      for (const until = Date.now() + 2000; Date.now() < until; await new Promise((r) => setTimeout(r, 20))) {
+        for (const page of context.pages()) if (page.url() === "about:blank" && (await of(page).catch(() => null))?.targetId === targetId) return page;
+      }
+    } catch {
+      // not a Chromium, or one that is steered in another way
+    }
+  }
+  return context.newPage();
+}
+
+/**
+ * Puts saved values into a browser that is open already, in the place of those of the same name. What else a site keeps there
+ * stays. An empty page is shown under the address of the site for it, so nothing is asked of the site and none of its
+ * scripts runs. The browser may be left right afterwards.
+ */
+export async function putWebStorage(context: BrowserContext, storage: WebStorage): Promise<void> {
+  const origins = Object.entries(storage).filter(([origin, saved]) => originOf(origin) === origin && Object.keys(saved.local ?? {}).length > 0);
+  const put = ([local, session]: Record<string, string>[]) => {
+    for (const [k, v] of Object.entries(local ?? {})) localStorage.setItem(k, v);
+    for (const [k, v] of Object.entries(session ?? {})) sessionStorage.setItem(k, v);
+  };
+  // What belongs to one tab only is put into the tabs that are there.
+  for (const page of context.pages()) {
+    const saved = storage[originOf(page.url()) ?? ""];
+    if (saved) await page.evaluate(put, [saved.local ?? {}, saved.session ?? {}]).catch(() => {});
+  }
+  if (origins.length === 0) return;
+  const page = await tabBehind(context);
+  try {
+    const cdp = await context.newCDPSession(page).catch(() => null);
+    // Without the first one the second is not heeded, and a worker of the site would answer with a page of its own.
+    await cdp?.send("Network.enable").catch(() => {});
+    await cdp?.send("Network.setBypassServiceWorker", { bypass: true }).catch(() => {});
+    await page.route("**/*", (route) => route.fulfill({ status: 200, contentType: "text/html", body: "" }));
+    for (const [origin, saved] of origins) {
+      await page.goto(`${origin}/`, { waitUntil: "commit", timeout: 10_000 });
+      await page.evaluate(put, [saved.local ?? {}]);
+    }
+  } finally {
+    await page.close().catch(() => {});
+  }
 }
 
 const observers = new WeakMap<object, Map<string, StoredAuthHeader>>();
