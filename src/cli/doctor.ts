@@ -1,3 +1,4 @@
+import { chromiumHere } from "../engine/browser-start.js";
 import { INSTALL_BROWSER, WEBRAIL, WEBRAIL_Y } from "../config/own-command.js";
 import { keyIsInKeychain } from "../vault/key-store.js";
 import fs from "node:fs";
@@ -219,7 +220,7 @@ async function defaultBrowserProbe(): Promise<DoctorBrowserProbeResult> {
         error: "Playwright chromium API unavailable",
       };
     }
-    const execPath = chromium.executablePath();
+    const execPath = chromiumHere() ?? chromium.executablePath();
     const exists = Boolean(execPath && fs.existsSync(execPath));
     return {
       playwrightInstalled: true,

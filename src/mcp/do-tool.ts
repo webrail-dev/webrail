@@ -1,7 +1,7 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import type { Job } from "../box/first-job.js";
-import { answerOf, jobFor, startJob, takeCutOff } from "../box/jobs.js";
+import { answerOf, isSignedInJob, jobFor, startJob, takeCutOff } from "../box/jobs.js";
 import { findCode } from "../box/saved-code.js";
 import { answerText, cutOff, stillWorking } from "../box/run-own.js";
 import { ASKED_BEFORE, asText, runSavedCode } from "./code-tool.js";
@@ -37,6 +37,7 @@ export function addDoTool(server: McpServer, policy: (ctx?: { idempotencyKey?: s
       const job: Job = { domain, url: a.url, intent: a.intent, task: a.task, given: a.given, fields: a.answer, files: a.files, signedIn: a.useSession };
       const check = policy(ASKED_BEFORE);
       let asked = jobFor(job);
+      if (!asked && isSignedInJob(job)) return text({ ok: false, error: "This task was begun with the user's sign-in, and its answer is not fetched yet. Call webrail_do again with the same arguments and useSession: true. Nothing was begun a second time." }, true);
       if (!asked && takeCutOff(job)) return asText(cutOff(`${domain}/${a.intent}`));
       if (asked?.isOther) {
         // Somebody is just finding out how this is done, for other values.

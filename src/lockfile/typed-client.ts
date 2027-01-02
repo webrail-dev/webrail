@@ -466,10 +466,10 @@ export function createTypedClient<
     opts?: RunOptions,
   ): Promise<RunResult> => {
     if ("run" in runnerOrClient && typeof runnerOrClient.run === "function") {
-      return runnerOrClient.run(domain, intent, params, opts);
+      return runnerOrClient.run(domain, intent, params, { repairsItself: true, ...opts });
     }
     if ("runner" in runnerOrClient && typeof runnerOrClient.runner.run === "function") {
-      return runnerOrClient.runner.run(domain, intent, params, opts);
+      return runnerOrClient.runner.run(domain, intent, params, { repairsItself: true, ...opts });
     }
     throw new Error("createTypedClient requires a WebRailRunner or createWebRail() instance.");
   };

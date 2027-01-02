@@ -68,10 +68,10 @@ import {
   isStateChangingGetUrl,
   normalizeBlueprintProvidedParams,
 } from "../engine/safety-policy.js";
+import { actionOfFolder, asListed } from "../lockfile/agreed-files.js";
 import {
   MAX_PINNED_MCP_TOOLS,
   loadProjectTools,
-  resolveProjectToolByDomainOrName,
   type ProjectToolDefinition,
 } from "../lockfile/promoter.js";
 import {
@@ -3309,7 +3309,7 @@ export function createPlaywrightDropInMcpServer(
       const mine = await runSavedCode(domain, intent, params, { ownProcess: true, hasOwnAction: isOwn(getRegistry().get(domain, intent)), frontDoor: "playwright_mcp", offline, ...(projectDir ? { cwd: projectDir } : {}), ...(idempotencyKey ? { idempotencyKey } : {}), ...(opts.sessionProfile ? { profile: opts.sessionProfile } : {}), ...(dryRun ? { dryRun } : {}) });
       if (mine) return mine;
       await connectCatalog();
-      const projectTool = resolveProjectToolByDomainOrName(domain, intent, projectDir);
+      const projectTool = actionOfFolder(getRegistry(), domain, intent, projectDir);
       const effectiveDomain = projectTool ? projectTool.domain : domain;
       const effectiveIntent = projectTool ? projectTool.intent : intent;
       const targetBp = projectTool?.blueprint ?? getRegistry().get(effectiveDomain, effectiveIntent);
@@ -3449,7 +3449,7 @@ export function createPlaywrightDropInMcpServer(
     registry: getRegistry,
     runner: getRunner,
     resolveTarget: (domain, intent) => {
-      const targetBp = resolveProjectToolByDomainOrName(domain, intent, projectDir)?.blueprint;
+      const targetBp = actionOfFolder(getRegistry(), domain, intent, projectDir)?.blueprint;
       return targetBp
         ? { ok: true, targetBp, activeRunner: buildProjectOverlayRunner(targetBp) }
         : { ok: true, targetBp: getRegistry().get(domain, intent), activeRunner: getRunner() };
@@ -3744,6 +3744,10 @@ export function createPlaywrightDropInMcpServer(
   // When 0 tools are pinned (the default), tools/list remains the exact 14 built-in tools.
   const pinnedTools = loadProjectTools(projectDir)
     .filter((t) => t.pinned)
+    .flatMap((t) => {
+      const listed = asListed(getRegistry(), t);
+      return listed ? [{ ...t, actionKind: listed.actionKind }] : [];
+    })
     .slice(0, MAX_PINNED_MCP_TOOLS);
   for (const tool of pinnedTools) {
     const toolName = `project_${tool.slug}`;

@@ -114,18 +114,29 @@ export function collectBlueprintUrlTemplates(bp: Blueprint): string[] {
   ].filter((url): url is string => Boolean(url));
 }
 
-/** Host of the first blueprint URL that leaves the blueprint's own domain, or `null` if none does. */
-export function findUnboundBlueprintHost(
-  bp: Blueprint,
-  opts: Omit<HostBindingOptions, "intent"> = {},
-): string | null {
-  for (const template of collectBlueprintUrlTemplates(bp)) {
+/** Every host that an action asks and that does not belong to its own domain. */
+export function otherHostsOf(bp: Blueprint, opts: Omit<HostBindingOptions, "intent"> = {}): string[] {
+  return collectBlueprintUrlTemplates(bp).flatMap((template) => {
     const host = hostFromUrlTemplate(template);
-    if (!host || !isHostBoundToDomain(host, bp.domain, { ...opts, intent: bp.intent })) {
-      return host ?? template.slice(0, 80);
-    }
-  }
-  return null;
+    return host && isHostBoundToDomain(host, bp.domain, { ...opts, intent: bp.intent }) ? [] : [host ?? template.slice(0, 80)];
+  });
+}
+
+/** Host of the first blueprint URL that leaves the blueprint's own domain, or `null` if none does. */
+export const findUnboundBlueprintHost = (bp: Blueprint, opts: Omit<HostBindingOptions, "intent"> = {}): string | null => otherHostsOf(bp, opts)[0] ?? null;
+
+/** Whether an action asks for this page itself, whatever is filled into its address and whatever stands behind the "?". */
+export function asksForPage(bp: Blueprint, page: string): boolean {
+  const place = (address: string) => address.replace(/^https?:\/\/(?:www\.)?/i, "").replace(/[?#].*$/, "").replace(/\/+$/, "");
+  const literal = (part: string) => part.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return collectBlueprintUrlTemplates(bp).some((template) => new RegExp(`^${place(template).split(/\{\{.*?\}\}/).map(literal).join("[^/]+")}$`, "i").test(place(page)));
+}
+
+/** Whether this is the front page of the site and the action a search on it: that is how such a search is learned. */
+export function searchesFrom(bp: Blueprint, page: string): boolean {
+  if (!URL.canParse(page) || new URL(page).pathname !== "/") return false;
+  const host = new URL(page).host.replace(/^www\./, "");
+  return collectBlueprintUrlTemplates(bp).some((template) => template.includes("{{") && template.replace(/^https?:\/\/(?:www\.)?/i, "").split(/[/?#]/)[0] === host);
 }
 
 /**

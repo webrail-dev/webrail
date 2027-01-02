@@ -1,7 +1,7 @@
 import { WEBRAIL, WEBRAIL_Y } from "../config/own-command.js";
 import { compilerAgent } from "../box/ask-model.js";
 import { isOwn } from "../box/shared-code.js";
-import { addCodeTool, codeForDiscover, runSavedCode } from "./code-tool.js";
+import { addCodeTool, codeForDiscover, openTo, runSavedCode } from "./code-tool.js";
 import { addDoTool } from "./do-tool.js";
 import { addRememberTool, recordFirstRuns } from "./remember-tool.js";
 import { ANSWER_FIELDS } from "../compiler/judging.js";
@@ -17,17 +17,20 @@ import {
   type Blueprint,
   isSensitiveParamKey,
   isSensitiveSecretValue,
+  usesSavedSignIn,
 } from "../schema/blueprint.js";
-import { BlueprintRegistry, normalizeDomain } from "../registry/store.js";
+import { BlueprintRegistry, normalizeDomain, sitesLike } from "../registry/store.js";
 import { cancelCheckout, openCheckout, prepareCheckout, readCheckout } from "../engine/shop-checkout.js";
 import {
   contributePublicAction,
   syncHooksFor,
   wasShared,
+  whatServerSaid,
 } from "../registry/remote-client.js";
 import { addSitesPrompt, buildHome, homeForAgent, sitesForAgent, sitesForTool } from "../sites/home.js";
 import { addRepairTool, modelOfAgent, repairFromVisits, repairJobs, repairStep, type AgentRepairDeps } from "../sites/agent-repair.js";
 import { startSiteChecks, withSiteNotices } from "../sites/my-sites.js";
+import { isKnownBroken } from "../sites/site-log.js";
 import { withShareNotice } from "../sites/share-notice.js";
 import { withShared } from "../sites/shared-functions.js";
 import { withSignInQuestion } from "./sign-in-question.js";
@@ -47,11 +50,12 @@ import {
   normalizePriceAndCurrency,
   rankAndSelectItems,
 } from "../canonical/interfaces.js";
+import { asksForPage, searchesFrom } from "../engine/host-binding.js";
+import { actionOfFolder, asListed } from "../lockfile/agreed-files.js";
 import { pinBlueprintsInProject } from "../lockfile/lock-and-codegen.js";
 import {
   MAX_PINNED_MCP_TOOLS,
   loadProjectTools,
-  resolveProjectToolByDomainOrName,
   type ProjectToolDefinition,
 } from "../lockfile/promoter.js";
 import {
@@ -618,7 +622,7 @@ export function createWebRailMcpServer(
         targetBp = registry.get(targetDomain, targetIntent);
       }
     } else if (!isHosted) {
-      const localProj = resolveProjectToolByDomainOrName(targetDomain, targetIntent, projectDir);
+      const localProj = actionOfFolder(registry, targetDomain, targetIntent, projectDir);
       if (localProj) {
         projectTool = localProj;
         targetBp = localProj.blueprint;
@@ -783,13 +787,12 @@ export function createWebRailMcpServer(
         }
         return { content: [{ type: "text", text: JSON.stringify({ mode: "mine", ...homeForAgent(homeOf()) }) }] };
       }
-      if (!isHosted && (domain?.trim() || query?.trim() || intent?.trim())) {
-        const mine = codeForDiscover(domain?.trim() || undefined, [query, intent].filter(Boolean).join(" ") || undefined);
-        if (mine.length > 0) return { content: [{ type: "text", text: JSON.stringify({ mode: "saved_code", count: mine.length, actions: mine, hint: "Saved on this computer. Run one with webrail_run." }) }] };
-      }
-      await ensureRemoteCatalogConnected();
+      // What this person has had done once and kept as code comes first. The shared list is not asked then.
+      const kept = (isHosted || scope === "project" || !(domain?.trim() || query?.trim() || intent?.trim()) ? [] : codeForDiscover(domain?.trim() || undefined, [query, intent].filter(Boolean).join(" ") || undefined))
+        .filter((c) => !domain?.trim() || !intent?.trim() || String(c.id).slice(String(c.id).indexOf("/") + 1).includes(intent.trim()));
+      if (kept.length === 0) await ensureRemoteCatalogConnected();
       const cleanQuery = query?.trim() || undefined;
-      const cleanDomain = domain?.trim() || undefined;
+      const cleanDomain = domain && normalizeDomain(domain).replace(/\.+$/, "") ? domain.trim() : undefined;
       const cleanIntent = intent?.trim() || undefined;
       const projectOnly = scope === "project";
       const hasAnyFilter = Boolean(cleanDomain || cleanQuery || cleanIntent || projectOnly);
@@ -929,11 +932,13 @@ export function createWebRailMcpServer(
         if (cleanIntent && tool.intent !== cleanIntent && tool.slug !== cleanIntent) {
           continue;
         }
+        const listed = asListed(registry, tool);
+        if (!listed) continue;
         byId.set(tool.blueprintId, {
           id: tool.blueprintId,
           domain: tool.domain,
           intent: tool.intent,
-          actionKind: tool.actionKind,
+          ...listed,
           version: tool.blueprint.version,
           description: tool.description,
           inputs: tool.inputs,
@@ -942,7 +947,7 @@ export function createWebRailMcpServer(
           source: "project_tool",
           slug: tool.slug,
           pinned: tool.pinned,
-          ...(tool.blueprint.sessionRequired ? { usesSavedSignIn: true } : {}),
+          ...(usesSavedSignIn(tool.blueprint) ? { usesSavedSignIn: true } : {}),
         });
       }
 
@@ -961,7 +966,7 @@ export function createWebRailMcpServer(
               preferredMode: bp.telemetry.preferredMode,
               avgDirectMs: bp.telemetry.avgTier1Ms,
               ...(bp.verifiedPublisher ? { official: true } : {}),
-              ...(bp.sessionRequired ? { usesSavedSignIn: true } : {}),
+              ...(usesSavedSignIn(bp) ? { usesSavedSignIn: true } : {}),
             });
           }
         }
@@ -981,10 +986,11 @@ export function createWebRailMcpServer(
               inputs: bp.inputs,
               preferredMode: bp.telemetry.preferredMode,
               avgDirectMs: bp.telemetry.avgTier1Ms,
+              ...(usesSavedSignIn(bp) ? { usesSavedSignIn: true } : {}),
             });
           }
         }
-        if (syncHooks?.list) {
+        if (syncHooks?.list && kept.length === 0) {
           const remote = await syncHooks
             .list({
               domain: cleanDomain,
@@ -1006,6 +1012,7 @@ export function createWebRailMcpServer(
                 ...(r.inputs ? { inputs: r.inputs } : {}),
                 preferredMode: r.preferredMode,
                 avgDirectMs: r.avgDirectMs,
+                ...(r.usesSavedSignIn ? { usesSavedSignIn: true } : {}),
                 ...(r.catalogTrust ? { catalogTrust: r.catalogTrust } : {}),
               });
             }
@@ -1060,40 +1067,12 @@ export function createWebRailMcpServer(
       } else {
         matches.sort((a, b) => String(a.id).localeCompare(String(b.id)));
       }
+      matches = [...kept, ...matches.filter((m) => !kept.some((c) => c.id === m.id))];
 
       // Mode 1 fallback: domain specified with 0 exact hits -> fuzzy + edit-distance suggestion search
       if (cleanDomain && matches.length === 0) {
-        const stem = cleanDomain.toLowerCase().replace(/^www\./, "").split(".")[0] ?? cleanDomain.toLowerCase();
-        const editDist = (a: string, b: string): number => {
-          if (Math.abs(a.length - b.length) > 2) return 99;
-          const dp = Array.from({ length: a.length + 1 }, (_, r) => r);
-          for (let j = 1; j <= b.length; j++) {
-            let prev = dp[0];
-            dp[0] = j;
-            for (let i = 1; i <= a.length; i++) {
-              const tmp = dp[i];
-              dp[i] = Math.min(dp[i] + 1, dp[i - 1] + 1, prev + (a[i - 1] === b[j - 1] ? 0 : 1));
-              prev = tmp;
-            }
-          }
-          return dp[a.length];
-        };
-        const candidateDomains = new Set<string>();
-        for (const bp of registry.list({})) {
-          const base = bp.domain.toLowerCase().replace(/^www\./, "").split(".")[0] ?? "";
-          if (bp.domain.toLowerCase().includes(stem) || (stem.length >= 3 && editDist(stem, base) <= 2)) {
-            candidateDomains.add(bp.domain);
-          }
-        }
-        if (syncHooks?.list && candidateDomains.size < 3) {
-          const remoteAll = await syncHooks.list({}).catch(() => []);
-          for (const r of remoteAll) {
-            const base = r.domain.toLowerCase().replace(/^www\./, "").split(".")[0] ?? "";
-            if (r.domain.toLowerCase().includes(stem) || (stem.length >= 3 && editDist(stem, base) <= 2)) {
-              candidateDomains.add(r.domain);
-            }
-          }
-        }
+        const candidateDomains = new Set(sitesLike(cleanDomain, registry.list({}).map((bp) => bp.domain)));
+        if (syncHooks?.near && candidateDomains.size < 3) for (const site of await syncHooks.near(cleanDomain).catch(() => [])) candidateDomains.add(site);
         const suggestedDomains = Array.from(candidateDomains).sort().slice(0, 10);
         return {
           content: [
@@ -1103,6 +1082,7 @@ export function createWebRailMcpServer(
                 {
                   mode: "domain_not_found",
                   requestedDomain: cleanDomain,
+                  ...(!isHosted && whatServerSaid() ? { note: whatServerSaid() } : {}),
                   count: 0,
                   suggestedDomains,
                   hint:
@@ -1122,8 +1102,11 @@ export function createWebRailMcpServer(
       // - domain specified (without explicit limit) -> return ALL actions for that domain
       // - query/intent/explicit limit -> paginate cleanly (default 25, max 200)
       const totalMatches = matches.length;
+      // What an agent looks for stands at the beginning. On our server nobody turns all the pages.
+      const isCut = isHosted && totalMatches > 200;
+      if (isCut) matches = matches.slice(0, 200);
       const effectiveLimit =
-        cleanDomain && limit === undefined ? totalMatches : Math.min(200, limit ?? 25);
+        cleanDomain && limit === undefined ? matches.length : Math.min(200, limit ?? 25);
       const sliced = matches.slice(offset, offset + effectiveLimit);
       const compactActions =
         sliced.length > 40
@@ -1143,9 +1126,11 @@ export function createWebRailMcpServer(
                 count: compactActions.length,
                 totalMatches,
                 offset,
-                hasMore: offset + compactActions.length < totalMatches,
+                hasMore: offset + compactActions.length < matches.length,
                 actions: compactActions,
-                ...(!syncHooks && !isHosted && totalMatches <= 10
+                ...(!isHosted && whatServerSaid() ? { note: whatServerSaid() } : {}),
+                ...(isCut ? { note: "The first 200 are shown here. Name a site to see all of its actions." } : {}),
+                ...(!syncHooks && !isHosted && kept.length === 0 && totalMatches <= 10
                   ? {
                       setupHint:
                         `Showing local starter blueprints only (remote catalog not connected). Run \`${WEBRAIL_Y} init\` to connect the full action catalog.`,
@@ -2157,6 +2142,7 @@ export function createWebRailMcpServer(
         const reader = opts?.pageReader;
         const admitted = !reader ? start() : isHostedWrite ? reader.admitWrite(start) : reader.admitRead(start);
         res = await admitted.catch((err: unknown) => notStarted(`${effectiveDomain}/${effectiveIntent}`, err));
+        if (!isHosted && !dryRun) failedNow[res.ok ? "delete" : "add"](res.blueprintId);
 
         const rawPayload = res as unknown as Record<string, unknown>;
         payload = applyMcpSelectionToPayload(rawPayload);
@@ -2280,9 +2266,27 @@ export function createWebRailMcpServer(
 
   /** Actions that nobody has confirmed yet, and what they took the place of. */
   const guesses = new Map<string, { before: Blueprint | undefined; url: string; bringBack: () => void }>();
+  /** What was saved since this server runs. Whoever works here knows of it and may save it anew. */
+  const savedNow = new Set<string>();
+  /** What did not work the last time that it ran here. Learning it again is what the answer of that run says. */
+  const failedNow = new Set<string>();
+  const ownOf = (domain: string, intent: string): Blueprint | undefined => {
+    const bp = registry.get(domain, intent) ?? registry.savedMeanwhile(domain, intent);
+    return bp && (bp.visibility === "private" || isOwn(bp)) ? bp : undefined;
+  };
+  /** An action that the user has saved earlier, for another page, is not replaced because an agent chose the same name for it. */
+  const nameTaken = (domain: string, intent: string, page: string, replace?: boolean): { errorCode: string; error: string } | null => {
+    const bp = isHosted || replace ? undefined : ownOf(domain, intent);
+    if (!bp || savedNow.has(bp.id) || failedNow.has(bp.id) || isKnownBroken(bp.id) || asksForPage(bp, page) || searchesFrom(bp, page)) return null;
+    return { errorCode: "NAME_TAKEN", error: `The user has saved ${bp.id} already, for another page. It is still there, and nothing was saved. Choose another intent, or pass replace: true when the user wants the new one in its place.` };
+  };
   /** Saves an action, with what this computer keeps for the address of its page. */
-  const saveHere = (bp: Blueprint, openedAt: string | undefined, alsoTaken: string[] = []): { saved: Blueprint; bringBack: () => void } => {
-    if (isHosted) return { saved: registry.save(asSaved(bp)), bringBack: () => {} };
+  const saveHere = (made: Blueprint, openedAt: string | undefined, alsoTaken: string[] = []): { saved: Blueprint; bringBack: () => void } => {
+    if (isHosted) return { saved: registry.save(asSaved(made)), bringBack: () => {} };
+    savedNow.add(made.id);
+    // Another program on this computer that still knows the one before must not take it for the newer one.
+    const before = ownOf(made.domain, made.intent);
+    const bp = before && before.version >= made.version ? { ...made, version: before.version + 1 } : made;
     const vault = new LocalBlindVault();
     const bringBack = addressBefore(vault, { registryDir: registry.dir, id: bp.id });
     // What was kept for the action before is of another page, unless it is kept anew.
@@ -2295,6 +2299,7 @@ export function createWebRailMcpServer(
     {
       url: z.string().url().describe("Live URL showing the target list/search results"),
       intent: z.string().describe("Intent name to register, e.g. search_products"),
+      replace: z.boolean().optional().describe("True when the user wants it in place of what they have saved under this name"),
       querySampleValue: z.string().optional().describe("What to search for, e.g. 'dune'. When the URL does not hold it, such as the front page of a site, the site's own search is looked up and opened with it"),
       example: EXAMPLE_FIELD,
       given: GIVEN_FIELD,
@@ -2324,7 +2329,7 @@ export function createWebRailMcpServer(
       idempotentHint: true,
       openWorldHint: true,
     },
-    async ({ url: givenUrl, intent, querySampleValue, example, given, where, another, visibility, cdpUrl, useProfile, llm }) => {
+    async ({ url: givenUrl, intent, replace, querySampleValue, example, given, where, another, visibility, cdpUrl, useProfile, llm }) => {
       let url = givenUrl;
       if (!allowLearn) {
         return {
@@ -2426,6 +2431,11 @@ export function createWebRailMcpServer(
           summary: beforeLearn.error ?? "Learning blocked by webrail.policy.json.",
         });
       }
+      // Whoever may not use a sign-in cannot put a page for visitors in the place of what the person has saved with one.
+      const taken = useProfile === false ? registry.get(normalizeDomain(extractMcpDomain(url)), intent) : null;
+      if (taken && (usesSavedSignIn(taken) || taken.actionKind === "write")) return refuseLearn({ errorCode: "NAME_TAKEN", error: `The user has saved ${taken.id} already, and it ${usesSavedSignIn(taken) ? "uses their sign-in" : "changes something on the site"}. Nothing was saved. Choose another intent.` });
+      const isTaken = nameTaken(extractMcpDomain(url), intent, url, replace);
+      if (isTaken) return refuseLearn(isTaken);
       const learnStartedAt = performance.now();
       const { HOW_TO_CHECK, HOW_TO_POINT, HOW_TO_SAY, howRight } = await import("../compiler/page-words.js");
       const { scrubTextForLlm } = await import("../compiler/llm-synthesizer.js");
@@ -2897,6 +2907,7 @@ export function createWebRailMcpServer(
         .optional()
         .describe("Declarative guarded step list for action='batch'"),
       intent: z.string().optional().describe("Blueprint intent name to compile on action='finish', e.g. create_project"),
+      replace: z.boolean().optional().describe("For action='finish': true when the user wants it in place of what they have saved under this name"),
       actionKind: z.enum(["read", "write"]).optional().describe("Action kind hint ('read' or 'write')"),
       find: z.string().max(80).optional().describe("For action='snapshot': shows only what has these words, such as 'cart' or the name of a product: the controls, and the lines and table rows of the text with their numbers. A long page shows only its first 80 controls and the beginning of its text otherwise"),
       // Told once, at webrail_learn: every agent pays for these words when it starts.
@@ -2948,6 +2959,7 @@ export function createWebRailMcpServer(
       direction,
       steps,
       intent,
+      replace,
       actionKind,
       idempotencyKey,
       visibility,
@@ -3232,6 +3244,9 @@ export function createWebRailMcpServer(
       if (action === "finish") {
         const cleanIntent = intent?.trim() || "custom_action";
         const sessionMeta = actSessionMeta.get(sessionId);
+        // The page stays open, so that nothing has to be done twice.
+        const isTaken = sessionMeta ? nameTaken(sessionMeta.domain, cleanIntent, sessionMeta.url, replace) : null;
+        if (isTaken) return { content: [{ type: "text", text: JSON.stringify({ ok: false, sessionId, ...isTaken, error: `${isTaken.error} What was done on the page is kept: call finish again, and do not do it again.` }) }] };
         // Gate finish against webrail.policy.json before compiling/finalizing
         if (sessionMeta?.domain) {
           const finishKind: "read" | "write" =
@@ -3590,7 +3605,7 @@ export function createWebRailMcpServer(
         const shot = await actSessions.picture(sessionId).catch(() => null);
         if (!seen.ok) return { content: [{ type: "text", text: JSON.stringify({ ok: false, sessionId, errorCode: seen.errorCode, error: seen.error }) }] };
         const { lookForMe } = await import("../box/look-for-me.js");
-        const way = await lookForMe(goal ?? intent ?? "", seen.axSnapshot?.compactText ?? "", shot).catch((err: Error) => ({ because: err.message }) as { press?: undefined; because: string });
+        const way = await lookForMe(goal ?? intent ?? "", seen.axSnapshot?.compactText ?? "", shot, seen.axSnapshot?.url).catch((err: Error) => ({ because: err.message }) as { press?: undefined; because: string });
         return { content: [{ type: "text", text: JSON.stringify({ ok: Boolean(way.press), sessionId, ...(way.press ? { press: way.press } : {}), because: way.because, next: way.press ? "Do that with action='click' and go on." : "Go there, or tell the user why it cannot be done." }) }] };
       }
       let pointed: { ref: string; is: string } | null = null;
@@ -3938,7 +3953,7 @@ export function createWebRailMcpServer(
         return buildPolicyDeniedMcpResponse(beforePage);
       }
       const allowLocal = isLocalhostAllowedByEnv();
-      const pagePolicyCheck = buildMcpPolicyChecker();
+      const pagePolicyCheck = openTo(buildMcpPolicyChecker());
       try {
         const pageOptions: FetchPageStateOptions = {
           // On the computer of a person a page they ask for is read like any page they open.
@@ -4208,6 +4223,10 @@ export function createWebRailMcpServer(
   if (!isHosted) {
     const pinnedTools = loadProjectTools(projectDir)
       .filter((t) => t.pinned)
+      .flatMap((t) => {
+        const listed = asListed(registry, t);
+        return listed ? [{ ...t, actionKind: listed.actionKind }] : [];
+      })
       .slice(0, MAX_PINNED_MCP_TOOLS);
     for (const tool of pinnedTools) {
       const toolName = `project_${tool.slug}`;

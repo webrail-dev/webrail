@@ -82,15 +82,19 @@ export function isPrivateOrReservedIp(ip: string): boolean {
       number,
       number,
     ];
+    const v4 = `${(h6 >> 8) & 0xff}.${h6 & 0xff}.${(h7 >> 8) & 0xff}.${h7 & 0xff}`;
     // Handle IPv4-mapped (::ffff:a.b.c.d) & IPv4-compatible (::a.b.c.d) explicitly
     if (h0 === 0 && h1 === 0 && h2 === 0 && h3 === 0 && h4 === 0 && (h5 === 0xffff || h5 === 0)) {
       // :: and ::1 are always reserved; ::a.b.c.d and ::ffff:a.b.c.d must never reach private/metadata IPv4
       if (h5 === 0) return true; // Block deprecated IPv4-compatible ::/96 entirely (incl. ::a9fe:a9fe, ::1, ::)
-      const v4 = `${(h6 >> 8) & 0xff}.${h6 & 0xff}.${(h7 >> 8) & 0xff}.${h7 & 0xff}`;
       return isPrivateOrReservedIp(v4);
     }
+    // On a network without IPv4 (DNS64 and NAT64), a site that has only an IPv4 address is answered with 64:ff9b::/96 and
+    // that address at its end (RFC 6052). The network connects to that IPv4, so that is the address to judge. Not
+    // 64:ff9b:1::/48: each network decides itself where the IPv4 stands in there (RFC 8215).
+    if (h0 === 0x64 && h1 === 0xff9b && h2 === 0 && h3 === 0 && h4 === 0 && h5 === 0) return isPrivateOrReservedIp(v4);
     // Fail-closed: allow ONLY true Global Unicast 2000::/3 minus reserved/transition/doc prefixes
-    if ((h0 & 0xe000) !== 0x2000) return true; // Blocks fc00::/7, fe80::/10, ff00::/8, 64:ff9b::/96, 100::/64, etc.
+    if ((h0 & 0xe000) !== 0x2000) return true; // Blocks fc00::/7, fe80::/10, ff00::/8, 64:ff9b:1::/48, 100::/64, etc.
     if (h0 === 0x2001 && h1 === 0x0000) return true; // Teredo 2001::/32
     if (h0 === 0x2001 && h1 === 0x0002 && h2 === 0x0000) return true; // Benchmarking
     if (h0 === 0x2001 && (h1 & 0xfff0) === 0x0010) return true; // ORCHID
@@ -305,6 +309,22 @@ export async function assertSafePublicUrl(
 ): Promise<URL> {
   const { url } = await assertSafePublicUrlWithIps(rawUrl, opts);
   return url;
+}
+
+const closedBeforeAnswer = new WeakSet<Error>();
+/** A site closes a connection that was idle for some seconds. A request that was on its way just then has reached nobody. */
+export function noteClosed(req: http.ClientRequest, err: NodeJS.ErrnoException, hasAnswer: boolean): Error {
+  if (req.reusedSocket && !hasAnswer && /^(?:ECONNRESET|EPIPE|ECONNABORTED)$/.test(err.code ?? "")) closedBeforeAnswer.add(err);
+  return err;
+}
+/** Reading is asked once more then, on a connection of its own. What may change something is not, for nobody knows whether it has arrived. */
+export async function onceMoreWhenClosed<T>(method: string, go: (isFresh: boolean) => Promise<T>): Promise<T> {
+  try {
+    return await go(false);
+  } catch (err) {
+    if (!(err instanceof Error) || !closedBeforeAnswer.has(err) || !/^(?:GET|HEAD)$/i.test(method)) throw err;
+    return go(true);
+  }
 }
 
 /**

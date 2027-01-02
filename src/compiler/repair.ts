@@ -79,6 +79,8 @@ export interface KnownRun {
   total?: number;
   /** Only a part of the list was asked for, so nobody knows how long it was. */
   isCut?: boolean;
+  /** What the values of each field looked like, with every letter as x and every digit as 0. */
+  shapes?: Record<string, string>;
 }
 
 export interface RepairSession {

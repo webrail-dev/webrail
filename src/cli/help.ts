@@ -69,11 +69,12 @@ export const WRAP_HELP = help({
     "- an empty result, or one that lacks a field of the good runs, counts as a failure (exit code 3)",
     "- when the page has changed, a coding agent on this computer can correct the script, in 30 lines at most.",
     "  It is kept only when it was tried and somebody who has not written it finds it right. The old script stays.",
-    "- a script that had sent something before it failed is not run again: the corrected one is put beside it for you",
+    "- if the script had sent something before it failed, the agent checks on the site whether the job was done.",
+    "  It runs again only if none of it was. If the agent can't tell, you get the corrected script next to the old one",
   ],
   options: [
     ["--site <url>", "The site to be signed in to, when the script does not name it"],
-    ["--agent codex|claude", "The coding agent that may correct the script (claude needs ANTHROPIC_API_KEY)"],
+    ["--agent codex|claude", "The coding agent that may correct the script. Connect yours once with webrail agent to leave this out"],
     ["--reads-only", "The script changes nothing, although it sends searches like a change"],
     ["--no-repair", "Only look, correct nothing"],
     ["--no-share", "Do not share the address of a public site that the script has read"],
@@ -81,8 +82,9 @@ export const WRAP_HELP = help({
     ["--status", "Show what is known about the script"],
   ],
   notes: [
-    "What the script prints goes to standard output, everything else to standard error. The script, its",
-    "arguments and its results stay on this computer. An agent that corrects is shown the script and the page.",
+    "What the script prints goes to standard output, everything else to standard error. What you pass to the",
+    "script and what it prints stay on this computer, unless the script has to be corrected. Whoever corrects it is",
+    "shown the script, the page and the results of earlier runs.",
   ],
   examples: ["webrail wrap bills.mjs --agent codex -- 2026-11", "webrail wrap bills.py -- 2026-11", "webrail wrap --agent codex -- uv run bills.py 2026-11"],
 });
@@ -233,6 +235,16 @@ export const PROMOTE_HELP = help({
     "webrail promote ridge.com/search_products --with-ci",
     "webrail promote ridge.com/search_products --pin-mcp",
   ],
+});
+
+export const TRUST_HELP = help({
+  usage: ["webrail trust"],
+  about: [
+    "Agree to the actions that come with this folder (.webrail/tools).",
+    "It shows what each one does, and asks once. Without it, none of them uses your sign-in, sends anything or takes the place of an action that you have saved.",
+  ],
+  notes: ["Actions that only read public pages run without it, and so do those that you put there yourself with `webrail promote`.", "In a CI workflow nobody can answer, so nothing is asked there."],
+  examples: ["webrail trust"],
 });
 
 const POLICY_FILE = ["--policy <path>", "Policy file (default: webrail.policy.json)"] as const;
@@ -568,7 +580,7 @@ const INIT_HELP = help({
     ["--no-install", "Do not change any MCP client"],
     ["--write", "Add every action on this computer to webrail.lock"],
     ["--no-lock", "Do not write webrail.lock"],
-    ["--no-share", "Share nothing from this computer, also later"],
+    ["--no-share", "Turn off the shared catalog on this computer, also later"],
     ["--offline", "Set up without a key"],
   ],
   notes: [
@@ -679,6 +691,24 @@ export const CODES_HELP = help({
     "No mail and no code goes to your agent, to an AI, or to webrail's server.",
   ],
   examples: ["webrail codes on", "webrail codes", "webrail codes allow example.com examplemail.com"],
+});
+
+export const AGENT_HELP = help({
+  usage: ["webrail agent [codex | claude | status | off] [--json]"],
+  about: ["Connect your own Codex or Claude Code once, so it can fix what breaks when no agent is running."],
+  body: [
+    "  webrail agent           Connect whichever one is on this computer",
+    "  webrail agent codex     Connect Codex. It uses the account you signed in to with `codex login`",
+    "  webrail agent claude    Connect Claude Code. It uses your Anthropic API key, which is kept in the vault on this computer",
+    "  webrail agent status    Show which one is connected",
+    "  webrail agent off       Disconnect it",
+  ],
+  options: [["--json", "Print the result as JSON"]],
+  notes: [
+    "While you work with an agent, that agent fixes things. The connected one is only asked when a script runs on its own.",
+    "If a fix doesn't work, webrail waits a day before it asks again, then two, then four.",
+  ],
+  examples: ["webrail agent", "webrail agent claude", "webrail agent off"],
 });
 
 export const ANSWER_HELP = help({
@@ -816,6 +846,9 @@ const SESSION_CONFIGURE_HELP = help({
     "  --post-login-selector <css>   Something that is on the page only after signing in",
     "  --username-field, --password-field, --totp-field, --csrf-field <name>   Request fields",
     "  --csrf-selector <css>         Hidden field with the form token",
+    "",
+    "When the service has a second address of its own, such as my.example.com beside example.app:",
+    "  --also <address>              Saved functions of this site may use your sign-in there too",
     "",
     "Tell a person when it needs one:",
     "  --webhook-url <url>           Address to call. No secrets are sent",
@@ -1263,6 +1296,12 @@ const COMMANDS: Readonly<Record<string, CommandHelp>> = {
     summary: "Save an action in your project and share it through Git",
     text: PROMOTE_HELP,
   },
+  trust: {
+    group: "Share with a team",
+    usage: "trust",
+    summary: "Agree to the actions that come with this folder",
+    text: TRUST_HELP,
+  },
   codegen: {
     group: "Share with a team",
     usage: "codegen [--domains <a,b>]",
@@ -1337,6 +1376,12 @@ const COMMANDS: Readonly<Record<string, CommandHelp>> = {
     usage: "codes <on|off>",
     summary: "Take sign-in codes from your mailbox (off until you turn it on)",
     text: CODES_HELP,
+  },
+  agent: {
+    group: "Get started",
+    usage: "agent",
+    summary: "Connect your own Codex or Claude Code to fix what breaks",
+    text: AGENT_HELP,
   },
   answer: {
     group: "Use actions",

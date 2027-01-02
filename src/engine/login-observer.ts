@@ -2,7 +2,7 @@ import type { BrowserContext, CDPSession, Frame, Page, Request, Response } from 
 import { AS_SEEN, type AsSeen } from "./deep-dom.js";
 import { findLoginField, isNoSignInStart, isSignUpForm, tickStaySignedIn, type NotedField, type SignInFields } from "./login-form.js";
 import { pressPlace, type PressOnTheWay } from "./on-the-way-in.js";
-import { PERMISSION_PLACE, accountShownOn, asksPermission, flowOfArrival, isRepeatable, readQuestion, type SeenStep, type WayIn } from "./provider-steps.js";
+import { accountShownOn, asksPermission, flowOfArrival, isRepeatable, readQuestion, type SeenStep, type WayIn } from "./provider-steps.js";
 import { carriedInAddress, carriedInHeaders, carries } from "./secret-in-flight.js";
 import { isSameSiteHost } from "./public-suffix.js";
 import { isStateChangingGetUrl } from "./safety-policy.js";
@@ -20,7 +20,7 @@ export interface LoginObservation {
   /** Host whose page held the login form. */
   formHost?: string;
   /** Another site that handled the sign-in, such as a company identity provider. */
-  identity?: { host: string; otherHosts: string[]; entryUrl: string; button?: string; press?: WayIn; accounts?: Record<string, string>; steps?: SeenStep[] };
+  identity?: { host: string; otherHosts: string[]; entryUrl: string; button?: string; press?: WayIn; accounts?: Record<string, string>; steps?: SeenStep[]; /** When the last of them was pressed. Not there when a page of the provider was opened again afterwards. */ steppedAt?: number };
   /** Page the person ended on. */
   landingUrl?: string;
   /** Requests of the signed-in app, best first, that may tell whether the session is alive. */
@@ -147,7 +147,7 @@ function inSubframe(req: Request): boolean {
 }
 
 /** Runs in an isolated world: the page cannot see or call it. */
-function watchTyping(collectTyped: boolean, read: () => string | null, permissionPlace: string, savedNames: string[] | null, seen: AsSeen): void {
+function watchTyping(collectTyped: boolean, read: () => string | null, savedNames: string[] | null, seen: AsSeen): void {
   const report = (m: Record<string, string>) => {
     const send = (globalThis as unknown as { __wrLoginEvent?: (s: string) => void }).__wrLoginEvent;
     send?.(JSON.stringify({ ...m, host: location.hostname }));
@@ -220,6 +220,11 @@ function watchTyping(collectTyped: boolean, read: () => string | null, permissio
     // What the person typed says more than what the page had put there.
     return alike.filter((i) => touched.has(i)).pop() ?? alike.pop();
   };
+  /** A page can remember who signed in last, and ask only for the password. It says for whom then. */
+  const accountBeside = (password = secretsShown()[0]) => {
+    const named = password?.form ? seen.accountsBeside(password, "", password.form) : [];
+    return named.length === 1 ? named[0] : undefined;
+  };
   const isSaved = (i: HTMLInputElement) => !savedNames || savedNames.includes(i.value.trim().toLowerCase());
   /** A page that asks for the password again did not take the one from before. */
   let formShown = false;
@@ -231,7 +236,10 @@ function watchTyping(collectTyped: boolean, read: () => string | null, permissio
   /** The name that goes with the password in this form, whoever filled it in. */
   const compareName = (scope: ParentNode) => {
     const name = nameIn(scope);
-    if (name) report({ t: "name", value: isSaved(name) ? "saved" : "other", near: "1", field: noted(name) });
+    if (name) return report({ t: "name", value: isSaved(name) ? "saved" : "other", near: "1", field: noted(name) });
+    const beside = accountBeside();
+    // Whether an address belongs to a saved name that is none cannot be seen.
+    if (beside && savedNames?.every((saved) => saved.includes("@"))) report({ t: "name", value: savedNames.includes(beside) ? "saved" : "other", beside: "1" });
   };
   const sentForm = (form: HTMLFormElement) => {
     compareName(form);
@@ -298,7 +306,7 @@ function watchTyping(collectTyped: boolean, read: () => string | null, permissio
   const typedInto = new Map<HTMLInputElement, string>();
   const reportPassword = (el: HTMLInputElement) => {
     typedInto.set(el, el.value);
-    report({ t: "password", value: el.value, near: nameIn(el.form ?? document)?.value ?? "", field: noted(el), page: location.pathname });
+    report({ t: "password", value: el.value, near: nameIn(el.form ?? document)?.value ?? "", beside: accountBeside(el) ?? "", field: noted(el), page: location.pathname });
   };
   /** Some pages write what is typed anew afterwards, such as in capitals. What stands there when the form is sent counts. */
   const reportWritten = (e: Event) => {
@@ -334,7 +342,11 @@ function watchTyping(collectTyped: boolean, read: () => string | null, permissio
       acted(el !== undefined);
       // Which account the person picks at a provider that offers several. Some hide a part of the
       // address, as in "ki***@example.com", and what they do show is enough to find the row again.
-      const row = e.composedPath().find((n): n is HTMLElement => n instanceof HTMLElement && /@|[*•●]{2,}/.test(n.innerText ?? "") && n.innerText.length < 200);
+      const names = (n: EventTarget | null): n is HTMLElement => n instanceof HTMLElement && /@|[*•●]{2,}/.test(n.innerText ?? "") && n.innerText.length < 200;
+      const near = e.composedPath().find(names);
+      // Beside a button can stand an address of somebody else, such as whom to ask. Only in a list it is the one that is meant.
+      const isInList = (n: HTMLElement): boolean => n.matches("li, tr, [role=option], [role=listitem], [role=row]") || [...(n.parentElement?.children ?? [])].some((other) => other !== n && other.tagName === n.tagName && names(other));
+      const row = near && (!el || el.contains(near) || !near.contains(el) || isInList(near)) ? near : undefined;
       const shown = row?.innerText ?? "";
       const account = (/[^\s()<>]*[*•●]{2,}[^\s()<>]*/.exec(shown) ?? /[\w.+-]+@[\w-]+(?:\.[\w-]+)+/.exec(shown))?.[0];
       // A phone number with a part hidden is where a code is sent. It is in no list of accounts.
@@ -353,8 +365,7 @@ function watchTyping(collectTyped: boolean, read: () => string | null, permissio
       // A link to "#" leads nowhere. Every other such link on the page would look the same.
       const to = /^https?:/.test(link) && link.split("#")[0] !== location.href.split("#")[0] ? new URL(link) : null;
       const place = location.pathname + location.hash;
-      const permits = new RegExp(permissionPlace, "i").test(place) && !/choose|select/i.test(place);
-      if (!typedHere && !changedHere && !permits && secretsShown().length === 0 && !shownField('input[autocomplete="one-time-code"]')) {
+      if (!typedHere && !changedHere && secretsShown().length === 0 && !shownField('input[autocomplete="one-time-code"]')) {
         // The text is only compared: a hash of it is all that is kept.
         const text = read();
         // A click before this one on the same page can have chosen something that the page does not say.
@@ -470,6 +481,8 @@ export function observeLogin(
    * page of its own that names any account, and what such a page says must not count for the provider.
    */
   let accounts: Record<string, string> = {};
+  /** At these the person has said themself which one. */
+  const chosen = new Set<string>();
   /** By host: one window can show several sites, and each password belongs to its own. */
   const typed = new Map<string, TypedCredentials>();
   /** By host as well: the fields it was typed into. */
@@ -528,6 +541,7 @@ export function observeLogin(
       ...(way.button ? { button: way.button } : {}),
       ...(way.press ? { press: way.press } : {}),
       steps: way.steps.map(({ at: _at, ...step }) => step),
+      ...(way.steps.length > 0 ? { steppedAt: Math.max(...way.steps.map((s) => s.at)) } : {}),
       ...(way.hosts.some((h) => accounts[h]) ? { accounts: only(accounts, way.hosts) } : {}),
     };
   };
@@ -707,7 +721,10 @@ export function observeLogin(
     page.on("framenavigated", (frame: Frame) => {
       if (frame !== page.mainFrame()) return;
       try {
-        if (onTarget(new URL(frame.url()).hostname)) lastTargetPage = observation.landingUrl = frame.url();
+        const host = new URL(frame.url()).hostname;
+        if (onTarget(host)) lastTargetPage = observation.landingUrl = frame.url();
+        // What was given to the site can be taken back there.
+        else if (observation.identity && [observation.identity.host, ...observation.identity.otherHosts].includes(host)) delete observation.identity.steppedAt;
       } catch {
         // about:blank
       }
@@ -721,6 +738,7 @@ export function observeLogin(
           t: string;
           value: string;
           near?: string;
+          beside?: string;
           host: string;
           id?: string;
           to?: string;
@@ -740,6 +758,7 @@ export function observeLogin(
         const known = accounts[m.host];
         if (m.t === "account" && !onTarget(m.host) && !(known && /^[^*•●]+@/.test(known) && !/^[^*•●]+@/.test(m.value))) {
           accounts[m.host] = m.value;
+          chosen.add(m.host);
           // The way back can be faster than this message.
           const { identity } = observation;
           if (identity && [identity.host, ...identity.otherHosts].includes(m.host)) {
@@ -754,7 +773,8 @@ export function observeLogin(
           if (m.t === "form" || (m.t === "elsewhere" && !carriedSaved)) observation.passwordTyped = false;
           if (m.t === "form") carriedSaved = false;
           // After the password only the form it stands in can still change the name.
-          if (m.t === "name" && (m.near || !observation.passwordTyped)) observation.otherName = m.value === "other";
+          if (m.t === "name" && m.beside) observation.otherName ??= m.value === "other";
+          else if (m.t === "name" && (m.near || !observation.passwordTyped)) observation.otherName = m.value === "other";
           if (m.t === "secret") observation.passwordTyped = true;
           if (m.t === "acted" && isVisitor) {
             observation.signedInAnew = true;
@@ -794,7 +814,7 @@ export function observeLogin(
             }
           }
         }
-        // Which buttons led through the provider's pages, for the app that asked, and never one that agrees.
+        // Which buttons led through the provider's pages, for the app that asked.
         const way = late ?? leaving;
         if (m.t === "step" && way && way.hosts.includes(m.host) && !onTarget(m.host) && way.steps.length < 8) {
           const flow = flows.get(page);
@@ -806,8 +826,14 @@ export function observeLogin(
               : isRepeatable(m.value)
                 ? { ...at, flow, kind: "press", label: m.value, ...(m.id ? { id: m.id } : {}) }
                 : null;
+          // Who has pressed "Cancel" first and then come again has answered with the second one.
+          const before = step ? way.steps.findIndex((s) => s.host === step.host && s.path === step.path && s.flow === step.flow && s.page === step.page) : -1;
+          if (before >= 0) way.steps.splice(before, 1);
           if (step) way.steps.push({ ...step, at: Date.now() });
-          if (step && late && observation.identity?.steps) observation.identity.steps.push(step);
+          if (step && late && observation.identity?.steps) {
+            observation.identity.steps.push(step);
+            observation.identity.steppedAt = Date.now();
+          }
         }
         const said = m.says ?? m.value;
         // Where something was typed the press belongs to that form.
@@ -836,7 +862,7 @@ export function observeLogin(
         const isChosen = isOther && m.t === "password" && m.value.length > 3 && [...others].some(([at, value]) => at !== m.field && value === m.value);
         if (isOther && m.t === "password" && m.field) others.set(m.field, m.value);
         if (m.t === "password" && m.value && (isOther ? isChosen : !afterSignIn)) {
-          const username = m.near || typedName;
+          const username = m.near || typedName || m.beside;
           typed.set(m.host, { password: m.value, host: m.host, ...(username ? { username } : {}) });
           typedInto.set(m.host, place);
         }
@@ -845,7 +871,7 @@ export function observeLogin(
       await cdp.send("Runtime.addBinding", { name: "__wrLoginEvent", executionContextName: "webrail" });
       await cdp.send("Page.enable");
       await cdp.send("Page.addScriptToEvaluateOnNewDocument", {
-        source: `(${watchTyping.toString()})(${opts.collectCredentials === true}, ${readQuestion.toString()}, ${JSON.stringify(PERMISSION_PLACE)}, ${JSON.stringify(opts.saved?.names.map((name) => name.trim().toLowerCase()) ?? null)}, ${AS_SEEN})`,
+        source: `(${watchTyping.toString()})(${opts.collectCredentials === true}, ${readQuestion.toString()}, ${JSON.stringify(opts.saved?.names.map((name) => name.trim().toLowerCase()) ?? null)}, ${AS_SEEN})`,
         worldName: "webrail",
         runImmediately: true,
       });
@@ -897,6 +923,8 @@ export function observeLogin(
       if (!URL.canParse(page.url())) return;
       const { hostname } = new URL(page.url());
       if (onTarget(hostname)) return;
+      // What the person has chosen or written stays. The next page can name somebody else, such as whom to ask.
+      if (chosen.has(hostname) && /^[^*•●]+$/.test(accounts[hostname] ?? "*")) return;
       const shown = await accountShownOn(page);
       // The page can have moved on while it was read.
       if (shown && URL.canParse(page.url()) && new URL(page.url()).hostname === hostname) accounts[hostname] = shown;

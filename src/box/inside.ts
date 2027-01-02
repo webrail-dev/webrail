@@ -142,21 +142,26 @@ const vm = require("node:vm"); const U = URL; const P = URLSearchParams; const o
 const say = (t) => { out.write(t + "\n"); };
 const parts = (u) => { const o = {}; for (const k of ["href", "origin", "protocol", "username", "password", "host", "hostname", "port", "pathname", "search", "hash"]) o[k] = u[k]; return o; };
 const urls = (what, text) => { try { if (what === "params") return JSON.stringify([...new P(text)]); if (what === "string") return new P(JSON.parse(text)).toString(); const [a, b, c] = JSON.parse(text); if (what === "parse") return JSON.stringify(parts(b === null ? new U(a) : new U(a, b))); const u = new U(a); u[b] = c; return JSON.stringify(parts(u)); } catch { return "null"; } };
-let lib; let first = true; let rest = "";
-const later = (id, ms) => { wait(() => lib.come(JSON.stringify({ timer: id })), Math.min(ms, 120000)); };
+let lib; let first = true; let rest = ""; let box; let until = 0;
+// Nobody ends this process from outside when webrail was ended by force, and code that never pauses would not let it hear of that.
+// So every step into the code has an end that is kept outside of its thread: what it does at once, and then its promises.
+const turn = new vm.Script("turn()"); const settle = new vm.Script("0"); const gate = Object.create(null); const around = vm.createContext(gate);
+const enter = (step) => { gate.turn = step; try { for (const [what, where] of [[turn, around], [settle, box]]) what.runInContext(where, { timeout: Math.max(1, until - Date.now()) }); } catch (e) { if (e && e.code === "ERR_SCRIPT_EXECUTION_TIMEOUT") quit(1); throw e; } };
+const later = (id, ms) => { wait(() => enter(() => lib.come(JSON.stringify({ timer: id }))), Math.min(ms, 120000)); };
 process.stdin.setEncoding("utf8");
 process.stdin.on("end", () => quit(0));
-process.stdin.on("data", (d) => { rest += d; let i; while ((i = rest.indexOf("\n")) >= 0) { const l = rest.slice(0, i); rest = rest.slice(i + 1); if (!first) { lib.come(l); continue; } first = false; begin(JSON.parse(l)); } });
-function begin({ code, input, pressed, request, s }) {
+process.stdin.on("data", (d) => { rest += d; let i; while ((i = rest.indexOf("\n")) >= 0) { const l = rest.slice(0, i); rest = rest.slice(i + 1); if (!first) { enter(() => lib.come(l)); continue; } first = false; begin(JSON.parse(l)); } });
+function begin({ code, input, pressed, request, s, ms }) {
+  until = Date.now() + ms;
   // The last things in this process that could reach out are taken away before the code is read.
   for (const k of ["fetch", "WebSocket", "EventSource", "XMLHttpRequest", "navigator", "Worker", "BroadcastChannel", "WebAssembly"]) try { delete globalThis[k]; } catch {}
   for (const k of ["getBuiltinModule", "binding", "_linkedBinding", "dlopen", "kill", "chdir", "reallyExit"]) try { Object.defineProperty(process, k, { value: undefined }); } catch {}
-  const box = vm.createContext(Object.create(null), { codeGeneration: { strings: false, wasm: false }, name: "saved" });
+  box = vm.createContext(Object.create(null), { codeGeneration: { strings: false, wasm: false }, name: "saved", microtaskMode: "afterEvaluate" });
   const say1 = Object.setPrototypeOf((t) => { say(String(t)); }, null); const later1 = Object.setPrototypeOf((a, b) => { later(Number(a), Number(b)); }, null); const urls1 = Object.setPrototypeOf((a, b) => urls(String(a), String(b)), null);
   lib = new vm.Script(LIB).runInContext(box)(say1, later1, urls1);
   let make;
   try { make = new vm.Script(code, { filename: "saved-code" }).runInContext(box, { timeout: 5000 }); } catch (e) { say(JSON.stringify({ fail: String((e && e.message) || e).slice(0, 2000), name: "SyntaxError", line: Number((/saved-code:(\d+)/.exec(String(e && e.stack)) || [])[1]) || undefined })); return; }
   if (typeof make !== "function") { say(JSON.stringify({ fail: "the code has to be: export default async function ({ page, input, fetch, files }) { ... }", name: "SyntaxError" })); return; }
-  lib.start(make, input, JSON.stringify(pressed === undefined ? null : pressed), request, s);
+  enter(() => lib.start(make, input, JSON.stringify(pressed === undefined ? null : pressed), request, s));
 }
 `.replace("LIB)", () => `${JSON.stringify(LIBRARY)})`);

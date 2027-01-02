@@ -4,6 +4,7 @@ import path from "node:path";
 import { WEBRAIL } from "../config/own-command.js";
 import { loadLocalStats } from "../config/local-stats.js";
 import { getUserConfigPath, withExclusiveFileLock } from "../config/user-config.js";
+import { getDefaultSessionsDir } from "../engine/session-manager.js";
 
 /**
  * What a person has built up on this machine: which sites they use, whether those still work, and what
@@ -56,6 +57,8 @@ export interface SiteLog {
   week?: Week;
   /** Told once with the next answer. */
   news?: string[];
+  /** News of a job that was done signed in, and where those sign-ins lie. They are only for whoever uses the same. */
+  signedInNews?: { text: string; signInsAt: string }[];
   /** One process sweeps at a time. */
   busyUntil?: number;
 }
@@ -221,6 +224,23 @@ export function noteSiteUse(run: SiteRun): void {
 }
 
 /** A run found the page changed and could not repair it. An agent is asked to, now or in a later session. */
+/** Its page was another one when somebody looked last, and nobody has repaired it since. */
+export const isKnownBroken = (id: string): boolean => readSiteLog().sites[id]?.state === "changed";
+
+/** It gave a right answer just now. Nobody is asked to repair it any more. */
+export function noteWorks(id: string): void {
+  if (/^(?:1|true)$/.test(process.env.WEBRAIL_DISABLE_STATS ?? "")) return;
+  try {
+    if (!isKnownBroken(id)) return;
+    updateSiteLog((log) => {
+      const { note: _note, unread: _unread, ...was } = log.sites[id] ?? { state: "ok", checkedAt: "" };
+      log.sites[id] = { ...was, state: "ok", checkedAt: new Date().toISOString() };
+    });
+  } catch {
+    // It is looked at again the next time.
+  }
+}
+
 export function noteBroken(id: string): void {
   if (/^(?:1|true)$/.test(process.env.WEBRAIL_DISABLE_STATS ?? "")) return;
   try {
@@ -257,17 +277,19 @@ export function noteRepair(log: SiteLog): void {
 
 /** What a person has not been told yet. Told once. With an agent at hand, a page that only needs a repair is its job. */
 export function takeSiteNotices(opts: { agentRepairs?: boolean } = {}): string[] {
-  const { sites, news } = readSiteLog();
+  const { sites, news, signedInNews = [] } = readSiteLog();
+  const isMine = (one: { signInsAt: string }): boolean => one.signInsAt === getDefaultSessionsDir();
   const isNews = (r: SiteRecord) => Boolean(r.unread) && !(opts.agentRepairs && r.state === "changed");
-  if (!news?.length && !Object.values(sites).some((r) => isNews(r) && r.note)) return [];
+  if (!news?.length && !signedInNews.some(isMine) && !Object.values(sites).some((r) => isNews(r) && r.note)) return [];
   return updateSiteLog((log) => {
     const lines = Object.entries(log.sites).flatMap(([id, record]) => {
       if (!isNews(record)) return [];
       delete record.unread;
       return record.note ? [`${id}: ${record.note}`] : [];
     });
-    lines.push(...(log.news ?? []));
+    lines.push(...(log.news ?? []), ...(log.signedInNews ?? []).filter(isMine).map((one) => one.text));
     delete log.news;
+    if (log.signedInNews) log.signedInNews = log.signedInNews.filter((one) => !isMine(one));
     return lines;
   });
 }

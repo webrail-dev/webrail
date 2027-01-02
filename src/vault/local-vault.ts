@@ -582,7 +582,7 @@ export class LocalBlindVault {
   }
 }
 
-const REDACTION_MARKER = "[REDACTED_VAULT]";
+export const REDACTION_MARKER = "[REDACTED_VAULT]";
 /** Below this length a value matches ordinary words, so only whole-token matches are replaced. */
 const MIN_SUBSTRING_SECRET_LENGTH = 4;
 
@@ -629,6 +629,17 @@ function secretVariants(secret: string): string[] {
  * secret that contains another one is never left half visible.
  */
 export function createSecretRedactor(secrets: readonly string[]): (text: string) => string {
+  const pattern = patternOf(secrets);
+  return pattern ? (text) => text.replace(pattern, REDACTION_MARKER) : (text) => text;
+}
+
+/** Where they stand in a text, in the same spellings. */
+export function findSecrets(text: string, secrets: readonly string[]): { from: number; to: number }[] {
+  const pattern = patternOf(secrets);
+  return pattern ? [...text.matchAll(pattern)].map((m) => ({ from: m.index, to: m.index + m[0].length })) : [];
+}
+
+function patternOf(secrets: readonly string[]): RegExp | null {
   const long = new Set<string>();
   const short = new Set<string>();
   for (const secret of secrets) {
@@ -648,9 +659,12 @@ export function createSecretRedactor(secrets: readonly string[]): (text: string)
       ),
     ...[...short].sort(byLength).map((v) => `(?<![\\p{L}\\p{N}])${escapeRegExp(v)}(?![\\p{L}\\p{N}])`),
   ];
-  if (sources.length === 0) return (text) => text;
-  const pattern = new RegExp(sources.join("|"), "gu");
-  return (text) => text.replace(pattern, REDACTION_MARKER);
+  return sources.length === 0 ? null : new RegExp(sources.join("|"), "gu");
+}
+
+/** Session cookies also hold plain settings ("dark", "en-US"); only token-like values are secrets. */
+export function isOpaqueTokenValue(value: string): boolean {
+  return value.length >= 24 || (value.length >= 12 && /\d/.test(value) && /[a-z]/i.test(value));
 }
 
 export function redactSecrets(text: string, secrets: readonly string[]): string {

@@ -1,5 +1,5 @@
 import type { Page } from "playwright";
-import { resolveProjectToolByDomainOrName } from "../lockfile/promoter.js";
+import { actionOfFolder } from "../lockfile/agreed-files.js";
 import { extractSafeSpendUsd } from "../policy/policy-engine.js";
 import { normalizeDomain, type BlueprintRegistry } from "../registry/store.js";
 import type { Blueprint } from "../schema/blueprint.js";
@@ -49,7 +49,7 @@ export async function recordRun(
   const findAction = (): Blueprint | undefined =>
     (opts.tenantScope || opts.disableProjectOverlay
       ? undefined
-      : resolveProjectToolByDomainOrName(domain, intent, cwd)?.blueprint) ??
+      : actionOfFolder(registry, domain, intent, cwd)?.blueprint) ??
     registry.get(domain, intent, { orgId: opts.tenantScope });
 
   const action = findAction();

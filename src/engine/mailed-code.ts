@@ -193,7 +193,7 @@ function linesIn(deepAll: DeepAll, how: { address: string; row?: string; isBefor
     const said = text.replace(/\s+/g, " ").trim();
     // An address can be made of several pieces on the page.
     const all = [...new Set([...addresses, ...(said.toLowerCase().match(addressRe) ?? [])])];
-    const isNamed = (a: string) => beside.includes(a) || said.toLowerCase() === a || ["<>", "()", "[]"].some(([open, close]) => said.toLowerCase().replace(/\s/g, "").includes(open + a + close));
+    const isNamed = (a: string) => beside.includes(a) || said.toLowerCase() === a || ["<>", "()", "[]"].some(([open, close]) => { const [, after] = said.toLowerCase().replace(/\s/g, "").split(open + a + close); return after !== undefined && /^(?:[\d:.,/-]|[ap]m)*$/.test(after); });
     if (said || all.length > 0) lines.push({ text: said, addresses: all, named: all.filter(isNamed) });
     text = "";
     addresses = [];

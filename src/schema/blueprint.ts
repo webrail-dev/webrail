@@ -1202,7 +1202,11 @@ const isNameOfPage = (segment: string): boolean => {
   return parts.filter((part) => /^[A-Za-z]?[a-z]{3,}$/.test(part)).length >= 2 && !parts.some((part) => part.length >= 10 && isSensitiveSecretValue(part));
 };
 
-export function scrubUrlPathTokens(urlTemplate: string, typed?: SecretParts): {
+/** "/oauth/authorize" and "/auth/forgot-password" are pages of a sign-in. What signs somebody in by itself is longer, or more words. */
+const isPlaceOfSignIn = (before: string, segment: string): boolean => /^o?auth$/i.test(before) && /^[a-z]{2,12}(?:[-_][a-z]{2,12})?$/.test(segment);
+
+/** `isToOpen`: the address is for the person, who has to open the page again. What is saved or shared has no use for its name. */
+export function scrubUrlPathTokens(urlTemplate: string, typed?: SecretParts, isToOpen = false): {
   urlTemplate: string;
   scrubbed: string[];
   pciScrubbedCount: number;
@@ -1239,7 +1243,7 @@ export function scrubUrlPathTokens(urlTemplate: string, typed?: SecretParts): {
     const prevSeg = idx > 0 ? decodeMultiSafe(segments[idx - 1] ?? "", 2) : "";
     const precededByPci = isPaymentPciParamKey(prevSeg) && decoded.length >= 2;
     const precededBySensitive =
-      SENSITIVE_PATH_PREFIX_RE.test(prevSeg) && decoded.length >= 8;
+      SENSITIVE_PATH_PREFIX_RE.test(prevSeg) && decoded.length >= 8 && !(isToOpen && isPlaceOfSignIn(prevSeg, decoded));
     if (precededByPci || isPaymentCardText(decoded)) {
       pciScrubbedCount++;
       return "redacted";
@@ -3336,3 +3340,6 @@ export function scrubBlueprintForPublicShare(bp: Blueprint, isOwn?: IsOwn): Blue
     tier2_dom: scrubbedTier2,
   };
 }
+
+/** Whether an action runs with something that a person has saved here: a sign-in, or a secret from the vault. */
+export const usesSavedSignIn = (bp: Pick<Blueprint, "sessionRequired" | "tier1_http">): boolean => bp.sessionRequired === true || (bp.tier1_http?.vaultBindings?.length ?? 0) > 0;

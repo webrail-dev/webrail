@@ -12,6 +12,8 @@ import readline from "node:readline";
 import { fileURLToPath } from "node:url";
 import type { APIRequestContext, APIResponse, Browser, BrowserContext, BrowserType, CDPSession, Cookie, Frame, Page, Request as PageRequest, Route, WebSocketRoute } from "playwright";
 import { waitOutProofs } from "../engine/bound-sign-in.js";
+import { seededTab, WrittenForVisit, type SeededTab } from "../engine/session-storage.js";
+import { readings, spellings, standsIn, textsIn } from "./own-words.js";
 import { loadPlaywrightOf, type HeardThere, type HookPlan, type HookReport } from "./plan.js";
 
 /**
@@ -30,7 +32,8 @@ const notTheScript = new AsyncLocalStorage<true>();
 /** What could change something, whoever sends it. It is written down before it leaves, for the script may be ended at any time. */
 const isSending = (method: string): boolean => !/^(?:GET|HEAD|OPTIONS|CONNECT)$/i.test(method);
 const lineOf = (method: string, url: string): string => `${method.toUpperCase()} ${url.split("?")[0]}`;
-const note = (line: string): void => {
+const note = (what: string): void => {
+  const line = withoutTyped(what);
   if (report.sent.length >= 50 || report.sent.includes(line)) return;
   report.sent.push(line);
   save();
@@ -60,8 +63,8 @@ const end = (code: number): Promise<never> =>
   })());
 /** While a corrected script is tried the run ends at the moment of sending: that it came there is what was to be shown. */
 const endHere = (line: string, says: string): Promise<never> => {
-  report.held ??= line;
-  Object.assign(report, { says: says.slice(0, 4000), read: [...read] });
+  report.held ??= withoutTyped(line);
+  Object.assign(report, { says: withoutTyped(says).slice(0, 4000), read: [...read] });
   return end(0);
 };
 /** A way of sending on which nobody can look. */
@@ -117,15 +120,66 @@ const saveHeard = (): void => {
   if (plan.heard) fs.writeFileSync(plan.heard, JSON.stringify(heard), { mode: 0o600 });
 };
 
+const inTime = <T>(what: Promise<T>): Promise<T | null> => Promise.race([what, new Promise<null>((r) => setTimeout(() => r(null), 2000).unref())]).catch(() => null);
+
+/** webrail itself looks at the page. What it looks for is no place that the script has named. */
+let isLooking = false;
+/** Code that the script runs in the page, or a program that reads the source of it, has places of its own. */
+const LOOKS_BY_ITSELF = /\bevaluate|\$eval\b|querySelector|cheerio/;
+/**
+ * They stand in the script among all its other words. Which of them are about the page is asked of the page: what finds an
+ * element there is such a place. Playwright looks in a world of its own, so the page does not see the words. It is asked before
+ * the script leaves a page or closes it, and at the end.
+ */
+async function findOwnPlaces(page: Page): Promise<void> {
+  if (!LOOKS_BY_ITSELF.test(sourceOfScript) || page.isClosed() || page.url() === "about:blank") return;
+  const places = (report.places ??= []);
+  const words = [...new Set(textsIn(sourceOfScript))].filter((w) => w.length <= 200 && /^[\w\s#.[\]="'():>~+*,^$|-]+$/.test(w) && /[a-z]/i.test(w) && !places.includes(w)).slice(0, 200);
+  await Promise.all(words.map(async (w) => {
+    const as = /^[\w-]+$/.test(w) ? `${/^[a-z]/i.test(w) ? `${w}, .${w}, #${w}, [${w}], ` : ""}[name="${w}"]` : w;
+    if ((await page.locator(`css=${as}`).count().catch(() => 0)) > 0 && places.length < MOST_PLACES && !places.includes(w)) places.push(w);
+  }));
+}
+/** So are the words of the script that the page shows, such as the name of a column that it looks for. */
+function takeWords(shows: string): void {
+  const places = (report.places ??= []);
+  for (const w of new Set(textsIn(sourceOfScript).map((one) => one.trim()))) if (w.length > 2 && w.length <= 200 && places.length < MOST_PLACES && !places.includes(w) && standsIn(shows, w)) places.push(w);
+}
+const quietly = async <T>(what: () => Promise<T>): Promise<T> => {
+  isLooking = true;
+  try { return await what(); } finally { isLooking = false; }
+};
+/**
+ * On the way through its pages a script waits a few seconds for this in all. One that goes through hundreds of large pages
+ * would wait for minutes, and they are all of one kind. At the end the last page is looked at in any case.
+ */
+let leftForLooking = 2500;
+async function onTheWay(what: () => Promise<unknown>): Promise<boolean> {
+  if (leftForLooking <= 0) return false;
+  const began = Date.now();
+  await what().catch(() => {});
+  leftForLooking -= Date.now() - began;
+  return true;
+}
+
 /** What the last page showed. It is read before the browser goes away, for whoever has to correct the script. */
 async function look(): Promise<void> {
   if (coming.size > 0) await Promise.race([Promise.all(coming), new Promise((r) => setTimeout(r, 1000).unref())]);
   if (isTold) return;
   isTold = true;
   const page = [...pages].reverse().find((p) => !p.isClosed());
-  if (page) {
+  // One that does not answer any more says nothing else either, and the script has to come to its end.
+  const title = page ? await quietly(() => inTime(page.title())) : null;
+  if (page && title === null) report.page = { url: withoutTyped(page.url()), title: "", shows: "" };
+  else if (page) {
+    await quietly(() => inTime(findOwnPlaces(page)));
+    isLooking = true;
     const shows = await Promise.race([page.locator("body").ariaSnapshot({ timeout: 4000 }), new Promise<string>((r) => setTimeout(() => r(""), 5000).unref())]).catch(() => "");
-    report.page = { url: page.url(), title: await page.title().catch(() => ""), shows: shows.slice(0, 12_000) };
+    // What somebody has typed into a field for passwords is shown by no browser, and by this neither.
+    const unseen = shows ? await inTime(page.locator("input[type=password]").all().then((all) => Promise.all(all.map((one) => one.inputValue({ timeout: 1000 }))))) : [];
+    report.page = { url: withoutTyped(page.url()), title: withoutTyped(title!), shows: unseen ? withoutTyped(withoutFields(unseen.filter(Boolean).reduce((s, v) => s.replaceAll(v, "(typed)"), shows))).slice(0, 12_000) : "" };
+    takeWords(report.page.shows);
+    isLooking = false;
   }
   save();
 }
@@ -186,9 +240,54 @@ function isWork(r: PageRequest): boolean {
 }
 const ACTS = ["click", "dblclick", "tap", "fill", "clear", "type", "press", "pressSequentially", "check", "uncheck", "setChecked", "selectOption", "setInputFiles", "dispatchEvent", "dragTo", "dragAndDrop", "evaluate", "evaluateAll", "evaluateHandle", "$eval", "$$eval", "addScriptTag", "setContent", "insertText", "down", "up", "move", "wheel"];
 const TYPES = ["fill", "type", "pressSequentially", "selectOption"];
+/**
+ * What the script has typed and nobody knows where it has it from: neither the script nor its arguments hold it, and it was
+ * read on no page. A password from a variable of the computer is such a one. It is taken out of everything that is written
+ * down here. What the script itself holds, `wrap` can see.
+ */
+const everTyped = new Set<string>();
+/** Whatever it has typed, also what it holds itself. In a field of the page that is no word of the page. */
+const inFields = new Set<string>();
+const withoutFields = (shows: string): string =>
+  shows.replace(/^(\s*- (?:textbox|searchbox|combobox|spinbutton)\b[^\n]*?: )(.+)$/gm, (all, field: string, value: string) => ([...inFields].some((v) => (v.length < 3 ? value === v : spellings(v).some((one) => value.includes(one)))) ? `${field}(typed)` : all));
+const sourceOfScript = ((): string => { try { return fs.readFileSync(plan.script, "utf8"); } catch { return ""; } })();
+const withoutTyped = (text: string): string => [...everTyped].filter((v) => !read.some((r) => r.includes(v))).flatMap(spellings).sort((a, b) => b.length - a.length).reduce((s, v) => s.replaceAll(v, "(typed)"), text);
+/** Here a script gives no place, but what is run, sent or put into the page. */
+const NO_PLACE = /^(?:evaluate|waitForFunction|set|add|dispatchEvent|press)/;
+const MOST_PLACES = 400;
+function placesIn(name: string, a: unknown[]): void {
+  const places = (report.places ??= []);
+  const value = TYPES.includes(name) ? a.filter((x) => typeof x === "string" || Array.isArray(x)).at(-1) : undefined;
+  const collect = (v: unknown, depth: number): void => {
+    if (v === value && value !== undefined) return;
+    let word = v instanceof RegExp ? v.source : v;
+    if (typeof word === "string") {
+      // An address can carry a key behind its question mark, or a name and a password in front.
+      if (/^\w+:\/\//.test(word)) for (const [, v] of (word as string).matchAll(/[?&#][^=&#]*=([^&#]+)/g)) readings(v!).forEach(noteTyped);
+      if (/^\w+:\/\//.test(word)) word = word.replace(/[?#].*$/s, "").replace(/^(\w+:\/\/)[^/@]*@/, "$1");
+      if (places.length < MOST_PLACES && (word as string).length < 1000 && !places.includes(word as string)) places.push(word as string);
+    } else if (v !== null && typeof v === "object" && depth < 3 && (Array.isArray(v) || Object.getPrototypeOf(v) === Object.prototype)) for (const one of Object.values(v)) collect(one, depth + 1);
+  };
+  for (const one of /^\$\$?eval/.test(name) ? a.slice(0, 1) : a) collect(one, 0);
+}
+/** What stands behind the question marks of the addresses that the pages have given to the script. */
+const ofTheSite = new Set<string>();
+const SETTING = /[?&][^=&#?"'\\\s]+=([^&#"'\\\s<>]+)/g;
+function notesAddresses(value: unknown): void {
+  try {
+    const text = typeof value === "string" ? value : value !== null && typeof value === "object" ? JSON.stringify(value) : "";
+    if (text.length < 500_000 && text.includes("?")) for (const [, v] of text.matchAll(SETTING)) if (ofTheSite.size < 5000) readings(v!).forEach((one) => ofTheSite.add(one));
+  } catch {
+    // An element of the page is no text.
+  }
+}
+function noteTyped(v: string): void {
+  if (v.length > 2 && !ofTheSite.has(v) && !process.argv.includes(v) && !sourceOfScript.includes(v)) everTyped.add(v);
+}
 /** The value stands behind the place where it goes. */
 function typed(a: unknown[]): void {
   const value = a.filter((x) => typeof x === "string" || Array.isArray(x)).at(-1);
+  for (const v of [value].flat()) if (typeof v === "string" && v !== "") noteTyped(v), inFields.add(v);
   for (const v of [value].flat()) if (plan.heard && typeof v === "string" && v.trim() && heard.typed.length < 40 && !heard.typed.includes(v)) heard.typed.push(v);
 }
 const GIVES_AN_ELEMENT = ["$", "$$", "waitForSelector", "elementHandle", "elementHandles"];
@@ -199,6 +298,15 @@ function tellsOfTouching(thing: object): void {
   if (known.has(kind)) return;
   known.add(kind);
   const evaluate = kind.evaluate;
+  // Frames and what is found in them. A keyboard has no places.
+  for (const name of typeof kind.locator === "function" ? Object.getOwnPropertyNames(kind) : []) {
+    const go = Object.getOwnPropertyDescriptor(kind, name)?.value as ((...a: unknown[]) => unknown) | undefined;
+    if (typeof go !== "function" || name === "constructor" || name.startsWith("_") || NO_PLACE.test(name)) continue;
+    kind[name] = function (this: unknown, ...a: unknown[]) {
+      if (!isOpening && !isLooking) placesIn(name, a);
+      return go.apply(this, a);
+    };
+  }
   if (typeof kind.goto === "function" && evaluate) askPage = (f) => evaluate.call(f, "1") as Promise<unknown>;
   for (const name of [...ACTS, ...GIVES_AN_ELEMENT]) {
     const go = kind[name];
@@ -218,23 +326,28 @@ function tellsOfTouching(thing: object): void {
           return go.apply(this, a);
         };
   }
-  for (const name of plan.hold ? Object.getOwnPropertyNames(kind) : []) {
+  for (const name of Object.getOwnPropertyNames(kind)) {
     const go = Object.getOwnPropertyDescriptor(kind, name)?.value as ((...a: unknown[]) => unknown) | undefined;
     if (typeof go !== "function" || name === "constructor" || name.startsWith("_") || name === "goto") continue;
     kind[name] = function (this: unknown, ...a: unknown[]) {
       const got = go.apply(this, a);
-      return got instanceof Promise ? got.then((value: unknown) => (readDown(value), value)) : got;
+      return got instanceof Promise && !isLooking ? got.then((value: unknown) => (plan.hold && readDown(value), notesAddresses(value), value)) : got;
     };
   }
   const open = kind.goto as Frame["goto"] | undefined;
   if (typeof open === "function")
     kind.goto = async function (this: Frame, ...a: unknown[]) {
       const page = this.page();
-      if (this === page.mainFrame()) opens.add(page);
+      if (this === page.mainFrame()) {
+        if (!isOpening) await onTheWay(() => quietly(() => inTime(findOwnPlaces(page))));
+        opens.add(page);
+      }
       return open.apply(this, a as Parameters<Frame["goto"]>).finally(() => opens.delete(page));
     } as (...a: unknown[]) => unknown;
 }
 function follow(page: Page): void {
+  // What the last one showed is read anew when another one comes.
+  isTold = false;
   // It was opened by a press, or by the script, which then says where it goes.
   if (touched.size > 0) touched.add(page);
   pages.push(page);
@@ -245,7 +358,21 @@ function follow(page: Page): void {
     if (f === page.mainFrame() && opens.delete(page)) touched.delete(page);
   });
   const close = page.close.bind(page);
-  page.close = (o) => whileClosing(page, () => close(o));
+  page.close = async (o) => {
+    // The script can have looked at it with words that nobody else has heard, and it may be its last one.
+    const isLast = !pages.some((p) => p !== page && !p.isClosed());
+    const at = page.url();
+    const isSeen = page.isClosed() || (await onTheWay(() => (isLast ? look() : quietly(() => inTime(findOwnPlaces(page))))));
+    // What an earlier page showed is not what this one did.
+    if (isLast && !isSeen) {
+      const shows = (await quietly(() => inTime(page.locator("body").innerText({ timeout: 1000 })))) ?? "";
+      report.page = { url: withoutTyped(at), title: "", shows: withoutTyped(shows.slice(0, 12_000)) };
+    }
+    // This browser ends with its last page, and the one that the script has asked for does not.
+    closing.add(page);
+    if (endsWithItsPages.has(page.context()) && page.context().pages().every((p) => closing.has(p))) await notTheScript.run(true, () => page.context().newPage()).catch(() => {});
+    await whileClosing(page, () => close(o));
+  };
   for (const thing of [page.mainFrame(), page.locator("html"), page.keyboard, page.mouse, page.touchscreen]) tellsOfTouching(thing);
 }
 
@@ -432,49 +559,88 @@ function watchBrowser(browser: Browser): Browser {
   return browser;
 }
 
-/** The browser of the person in the shape of the one that the script has asked for. */
-function asBrowser(context: BrowserContext, close: () => Promise<void>, first: Page): Browser {
+/** The person's browser as the context that a script opens for itself. */
+function asOwn(context: BrowserContext, first: Page): BrowserContext {
   let isFirst = true;
   const newPage = async (): Promise<Page> => {
     if (!isFirst) return context.newPage();
     isFirst = false;
     return first;
   };
-  // A script that opens a context of its own would be a stranger there again.
-  const own = new Proxy(context, {
+  return new Proxy(context, {
     get: (t, k) => (k === "newPage" ? newPage : k === "close" ? async () => {} : typeof t[k as never] === "function" ? (t[k as never] as (...a: unknown[]) => unknown).bind(t) : t[k as never]),
   });
+}
+
+/**
+ * The browser of the person in the shape of the one that the script has asked for. It is opened with the first context,
+ * for only then the script says what its pages are like: the address they begin with, their size, their language.
+ */
+function asBrowser(lent: Lent, asked: object | undefined, otherwise: () => Promise<Browser>): Browser {
+  type Opened = Pick<Browser, "newContext" | "newPage" | "contexts" | "close" | "isConnected">;
+  let now: Opened | undefined;
+  let opening: Promise<Opened> | undefined;
+  const open = (wanted?: object): Promise<Opened> =>
+    (opening ??= (async () => {
+      const mine = await openForThePerson(lent, { ...asked, ...wanted }).catch(notThere);
+      if (!mine) return (now = await otherwise());
+      await watch(mine.context);
+      // A script that opens another one would be a stranger there again.
+      const own = asOwn(mine.context, mine.page);
+      let isOpen = true;
+      return (now = {
+        newContext: async () => own,
+        newPage: () => own.newPage(),
+        contexts: () => [own],
+        isConnected: () => isOpen,
+        close: async () => {
+          await look();
+          await mine.close();
+          isOpen = false;
+        },
+      });
+    })());
+  let isLeft = false;
   const is: Partial<Record<keyof Browser, unknown>> = {
-    newPage,
-    newContext: async () => own,
-    contexts: () => [own],
-    isConnected: () => true,
+    newPage: async (c?: object) => (await open(c)).newPage(c),
+    newContext: async (c?: object) => (await open(c)).newContext(c),
+    contexts: () => now?.contexts() ?? [],
+    isConnected: () => now?.isConnected() ?? !isLeft,
     version: () => "",
     on: () => is,
     once: () => is,
     close: async () => {
-      await look();
-      await close();
+      await opening?.catch(() => {});
+      if (!now && !isLeft) await lent.end();
+      isLeft = true;
+      await now?.close();
     },
   };
   return is as unknown as Browser;
 }
 
+/** The browser of the person, which ends when no page is open any more. */
+const endsWithItsPages = new WeakSet<BrowserContext>();
+/** Pages that the script is closing. It can close several at once. */
+const closing = new WeakSet<Page>();
+
 /** One question and its answer at a time, a line of JSON each. */
-interface Lender {
+interface Lent {
+  /** What the browser has to be opened with. */
+  how: { dir: string; options: Record<string, unknown>; first: string[] };
   ask: (what?: object) => Promise<Record<string, unknown>>;
   /** Without waiting for anything, for the moment at which the process ends. */
   tellNow: (what: object) => void;
   end: () => Promise<void>;
 }
-function lender(headless: boolean | undefined): Lender {
+async function lend(headless: boolean | undefined): Promise<Lent> {
   const here = path.dirname(fileURLToPath(import.meta.url));
   // On its own feet, for it has work to do when the script has ended. Windows would end it together with the script.
   const program = notTheScript.run(true, () => spawn(process.execPath, [path.join(here, "lend.js"), plan.site!, headless === false ? "window" : "headless", ...(plan.hold ? ["trial"] : [])], { stdio: ["pipe", "pipe", "ignore"], windowsHide: true, detached: true }));
   const answers = readline.createInterface({ input: program.stdout })[Symbol.asyncIterator]();
   const ended = new Promise<void>((r) => program.once("close", () => r()));
   let last: Promise<unknown> = Promise.resolve();
-  return {
+  const lent: Omit<Lent, "how"> = {
     ask: (what) => {
       const answer = last.catch(() => {}).then(async () => {
         if (what) program.stdin.write(`${JSON.stringify(what)}\n`);
@@ -500,7 +666,16 @@ function lender(headless: boolean | undefined): Lender {
     },
     end: () => (program.stdin.end(), ended),
   };
+  try {
+    return { ...lent, how: (await lent.ask()) as unknown as Lent["how"] };
+  } catch (err) {
+    await lent.end();
+    throw err;
+  }
 }
+/** What makes it the browser that the sites know. All else is as the script wants it. */
+const ITS_OWN = ["headless", "channel", "executablePath", "chromiumSandbox", "args", "ignoreDefaultArgs", "ignoreAllDefaultArgs", "env", "proxy", "userAgent", "storageState"];
+const saidBy = (wanted: object | undefined): object => Object.fromEntries(Object.entries(wanted ?? {}).filter(([name, value]) => value !== undefined && !ITS_OWN.includes(name)));
 const wait = (ms: number): void => void Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 /** The program that this Chromium is, by the link that it leaves in its folder. */
 function programIn(dir: string): number | null {
@@ -523,21 +698,32 @@ function isRunning(pid: number): boolean {
  * The browser in which the person is signed in. Another program of webrail (`lend.ts`) holds its lock, lends the sign-ins
  * that the browser has forgotten and takes them home, on the way as well. So the script can end at any moment.
  */
-async function openForThePerson(headless: boolean | undefined): Promise<{ context: BrowserContext; page: Page; close: () => Promise<void> }> {
-  const lent = lender(headless);
-  const { dir, options: o, first } = (await lent.ask()) as { dir: string; options: Record<string, unknown>; first: string[] };
+async function openForThePerson(lent: Lent, wanted: object | undefined): Promise<{ context: BrowserContext; page: Page; close: () => Promise<void> }> {
+  const { dir, options: o, first } = lent.how;
   const { chromium } = await import("playwright");
   let context: BrowserContext;
   let page: Page;
+  let seeds: Record<string, string> | undefined;
+  /** The way to each tab. It goes beside Playwright's own ways, which count as something that the script does. */
+  const ways = new Map<Page, Promise<{ cdp: CDPSession; tab: SeededTab }>>();
+  // What the pages keep for this visit, where the sign-in stands there.
+  let onNew = (): void => {};
+  const written = new WrittenForVisit((origin) => Object.hasOwn(seeds ?? {}, origin), () => onNew());
+  const wayTo = (p: Page): Promise<{ cdp: CDPSession; tab: SeededTab }> => {
+    if (!ways.has(p)) ways.set(p, notTheScript.run(true, async () => { const cdp = await context.newCDPSession(p); await written.hear(cdp); return { cdp, tab: await seededTab(cdp, p.url()) }; }));
+    return ways.get(p)!;
+  };
   isOpening = true;
   try {
     const { executable_path: executablePath, chromium_sandbox: chromiumSandbox, ...more } = o;
-    context = await notTheScript.run(true, () => chromium.launchPersistentContext(dir, { ...more, chromiumSandbox, ...(executablePath ? { executablePath } : {}) } as object));
+    context = await notTheScript.run(true, () => chromium.launchPersistentContext(dir, { ...more, ...saidBy(wanted), chromiumSandbox, ...(executablePath ? { executablePath } : {}) } as object));
     page = context.pages()[0] ?? (await context.newPage());
     await waitOutProofs(context, page, dir);
     for (const url of first) await page.goto(url, { waitUntil: "commit", timeout: 5000 }).catch(() => {});
-    const { add } = (await lent.ask({ cookies: await context.cookies() })) as { add: Cookie[] };
-    if (add.length > 0) await context.addCookies(add);
+    const given = (await lent.ask({ cookies: await context.cookies() })) as { add: Cookie[]; tab?: Record<string, string> };
+    if (given.add.length > 0) await context.addCookies(given.add);
+    seeds = given.tab;
+    if (seeds) await (await wayTo(page)).tab.give(seeds);
   } catch (err) {
     await context!?.close().catch(() => {});
     await lent.end();
@@ -546,22 +732,78 @@ async function openForThePerson(headless: boolean | undefined): Promise<{ contex
     isOpening = false;
   }
   report.signedIn = true;
+  /** Every tab is heard, also one that the site has opened, and what they have said until now has arrived. */
+  const look = async (): Promise<void> => {
+    if (!seeds) return;
+    await Promise.race([Promise.all(context.pages().map((p) => wayTo(p).catch(() => {}))), new Promise<void>((r) => setTimeout(r, 1000).unref())]);
+    await written.settle();
+  };
   let cookies: Cookie[] | undefined;
   let isHome = false;
-  let isTelling = false;
-  context.on("response", async (r) => {
-    if (isTelling || isHome || !/^(?:document|xhr|fetch)$/.test(r.request().resourceType())) return;
+  /** Something else of webrail may have got a newer key from the site meanwhile. The script goes on with that one, unless the site has just given it one as well. */
+  const takeIn = async (what: { cookies: Cookie[]; visits: unknown; isNewTab?: boolean }): Promise<{ tab?: typeof seeds }> => {
+    const said = (await lent.ask(what).catch(() => ({}))) as { add?: Cookie[]; tab?: typeof seeds };
+    if (said.add?.length && !isHome) {
+      const valueIn = (all: Cookie[], c: Cookie) => all.find((x) => x.name === c.name && x.domain === c.domain && x.path === c.path)?.value;
+      const now = await context.cookies().catch(() => what.cookies);
+      const add = said.add.filter((c) => valueIn(now, c) === valueIn(what.cookies, c));
+      if (add.length > 0) await context.addCookies(add).catch(() => {});
+    }
+    return said;
+  };
+  endsWithItsPages.add(context);
+  // Each tab has a storage of its own, and the site may have given a new sign-in since the first one was opened. So a tab
+  // gets the newest when it goes somewhere for the first time.
+  const begins = (one: Page): void => {
+    const go = one.goto.bind(one);
+    one.goto = async (...to) => {
+      const way = isHome ? null : await wayTo(one).catch(() => null);
+      if (way?.tab.isNew()) {
+        cookies = await context.cookies().catch(() => cookies);
+        await look();
+        const { tab } = await takeIn({ cookies: cookies ?? [], visits: written.list(), isNewTab: true });
+        if (tab) await way.tab.give((seeds = tab)).catch(() => {});
+      }
+      return go(...to);
+    };
+  };
+  if (seeds) {
+    begins(page);
+    const open = context.newPage.bind(context);
+    context.newPage = async () => {
+      const one = await open();
+      if (isHome) return one;
+      await wayTo(one).then(({ tab }) => tab.give(seeds!)).catch(() => {});
+      begins(one);
+      return one;
+    };
+  }
+  // A sign-in can be given anew with every answer, and the script can be ended at any moment. What comes while this is told is told after it.
+  let [isTelling, isMore] = [false, false];
+  const tell = async (): Promise<void> => {
+    isMore = true;
+    if (isTelling) return;
     isTelling = true;
-    cookies = await context.cookies().catch(() => cookies);
+    while (isMore && !isHome) {
+      isMore = false;
+      cookies = await context.cookies().catch(() => cookies);
+      await look();
+      if (cookies && !isHome) await takeIn({ cookies, visits: written.list() });
+      // Some pages write something down all the time.
+      if (isMore) await new Promise<void>((r) => setTimeout(r, 100).unref());
+    }
     isTelling = false;
-    if (cookies && !isHome) await lent.ask({ cookies }).catch(() => {});
-  });
+  };
+  context.on("response", (r) => void (/^(?:document|xhr|fetch)$/.test(r.request().resourceType()) && tell()));
+  onNew = () => void tell();
+  if (seeds) context.on("page", (p) => void wayTo(p).catch(() => {}));
   const close = context.close.bind(context);
   let going: Promise<void> | undefined;
   const go = async (): Promise<void> => {
     cookies = await context.cookies().catch(() => cookies);
+    await look();
     isHome = true;
-    if (cookies) await lent.ask({ cookies, end: true }).catch(() => {});
+    if (cookies) await lent.ask({ cookies, visits: written.list(), end: true }).catch(() => {});
     await close();
     await lent.end();
   };
@@ -571,7 +813,7 @@ async function openForThePerson(headless: boolean | undefined): Promise<{ contex
     if (isHome) return;
     const program = programIn(dir);
     // One that cannot be asked, as on Windows, writes nothing down any more. Then the lender sees to that.
-    if (cookies) lent.tellNow({ cookies, end: true, isCut: !program });
+    if (cookies) lent.tellNow({ cookies, visits: written.list(), end: true, isCut: !program });
     if (!program) return;
     process.kill(program, "SIGTERM");
     for (const until = Date.now() + 3000; isRunning(program) && Date.now() < until; ) wait(10);
@@ -701,15 +943,15 @@ if (playwright) {
   chromium.launch = async (o) => {
     if (isOpening) return launch(o);
     report.launched = true;
-    const mine = await openIfThere(o?.headless);
-    if (!mine) return watchBrowser(await launch(o));
-    await watch(mine.context);
-    return asBrowser(mine.context, mine.close, mine.page);
+    const otherwise = async () => watchBrowser(await launch(o));
+    const lent = await lendIfThere(o?.headless);
+    return lent ? asBrowser(lent, o, otherwise) : otherwise();
   };
   chromium.launchPersistentContext = async (dir, o) => {
     if (isOpening) return launchOwn(dir, o);
     report.launched = true;
-    const mine = await openIfThere(o?.headless);
+    const lent = await lendIfThere(o?.headless);
+    const mine = lent && (await openForThePerson(lent, o).catch(notThere));
     if (!mine) {
       const context = await launchOwn(dir, o);
       await watch(context);
@@ -725,16 +967,22 @@ if (playwright) {
   };
 }
 
-/** Better a script that is nobody there than one that does not run. */
-async function openIfThere(headless: boolean | undefined): Promise<Awaited<ReturnType<typeof openForThePerson>> | null> {
-  if (!plan.site) return null;
-  return openForThePerson(headless).catch((err: Error) => ((report.notSignedIn = err.message), null));
-}
+/**
+ * Better a script that is nobody there than one that does not run. But when a sign-in is saved and somebody else has the browser
+ * just now, it would read what a stranger sees, and nobody would notice. The script's own second browser is no such case.
+ */
+const notThere = (err: Error): null => {
+  report.notSignedIn = err.message;
+  if (plan.inUse && !report.signedIn && err.message.startsWith("PROFILE_IN_USE")) throw new Error(plan.inUse);
+  return null;
+};
+const lendIfThere = async (headless: boolean | undefined): Promise<Lent | null> => (plan.site ? lend(headless).catch(notThere) : null);
 
 const fail = async (err: unknown): Promise<void> => {
   if (ending) return;
-  report.error = err instanceof Error ? (err.stack ?? err.message) : String(err);
-  process.stderr.write(`${report.error}\n`);
+  const said = err instanceof Error ? (err.stack ?? err.message) : String(err);
+  report.error = withoutTyped(said);
+  process.stderr.write(`${said}\n`);
   await end(1);
 };
 process.on("uncaughtException", (err) => void fail(err));

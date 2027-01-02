@@ -49,7 +49,7 @@ export function sanitizeHandoffUrl(rawUrl: string, depth = 0): string {
     }
   }
   // Scrub token/secret-like path segments (e.g. /reset/<jwt-or-high-entropy-token>) as well as query params
-  const pathScrubbed = scrubUrlPathTokens(u.toString()).urlTemplate.replace(
+  const pathScrubbed = scrubUrlPathTokens(u.toString(), undefined, true).urlTemplate.replace(
     /\{\{[a-zA-Z0-9_]+\}\}/g,
     "[REDACTED]",
   );
@@ -63,7 +63,7 @@ export function sanitizeHandoffUrl(rawUrl: string, depth = 0): string {
 export function redactUrlForLog(rawUrl: string): string {
   try {
     const clean = sanitizeHandoffUrl(rawUrl);
-    const pathScrubbed = scrubUrlPathTokens(clean).urlTemplate;
+    const pathScrubbed = scrubUrlPathTokens(clean, undefined, true).urlTemplate;
     const u = new URL(pathScrubbed);
     for (const [k, v] of Array.from(u.searchParams.entries())) {
       if (isSensitiveParamKey(k) || isSensitiveSecretValue(v) || v.length > 48) {

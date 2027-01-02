@@ -286,7 +286,7 @@ export async function checkWatch(watch: Watch, runner: Pick<WebRailRunner, "run"
   const about = { id: watch.id, domain: watch.domain, intent: watch.intent };
   let result: RunResult;
   try {
-    result = await runner.run(watch.domain, watch.intent, watch.params ?? {}, { noCache: true, limit: 100, limitIsDisplayOnly: true, onlyReads: true, ...(watch.session ? { useSession: true, sessionProfile: watch.session } : {}) });
+    result = await runner.run(watch.domain, watch.intent, watch.params ?? {}, { noCache: true, limit: 100, limitIsDisplayOnly: true, onlyReads: true, repairsItself: true, ...(watch.session ? { useSession: true, sessionProfile: watch.session } : {}) });
   } catch (err) {
     result = { ok: false, items: [], actionKind: "read", error: err instanceof Error ? err.message : String(err) } as unknown as RunResult;
   }

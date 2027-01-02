@@ -1,14 +1,22 @@
+import path from "node:path";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { ExecutionLedger } from "../engine/write-guard.js";
 import { doWritten, wasShown, whyNotInstead, type Outcome } from "../box/by-agent.js";
 import { noteRun, stoppedByRules } from "../box/by-rules.js";
+import { signedOut, wantsSomething } from "../box/help.js";
 import { CHANGE_FORM } from "../box/repair-code.js";
 import { goesPlainly } from "../box/right-record.js";
 import { failure, runOwn, type OwnAnswer, type RunOwnOptions } from "../box/run-own.js";
 import { asSaved, listShared } from "../box/shared-code.js";
-import { putBack, listCode, missingOfAChange, runCode, saveCode, type CodeDraft, type CodeParams, type CodeRun, type Heard, type SavedCode } from "../box/saved-code.js";
+import type { OnlyJob } from "../box/ask-model.js";
+import { notRead } from "../box/ask-ours.js";
+import { mayOurAiRead } from "../registry/address-scope.js";
+import { putBack, listCode, missingOfAChange, runCode, saveCode, signedInAgainSays, siteOf, wasLedToSignIn, type CodeDraft, type CodeParams, type CodeRun, type Heard, type SavedCode } from "../box/saved-code.js";
+import { signInNow } from "../box/sign-in-again.js";
 import { tellOfFunction } from "../box/stranger.js";
+import { isSameSiteHost } from "../engine/public-suffix.js";
+import { REDACTION_MARKER } from "../vault/local-vault.js";
 
 type Policy = ((url: string, actionKind: "read" | "write") => void) | undefined;
 const text = (o: unknown, isError = false) => ({ ...(isError ? { isError: true } : {}), content: [{ type: "text" as const, text: JSON.stringify(o) }] });
@@ -40,6 +48,13 @@ export const asText = (r: OwnAnswer): ReturnType<typeof text> => text(r.body, !r
 
 /** The rules for addresses. That a change needs a key is asked for once and not at each address. */
 export const ASKED_BEFORE = { idempotencyKey: "asked before" };
+/** webrail's own AI thinks on the server of webrail, so its tools open no page of an internal site (`mayOurAiRead`). */
+const isForOurAi = (): boolean => process.env.WEBRAIL_FOR_OUR_AI === "1";
+export const openTo = (rules: Policy): Policy =>
+  !isForOurAi() ? rules : (url, actionKind) => {
+    if (/^https?:/i.test(url) && !mayOurAiRead(url)) throw new Error(notRead(url));
+    rules?.(url, actionKind);
+  };
 /** Whether the ways that a function has found on public sites may go to others. */
 export interface OfferReading {
   isOn: () => boolean;
@@ -82,6 +97,18 @@ export function addCodeTool(server: McpServer, policy: (ctx?: { idempotencyKey?:
       if (save && changes && record === undefined) return text({ ok: false, saved: false, error: "It changes something, so say in record which inputs name the record that is touched. An empty list means that nothing that exists is touched." }, true);
       // Where webrail reads the pages of strangers for itself, no page can talk its AI into handing over a file of this computer.
       if (process.env.WEBRAIL_NO_ATTACHING === "1" && Object.values(inputs).some((i) => i.file)) return text({ ok: false, saved: false, error: "No file can be attached here." }, true);
+      // And where webrail has asked for it in the name of a person, only the files that the person has given for this task.
+      const onlyFiles = process.env.WEBRAIL_ONLY_FILES === undefined ? null : new Set(JSON.parse(process.env.WEBRAIL_ONLY_FILES) as string[]);
+      const other = onlyFiles && Object.keys(inputs).filter((name) => inputs[name]!.file).flatMap((name) => [...tries, ...(stands ? [stands] : [])].flatMap((t) => (t[name] === undefined || t[name] === "" || onlyFiles.has(path.resolve(String(t[name]))) ? [] : [String(t[name])])))[0];
+      if (other !== undefined && other !== null) return text({ ok: false, saved: false, error: `Only a file that the user has given for this task can be attached here${onlyFiles!.size > 0 ? `: ${[...onlyFiles!].join(", ")}` : ", and there is none"}.` }, true);
+      // An AI that webrail has asked does that job. No page can talk it into another one, with another sign-in of the person.
+      const job = process.env.WEBRAIL_ONLY_JOB === undefined ? null : (JSON.parse(process.env.WEBRAIL_ONLY_JOB) as OnlyJob);
+      const sites = job?.sites ?? [];
+      if (job && save && ((job.namesIt ? !intent : !job.intent || intent !== job.intent) || siteOf(domain) !== siteOf(sites[0] ?? ""))) return text({ ok: false, saved: false, error: job.intent || job.namesIt ? `Only ${job.intent ? `"${job.intent}"` : "a function"} on ${sites[0]} can be saved here.` : "Nothing can be saved here. Look without save." }, true);
+      if (job?.isStranger && useSession) return text({ ok: false, saved: false, error: "This is read without the user's sign-in, as everybody sees it. Use useSession: false." }, true);
+      if (job && useSession && !sites.some((site) => isSameSiteHost(siteOf(domain), siteOf(site)))) return text({ ok: false, saved: false, error: sites.length > 0 ? `Only the sign-in of ${sites.join(" and ")} is there for this job. Look at other sites with useSession: false.` : "No sign-in is there for this. Look with useSession: false." }, true);
+      if (isForOurAi() && !mayOurAiRead(domain)) return text({ ok: false, saved: false, error: notRead(domain) }, true);
+      if (job && [code, browserCode, looks, whose].some((c) => c?.includes(REDACTION_MARKER))) return text({ ok: false, saved: false, error: `${REDACTION_MARKER} stands where a password of the user was taken out. Write the code so that it is not needed. When that cannot be, save nothing and say so.` }, true);
       const strange = (record ?? []).filter((r) => !r.startsWith("=") && !Object.hasOwn(inputs, r));
       if (strange.length > 0) return text({ ok: false, saved: false, error: `record names ${strange.join(", ")}, which is no input. For a record that is always the same write its name behind =.` }, true);
       const draft: CodeDraft = { domain, changes, inputs, returns, code, signedIn: useSession, ...(browserCode ? { browserCode } : {}), ...(record?.length ? { record } : {}), ...(changes && looks ? { check: looks } : {}), ...(changes && whose ? { whose } : {}), ...(changes && unseen ? { unseen } : {}), ...(reads?.length ? { reads } : {}), ...(changes && stands ? { stands } : {}) };
@@ -91,9 +118,19 @@ export function addCodeTool(server: McpServer, policy: (ctx?: { idempotencyKey?:
       const forWebrail = process.env.WEBRAIL_COMPILER === "1";
       const isRehearsed = changes && (rehearse || forWebrail || !save);
       if (lacking) return text({ ok: false, saved: false, error: lacking, how: CHANGE_FORM }, true);
-      const check = policy(ASKED_BEFORE);
-      const as = useSession && sessionProfile ? { profile: sessionProfile } : {};
+      const check = openTo(policy(ASKED_BEFORE));
+      // Which of the sign-ins it is stands in the job as well.
+      const profile = job ? process.env.WEBRAIL_COMPILER_PROFILE : sessionProfile;
+      const as = useSession && profile ? { profile } : {};
       const how = { timeoutMs: timeoutSeconds * 1000, teaching: true, ...as, ...(check ? { policyCheck: check } : {}), ...(sure ? { sure } : {}) };
+      /** The site has led to its sign-in page and not back. webrail signs in again, as it does for what is saved, and then the same is tried once more. */
+      const onceSignedIn = async (run: CodeRun): Promise<CodeRun | "again"> => {
+        if (job || forWebrail || run.ok || run.sent || run.began || !wasLedToSignIn(run)) return run;
+        const now = await signInNow({ domain }, { ...as, ...(check ? { policyCheck: check } : {}) });
+        if (now.is === "back") return "again";
+        const { run: said, repair } = now.is === "ended" ? signedOut({ domain: siteOf(domain) }, run, now, profile) : wantsSomething({ domain: siteOf(domain) }, run, now.holds === true, profile);
+        return { ...said, error: `${said.error} ${String(repair.why)}` };
+      };
       if (save && !forWebrail) {
         const no = changes ? await whyNotInstead({ ...draft, intent: intent! }, [], how) : null;
         if (no) return text({ ok: false, saved: false, error: no }, true);
@@ -104,7 +141,13 @@ export function addCodeTool(server: McpServer, policy: (ctx?: { idempotencyKey?:
           const named = { domain, intent: intent!, changes: true };
           const stopped = stoppedByRules(named, tries[0]!, rules);
           if (stopped) return text({ ok: false, done: false, saved: false, errorCode: stopped.errorCode, error: stopped.error }, true);
-          const became = await doWritten({ ...draft, intent: intent! }, tries[0]!, how);
+          const go = () => doWritten({ ...draft, intent: intent! }, tries[0]!, how);
+          let became = await go();
+          if (became.is === "failed" && became.sent === 0) {
+            const now = await onceSignedIn(became.run);
+            if (now === "again") became = await go();
+            else became = { ...became, run: now };
+          }
           if (became.is === "done" || became.is === "failed") noteRun(named, became.run, rules);
           return outcomeText(became, tries[0]!);
         }
@@ -115,7 +158,13 @@ export function addCodeTool(server: McpServer, policy: (ctx?: { idempotencyKey?:
       for (const params of tries.length > 0 ? tries : [{}]) {
         const answers: Heard[] = [];
         heard.push(answers);
-        const run = await tryOut(draft, params, { timeoutMs: how.timeoutMs, teaching: true, ...as, ...(isForEverybody ? { heard: (one: Heard) => void answers.push(one) } : {}), ...(isRehearsed ? { rehearse: true } : {}), ...(changes ? {} : { lookOnly: true }), ...(check ? { policyCheck: check } : {}) }, returns.length === 0);
+        const go = () => tryOut(draft, params, { timeoutMs: how.timeoutMs, teaching: true, ...as, ...(isForEverybody ? { heard: (one: Heard) => void answers.push(one) } : {}), ...(isRehearsed ? { rehearse: true } : {}), ...(changes ? {} : { lookOnly: true }), ...(check ? { policyCheck: check } : {}) }, returns.length === 0);
+        let run = await go();
+        const now = await onceSignedIn(run);
+        if (now === "again") {
+          answers.length = 0;
+          run = { ...(await go()), signedInAgain: true };
+        } else run = now;
         runs.push({ params, run });
         if (isRehearsed && run.ok && run.carried?.length) wasShown(draft, params, run);
         if (!run.ok) break;
@@ -133,7 +182,7 @@ export function addCodeTool(server: McpServer, policy: (ctx?: { idempotencyKey?:
       return text(
         {
           ok: allRight,
-          tries: runs.map(({ params, run }) => ({ params, ok: run.ok, ...(run.rehearsed ? { rehearsed: run.alreadySo ? "It stands there already as asked, so the page sent nothing." : "It got to the moment of sending with the right record on the page. Nothing was sent.", ...(run.mayPay ? { mayPay: MAY_PAY(run.mayPay) } : {}), ...(run.carried?.length ? { wouldHaveSent: run.carried, look: "This is all that the site would have got. What was asked for has to stand in it.", ...(goesPlainly(run.carried[0]) ? { plainly: PLAINLY } : {}) } : {}) } : { answer: shorten(run.items) }), ms: run.ms, browser: run.usedBrowser, ...heldFor(draft.domain, run), ...(run.pageAsked ? { pageAsked: run.pageAsked } : {}), ...(run.logs.length > 0 ? { logs: run.logs.slice(0, 40) } : {}), ...(run.files.length > 0 ? { files: run.files.map((f) => f.savedPath) } : {}), ...(run.empty ? { empty: run.empty, next: "To a plain request this address sends a page without content that asks for JavaScript. Everybody without JavaScript gets that; it is no refusal. Open it with page, as people do. Only when the page in the browser shows a check for people, or refuses, the site has said no." } : {}), ...(run.ok ? {} : failure(run)) })),
+          tries: runs.map(({ params, run }) => ({ params, ok: run.ok, ...signedInAgainSays(run), ...(run.rehearsed ? { rehearsed: run.alreadySo ? "It stands there already as asked, so the page sent nothing." : "It got to the moment of sending with the right record on the page. Nothing was sent.", ...(run.mayPay ? { mayPay: MAY_PAY(run.mayPay) } : {}), ...(run.carried?.length ? { wouldHaveSent: run.carried, look: "This is all that the site would have got. What was asked for has to stand in it.", ...(goesPlainly(run.carried[0]) ? { plainly: PLAINLY } : {}) } : {}) } : { answer: shorten(run.items) }), ms: run.ms, browser: run.usedBrowser, ...heldFor(draft.domain, run), ...(run.pageAsked ? { pageAsked: run.pageAsked } : {}), ...(run.logs.length > 0 ? { logs: run.logs.slice(0, 40) } : {}), ...(run.files.length > 0 ? { files: run.files.map((f) => f.savedPath) } : {}), ...(run.empty ? { empty: run.empty, next: "To a plain request this address sends a page without content that asks for JavaScript. Everybody without JavaScript gets that; it is no refusal. Open it with page, as people do. Only when the page in the browser shows a check for people, or refuses, the site has said no." } : {}), ...(run.ok ? {} : failure(run)) })),
           ...(looked.length > 0 ? { check: looked.map(({ params, run }) => ({ params, ...(run.ok ? { saysItStands: shorten(run.items) } : { saysNo: run.error, ...(run.line ? { line: run.line } : {}) }), ...(run.heldBack ? { heldBack: run.heldBack } : {}) })) } : {}),
           ...(plain ? { withoutBrowser: { say: "Every value of the answer also stands in what these addresses send to a plain fetch. Write it with fetch alone: the run is several times faster and needs no browser. Keep this version as browserCode.", addresses: plain } } : {}),
           ...(save ? { saved: saved !== null } : {}),

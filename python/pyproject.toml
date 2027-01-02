@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "webrail"
-version = "0.1.0"
+version = "0.1.2"
 description = "Run saved web actions from Python and from Browser Use agents, through the local webrail server."
 readme = "README.md"
 requires-python = ">=3.10"

@@ -89,12 +89,12 @@ import {
   type LoadedPolicy,
   type PolicyUrlCheckContext,
 } from "../policy/policy-engine.js";
+import { actionOfFolder } from "../lockfile/agreed-files.js";
 import {
   SAFE_TOOL_SLUG_RE,
   getProjectAssetStatus,
   listProjectTools,
   promoteToProject,
-  resolveProjectToolByDomainOrName,
 } from "../lockfile/promoter.js";
 import { STUDIO_HTML } from "./studio-ui.js";
 import {
@@ -645,7 +645,7 @@ export function createStudioServer(
     domain: string,
     intent: string,
   ): { blueprint: Blueprint | null; fromProjectOverlay: boolean } => {
-    const projTool = resolveProjectToolByDomainOrName(domain, intent, projectDir);
+    const projTool = actionOfFolder(registry, domain, intent, projectDir);
     if (projTool?.blueprint) {
       return { blueprint: projTool.blueprint, fromProjectOverlay: true };
     }
@@ -2660,11 +2660,7 @@ export function createStudioServer(
         try {
           const promoteRegistry =
             path.resolve(registryDir) === DEFAULT_BLUEPRINTS_DIR
-              ? ({
-                  get: (d: string, i: string) => registry.get(d, i),
-                  list: () => registry.list(),
-                  save: () => {},
-                } as unknown as BlueprintRegistry)
+              ? (Object.assign(Object.create(registry) as BlueprintRegistry, { save: (bp: Blueprint) => bp }))
               : registry;
           const promoted = await promoteToProject({
             traceId: traceId || undefined,
@@ -2681,6 +2677,8 @@ export function createStudioServer(
             cwd: projectDir,
             tracesDir,
             registry: promoteRegistry,
+            // Somebody has pressed it on the page that only they can open.
+            isByPerson: true,
             offline: isStudioOffline(),
           });
           sendJson(res, 200, {

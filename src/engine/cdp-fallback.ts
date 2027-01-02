@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -5,7 +6,7 @@ import path from "node:path";
 import { chromium, type Browser, type BrowserContext, type CDPSession, type Frame, type Page } from "playwright";
 import { WEBRAIL } from "../config/own-command.js";
 import { waitOutProofs } from "./bound-sign-in.js";
-import { noBrowserStarted } from "./browser-start.js";
+import { chromiumHere, makeRoomForBrowser, noBrowserStarted } from "./browser-start.js";
 import { getEgressProxy, introduceProxy, startEgressProxy, type EgressProxy } from "./egress-proxy.js";
 import {
   assertSafePublicUrl,
@@ -97,6 +98,8 @@ export interface PersistentProfileConnection {
   context: BrowserContext;
   page: Page;
   profileDir: string;
+  /** For whoever closes the pages before the browser: what a site keeps in a window goes with it. */
+  beforePagesClose?: () => Promise<void>;
   /** Closes the persistent browser context cleanly without deleting saved cookies. */
   release: () => Promise<void>;
   /** With `canTakeBack`: what sites write down for themselves is gone after the release, as if they had not been opened. */
@@ -121,6 +124,30 @@ function isPidAlive(pid: number): boolean {
   }
 }
 
+/** The locks that this program holds itself. */
+const heldHere = new Set<string>();
+/**
+ * Whether the program that wrote this lock still runs. A number belongs to another program after the computer was started
+ * anew, and in a container it is often the same one each time. So a program that began after the lock has not written it.
+ */
+function isHeld(lock: { pid?: number; nonce?: string; at?: number }): boolean {
+  const pid = Number(lock.pid ?? 0);
+  // Another thread of this program may hold it, which knows its own locks only. One from before this program began is left over.
+  if (pid === process.pid) return lock.nonce === undefined || heldHere.has(lock.nonce) || (lock.at ?? 0) > Date.now() - process.uptime() * 1000;
+  if (!isPidAlive(pid)) return false;
+  if (lock.at === undefined) return true;
+  if (lock.at < Date.now() - os.uptime() * 1000) return false;
+  try {
+    const [, days = "0", hours = "0", minutes, seconds] = /^(?:(\d+)-)?(?:(\d+):)?(\d+):(\d+)$/.exec(execFileSync("ps", ["-o", "etime=", "-p", String(pid)], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim()) ?? [];
+    if (minutes === undefined) return true;
+    const beganAt = Date.now() - (((Number(days) * 24 + Number(hours)) * 60 + Number(minutes)) * 60 + Number(seconds)) * 1000;
+    return beganAt < lock.at + 2000;
+  } catch {
+    // Nobody can say, as on Windows.
+    return true;
+  }
+}
+
 /** A sign-in check holds the browser for seconds and lets go by itself, unlike a window a person has open. */
 const BRIEF_WAIT_MS = 30_000;
 class ProfileBusy extends Error {
@@ -131,25 +158,32 @@ class ProfileBusy extends Error {
 
 /** Longer than anybody takes to sign in. A window that is forgotten behind the others must not keep a sign-in from being looked after. */
 const LEFT_ALONE_MS = 30 * 60_000;
+const WORKS_MS = LEFT_ALONE_MS / 3;
 /**
  * Whether the browser of the person is open with this site. Many sites give a new cookie with each answer, so whoever asks
  * the site beside it takes the sign-in away from the window, where somebody may be signing in at this moment.
  */
 export function isOpenFor(domain: string, sessionProfile = "default"): boolean {
+  const lock = lockOf(sessionProfile);
+  return lock !== null && Date.now() - (lock.at ?? 0) <= LEFT_ALONE_MS && (!lock.site || isSameSiteHost(lock.site, domain));
+}
+/** Whether anybody has the browser of the person at this moment, for whatever site. Nobody else can open it then. */
+export const isInUse = (sessionProfile = "default"): boolean => lockOf(sessionProfile) !== null;
+
+function lockOf(sessionProfile: string): { at?: number; site?: string } | null {
   try {
-    const lock = JSON.parse(fs.readFileSync(path.join(chromeProfileDirFor(sessionProfile), PROFILE_LOCK_FILE), "utf-8")) as { pid?: number; at?: number; site?: string };
-    if (!lock.pid || !isPidAlive(lock.pid) || Date.now() - (lock.at ?? 0) > LEFT_ALONE_MS) return false;
-    return !lock.site || isSameSiteHost(lock.site, domain);
+    const lock = JSON.parse(fs.readFileSync(path.join(chromeProfileDirFor(sessionProfile), PROFILE_LOCK_FILE), "utf-8")) as { pid?: number; nonce?: string; at?: number; site?: string };
+    return lock.pid && isHeld(lock) ? lock : null;
   } catch {
-    return false;
+    return null;
   }
 }
 
-async function lockProfile(profileDir: string, brief: boolean, site?: string): Promise<() => void> {
+async function lockProfile(profileDir: string, brief: boolean, site?: string, isAtWork?: () => boolean): Promise<() => void> {
   const until = Date.now() + BRIEF_WAIT_MS;
   for (;;) {
     try {
-      const unlock = acquireProfileLock(profileDir, brief, site);
+      const unlock = acquireProfileLock(profileDir, brief, site, isAtWork);
       try {
         // Left by a program that ended before it could put this back. The browser is not opened with it.
         if (!isBrowserIn(profileDir)) putStoredBack(profileDir);
@@ -165,7 +199,8 @@ async function lockProfile(profileDir: string, brief: boolean, site?: string): P
   }
 }
 
-function acquireProfileLock(profileDir: string, brief: boolean, site?: string): () => void {
+/** `isAtWork`: whether the script that has it has done something since this was asked last. Then the lock says from time to time that it is in use, and is not taken for a window that somebody has forgotten (`LEFT_ALONE_MS`). */
+function acquireProfileLock(profileDir: string, brief: boolean, site?: string, isAtWork?: () => boolean): () => void {
   const lockPath = path.join(profileDir, PROFILE_LOCK_FILE);
   const nonce = crypto.randomBytes(8).toString("hex");
   const payload = JSON.stringify({ pid: process.pid, nonce, at: Date.now(), ...(brief ? { brief: true } : {}), ...(site ? { site } : {}) });
@@ -195,19 +230,21 @@ function acquireProfileLock(profileDir: string, brief: boolean, site?: string): 
     let rawText = "";
     let holderPid = 0;
     let briefly = false;
+    let held = false;
     let mtimeMs = Date.now();
     try {
       const st = fs.statSync(lockPath);
       mtimeMs = st.mtimeMs;
       rawText = fs.readFileSync(lockPath, "utf-8");
-      const parsed = JSON.parse(rawText) as { pid?: number; brief?: boolean };
+      const parsed = JSON.parse(rawText) as { pid?: number; nonce?: string; at?: number; brief?: boolean };
       holderPid = Number(parsed.pid ?? 0);
+      held = holderPid > 0 && isHeld(parsed);
       briefly = parsed.brief === true;
     } catch {
       holderPid = 0;
     }
     const isFreshCorrupt = holderPid <= 0 && Date.now() - mtimeMs < 5000;
-    if ((holderPid > 0 && isPidAlive(holderPid)) || isFreshCorrupt) {
+    if (held || isFreshCorrupt) {
       throw new ProfileBusy(
         `PROFILE_IN_USE: The webrail browser profile (${profileDir}) is already open${holderPid > 0 ? ` (pid ${holderPid})` : ""}. Close the active session or 'webrail login' window and retry.`,
         briefly,
@@ -231,9 +268,25 @@ function acquireProfileLock(profileDir: string, brief: boolean, site?: string): 
     }
   }
   let unlocked = false;
+  heldHere.add(nonce);
+  const working = isAtWork
+    ? setInterval(() => {
+        try {
+          const lock = JSON.parse(fs.readFileSync(lockPath, "utf-8")) as { nonce?: string };
+          if (lock.nonce !== nonce || !isAtWork()) return;
+          const next = `${lockPath}.${process.pid}.${nonce}.tmp`;
+          fs.writeFileSync(next, JSON.stringify({ ...lock, at: Date.now() }), { encoding: "utf-8", mode: 0o600 });
+          fs.renameSync(next, lockPath);
+        } catch {
+          // the next time
+        }
+      }, WORKS_MS).unref()
+    : undefined;
   return () => {
     if (unlocked) return;
     unlocked = true;
+    clearInterval(working);
+    heldHere.delete(nonce);
     try {
       const raw = JSON.parse(fs.readFileSync(lockPath, "utf-8")) as {
         pid?: number;
@@ -409,6 +462,8 @@ function pinnedChannelOf(profileDir: string): SupportedBrowserChannel | null {
 export interface LentProfile {
   /** What another program's Playwright has to be given so that the site sees the browser that it knows. */
   how: { dir: string; options: Record<string, unknown>; first: string[] };
+  /** The script has done something. As long as it does now and then, nobody asks its site beside it. */
+  works: () => void;
   /** Gives the lock back, when the browser is gone. */
   release: () => Promise<void>;
 }
@@ -426,7 +481,12 @@ async function undoStored(profileDir: string): Promise<void> {
 export async function lendSavedProfile(opts: { headless?: boolean; isTrial?: boolean; site?: string } = {}): Promise<LentProfile> {
   const profileDir = getDefaultChromeProfileDir();
   if (!hasSavedChromeProfile(profileDir)) throw new Error(`PROFILE_NOT_FOUND: No saved webrail browser profile found at ${profileDir}.`);
-  const releaseLock = await lockProfile(profileDir, false, opts.site);
+  let isAtWork = false;
+  const releaseLock = await lockProfile(profileDir, false, opts.site, () => {
+    const was = isAtWork;
+    isAtWork = false;
+    return was;
+  });
   try {
     if (opts.isTrial) setStoredAside(profileDir);
     const egress = await startEgressProxy();
@@ -437,7 +497,7 @@ export async function lendSavedProfile(opts: { headless?: boolean; isTrial?: boo
         dir: profileDir,
         options: {
           // The browser file of webrail, for the other program may have brought another version of it.
-          ...(channel === "chromium" ? { executable_path: chromium.executablePath() } : { channel }),
+          ...(channel === "chromium" ? { executable_path: chromiumHere() ?? chromium.executablePath() } : { channel }),
           args: [...args, ...(egress?.args ?? [])],
           headless,
           chromium_sandbox: chromiumSandbox,
@@ -447,6 +507,7 @@ export async function lendSavedProfile(opts: { headless?: boolean; isTrial?: boo
         // See `introduceProxy`.
         first: egress ? [egress.readyUrl, "about:blank"] : [],
       },
+      works: () => void (isAtWork = true),
       release: async () => {
         for (const until = Date.now() + 5000; isBrowserIn(profileDir) && Date.now() < until; ) await new Promise((r) => setTimeout(r, 100));
         egress?.close();
@@ -553,7 +614,10 @@ export async function launchPersistentProfilePage(opts: {
   let egress: EgressProxy | null = null;
   try {
     if (opts.canTakeBack) setStoredAside(profileDir);
+    makeRoomForBrowser();
     egress = await startEgressProxy();
+    const own = chromium.executablePath();
+    const other = chromiumHere(own);
     for (const channel of candidateChannels) {
       try {
         context = await chromium.launchPersistentContext(profileDir, {
@@ -561,7 +625,7 @@ export async function launchPersistentProfilePage(opts: {
           args: [...args, ...(egress?.args ?? [])],
           ...(egress ? { proxy: egress.proxy } : {}),
           ...(opts.endsItself ? { handleSIGINT: false, handleSIGTERM: false } : {}),
-          channel,
+          ...(channel === "chromium" && other && other !== own ? { executablePath: other } : { channel }),
         });
         egress?.bindTo(context);
         usedChannel = channel;

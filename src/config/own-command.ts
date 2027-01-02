@@ -37,7 +37,12 @@ const typed = STARTER && typedFor(STARTER);
 /** For texts that tell a person or their agent what to type. The two differ only where webrail runs with npx. */
 export const WEBRAIL = typed ?? "npx webrail";
 export const WEBRAIL_Y = typed ?? "npx -y webrail";
-export const INSTALL_BROWSER = typed ? `${typed} install-browser` : "npx playwright install chromium";
+export const INSTALL_BROWSER = typed ? `${typed} install-browser` : "npx -y webrail install-browser";
 
 /** The same for a text that is written already and has only our own words in it, such as a help text. */
 export const inOwnWords = (text: string): string => (typed ? text.replace(/\bnpx (?:-y )?webrail\b/g, () => typed) : text);
+
+/** True in the program of webrail itself, in its commands and for an agent. False where a program of somebody uses webrail. */
+let isItself = false;
+export const startsAsWebrail = (): void => void (isItself = true);
+export const isWebrailItself = (): boolean => isItself;

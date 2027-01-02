@@ -1,3 +1,4 @@
+import { isWebrailItself } from "../config/own-command.js";
 import crypto from "node:crypto";
 import { isSameSiteHost } from "./public-suffix.js";
 import { isPageAskedFor, mayBeSamePage, standsIn, toItem, visibleHtml } from "../compiler/action-path.js";
@@ -42,7 +43,7 @@ import {
   type OutgoingBrowserRequest,
   type PersistentProfileConnection,
 } from "./cdp-fallback.js";
-import { noBrowserStarted } from "./browser-start.js";
+import { chromiumHere, makeRoomForBrowser, noBrowserStarted } from "./browser-start.js";
 import { getEgressProxy, startEgressProxy } from "./egress-proxy.js";
 import {
   assertNetworkAllowed,
@@ -107,13 +108,14 @@ export async function launchChromiumWithFallback(opts: {
   /** The browser people have on their computer first, for windows that they are to see. */
   prefer?: "chrome";
 } = {}): Promise<Browser> {
+  makeRoomForBrowser();
   const egress = await startEgressProxy();
   const launchOpts = {
     headless: isUnseen(opts.headless),
     args: [...(opts.args ?? []), ...(egress?.args ?? [])],
     ...(egress ? { proxy: egress.proxy } : {}),
   };
-  const launch = async (channel?: "chrome" | "msedge", more: { timeout?: number } = {}): Promise<Browser> => {
+  const launch = async (channel?: "chrome" | "msedge", more: { timeout?: number; executablePath?: string } = {}): Promise<Browser> => {
     const browser = await chromium.launch({ ...launchOpts, ...(channel ? { channel } : {}), ...more });
     egress?.bindTo(browser);
     return browser;
@@ -132,6 +134,14 @@ export async function launchChromiumWithFallback(opts: {
       throw firstErr;
     }
     const failures = [firstErr];
+    const other = chromiumHere();
+    if (other) {
+      try {
+        return await launch(undefined, { executablePath: other });
+      } catch (err) {
+        failures.push(err);
+      }
+    }
     for (const channel of ["chrome", "msedge"] as const) {
       try {
         return await launch(channel);
@@ -144,7 +154,26 @@ export async function launchChromiumWithFallback(opts: {
   }
 }
 
+/**
+ * webrail itself ends this browser when it is through. A program that uses webrail as a library does not know of it, and an
+ * open browser keeps a program from coming to its end.
+ */
+const IDLE_MS = 5_000;
+let askedForAt = 0;
+function endWhenIdle(b: Browser): void {
+  const look = setInterval(() => {
+    // It has ended by itself, and another one may be starting at this moment.
+    if (!b.isConnected()) return void clearInterval(look);
+    if (b.contexts().length > 0) askedForAt = Date.now();
+    if (Date.now() - askedForAt < IDLE_MS) return;
+    clearInterval(look);
+    void closeSharedBrowser(b);
+  }, 1000);
+  look.unref();
+}
+
 export async function getSharedBrowser(): Promise<Browser> {
+  askedForAt = Date.now();
   if (sharedBrowser && sharedBrowser.isConnected()) {
     return sharedBrowser;
   }
@@ -166,6 +195,8 @@ export async function getSharedBrowser(): Promise<Browser> {
         throw new Error("Shared browser was closed during launch.");
       }
       sharedBrowser = b;
+      askedForAt = Date.now();
+      if (!isWebrailItself()) endWhenIdle(b);
       return b;
     })
     .finally(() => {

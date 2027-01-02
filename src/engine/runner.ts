@@ -1,4 +1,4 @@
-import { WEBRAIL } from "../config/own-command.js";
+import { WEBRAIL, WEBRAIL_Y } from "../config/own-command.js";
 import { backToSteps, describeRun, isAsRecorded, isPersonal, keysAmong, learnFromRun, markOfPage, PAGE_CHANGED, quoteShown, wrongPage, withDefaults } from "../compiler/action-path.js";
 import { boxesOf, isToldNotAsked, noteAnswered, noteBox } from "./asked-once.js";
 import { fillAddress, sameAddress, withAddressInputs } from "../sites/address-parts.js";
@@ -20,6 +20,8 @@ import {
 import type { VaultBinding } from "../schema/blueprint.js";
 import { BlueprintRegistry, normalizeDomain } from "../registry/store.js";
 import { closeWarmBrowser, findCode } from "../box/saved-code.js";
+import type { CodeRun } from "../box/saved-code.js";
+import { runStandIn, standInOf } from "../box/stand-in.js";
 import { findShared, isOwn } from "../box/shared-code.js";
 import { holdUntilTold } from "../config/sharing.js";
 import { givenWordsInName, syncHooksFor } from "../registry/remote-client.js";
@@ -75,6 +77,7 @@ import {
 import { runPageStepHere, type PageStepRunner } from "./page-steps.js";
 import {
   createSecretRedactor,
+  isOpaqueTokenValue,
   isLikelyPaymentCard,
   LocalBlindVault,
   redactDeep,
@@ -92,7 +95,7 @@ import { recordLocalExecutionStat } from "../config/local-stats.js";
 import { isSameList, strangersIn } from "../compiler/find-records.js";
 import { hasLostItsInputs, isStillRight, replaceAction, whyNotReplaced } from "../compiler/replace-action.js";
 import { movedTo, PAGE_CHANGED_RE } from "../compiler/repair-proposal.js";
-import { noteBroken, noteMoved, noteSiteUse } from "../sites/site-log.js";
+import { noteBroken, noteMoved, noteSiteUse, noteWorks } from "../sites/site-log.js";
 import { lostFields, recallRun, rememberRun } from "../sites/site-memory.js";
 import { reportLocalWrite } from "../registry/write-reports.js";
 import { itemKey } from "./paging.js";
@@ -108,7 +111,8 @@ import {
   type LoadedPolicy,
 } from "../policy/policy-engine.js";
 import { computeContractHash } from "../lockfile/lock-and-codegen.js";
-import { resolveProjectToolByDomainOrName } from "../lockfile/promoter.js";
+import { markOf, NEW_FILE, otherInFolder, ownGoesFirst, versionOfFolder, whyNotYet } from "../lockfile/agreed-files.js";
+import { isFromFolder, resolveProjectToolByDomainOrName } from "../lockfile/promoter.js";
 import {
   assertZeroPciDomStep,
   assertZeroPciParams,
@@ -116,6 +120,7 @@ import {
   isEffectiveWriteBlueprint,
   isOfflineMode,
   isReplaySafeHttpRequest,
+  isStateChangingGetUrl,
   isWriteIntentName,
   MAX_EXTRACTION_LIMIT,
   normalizeBlueprintProvidedParams,
@@ -309,6 +314,8 @@ export interface RemoteActionSummary {
   inputs?: Record<string, InputParam>;
   preferredMode: "direct" | "browser";
   avgDirectMs: number;
+  /** It runs with a sign-in or a secret that the person has saved on this computer. */
+  usesSavedSignIn?: boolean;
   catalogTrust?: Blueprint["catalogTrust"];
 }
 
@@ -347,6 +354,8 @@ export interface RemoteSyncHooks {
     offset?: number;
     includeInputs?: boolean;
   }) => Promise<RemoteActionSummary[]>;
+  /** Sites of the catalog that are called nearly like this one. */
+  near?: (site: string) => Promise<string[]>;
   summary?: () => Promise<RemoteCatalogSummary | null>;
   /** Why the last question got no answer. Then nobody knows whether the catalog has the action. */
   notReached?: () => Promise<string | null>;
@@ -415,6 +424,15 @@ export interface RunOptions extends ShowBrowserRunOptions {
   /** Set by the runner: another action shows afterwards whether the change was made. */
   isReadBack?: boolean;
   autoHeal?: boolean;
+  /**
+   * No agent is at hand that could look at a page that has changed: a script or a timetable runs this by itself. Then the
+   * agent that the person has connected repairs it, or webrail's own AI for whoever has an account. It takes some minutes.
+   */
+  repairsItself?: boolean;
+  /** The person wants no AI to be asked, whatever has changed. `autoHeal: false` says so as well. */
+  noAi?: boolean;
+  /** Called when such a repair begins. */
+  onRepair?: () => void;
   /** When direct fails and browser succeeds, run non-blocking background self-heal. */
   shadowHeal?: boolean;
   allowBrowserFallback?: boolean;
@@ -634,6 +652,13 @@ function isEmptyList(body: string, itemsPath: string | undefined): boolean {
   }
 }
 
+/** Answers of a function that an AI has written in place of the saved recipe (`box/stand-in.ts`). The recipe itself does not work then. */
+const standInAnswers = new WeakSet<RunResult>();
+const ofStandIn = (res: RunResult): RunResult => (standInAnswers.add(res), res);
+export const isOfStandIn = (res: RunResult): boolean => standInAnswers.has(res);
+
+const actionId = (domain: string, intent: string): string => `${normalizeDomain(domain) || domain}/${intent}`;
+
 /** The records before long texts were cut for a model, to remember them as the site gives them. */
 const fullItems = new WeakMap<ExtractedItem[], ExtractedItem[]>();
 
@@ -687,10 +712,6 @@ function compactItemsForLlm(items: ExtractedItem[]): ExtractedItem[] {
   return compact;
 }
 
-/** Session cookies also hold plain settings ("dark", "en-US"); only token-like values are secrets. */
-function isOpaqueTokenValue(value: string): boolean {
-  return value.length >= 24 || (value.length >= 12 && /\d/.test(value) && /[a-z]/i.test(value));
-}
 
 /** Removes the saved login's own tokens from items a logged-in page returned. */
 function redactSessionTokens(
@@ -811,6 +832,11 @@ const isPageOtherwiseIn = (res: { reason: string; status?: number }): boolean =>
 const STOPPED = "Stopped before the last press";
 
 /** The answer of a run that may only read, for an action that would change something. Nothing was sent. */
+/** An action from a file of the folder that nobody on this computer has agreed to. */
+function refusedNewFile(bp: Blueprint, why: { error: string; recoveryHint: string }, start: number): RunResult {
+  return { ...refusedToChange(bp, "direct", start), actionKind: bp.actionKind, errorCode: NEW_FILE, ...why };
+}
+
 function refusedToChange(bp: Blueprint, mode: "direct" | "browser", start: number): RunResult {
   return {
     ok: false,
@@ -949,6 +975,9 @@ export class WebRailRunner {
     if (!effectiveTenant && !skipOverlay) {
       const lookupCwd = path.resolve(opts?.cwd ?? this.projectDir ?? process.cwd());
       const projTool = resolveProjectToolByDomainOrName(domain, intent, lookupCwd);
+      if (projTool && ownGoesFirst(this.registry, projTool) && !this.isFolderFirst(domain, intent)) {
+        return { blueprint: this.registry.saved(projTool.domain, projTool.intent) ?? null, fromProjectOverlay: false };
+      }
       if (projTool?.blueprint) {
         return {
           blueprint: projTool.blueprint,
@@ -958,7 +987,7 @@ export class WebRailRunner {
       }
     }
     return {
-      blueprint: this.registry.get(domain, intent, { orgId: effectiveTenant }) ?? null,
+      blueprint: this.registry.get(domain, intent, { orgId: effectiveTenant }) ?? (effectiveTenant || skipOverlay ? null : this.registry.savedMeanwhile(domain, intent)) ?? null,
       fromProjectOverlay: false,
     };
   }
@@ -1066,7 +1095,7 @@ export class WebRailRunner {
 
     // Looked up without a pause: whoever changes an action right after this call has not changed this run.
     if ((!opts.tenantScope || opts.isOwnTeam) && !this.disableVault && (findCode(domain, intent) || this.isShared(domain, intent, opts))) {
-      const own = await this.runOwnCode(domain, intent, providedParams, opts);
+      const own = await this.runOwnCodeOrFolders(domain, intent, providedParams, opts);
       if (own) return own;
     }
 
@@ -1095,7 +1124,7 @@ export class WebRailRunner {
             remote.intent === intent
           ) {
             if (!belongsToSomeoneElse(remote, effectiveTenant)) {
-              preBp = this.registry.save(remote);
+              preBp = this.registry.keepPulled(remote);
             }
           }
         } catch {
@@ -1194,7 +1223,7 @@ export class WebRailRunner {
           latencyMs: Math.round(performance.now() - t0),
         };
       }
-      const p = this.executeAndLabel(domain, intent, providedParams, opts);
+      const p = this.runOrRepair(domain, intent, providedParams, opts);
       this.inFlightWrites.set(inflightKey, { fingerprint, promise: p });
       try {
         const res = await p;
@@ -1215,7 +1244,7 @@ export class WebRailRunner {
         this.inFlightWrites.delete(inflightKey);
       }
     }
-    const res = await this.executeAndLabel(domain, intent, providedParams, opts);
+    const res = await this.runOrRepair(domain, intent, providedParams, opts);
     const effectiveSkipLocalStats = opts.skipLocalStats ?? this.skipLocalStats;
     if (
       !opts.tenantScope &&
@@ -1235,6 +1264,120 @@ export class WebRailRunner {
     return findShared(domain, intent) !== null && !isOwn(this.resolveBlueprintWithProjectOverlay(domain, intent, { orgId: this.registry.getScopeOrgId(), cwd: opts.cwd, disableProjectOverlay: opts.disableProjectOverlay }).blueprint);
   }
 
+  /** Actions whose own version no longer worked while the project had one that did, with what the own one was. As long as it is the same the project's goes first in this program. */
+  private readonly folderFirst = new Map<string, string>();
+  private ownMark(domain: string, intent: string): string {
+    const [own, code] = [this.registry.saved(domain, intent), findCode(domain, intent)];
+    return JSON.stringify([own ? markOf(own) : null, code?.savedAt]);
+  }
+  private isFolderFirst(domain: string, intent: string): boolean {
+    const mark = this.folderFirst.get(actionId(domain, intent));
+    return mark !== undefined && mark === this.ownMark(domain, intent);
+  }
+  /** Another version of it in the project that reads, and that needs no word of the person before it runs. `signedIn`: theirs works with a sign-in, and what a stranger sees there is another answer. */
+  private otherInProject(domain: string, intent: string, opts: RunOptions, signedIn: boolean): boolean {
+    if (opts.tenantScope || this.registry.getScopeOrgId() || (opts.disableProjectOverlay ?? this.disableProjectOverlay) || this.isFolderFirst(domain, intent)) return false;
+    const other = versionOfFolder(this.registry, domain, intent, path.resolve(opts.cwd ?? this.projectDir ?? process.cwd()));
+    return other !== null && other.actionKind === "read" && !isEffectiveWriteBlueprint(other) && whyNotYet(other, signedIn) === null;
+  }
+  /** What a colleague has repaired and put into the project, when the person's own version no longer works. Null when that does not work either. */
+  private async runOfProject(domain: string, intent: string, params: ParamsMap, opts: RunOptions): Promise<RunResult | null> {
+    this.folderFirst.set(actionId(domain, intent), this.ownMark(domain, intent));
+    const r = await this.executeAndLabel(domain, intent, params, opts);
+    if (r.ok) return r;
+    this.folderFirst.delete(actionId(domain, intent));
+    return null;
+  }
+
+  private async runOwnCodeOrFolders(domain: string, intent: string, params: ParamsMap, opts: RunOptions): Promise<RunResult | null> {
+    const hasOther = this.otherInProject(domain, intent, opts, Boolean(opts.useSession || opts.sessionProfile || findCode(domain, intent)?.signedIn));
+    const own = await this.runOwnCode(domain, intent, params, hasOther ? { ...opts, noAi: true } : opts);
+    if (!own || own.ok || !hasOther || own.actionKind !== "read" || own.errorCode !== "CODE_FAILED") return own;
+    return (await this.runOfProject(domain, intent, params, opts)) ?? (opts.noAi || opts.autoHeal === false ? own : this.runOwnCode(domain, intent, params, opts));
+  }
+
+  /**
+   * An AI may have written a function for an action whose page had changed. That one runs first, and the recipe where it does
+   * not do it: a site can show its old page again. When neither does and no agent is at hand, somebody looks at the page.
+   */
+  private async runOrRepair(domain: string, intent: string, params: ParamsMap, opts: RunOptions): Promise<RunResult> {
+    const isMine = (!opts.tenantScope || opts.isOwnTeam === true) && !this.disableVault && !opts.dryRun && resolveVcrMode(opts.vcrMode) === "off";
+    /** What it says, or how it failed. Null when there is none, and then without a pause: whoever changes the action right after this call has not changed this run. */
+    const standIn = (): Promise<{ answer?: RunResult; failed?: CodeRun }> | null => {
+      const { blueprint: bp, fromProjectOverlay } = this.resolveBlueprintWithProjectOverlay(domain, intent, { orgId: opts.tenantScope ?? this.registry.getScopeOrgId(), cwd: opts.cwd, disableProjectOverlay: opts.disableProjectOverlay });
+      if (!bp || bp.actionKind !== "read") return null;
+      const signedIn = this.resolveEffectiveSessionScope(bp, opts) !== null;
+      if (!standInOf(bp, signedIn) || (fromProjectOverlay && whyNotYet(bp, signedIn))) return null;
+      return this.askStandIn(bp, params, opts, signedIn);
+    };
+    const asked = isMine ? standIn() : null;
+    const first = asked && (await asked);
+    if (first?.answer) return first.answer;
+    const res = await this.executeAndLabel(domain, intent, params, opts);
+    if (res.ok || !res.needsRepair || !isMine) return res;
+    const signedIn = this.resolveEffectiveSessionScope(this.registry.saved(domain, intent), opts) !== null;
+    const ofProject = this.otherInProject(domain, intent, opts, signedIn) ? await this.runOfProject(domain, intent, params, opts) : null;
+    if (ofProject) return ofProject;
+    if (!opts.repairsItself || opts.autoHeal === false || opts.noAi) return res;
+    // Where nothing can be written down, as in a container whose home can only be read, the answer is still the one that the run gave.
+    return this.repairByItself(domain, intent, params, opts, res, standIn, first?.failed).catch((err: unknown) => ({ ...res, recoveryHint: `An AI could not repair it from here: ${err instanceof Error ? err.message : String(err)}. ${res.recoveryHint ?? ""}`.trim() }));
+  }
+
+  private async askStandIn(bp: Blueprint, params: ParamsMap, opts: RunOptions, signedIn: boolean): Promise<{ answer?: RunResult; failed?: CodeRun }> {
+    // When it cannot even start, the recipe still can.
+    const run = await runStandIn(bp, params, { ...this.rulesOf(opts), signedIn }).catch(() => null).finally(closeWarmBrowser);
+    if (!run) return {};
+    if (!run.ok && !run.isRight) return { failed: run };
+    const answer = this.answerOfStandIn(bp, run, params, opts, signedIn);
+    // There is no such order, for example. The page has not changed again, and nobody has to look at it.
+    return { answer: run.ok ? answer : { ...answer, ok: false, errorCode: "EXECUTION_FAILED", error: run.error ?? "It gave no answer.", remoteRequestSent: true, recoveryHint: "With the inputs that were right before it still works, so it was not changed or marked as broken. Check the inputs." } };
+  }
+
+  private async repairByItself(domain: string, intent: string, params: ParamsMap, opts: RunOptions, res: RunResult, standIn: () => Promise<{ answer?: RunResult; failed?: CodeRun }> | null, before?: CodeRun): Promise<RunResult> {
+    // The recipe has signed in again meanwhile, and the sign-in may have been all that was missing. Whoever has set a limit does not wait for that.
+    const isLater = opts.timeoutMs !== undefined;
+    const now = isLater ? null : await standIn();
+    if (now?.answer) return now.answer;
+    const failed = now?.failed ?? before;
+    const { blueprint: bp } = this.resolveBlueprintWithProjectOverlay(domain, intent, { orgId: opts.tenantScope ?? this.registry.getScopeOrgId(), cwd: opts.cwd, disableProjectOverlay: opts.disableProjectOverlay });
+    if (!bp) return res;
+    const signedIn = this.resolveEffectiveSessionScope(bp, opts) !== null;
+    const [{ repairLater, repairOnce }, { addressRules }] = await Promise.all([import("../box/repair-action.js"), import("../box/by-rules.js")]);
+    const told = (why: string | undefined): RunResult => (why ? { ...res, recoveryHint: `${why} ${res.recoveryHint ?? ""}`.trim() } : res);
+    const same = { signedIn, ...(failed ? { failed } : {}), ...(opts.sessionProfile ? { profile: opts.sessionProfile } : {}) };
+    if (isLater) {
+      // Rules that only this program knows cannot be handed on to another one.
+      if (opts.policyCheck) return told("An AI can repair this when it is run once without a time limit.");
+      return told(await repairLater({ bp, params, was: res, ...same, ...(opts.cwd ? { cwd: opts.cwd } : {}), ...(opts.policyPath ? { policyPath: opts.policyPath } : {}) }));
+    }
+    const policyCheck = opts.policyCheck ?? addressRules(opts);
+    // A timetable and a person may find it at the same moment. One has it repaired, and the others use that.
+    const r = await repairOnce(bp, params, res, { ...same, ...(policyCheck ? { policyCheck } : {}), ...(opts.onRepair ? { begins: opts.onRepair } : {}) });
+    if (!r) return (await standIn())?.answer ?? res;
+    return r.ok ? ofStandIn({ ...this.answerOfStandIn(bp, r.run, params, opts, signedIn), healed: true, notice: r.notice, latencyMs: res.latencyMs + r.run.ms }) : told(r.why);
+  }
+
+  private rulesOf(opts: RunOptions) {
+    return {
+      ledger: this.ledger, offline: isOfflineMode(opts.offline), skipStats: opts.skipLocalStats ?? this.skipLocalStats,
+      ...(opts.cwd ? { cwd: opts.cwd } : {}), ...(opts.policyPath ? { policyPath: opts.policyPath } : {}), ...((opts.skipPolicy ?? this.skipPolicy) ? { skipPolicy: true } : {}),
+      ...(opts.policyCheck ? { policyCheck: opts.policyCheck } : {}), ...(opts.sessionProfile ? { profile: opts.sessionProfile } : {}), ...(opts.timeoutMs ? { timeoutMs: opts.timeoutMs } : {}),
+    };
+  }
+
+  /** The same answer that the recipe would give: as many entries, and under the same name. */
+  private answerOfStandIn(bp: Blueprint, run: CodeRun, params: ParamsMap, opts: RunOptions, signedIn: boolean): RunResult {
+    const asked = Number(opts.limit ?? params.limit ?? bp.inputs.limit?.default ?? 10);
+    const items = run.items.slice(0, Number.isFinite(asked) && asked > 0 ? Math.min(asked, MAX_EXTRACTION_LIMIT) : 10) as ExtractedItem[];
+    noteWorks(bp.id);
+    return ofStandIn(this.labelled({
+      ok: true, blueprintId: bp.id, version: bp.version, actionKind: "read", mode: run.usedBrowser ? "browser" : "direct", healed: false, latencyMs: run.ms, llmTokensUsed: 0, estimatedCostUsd: 0,
+      items: opts.compactForLlm ? compactItemsForLlm(items) : items, ...(signedIn ? { authenticated: true } : {}),
+      ...(items.length === 0 ? { check: "No entries this time. If there should be some, the page may have changed again." } : {}),
+      availableFollowUps: this.getFollowUps(bp.domain, bp.intent, opts.tenantScope ?? this.registry.getScopeOrgId()),
+    }, bp, params));
+  }
+
   /** What this person's agent has saved as a function. It never runs for somebody else, so not on a server for many, which has nobody's vault either. */
   private async runOwnCode(domain: string, intent: string, params: ParamsMap, opts: RunOptions): Promise<RunResult | null> {
     // What a team keeps in its project under the same name goes first.
@@ -1244,6 +1387,7 @@ export class WebRailRunner {
     const r = await runOwn(domain, intent, given, {
       ledger: this.ledger, offline: isOfflineMode(opts.offline), skipStats: opts.skipLocalStats ?? this.skipLocalStats,
       ...(opts.idempotencyKey ? { idempotencyKey: opts.idempotencyKey } : {}), ...(opts.dryRun ? { dryRun: true } : {}), ...(opts.onlyReads ? { onlyReads: true } : {}), ...(opts.cwd ? { cwd: opts.cwd } : {}),
+      ...(opts.autoHeal === false || opts.noAi ? { noAi: true } : {}), ...(opts.onRepair ? { onRepair: opts.onRepair } : {}),
       ...(opts.policyPath ? { policyPath: opts.policyPath } : {}), ...(opts.skipPolicy ? { skipPolicy: true } : {}), ...(opts.policyCheck ? { policyCheck: opts.policyCheck } : {}), ...(opts.sessionProfile ? { profile: opts.sessionProfile } : {}), ...(opts.timeoutMs ? { timeoutMs: opts.timeoutMs } : {}),
     });
     // A program that is done should end, and not wait for a browser that is kept warm.
@@ -1251,15 +1395,16 @@ export class WebRailRunner {
     if (!r) return null;
     const { run, saved, body } = r;
     const isWrite = saved?.changes === true;
+    const otherHere = opts.tenantScope || (opts.disableProjectOverlay ?? this.disableProjectOverlay) ? null : otherInFolder(this.registry, domain, intent, path.resolve(opts.cwd ?? this.projectDir ?? process.cwd()));
     return {
       ok: r.ok, blueprintId: `${normalizeDomain(domain) || domain}/${intent}`, version: saved?.version ?? 0, actionKind: isWrite ? "write" : "read", mode: run?.usedBrowser ? "browser" : "direct",
-      healed: r.isRepaired === true, latencyMs: run?.ms ?? 0, llmTokensUsed: 0, estimatedCostUsd: 0, items: (run?.items ?? []) as ExtractedItem[], authenticated: saved?.signedIn === true,
+      healed: r.isRepaired === true, latencyMs: run?.ms ?? 0, llmTokensUsed: 0, estimatedCostUsd: 0, items: (!isWrite && opts.limit && !opts.limitIsDisplayOnly ? (run?.items ?? []).slice(0, opts.limit) : (run?.items ?? [])) as ExtractedItem[], authenticated: saved?.signedIn === true,
       ...(opts.dryRun && r.ok ? { dryRun: true } : {}), ...(body.idempotentReplay ? { idempotentReplay: true } : {}),
       ...(run?.files.length ? { downloads: run.files as DownloadedFile[] } : {}),
-      ...(typeof body.note === "string" ? { notice: body.note } : {}),
+      ...(typeof body.note === "string" ? { notice: body.note } : otherHere ? { notice: otherHere } : {}),
       ...(r.ok ? {} : {
         errorCode: String(body.errorCode ?? "EXECUTION_FAILED"), error: String(body.error ?? "It failed."), remoteRequestSent: (run?.sent ?? 0) > 0 || (!isWrite && run !== undefined && !/^(?:POLICY_|ONLY_READS|ZERO_PCI|OFFLINE|WRONG_INPUTS|IDEMPOTENCY)/.test(String(body.errorCode))),
-        ...(body.toRepair ? { recoveryHint: "When the site has changed, ask your agent to do this once more. It gets what it needs to write the function anew." } : {}),
+        ...(body.toRepair ? { recoveryHint: `${typeof body.repairedByItself === "string" ? `${body.repairedByItself} ` : ""}When the site has changed, ask your agent to do this once more. It gets what it needs to write the function anew.` } : {}),
       }),
     };
   }
@@ -1282,11 +1427,12 @@ export class WebRailRunner {
   /** Adds a finished run to the person's own figures on this machine. */
   private countUse(res: RunResult, domain: string, cwd?: string, params?: Record<string, unknown>, limit?: number): void {
     if (params && res.actionKind === "read" && !res.fromVcrReplay && !res.downloads?.length) rememberRun(res.blueprintId, params, fullItems.get(res.items) ?? res.items, { limit: Number(limit ?? params.limit ?? 10) });
-    if (res.authenticated && res.mode === "direct" && !res.dryRun && !res.fromVcrReplay && !process.env.WEBRAIL_ORG_ID) {
+    if (res.authenticated && !isOfStandIn(res) && res.mode === "direct" && !res.dryRun && !res.fromVcrReplay && !process.env.WEBRAIL_ORG_ID) {
       const [site, ...name] = res.blueprintId.split("/");
       const used = this.registry.get(site!, name.join("/"));
       if (used) void offerShape(used);
     }
+    if (res.mode === "direct") noteWorks(res.blueprintId);
     // First, so that a run which opens a new week is counted in it.
     noteSiteUse({ blueprintId: res.blueprintId, cwd: cwd ?? process.cwd() });
     recordLocalExecutionStat({
@@ -1396,7 +1542,7 @@ export class WebRailRunner {
         if (belongsToSomeoneElse(remote, effectiveTenant)) {
           return null;
         }
-        return this.registry.save(remote);
+        return this.registry.keepPulled(remote);
       }
       return null;
     } catch {
@@ -1582,6 +1728,9 @@ export class WebRailRunner {
         };
       }
 
+      // The page is open already, with whatever sign-in the person has in it.
+      const notYet = isFromFolder(bp) && !offline && vcrMode !== "replay" ? whyNotYet(bp, true) : null;
+      if (notYet) return { ...refusedNewFile(bp, notYet, start), stepsExecuted: 0, filesAttached: 0, submitted: false };
       const isCustomFrame = Boolean(opts.targetFrame && opts.targetFrame !== (page as unknown));
       const prepared = await prepareInTabBrowserPlan(bp, providedParams, {
         autoSubmit: opts.autoSubmit,
@@ -2254,6 +2403,12 @@ export class WebRailRunner {
     opts: RunOptions,
   ): Promise<RunResult> {
     const res = await this.withReadBack(domain, intent, providedParams, opts, (o) => this.executeRun(domain, intent, providedParams, o));
+    if (!res.notice && !opts.tenantScope && !this.registry.getScopeOrgId() && !(opts.disableProjectOverlay ?? this.disableProjectOverlay)) {
+      const other = this.isFolderFirst(domain, intent)
+        ? `Your own saved ${actionId(domain, intent)} no longer works, so the project's version was used. To use that one from now on, run ${WEBRAIL_Y} trust here.`
+        : otherInFolder(this.registry, domain, intent, path.resolve(opts.cwd ?? this.projectDir ?? process.cwd()));
+      if (other) res.notice = other;
+    }
     this.reportWrite(domain, intent, providedParams, opts, res);
     const effectiveTenant = opts.tenantScope ?? this.registry.getScopeOrgId();
     const bp = this.getBlueprintWithProjectOverlay(domain, intent, {
@@ -2262,7 +2417,11 @@ export class WebRailRunner {
       disableProjectOverlay: opts.disableProjectOverlay,
     });
     // Without a blueprint nothing was executed, so there is nothing to label.
-    if (!bp) return res;
+    return bp ? { ...this.labelled(res, bp, providedParams), authenticated: res.readInOwnChrome === true || this.canUseCredentials(bp, opts, effectiveTenant) } : res;
+  }
+
+  /** What whoever reads the answer has to know beside it: a word that was not used, a value that was filled in, a fact that is missing. */
+  private labelled(res: RunResult, bp: Blueprint, providedParams: ParamsMap): RunResult {
     const unused = res.ok ? unusedInputs(bp, providedParams) : [];
     // A fact that no entry has was there when this was learned. Somebody has to know that it is missing now.
     const read = res.items ?? [];
@@ -2271,7 +2430,7 @@ export class WebRailRunner {
     const nowhere = unused.length > 0 && !res.check ? { check: `${unused.map((name) => `"${name}"`).join(", ")} changed nothing: this action has no place for it, so the items are not about it. Learn the page of that search, or the one it belongs to, with given.` } : {};
     const cut = cutFacts.get(res.items ?? []);
     const assumed = res.ok && bp.actionKind !== "write" ? Object.fromEntries(Object.entries(bp.inputs).flatMap(([name, def]) => (def.required && def.default !== undefined && providedParams[name] === undefined ? [[name, def.default]] : []))) : {};
-    return { ...res, ...(Object.keys(assumed).length > 0 ? { assumed } : {}), ...(cut ? { shortened: { facts: cut, whole: "Ask once more with fullText: true." } } : {}), ...(unused.length > 0 ? { unusedInputs: unused, ...nowhere } : res.check ? {} : without), authenticated: res.readInOwnChrome === true || this.canUseCredentials(bp, opts, effectiveTenant) };
+    return { ...res, ...(Object.keys(assumed).length > 0 ? { assumed } : {}), ...(cut ? { shortened: { facts: cut, whole: "Ask once more with fullText: true." } } : {}), ...(unused.length > 0 ? { unusedInputs: unused, ...nowhere } : res.check ? {} : without) };
   }
 
   /**
@@ -2512,6 +2671,12 @@ export class WebRailRunner {
     let bp = resolvedBp.blueprint;
     const fromProjectOverlay = resolvedBp.fromProjectOverlay;
     const overlayCwd = resolvedBp.overlayCwd;
+    if (bp && isFromFolder(bp) && !offline && resolveVcrMode(opts.vcrMode) !== "replay") {
+      // A browser that the person has open has their sign-ins as well.
+      const isInTheirBrowser = Boolean(opts.useProfile || (bp.tier2_dom && (opts.cdpUrl || process.env.WEBRAIL_CDP_URL?.trim())));
+      const notYet = whyNotYet(bp, Boolean(opts.useSession || opts.sessionProfile || isInTheirBrowser));
+      if (notYet) return refusedNewFile(bp, notYet, start);
+    }
     const isForSignedIn = !this.disableSessionStore && (Boolean(opts.useSession || opts.sessionProfile) || isProfileDomain(domain));
     let registryPullError: string | null = null;
     let registryPullTimedOut = false;
@@ -2527,7 +2692,7 @@ export class WebRailRunner {
         ) {
           // Strictly require matching org ownership on pulled private blueprints (reject unowned or mismatched org)
           if (!belongsToSomeoneElse(remote, effectiveTenant)) {
-            bp = this.registry.save(remote);
+            bp = this.registry.keepPulled(remote);
             diagnostics.push(`Pulled ${bp.id} v${bp.version} from shared registry`);
           }
         }
@@ -6325,6 +6490,8 @@ export class WebRailRunner {
         offline,
         policyCheck,
         actionKind: stepActionKind,
+        // A step before a change may only fetch the form.
+        isChange: step.method !== "GET" || isStateChangingGetUrl(url),
         onBeforeTransport: () => onStepTransport?.(step.method),
       });
       if (resp.ephemeralCookies && resp.ephemeralCookies.length > 0) {
@@ -6799,6 +6966,7 @@ export class WebRailRunner {
           ...(activeSessionMgr ? { coalesce: false } : {}),
           passport: opts.passport,
           retryOnThrottle: !isWriteRequest && t1.method === "GET",
+          isChange: isWriteRequest,
           vaultHeaderNames: [...vaultHeaderNames, ...Object.keys(sessionAuthHeaders)],
           vaultQueryParamNames,
           offline,

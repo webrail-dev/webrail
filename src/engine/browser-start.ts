@@ -1,5 +1,8 @@
+import fs from "node:fs";
 import os from "node:os";
+import path from "node:path";
 import { stripVTControlCharacters } from "node:util";
+import { chromium } from "playwright";
 import { INSTALL_BROWSER } from "../config/own-command.js";
 import { sanitizeDiagnosticMessage } from "./extractor.js";
 import { sanitizeForTerminal } from "./text-sanitize.js";
@@ -21,6 +24,42 @@ function reasonOf(message: string): string {
     .replace(/\s+/g, " ")
     .replace(/[.\s]+$/, "");
   return clean.length > MAX_REASON ? `${clean.slice(0, MAX_REASON)}...` : clean;
+}
+
+/**
+ * Chrome and Edge do not start on Windows where the home has no AppData\\Local, and say something about another folder. Every
+ * person has it. An agent that runs with an empty folder as its home does not.
+ */
+export function makeRoomForBrowser(): void {
+  if (process.platform !== "win32") return;
+  try {
+    fs.mkdirSync(path.join(os.homedir(), "AppData", "Local"), { recursive: true });
+  } catch {
+    // then the browser says what is wrong
+  }
+}
+
+/**
+ * The Chromium that webrail starts. Each version of Playwright brings its own, and people install it once. So after an update
+ * of webrail, or beside a project with another Playwright, the one that is there is used. Undefined where none is.
+ */
+export function chromiumHere(own = chromium.executablePath()): string | undefined {
+  if (fs.existsSync(own)) return own;
+  const parts = own.split(path.sep);
+  const at = parts.findIndex((part) => /^chromium-\d+$/.test(part));
+  if (at < 0) return undefined;
+  const all = parts.slice(0, at).join(path.sep);
+  const inside = parts.slice(at + 2).join(path.sep);
+  try {
+    return fs
+      .readdirSync(all)
+      .filter((name) => /^chromium-\d+$/.test(name))
+      .sort((a, b) => Number(b.slice(9)) - Number(a.slice(9)))
+      .flatMap((name) => fs.readdirSync(path.join(all, name)).filter((sub) => sub.startsWith("chrome-")).map((sub) => path.join(all, name, sub, inside)))
+      .find((file) => fs.existsSync(file));
+  } catch {
+    return undefined;
+  }
 }
 
 /**

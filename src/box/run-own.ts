@@ -1,12 +1,16 @@
 import { WEBRAIL } from "../config/own-command.js";
+import { getDefaultSessionsDir } from "../engine/session-manager.js";
 import { addressRules, noteRun, stoppedByRules, type Rules } from "./by-rules.js";
 import { oneAtATime } from "./one-at-a-time.js";
 import { compilerAgent } from "./ask-model.js";
+import { isWriterThere, stuckOf } from "./who-writes.js";
+import { hasTriedInVain, inOneJob, known, lentForRepair, type Became } from "./ask-ours.js";
+import { AGENTS } from "./own-agent.js";
 import type { Done } from "./first-job.js";
 import type { Helped } from "./help.js";
-import { CHANGE_FORM, WHY_NOT } from "./repair-code.js";
+import { CHANGE_FORM, WHY_NOT, type Why } from "./repair-code.js";
 import { asSaved, askWhatWasTakenBack, findShared, runKept } from "./shared-code.js";
-import { findCode, putBack, runAgain, siteOf, type CodeParams, type CodeRun, type RunCodeOptions, type SavedCode } from "./saved-code.js";
+import { findCode, putBack, runAgain, signedInAgainSays, siteOf, type CodeParams, type CodeRun, type RunCodeOptions, type SavedCode } from "./saved-code.js";
 
 /** What a run says: `body` for an agent, the rest for programs. */
 export interface OwnAnswer {
@@ -20,6 +24,10 @@ export interface RunOwnOptions extends Rules, Pick<RunCodeOptions, "policyCheck"
   dryRun?: boolean;
   /** The person has an action of this name that is no function. It goes before one of webrail. */
   hasOwnAction?: boolean;
+  /** The person wants no AI to be asked. */
+  noAi?: boolean;
+  /** Called when somebody begins to repair it. */
+  onRepair?: () => void;
   /** What needs an AI is done in a process of its own, and goes on when the agent leaves. */
   ownProcess?: boolean;
 }
@@ -47,8 +55,8 @@ export function runOwn(domain: string, intent: string, params: CodeParams, opts:
   const first = underWay.get(name);
   if (first) return first;
   const now = () => runNow(domain, intent, params, opts);
-  // What is changed is the same whoever asks for it and from which folder, and 12 is the same as "12".
-  const change = JSON.stringify([siteOf(domain), intent, Object.entries(params).map(([k, v]) => [k, String(v)]).sort(([a], [b]) => (a! < b! ? -1 : 1)), opts.profile]);
+  // What is changed is the same whoever asks for it and from which folder, and 12 is the same as "12". With other sign-ins it is the change of somebody else.
+  const change = JSON.stringify([siteOf(domain), intent, Object.entries(params).map(([k, v]) => [k, String(v)]).sort(([a], [b]) => (a! < b! ? -1 : 1)), opts.profile, getDefaultSessionsDir()]);
   // With a key the ledger sees to it.
   const of = (findCode(domain, intent)?.changes && !opts.dryRun && !opts.onlyReads && !opts.idempotencyKey ? oneAtATime(change, now) : now()).finally(() => underWay.delete(name));
   underWay.set(name, of);
@@ -70,7 +78,7 @@ const only = <K extends string, V>(name: K, value: V | undefined): { [k in K]?: 
 
 async function runNow(domain: string, intent: string, params: CodeParams, opts: RunOwnOptions): Promise<OwnAnswer | null> {
   const until = Date.now() + WAIT_MS;
-  const job = { domain, intent, given: params, ...only("profile", opts.profile) };
+  const job = { domain, intent, given: params, ...only("profile", opts.profile), ...only("signedIn", findCode(domain, intent)?.signedIn) };
   if (opts.ownProcess && !opts.dryRun) {
     const { answerOf, jobFor } = await import("./jobs.js");
     const asked = jobFor(job);
@@ -120,21 +128,40 @@ async function runNow(domain: string, intent: string, params: CodeParams, opts: 
   if (!run.ok) {
     const { whyItFailed } = await import("./repair-code.js");
     const { mayBeSignedOut } = await import("./sign-in-again.js");
+    const stuck = stuckOf(saved, params, run);
     const why = mayBeSignedOut(saved, run) ? "ask-the-site" : await whyItFailed(saved, params, run, how);
     if (why === "input" || why === "site" || why === "sign-in") repair = { repaired: false, why: WHY_NOT[why] };
     // Without a writer of its own webrail hands it to the agent that has asked: what it needs for that stands in the answer.
-    else if (why !== "ask-the-site" && !compilerAgent()) repair = undefined;
+    else if (opts.noAi && why !== "ask-the-site") repair = undefined;
+    else if (opts.ownProcess && why !== "ask-the-site" && (!compilerAgent(saved.domain) || (!isWriterThere(saved.domain) && hasTriedInVain(stuck)))) repair = undefined;
     else if (opts.ownProcess) {
       const { answerOf, startJob } = await import("./jobs.js");
-      const r = await answerOf(startJob({ ...job, stuck: run, why, ...only("cwd", opts.cwd), ...only("policyPath", opts.policyPath), ...only("timeoutMs", opts.timeoutMs) }), Math.max(5_000, until - Date.now()));
+      const r = await answerOf(startJob({ ...job, signedIn: saved.signedIn, stuck: run, why, ...only("cwd", opts.cwd), ...only("policyPath", opts.policyPath), ...only("timeoutMs", opts.timeoutMs) }), Math.max(5_000, until - Date.now()));
       if (r && "run" in r) noteRun(saved, r.run, opts);
       return r ? answerText(r, job) : stillWorking();
     } else {
       const { helpWith } = await import("./help.js");
-      const r = await helpWith(saved, params, run, why, how);
-      await r.afterwards?.();
-      noteRun(saved, r.run, opts);
-      return report(findCode(saved.domain, saved.intent) ?? saved, id, r.run, r.repair, opts.profile);
+      const kept = saved;
+      const help = async (failed: CodeRun, why: Why): Promise<Helped> => {
+        const r = await helpWith(findCode(kept.domain, kept.intent) ?? kept, params, failed, why, how);
+        await r.afterwards?.();
+        return r;
+      };
+      const isRepaired = (r: Helped): boolean => r.repair.repaired === true;
+      const became = (r: Helped): Became => (isRepaired(r) ? "kept" : r.isRight ? "right" : "in vain");
+      const isThere = !opts.noAi && isWriterThere(saved.domain);
+      if (isThere) opts.onRepair?.();
+      let r: Helped = isThere ? await inOneJob("repair", () => help(run, why), became) : why === "ask-the-site" ? await help(run, why) : { run, repair: {}, still: why };
+      // Nobody is there: a script runs by itself.
+      const lent = r.still && !opts.noAi ? await lentForRepair({ ...stuck, ...(opts.onRepair ? { begins: opts.onRepair } : {}) }, () => help(r.run, r.still!), became, (now) => !r.run.sent && Boolean(now.run.sent)) : null;
+      if (lent?.ok) r = lent.result;
+      noteRun(kept, r.run, opts);
+      const said = report(findCode(kept.domain, kept.intent) ?? kept, id, r.run, r.repair, opts.profile);
+      if (lent && !lent.ok && lent.why) said.body.repairedByItself = lent.why;
+      if (lent?.ok && lent.by !== "webrail" && isRepaired(r)) said.body.note = `The page had changed, and your ${AGENTS[lent.by]} fixed this.`;
+      const left = lent?.ok && lent.by === "webrail" && isRepaired(r) ? known()?.repairsLeft : undefined;
+      if (left !== undefined) said.body.note = `The page had changed, and webrail's own AI has repaired this. ${left === 0 ? "That was the last free repair of this month." : `${left} more this month ${left === 1 ? "is" : "are"} free.`}`;
+      return said;
     }
   }
   noteRun(saved, run, opts);
@@ -165,7 +192,7 @@ function report(saved: SavedCode | null, id: string, run: CodeRun, repair?: Reco
       ...(run.files.length > 0 ? { files: run.files.map((f) => ({ file: f.savedPath, name: f.filename, bytes: f.bytes })) } : {}),
       ...(repair && Object.keys(repair).length > 0 ? { repair } : {}),
       ...(run.alreadySo ? { already: true, note: "It stood there already as asked, so nothing was sent." } : {}),
-      ...(run.signedInAgain ? { signedInAgain: "The site had signed the user out. webrail signed in again and then did it." } : {}),
+      ...signedInAgainSays(run),
       ...(run.first ? { begunAgain: `The first try sent nothing and ended with: ${run.first.split("\n")[0]}` } : {}),
       ...(run.fellBack ? { fellBack: `Without a browser it failed (${run.fellBack}), so it ran in the browser.` } : {}),
       ...(run.ok ? {} : failure(run, saved ?? undefined, profile)),

@@ -79,11 +79,20 @@ export function recallRun(id: string): KnownRun | undefined {
   try {
     const memory = open(fs.readFileSync(fileOf(id), "utf-8"), id);
     return memory?.version === 1 && memory.id === id && Array.isArray(memory.records)
-      ? { params: memory.params ?? {}, records: memory.records, ...(Array.isArray(memory.sizes) ? { sizes: memory.sizes } : {}), ...(typeof memory.total === "number" ? { total: memory.total } : {}), ...(memory.isCut === true ? { isCut: true } : {}) }
+      ? { params: memory.params ?? {}, records: memory.records, ...(Array.isArray(memory.sizes) ? { sizes: memory.sizes } : {}), ...(typeof memory.total === "number" ? { total: memory.total } : {}), ...(memory.isCut === true ? { isCut: true } : {}), ...(memory.shapes && typeof memory.shapes === "object" ? { shapes: memory.shapes } : {}) }
       : undefined;
   } catch {
     return undefined;
   }
+}
+
+/** What the values of each field look like, with every letter as x and every digit as 0. Nobody can read from it what they were. */
+function shapesOf(items: ExtractedItem[]): Record<string, string> {
+  const shapes: Record<string, string> = {};
+  for (const item of items) for (const [name, value] of Object.entries(item)) {
+    if ((typeof value === "string" || typeof value === "number") && String(value).trim() !== "") shapes[name] ??= String(value).slice(0, 60).replace(/\p{L}/gu, "x").replace(/\p{N}/gu, "0");
+  }
+  return shapes;
 }
 
 /** Fields that used to have a value and are empty in every record now: the page changed a little. */
@@ -116,7 +125,7 @@ export function rememberRun(id: string, params: Record<string, unknown>, items: 
     }
     // A page that lost a field is remembered as it was, or the field could not be found again.
     if (!opts.afterRepair && lostFields(recallRun(id), items).length > 0) return;
-    const memory: Memory = { version: 1, id, params: plain, records: printRecords(items), sizes: sizeRecords(items), ...lengthOf(items, opts.limit, plain, recallRun(id)) };
+    const memory: Memory = { version: 1, id, params: plain, records: printRecords(items), sizes: sizeRecords(items), shapes: shapesOf(items), ...lengthOf(items, opts.limit, plain, recallRun(id)) };
     if (memory.records.length === 0) return;
     fs.mkdirSync(folder(), { recursive: true, mode: 0o700 });
     const tmp = `${target}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;

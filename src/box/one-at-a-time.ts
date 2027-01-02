@@ -33,9 +33,16 @@ async function isLeftOver(file: string, pid: number): Promise<boolean> {
 }
 const read = <T>(file: string): T | null => { try { return JSON.parse(fs.readFileSync(file, "utf8")) as T; } catch { return null; } };
 
+const fileOf = (name: string): string => path.join(dir(), `${crypto.createHash("sha256").update(name).digest("hex").slice(0, 24)}.json`);
+/** Somebody is at it at this moment. */
+export const isUnderWay = (name: string): boolean => {
+  const pid = read<{ pid: number }>(fileOf(name))?.pid;
+  return pid !== undefined && isAlive(pid) && Date.now() - touchedAt(fileOf(name)) < IS_OLD_MS;
+};
+
 export async function oneAtATime(name: string, go: () => Promise<OwnAnswer | null>): Promise<OwnAnswer | null> {
   fs.mkdirSync(dir(), { recursive: true, mode: 0o700 });
-  const file = path.join(dir(), `${crypto.createHash("sha256").update(name).digest("hex").slice(0, 24)}.json`);
+  const file = fileOf(name);
   const [isWaitedFor, answered] = [`${file}.wait`, `${file}.answer`];
   const by = `${process.pid}-${crypto.randomBytes(4).toString("hex")}`;
   for (let i = 0; i < 5; i++) {

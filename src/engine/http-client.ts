@@ -12,6 +12,8 @@ import {
   isLocalhostAllowedByEnv,
   requireTlsForPublicUrl,
   type VerifiedPublicUrl,
+  noteClosed,
+  onceMoreWhenClosed,
   pinnedLookup,
 } from "./net-guard.js";
 import { startEgressProxy, type EgressProxy } from "./egress-proxy.js";
@@ -51,6 +53,8 @@ export interface HttpRequestOptions {
   passport?: AgentPassportConfig;
   /** Polite 429/503 single retry with jitter (default true for GET). */
   retryOnThrottle?: boolean;
+  /** It may change something, also where it is sent like a read. Then it is never sent a second time. */
+  isChange?: boolean;
   /** Enforce strict public-host SSRF protection on target URL and every redirect hop (default true outside tests). */
   enforcePublicHost?: boolean;
   /** Maximum response body size in bytes to defend against decompression/memory bombs (default 4MB). */
@@ -812,7 +816,14 @@ interface PinnedResponse {
  * TLS SNI & certificate hostname validation remain bound to the original URL hostname,
  * eliminating TOCTOU DNS-rebinding windows between validation and socket connect.
  */
-async function executePinnedNativeHop(opts: {
+async function executePinnedNativeHop(opts: Parameters<typeof sendOnce>[0]): ReturnType<typeof sendOnce> {
+  return onceMoreWhenClosed(opts.isChange ? "POST" : (opts.method ?? "GET"), (isFresh) => sendOnce({ ...opts, isFresh }));
+}
+
+async function sendOnce(opts: {
+  /** On a connection that nobody has used before. */
+  isFresh?: boolean;
+  isChange?: boolean;
   url: URL;
   resolvedIps: VerifiedPublicUrl["resolvedIps"];
   method: HttpRequestOptions["method"];
@@ -882,10 +893,12 @@ async function executePinnedNativeHop(opts: {
       maxHeaderSize: MAX_HEADER_BYTES,
       lookup,
       ...(isHttps ? { servername: url.hostname } : {}),
+      ...(opts.isFresh ? { agent: false } : {}),
     };
 
     const mod = isHttps ? https : http;
     const admission = answerAdmission.getStore();
+    let hasAnswer = false;
     let settled = false;
     let activeAbortStreams: (() => void) | null = null;
     const finishErr = (err: unknown) => {
@@ -898,6 +911,7 @@ async function executePinnedNativeHop(opts: {
     };
 
     const req = mod.request(reqOpts, (res) => {
+      hasAnswer = true;
       const status = res.statusCode ?? 0;
       const outHeaders = new Headers();
       for (const [k, v] of Object.entries(res.headers)) {
@@ -1039,7 +1053,7 @@ async function executePinnedNativeHop(opts: {
       req.destroy(err);
       finishErr(err);
     });
-    req.on("error", finishErr);
+    req.on("error", (err) => finishErr(noteClosed(req, err, hasAnswer)));
 
     if (bodyBuf) {
       req.write(bodyBuf);
@@ -1226,6 +1240,7 @@ async function executeHttpOnce(
           url: verifiedHop.url,
           resolvedIps: verifiedHop.resolvedIps,
           method: currentMethod,
+          isChange: opts.isChange || opts.actionKind === "write",
           headers,
           body: currentBody,
           timeoutMs: remainingMs,

@@ -7,9 +7,16 @@ Whatever fails in here is no matter of the script, which then runs on as if this
 script is tried it ends instead, for then nothing may leave.
 """
 
+import contextvars
 import os
 import re
 import sys
+
+# While this looks at a page itself. That is nothing that the script does.
+OURS = contextvars.ContextVar("webrail_looks", default=False)
+
+# Stands in a tab while webrail puts something into it (`session-storage.ts`).
+GIVES = "__wr_gives"
 
 # What could make a page send something, as Playwright calls it when it speaks to the browser.
 ACTS = set(
@@ -21,9 +28,24 @@ MOST_SENT = 50
 MOST_READ = 60
 MOST_TYPED = 40
 LONGEST_READ = 2_000_000
+MOST_PLACES = 400
 # Where the inner parts of Playwright are: until 1.64, and from 1.65 on.
 INSIDE = ("playwright._impl._%s", "playwright._impl.%s")
 A_REQUEST = re.compile(rb"[A-Z][A-Z-]* [^ \r\n]+ HTTP/1\.[01]\r\n")
+
+
+def texts_in(source):
+    """Every text of a script, also those inside of code that is a text itself. Quick, and only to ask the page which are about it."""
+    for m in re.finditer(r"""("{3}|'{3}|["'`])((?:\\.|(?!\1)[^\\]){1,4000}?)\1""", source):
+        yield m[2]
+        if re.search("[\"'`]", m[2]):
+            yield from texts_in(m[2])
+
+
+def stands_in(shown, words):
+    """Whether these words stand there by themselves, and not inside of a longer word or number."""
+    ends = (r"(?<![^\W_])" if words[0].isalnum() else "", r"(?![^\W_])" if words[-1].isalnum() else "")
+    return re.search(ends[0] + re.escape(words) + ends[1], shown) is not None
 
 
 def ask_inside(what, *a, **k):
@@ -64,11 +86,23 @@ class Watch:
         self.hold = bool(plan.get("hold"))
         self.report = {"launched": False, "signedIn": False, "sent": [], "held": None, "pid": os.getpid()}
         self.heard = {"read": [], "typed": []}
+        # What the script has typed and nobody knows where it has it from: neither the script nor its arguments hold it, and it
+        # was read on no page. A password from a variable of the computer is such a one. It is taken out of what is written down.
+        self.ever_typed = set()
+        # Whatever it has typed, also what it holds itself. In a field of the page that is no word of the page.
+        self.in_fields = set()
+        self.of_the_site = set()
+        try:
+            with open(plan["script"], encoding="utf-8") as f:
+                self.source = f.read()
+        except (OSError, ValueError):
+            self.source = ""
         self.coming = set()
-        self.is_told = False
+        self.telling = None
         # webrail itself is at work in the browser.
         self.is_opening = False
         self.is_ending = False
+        self.left_for_looking = 2.5
         self.is_leaving = False
         self.lent = []
         self.pages = []
@@ -126,6 +160,7 @@ class Watch:
 
     def note(self, line):
         """Written down before it leaves, for the script may be ended at any time."""
+        line = self.without_typed(line)
         if len(self.report["sent"]) < MOST_SENT and line not in self.report["sent"]:
             self.report["sent"].append(line)
             self.save()
@@ -138,7 +173,7 @@ class Watch:
         if not self.hold:
             self.note(line)
             return False
-        self.report.update(held=line, says=(says or line)[:4000], read=list(self.read))
+        self.report.update(held=self.without_typed(line), says=self.without_typed(says or line)[:4000], read=list(self.read))
         self.save()
         return True
 
@@ -244,8 +279,74 @@ class Watch:
         typed = self.heard["typed"]
         for given in [params, *(params.get("options") or [])]:
             for one in (given.get(name) for name in ("value", "text", "label", "valueOrLabel")):
+                self.note_typed(one)
+                if isinstance(one, str) and one:
+                    self.in_fields.add(one)
                 if self.plan.get("heard") and isinstance(one, str) and one.strip() and len(typed) < MOST_TYPED and one not in typed:
                     typed.append(one)
+
+    def note_addresses(self, value):
+        """What stands behind the question marks of the addresses that the pages have given to the script. A link of the site
+        itself carries it, so it was not typed by anybody."""
+        if isinstance(value, dict):
+            if "guid" not in value:
+                for one in value.values():
+                    self.note_addresses(one)
+        elif isinstance(value, (list, tuple)):
+            for one in value:
+                self.note_addresses(one)
+        elif isinstance(value, str) and "?" in value and len(value) < 500_000 and len(self.of_the_site) < 5000:
+            from urllib.parse import unquote_plus
+
+            for one in re.findall(r"""[?&][^=&#?"'\\\s]+=([^&#"'\\\s<>]+)""", value):
+                self.of_the_site.update((one, unquote_plus(one)))
+
+    def was_given(self, value):
+        """What a page has given to the script."""
+        if OURS.get():
+            return
+        self.note_addresses(value)
+        if self.hold:
+            self.read_down(value)
+
+    def note_typed(self, one):
+        if isinstance(one, str) and len(one) > 2 and one not in self.of_the_site and one not in sys.argv and one not in self.source:
+            self.ever_typed.add(one)
+
+    def write_down_places(self, params):
+        """The words with which the script finds its way. An address can carry a key behind its question mark, or a password in front."""
+        if OURS.get():
+            return
+        places = self.report.setdefault("places", [])
+        for one in (params.get("selector"), params.get("url")):
+            if isinstance(one, str):
+                if re.match(r"\w+://", one):
+                    from urllib.parse import unquote_plus
+
+                    for value in re.findall(r"[?&#][^=&#]*=([^&#]+)", one):
+                        self.note_typed(value)
+                        self.note_typed(unquote_plus(value))
+                    one = re.sub(r"^(\w+://)[^/@]*@", r"\1", re.sub(r"(?s)[?#].*$", "", one))
+                if len(places) < MOST_PLACES and len(one) < 1000 and one not in places:
+                    places.append(one)
+
+    def without_typed(self, text):
+        import json
+        from urllib.parse import quote, quote_plus
+
+        secret = [one for one in self.ever_typed if not any(one in r for r in self.read)]
+        for one in sorted({way(one) for one in secret for way in (str, quote, quote_plus, lambda s: quote(s, safe=""), lambda s: json.dumps(s)[1:-1])}, key=len, reverse=True):
+            text = text.replace(one, "(typed)")
+        return text
+
+    def without_fields(self, shows):
+        import json
+
+        def is_typed(value):
+            return any(value == one if len(one) < 3 else (one in value or json.dumps(one)[1:-1] in value) for one in self.in_fields)
+
+        field = re.compile(r"^(\s*- (?:textbox|searchbox|combobox|spinbutton)\b[^\n]*?: )(.+)$", re.M)
+        return field.sub(lambda m: m[1] + "(typed)" if is_typed(m[2]) else m[0], shows)
 
     def read_down(self, value):
         """Whatever a page gives back to the script, it has read. It comes as Playwright packs it."""
@@ -293,6 +394,9 @@ class Watch:
         if any(self.is_touched(p) for p in self.pages):
             self.touched[page] = None
         self.pages.append(page)
+        # What the last one showed is read anew when another one comes.
+        if self.telling is not None and self.telling.done():
+            self.telling = None
 
         def moved(frame):
             if frame == page.main_frame and page in self.opens:
@@ -460,20 +564,103 @@ class Watch:
         """What the last page showed. It is read before the browser goes away, for whoever has to correct the script."""
         import asyncio
 
+        # While it is read the script can come to its end by itself. Then that waits for the same reading.
+        if self.telling is None:
+            self.telling = asyncio.ensure_future(self.read_the_last())
+        await asyncio.shield(self.telling)
+
+    async def find_own_places(self, page):
+        """Code that the script runs in the page, or a program that reads the source of it, has places of its own. Which words of
+        the script are such places is asked of the page: what finds an element there is one. As `hook.ts` does it."""
+        import asyncio
+
+        if page.is_closed() or page.url == "about:blank" or not re.search(r"\bevaluate|eval_on_selector|querySelector|BeautifulSoup|selectolax|lxml", self.source):
+            return
+        places = self.report.setdefault("places", [])
+        words = [w for w in dict.fromkeys(texts_in(self.source)) if len(w) <= 200 and re.fullmatch(r"""[\w\s#.\[\]="'():>~+*,^$|-]+""", w) and re.search("[A-Za-z]", w) and w not in places]
+
+        async def ask(w):
+            one = '[name="%s"]' % w
+            if re.match("[A-Za-z]", w):
+                one = "%s, .%s, #%s, [%s], %s" % (w, w, w, w, one)
+            try:
+                if await ask_inside(ask_inside(page.locator, "css=" + (one if re.fullmatch(r"[\w-]+", w) else w)).count) and len(places) < MOST_PLACES and w not in places:
+                    places.append(w)
+            except Exception:
+                pass
+
+        ours = OURS.set(True)
+        try:
+            await asyncio.wait_for(asyncio.gather(*(ask(w) for w in words[:200])), 2)
+        except Exception:
+            pass
+        finally:
+            OURS.reset(ours)
+
+    def take_words(self, shows):
+        """So are the words of the script that the page shows, such as the name of a column that it looks for."""
+        places = self.report.setdefault("places", [])
+        for w in dict.fromkeys(one.strip() for one in texts_in(self.source)):
+            if 2 < len(w) <= 200 and len(places) < MOST_PLACES and w not in places and stands_in(shows, w):
+                places.append(w)
+
+    async def on_the_way(self, look):
+        """On the way through its pages a script waits a few seconds for this in all. One that goes through hundreds of large
+        pages would wait for minutes, and they are all of one kind. At the end the last page is looked at in any case."""
+        import time
+
+        if self.left_for_looking <= 0:
+            return False
+        began = time.monotonic()
+        try:
+            await look()
+        except Exception:
+            pass
+        self.left_for_looking -= time.monotonic() - began
+        return True
+
+    async def before_closing(self, page):
+        """The script can have looked at it with words that nobody else has heard, and it may be its last one."""
+        import asyncio
+
+        if not page.is_closed():
+            is_last = not any(p is not page and not p.is_closed() for p in self.pages)
+            seen = await self.on_the_way(self.look if is_last else lambda: self.find_own_places(page))
+            if is_last and not seen:
+                # What an earlier page showed is not what this one did.
+                shows, ours = "", OURS.set(True)
+                try:
+                    shows = await asyncio.wait_for(ask_inside(ask_inside(page.locator, "body").inner_text, timeout=1000), 2)
+                except Exception:
+                    pass
+                finally:
+                    OURS.reset(ours)
+                self.report["page"] = {"url": self.without_typed(page.url), "title": "", "shows": self.without_typed(shows[:12_000])}
+
+    async def read_the_last(self):
+        import asyncio
+
         if self.coming:
             await asyncio.wait(set(self.coming), timeout=1)
-        if self.is_told:
-            return
-        self.is_told = True
         page = next((p for p in reversed(self.pages) if not p.is_closed()), None)
         if page:
             shows, title = "", ""
+            await self.find_own_places(page)
+            ours = OURS.set(True)
             try:
                 title = await asyncio.wait_for(page.title(), 2)
-                shows = await asyncio.wait_for(ask_inside(ask_inside(page.locator, "body").aria_snapshot, timeout=4000), 5)
+                seen = await asyncio.wait_for(ask_inside(ask_inside(page.locator, "body").aria_snapshot, timeout=4000), 5)
+                # What somebody has typed into a field for passwords is shown by no browser, and by this neither.
+                fields = ask_inside(page.locator, "input[type=password]")
+                for unseen in await asyncio.wait_for(ask_inside(fields.evaluate_all, "(all) => all.map((e) => e.value).filter(Boolean)"), 2):
+                    seen = seen.replace(unseen, "(typed)")
+                shows = seen
             except Exception:
                 pass
-            self.report["page"] = {"url": page.url, "title": title, "shows": shows[:12_000]}
+            shows = self.without_typed(self.without_fields(shows))
+            self.report["page"] = {"url": self.without_typed(page.url), "title": self.without_typed(title), "shows": shows[:12_000]}
+            self.take_words(shows[:12_000])
+            OURS.reset(ours)
         self.save()
 
 
@@ -484,9 +671,12 @@ class Lent:
     """
 
     def __init__(self, plan, headless):
+        import json
         import subprocess
 
-        self.program = subprocess.Popen([*plan["lend"], plan["site"], "headless" if headless in (None, True) else "window", *(["trial"] if plan.get("hold") else [])], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        # The script does not see the plan, and the lender needs to know which other sites the script works at.
+        told = {**os.environ, "WEBRAIL_WRAP_PLAN": json.dumps({"also": plan.get("also") or [], "waitsMs": plan["waitsMs"]})}
+        self.program = subprocess.Popen([*plan["lend"], plan["site"], "headless" if headless in (None, True) else "window", *(["trial"] if plan.get("hold") else [])], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=told)
         try:
             self.how = self.answer()
         except BaseException:
@@ -515,24 +705,212 @@ class Lent:
 
     def follow(self, watch, context):
         """What the sites change in the sign-ins is taken home on the way as well, for a program can be ended at any time."""
+        import asyncio
+
         self.context, self.watch, self.cookies, self.is_home = context, watch, None, False
-        telling = []
+        self.written, self.ways, self.seen = {}, {}, {}
+        self.is_telling, self.is_more = False, False
 
         async def tell():
             try:
-                self.cookies = await ask_inside(context.cookies)
-                if not self.is_home:
-                    self.ask({"cookies": self.cookies})
+                # What comes while this is told is told after it.
+                while self.is_more and not self.is_home:
+                    self.is_more = False
+                    try:
+                        self.cookies = await ask_inside(context.cookies)
+                        await self.look()
+                        if not self.is_home:
+                            await self.take_in({"cookies": self.cookies, "visits": self.visits})
+                    except Exception:
+                        pass
+                    # Some pages write something down all the time.
+                    if self.is_more:
+                        await asyncio.sleep(0.1)
+            finally:
+                self.is_telling = False
+
+        def news():
+            self.is_more = True
+            if not self.is_telling and not self.is_home:
+                self.is_telling = True
+                context._loop.create_task(tell())
+
+        self.news = news
+        context.on("response", lambda r: news() if r.request.resource_type in ("document", "xhr", "fetch") else None)
+        if self.seeds:
+            context.on("page", lambda page: context._loop.create_task(self.hears(page)))
+
+    async def hears(self, page):
+        try:
+            await self.way_to(page)
+        except Exception:
+            pass
+
+    @property
+    def visits(self):
+        """What the pages have written last for this visit, and whose that is."""
+        return [[origin, {key: value}] for (origin, key), (value, _) in self.written.items()]
+
+    async def hear(self, number, cdp):
+        """The browser says it at the moment when a page writes something down: also when that comes after the answer that
+        brought it, in a frame, or in a tab that is gone or somewhere else a moment later. Of every key the last writing of a
+        page counts, in whatever tab. What webrail itself puts into a tab is none. `WrittenForVisit` does the same."""
+        giving = set()
+        # What this tab had last of each, given or written.
+        had = {}
+
+        def origin_of(event):
+            store = (event or {}).get("storageId") or {}
+            origin = store.get("securityOrigin") or (store.get("storageKey") or "").rstrip("/")
+            return origin if not store.get("isLocalStorage") and origin in (self.seeds or {}) else None
+
+        def wrote(event):
+            origin = origin_of(event)
+            if origin and event["key"] == GIVES:
+                giving.add(origin)
+            elif origin:
+                name, value = (origin, event["key"]), event["newValue"]
+                put_back = had.get(name) == value
+                had[name] = value
+                self.sees(name, value)
+                # A page that takes something out and puts the same in again has nothing newer than another tab was given since.
+                if origin in giving or (put_back and self.written.get(name, (None, number))[1] != number):
+                    return
+                self.written[name] = (value, number)
+                self.news()
+
+        def took(event):
+            # A page that takes its own writing back has not given anything new.
+            origin = origin_of(event)
+            if origin and event.get("key") == GIVES:
+                giving.discard(origin)
+                return
+            for name, (_, by) in list(self.written.items()):
+                if origin == name[0] and by == number and event.get("key", name[1]) == name[1]:
+                    del self.written[name]
+
+        cdp.on("DOMStorage.domStorageItemAdded", wrote)
+        cdp.on("DOMStorage.domStorageItemUpdated", wrote)
+        cdp.on("DOMStorage.domStorageItemRemoved", took)
+        cdp.on("DOMStorage.domStorageItemsCleared", took)
+        await ask_inside(cdp.send, "DOMStorage.enable")
+        # What was written before anybody listened, as in a window that the site has opened. What nobody has seen yet is newer.
+        try:
+            tree = await ask_inside(cdp.send, "Page.getFrameTree")
+            origin = tree["frameTree"]["frame"]["securityOrigin"]
+            if origin in (self.seeds or {}):
+                kept = await ask_inside(cdp.send, "DOMStorage.getDOMStorageItems", {"storageId": {"securityOrigin": origin, "isLocalStorage": False}})
+                for key, value in kept["entries"]:
+                    name = (origin, key)
+                    if key == GIVES or name in had:
+                        continue
+                    had[name] = value
+                    if name in self.written and value in self.seen.get(name, []):
+                        continue
+                    self.sees(name, value)
+                    self.written[name] = (value, number)
+                    self.news()
+        except Exception:
+            pass
+
+    def sees(self, name, value):
+        known = self.seen.setdefault(name, [])
+        if value not in known:
+            # Some pages write something down all the time.
+            self.seen[name] = [*known[-49:], value]
+
+    async def way_to(self, page):
+        """The way to a tab. It goes beside Playwright's own ways, which count as something that the script does."""
+        if page not in self.ways:
+            cdp = await ask_inside(self.context.new_cdp_session, page)
+            if page in self.ways:
+                return self.ways[page]
+            tab = self.ways[page] = {"cdp": cdp, "waiting": {}, "had": set()}
+            await self.hear(len(self.ways), cdp)
+
+            async def take(identifier):
+                try:
+                    await ask_inside(cdp.send, "Page.removeScriptToEvaluateOnNewDocument", {"identifier": identifier})
+                except Exception:
+                    pass
+
+            def arrived(event):
+                # What is lent it gets once for each address. When somebody signs out there, the next page finds nothing any more.
+                origin = ((event or {}).get("frame") or {}).get("securityOrigin")
+                identifier = tab["waiting"].pop(origin, None)
+                if identifier is not None:
+                    tab["had"].add(origin)
+                    self.context._loop.create_task(take(identifier))
+
+            tab["take"] = take
+            cdp.on("Page.frameNavigated", arrived)
+            await ask_inside(cdp.send, "Page.enable")
+        return self.ways[page]
+
+    async def give(self, page):
+        """What a site keeps for one visit, for a tab that has not been there yet."""
+        if not self.seeds or self.is_home:
+            return
+        try:
+            tab = await self.way_to(page)
+            for origin, source in self.seeds.items():
+                if origin in tab["had"]:
+                    continue
+                old = tab["waiting"].get(origin)
+                added = await ask_inside(tab["cdp"].send, "Page.addScriptToEvaluateOnNewDocument", {"source": source})
+                tab["waiting"][origin] = added["identifier"]
+                if old is not None:
+                    await tab["take"](old)
+        except Exception:
+            pass
+
+    async def look(self):
+        """Every tab is heard, also one that the site has opened, and what they have said until now has arrived."""
+        import asyncio
+
+        for page in self.context.pages if self.seeds else []:
+            try:
+                await asyncio.wait_for(ask_inside((await self.way_to(page))["cdp"].send, "DOMStorage.enable"), 1)
             except Exception:
                 pass
-            finally:
-                telling.clear()
 
-        def answered(r):
-            if not telling and not self.is_home and r.request.resource_type in ("document", "xhr", "fetch"):
-                telling.append(context._loop.create_task(tell()))
+    async def take_in(self, what):
+        """Something else of webrail may have got a newer key from the site meanwhile. The script goes on with that one,
+        unless the site has just given it one as well."""
+        said = self.ask(what)
+        if said.get("add") and not self.is_home:
+            keys = ("name", "domain", "path")
+            values = lambda all: {tuple(c.get(k) for k in keys): c["value"] for c in all}
+            now, told = values(await ask_inside(self.context.cookies)), values(what["cookies"])
+            add = [c for c in said["add"] if now.get(tuple(c.get(k) for k in keys)) == told.get(tuple(c.get(k) for k in keys))]
+            if add:
+                await ask_inside(self.context.add_cookies, add)
+        return said
 
-        context.on("response", answered)
+    async def freshen(self, page):
+        """Each tab has a storage of its own, and the site may have given a new sign-in since the first one was opened. So a
+        tab gets the newest when it goes somewhere for the first time."""
+        if not self.seeds or self.is_home or page not in self.context.pages:
+            return
+        try:
+            way = await self.way_to(page)
+            # It has been everywhere, so there is nothing that it could still be given anew.
+            if way["had"] and not way["waiting"]:
+                return
+            self.cookies = await ask_inside(self.context.cookies)
+            await self.look()
+            self.seeds = (await self.take_in({"cookies": self.cookies, "visits": self.visits, "isNewTab": True})).get("tab") or self.seeds
+            await self.give(page)
+        except Exception:
+            pass
+
+    async def stay_open(self):
+        """This browser ends with its last page, and the one that the script has asked for does not."""
+        if not self.is_home and len(self.context.pages) <= 1:
+            try:
+                await ask_inside(self.context.new_page)
+            except Exception:
+                pass
 
     async def go_home(self):
         if self.is_home:
@@ -540,6 +918,7 @@ class Lent:
         await self.watch.look()
         try:
             self.cookies = await ask_inside(self.context.cookies)
+            await self.look()
         except Exception:
             pass
         self.say_goodbye()
@@ -554,7 +933,7 @@ class Lent:
         self.is_home = True
         try:
             if self.cookies is not None:
-                self.ask({"cookies": self.cookies, "end": True})
+                self.ask({"cookies": self.cookies, "visits": self.visits, "end": True})
         except Exception:
             pass
 
@@ -600,13 +979,26 @@ def wait_out_proofs(context, page, folder):
         pass
 
 
-def opening(watch, kind, start, headless):
+# What makes it the browser that the sites know. All else is as the script wants it.
+ITS_OWN = ("user_data_dir", "headless", "channel", "executable_path", "chromium_sandbox", "args", "ignore_default_args", "env", "proxy", "user_agent")
+
+
+def options_of(start, how, wanted):
+    import inspect
+
+    # A browser with a folder takes nearly all that a context takes, but no sign-in of the script's own.
+    known = inspect.signature(start).parameters
+    said = {name: value for name, value in wanted.items() if value is not None and name in known and name not in ITS_OWN}
+    own = {name: value for name, value in how.items() if not (name == "viewport" and said.get("no_viewport"))}
+    return {**own, **said}
+
+
+def opening(watch, kind, start, lent, wanted):
     """The steps of opening it, for both forms of Playwright. Each `yield` is something to wait for."""
-    lent = yield lambda: Lent(watch.plan, headless)
     context = None
     try:
         watch.is_opening = True
-        context = yield start(kind, lent.how["dir"], **lent.how["options"])
+        context = yield start(kind, lent.how["dir"], **options_of(start, lent.how["options"], wanted))
         page = context.pages[0] if context.pages else (yield context.new_page())
         yield from wait_out_proofs(context, page, lent.how["dir"])
         for url in lent.how["first"]:
@@ -614,9 +1006,10 @@ def opening(watch, kind, start, headless):
                 yield page.goto(url, wait_until="commit", timeout=5000)
             except Exception:
                 pass
-        add = lent.ask({"cookies": (yield context.cookies())})["add"]
-        if add:
-            yield context.add_cookies(add)
+        given = lent.ask({"cookies": (yield context.cookies())})
+        if given["add"]:
+            yield context.add_cookies(given["add"])
+        lent.seeds = given.get("tab")
     except Exception:
         # Nobody else gets it while it is open.
         try:
@@ -631,6 +1024,7 @@ def opening(watch, kind, start, headless):
     lent.close = type(context._impl_obj).close
     watch.lent.append(lent)
     yield watch.watch(context._impl_obj)
+    yield lent.give(page._impl_obj)
     watch.report["signedIn"] = True
     watch.save()
     return context, page, lent.go_home
@@ -671,57 +1065,121 @@ async def in_turn_waiting(steps):
         return end.value
 
 
-def as_browser(kind, context, first, close, is_async):
-    """The browser of the person in the shape of the one that the script has asked for."""
+class Shape:
+    """What a script can also open with `with`."""
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *_):
+        await self.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.close()
+
+
+def as_own(context, first, close, go):
+    """The browser of the person in the shape of a browser. A script that opens a context of its own would be a stranger
+    there again, so it gets this one each time."""
     unused = [first]
 
-    def call(f):
-        if not is_async:
-            return f
+    def page():
+        return unused.pop() if unused else (yield context.new_page())
 
-        async def later(*a, **k):
-            import inspect
-
-            got = f(*a, **k)
-            return await got if inspect.isawaitable(got) else got
-
-        return later
-
-    def new_page(*_, **__):
-        return unused.pop() if unused else context.new_page()
-
-    class Shape:
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, *_):
-            await self.close()
-
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *_):
-            self.close()
+    def nothing():
+        return
+        yield
 
     class Own(Shape):
-        """A script that opens a context of its own would be a stranger there again."""
-
         def __getattr__(self, name):
             return getattr(context, name)
 
+        def new_page(self):
+            return go(page())
+
+        def close(self, **_):
+            return go(nothing())
+
     own = Own()
-    own.new_page = call(new_page)
-    own.close = call(lambda **_: None)
-    is_browser = Shape()
-    is_browser.new_page = call(new_page)
-    is_browser.new_context = call(lambda *_, **__: own)
-    is_browser.close = close
-    is_browser.contexts = [own]
-    is_browser.browser_type = kind
-    is_browser.version = ""
-    is_browser.is_connected = lambda: True
-    is_browser.on = is_browser.once = is_browser.remove_listener = lambda *_: None
-    return is_browser
+
+    class Opened:
+        contexts = [own]
+
+        def new_page(self, **_):
+            return own.new_page()
+
+        def new_context(self, **_):
+            def it():
+                return own
+                yield
+
+            return go(it())
+
+        def close(self, **_):
+            return close()
+
+    return Opened()
+
+
+def as_browser(kind, lent, opened, go, hold):
+    """The same before it is open. That is done with the first context, for only then the script says what its pages are
+    like: the address they begin with, their size, their language. `opened` has the steps of it, and `go` takes steps."""
+    first, left = [], []
+
+    def once(wanted):
+        if not first:
+            first.append(hold(go(opened(wanted))))
+        return first[0]
+
+    def page(wanted):
+        browser = yield once(wanted)
+        return (yield browser.new_page(**wanted))
+
+    def context(wanted):
+        browser = yield once(wanted)
+        return (yield browser.new_context(**wanted))
+
+    def closing(how):
+        is_first = not left
+        left.append(True)
+        if first:
+            browser = yield first[0]
+            yield browser.close(**how)
+        elif is_first:
+            yield lent.end
+
+    class Browser(Shape):
+        browser_type = kind
+        version = ""
+
+        @property
+        def contexts(self):
+            browser = first[0] if first else None
+            if hasattr(browser, "done"):
+                browser = browser.result() if browser.done() else None
+            return browser.contexts if browser else []
+
+        def is_connected(self):
+            return not left
+
+        def new_page(self, **k):
+            return go(page(k))
+
+        def new_context(self, **k):
+            return go(context(k))
+
+        def close(self, **k):
+            return go(closing(k))
+
+        def on(self, *_):
+            pass
+
+        once = remove_listener = on
+
+    return Browser()
 
 
 def follow_script(plan):
@@ -765,7 +1223,7 @@ def follow_script(plan):
 
         @functools.wraps(real)
         def tell(self, owner, name, params, *a, **k):
-            if name in ACTS:
+            if name in ACTS and not OURS.get():
                 # It takes a moment until the run has ended, and in that the script would go on. It gets no answer any more:
                 # an error would end it before the last page was read. On the way out nobody may wait for that.
                 if watch.hold and (watch.report["held"] or "isUnseen" in watch.report):
@@ -776,14 +1234,18 @@ def follow_script(plan):
                 question = {"expression": "1", "arg": {"value": {"v": "undefined"}, "handles": []}}
                 careful(watch.touch)(lambda frame: answer_of(real(self, frame, "evaluateExpression", question, *besides)))
                 careful(watch.write_down_typed)(params)
-            elif type(owner).__name__ == "WebSocketRoute":
+            if isinstance(params, dict) and type(owner).__name__ in ("Frame", "ElementHandle"):
+                careful(watch.write_down_places, False)(params)
+            if name not in ACTS and type(owner).__name__ == "WebSocketRoute":
                 if name == "connect":
                     watch.looked[owner.url] = watch.looked.get(owner.url, 0) + 1
                 elif name == "sendToServer" and careful(watch.socket_says)(owner, params):
                     raise RuntimeError("it stays here")
             asked = real(self, owner, name, params, *a, **k)
-            if watch.hold and type(owner).__name__ in ("Frame", "ElementHandle", "JSHandle", "Page"):
-                answer_of(asked).add_done_callback(lambda f: f.cancelled() or f.exception() or careful(watch.read_down, False)(f.result()))
+            if type(owner).__name__ in ("Frame", "ElementHandle", "JSHandle", "Page"):
+                answer = answer_of(asked)
+                if watch.hold or hasattr(answer, "add_done_callback"):
+                    answer.add_done_callback(lambda f: f.cancelled() or f.exception() or careful(watch.was_given, False)(f.result()))
             return asked
 
         setattr(kind, named, tell)
@@ -794,6 +1256,10 @@ def follow_script(plan):
         async def goto(self, *a, **k):
             page = self._page
             if page and self == page.main_frame:
+                if not watch.is_opening:
+                    await watch.on_the_way(lambda: watch.find_own_places(page))
+                for lent in watch.lent:
+                    await lent.freshen(page)
                 watch.opens.add(page)
             try:
                 return await go(self, *a, **k)
@@ -840,7 +1306,17 @@ def follow_script(plan):
     def contexts_close(module):
         import functools
 
-        close = module.BrowserContext.close
+        close, new = module.BrowserContext.close, module.BrowserContext.new_page
+
+        @functools.wraps(new)
+        async def new_page(self, *a, **k):
+            page = await new(self, *a, **k)
+            for lent in watch.lent:
+                if lent.context == self:
+                    await lent.give(page)
+            return page
+
+        module.BrowserContext.new_page = new_page
 
         @functools.wraps(close)
         async def closed(self, *a, **k):
@@ -852,6 +1328,13 @@ def follow_script(plan):
         close = module.Page.close
 
         async def closed(self, *a, **k):
+            for lent in watch.lent:
+                if lent.context == self.context:
+                    await lent.stay_open()
+            try:
+                await watch.before_closing(self)
+            except Exception:
+                pass
             await watch.while_closing(self, close(self, *a, **k))
 
         module.Page.close = closed
@@ -910,43 +1393,63 @@ def follow_script(plan):
                 return bool(plan.get("site")) and self.name == "chromium"
 
             def not_ours(err):
-                # Better a script that is nobody there than one that does not run.
+                # Better a script that is nobody there than one that does not run. But see `notThere` in hook.ts.
                 watch.report["notSignedIn"] = str(err) or type(err).__name__
+                if plan.get("inUse") and not watch.report.get("signedIn") and str(err).startswith("PROFILE_IN_USE"):
+                    raise RuntimeError(plan["inUse"]) from None
 
-            def given(self, opened, wants_browser):
-                context, page, go_home = opened
-                close = closer(self, go_home)
-                if wants_browser:
-                    return as_browser(self, context, page, close, is_async)
-                context.close = close
-                return context
+            def turns(self):
+                """Goes through steps, in the form of Playwright that the script uses."""
+                return in_turn_waiting if is_async else lambda steps: in_turn(steps, self._sync)
 
-            def patched(real, wants_browser):
+            def hold(opened):
+                """What is awaited by several at once."""
+                if not is_async:
+                    return opened
+                import asyncio
+
+                return asyncio.ensure_future(opened)
+
+            def browser(self, a, k):
+                if not is_ours(self):
+                    return (yield launch(self, *a, **k))
+                try:
+                    lent = yield lambda: Lent(plan, k.get("headless"))
+                except Exception as err:
+                    not_ours(err)
+                    return (yield launch(self, *a, **k))
+
+                def opened(wanted):
+                    try:
+                        context, page, go_home = yield from opening(watch, self, start, lent, {**k, **wanted})
+                    except Exception as err:
+                        not_ours(err)
+                        return (yield launch(self, *a, **k))
+                    return as_own(context, page, closer(self, go_home), turns(self))
+
+                return as_browser(self, lent, opened, turns(self), hold)
+
+            def with_folder(self, a, k):
+                if is_ours(self):
+                    try:
+                        lent = yield lambda: Lent(plan, k.get("headless"))
+                        context, _, go_home = yield from opening(watch, self, start, lent, k)
+                        context.close = closer(self, go_home)
+                        return context
+                    except Exception as err:
+                        not_ours(err)
+                return (yield start(self, *a, **k))
+
+            def patched(steps):
                 if is_async:
 
                     async def later(self, *a, **k):
-                        if not is_ours(self):
-                            return await real(self, *a, **k)
-                        try:
-                            return given(self, await in_turn_waiting(opening(watch, self, start, k.get("headless"))), wants_browser)
-                        except Exception as err:
-                            not_ours(err)
-                            return await real(self, *a, **k)
+                        return await in_turn_waiting(steps(self, a, k))
 
                     return later
+                return lambda self, *a, **k: in_turn(steps(self, a, k), self._sync)
 
-                def now(self, *a, **k):
-                    if not is_ours(self):
-                        return real(self, *a, **k)
-                    try:
-                        return given(self, in_turn(opening(watch, self, start, k.get("headless")), self._sync), wants_browser)
-                    except Exception as err:
-                        not_ours(err)
-                        return real(self, *a, **k)
-
-                return now
-
-            kind.launch, kind.launch_persistent_context = patched(launch, True), patched(start, False)
+            kind.launch, kind.launch_persistent_context = patched(browser), patched(with_folder)
 
         return change
 
@@ -1187,7 +1690,7 @@ def follow_script(plan):
             import traceback
 
             # What went wrong stands last in Python, and is asked for first.
-            watch.report["error"] = "".join([*traceback.format_exception_only(kind, err), *traceback.format_exception(kind, err, trace)])
+            watch.report["error"] = watch.without_typed("".join([*traceback.format_exception_only(kind, err), *traceback.format_exception(kind, err, trace)]))
             watch.save()
 
         careful(tell, False)()

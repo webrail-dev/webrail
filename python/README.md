@@ -29,8 +29,8 @@ For Browser Use 1.0 or newer (Python 3.11 or newer). The agent gets four tools n
 Options of `browser_use_tools`:
 
 - `tools=my_tools` adds them to your own `browser_use.Tools`.
-- `writes=True` lets the agent run saved actions that change something on a site. Without it, a run is refused when webrail can tell that it would change something, also when the action was saved as a reading one. It cannot tell in every case: some sites change something when a plain address is opened. Look at the saved actions of a site before you let an agent use them.
-- `signed_in=True` uses the sign-in that you saved with `npx webrail login <url>`. Without it, no saved sign-in is used, for running and for saving. When you pass your own `client=`, start it with `Webrail(env={"WEBRAIL_CDP_URL": "", "WEBRAIL_NO_OWN_CHROME": "1"})`, so that it does not read in a Chrome in which you are signed in.
+- `writes=True` lets the agent run saved actions that change something on a site or attach a file of yours. Without it, a run is refused when webrail can tell that it would change something, also when the action was saved as a reading one. It cannot tell in every case: some sites change something when a plain address is opened, and `webrail_read` and `webrail_learn` open any address that the agent could open in its own browser. Look at the saved actions of a site before you let an agent use them.
+- `signed_in=True` uses the sign-in that you saved with `npx webrail login <url>`. Without it, no saved sign-in is used, for running and for saving. To save a page behind a sign-in, the agent needs `writes=True` as well, because it chooses the address that is opened. When you pass your own `client=`, the tools start another server with the same settings, and it ends together with yours.
 
 These two are about webrail. What the agent does in its own browser is not affected by them.
 
@@ -51,6 +51,8 @@ Or in a terminal:
 python -m webrail discover news.ycombinator.com
 python -m webrail run news.ycombinator.com frontpage_stories
 ```
+
+The server runs in your home folder, so give files with their full paths. From the folder you are in, only `webrail.policy.json` counts. For a project of yours with its own `.webrail/tools`, use `Webrail(folder="/path/to/project")`.
 
 A failed run does not raise an error: the answer has `"ok": false` and says why. `WebrailError` means that the server itself could not be started or did not answer.
 

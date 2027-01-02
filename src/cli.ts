@@ -22,7 +22,7 @@ import {
   resolveRuntimeConnection,
   saveUserConfig,
 } from "./config/user-config.js";
-import { inOwnWords, startedBy, WEBRAIL, WEBRAIL_Y } from "./config/own-command.js";
+import { inOwnWords, startedBy, startsAsWebrail, WEBRAIL, WEBRAIL_Y } from "./config/own-command.js";
 import { isLocalhostAllowedByEnv } from "./engine/net-guard.js";
 import { normalizeUserInputUrl, safeSlicePrefix } from "./engine/public-fetch.js";
 import { sanitizeForTerminal } from "./engine/text-sanitize.js";
@@ -970,6 +970,7 @@ function printLlmHint(result: { summary: string; failureKind?: string }, llmUsed
 
 async function main() {
   guardTerminalOutput();
+  startsAsWebrail();
   const [, , cmd, ...rest] = process.argv;
 
   if (cmd === "--version" || cmd === "-v" || cmd === "version") {
@@ -1075,6 +1076,12 @@ async function main() {
   let mayUseSharedBrowser = false;
 
   try {
+    if (cmd === "trust") {
+      const { runTrustCommand } = await import("./cli/trust.js");
+      await runTrustCommand(rest);
+      return;
+    }
+
     if (cmd === "approvals") {
       const { runApprovalsCommand } = await import("./cli/approvals.js");
       await runApprovalsCommand(rest);
@@ -1085,6 +1092,16 @@ async function main() {
       const { runAnswerCommand } = await import("./cli/answer.js");
       try {
         await runAnswerCommand(rest);
+      } catch (err) {
+        emitCliValidationError(err instanceof Error ? err.message : String(err), { wantJson: hasJsonFlag(rest) });
+      }
+      return;
+    }
+
+    if (cmd === "agent") {
+      const { runAgentCommand } = await import("./cli/agent.js");
+      try {
+        process.exitCode = await runAgentCommand(rest, promptHidden);
       } catch (err) {
         emitCliValidationError(err instanceof Error ? err.message : String(err), { wantJson: hasJsonFlag(rest) });
       }
@@ -1118,6 +1135,7 @@ async function main() {
     }
 
     if (cmd === "watch") {
+      mayUseSharedBrowser = true;
       const { runWatchCommand } = await import("./cli/watch.js");
       try {
         await runWatchCommand(rest, async () => ({ ...(await loadRuntimeContext()), policyCheck: await buildCliPolicyChecker(process.cwd()) }));
@@ -3086,6 +3104,7 @@ async function main() {
       try {
         promoted = await promoteToProject({
           target,
+          isByPerson: process.stdin.isTTY === true && process.stdout.isTTY === true,
           name: flags.name,
           pinMcp: flags["pin-mcp"] === "true" ? true : undefined,
           withCi: flags["with-ci"] === "true",
@@ -3539,6 +3558,8 @@ async function main() {
       const { startPlaywrightDropInStdioServer } = await import(
         "./mcp/playwright-dropin-server.js"
       );
+      // Nobody waits for it: what it says counts from the next start on.
+      if (!cliOffline) void import("./box/ask-ours.js").then((m) => m.learnPlan());
       await startPlaywrightDropInStdioServer({
         registryDir: DEFAULT_BLUEPRINTS_DIR,
         showBrowser,
@@ -3699,8 +3720,11 @@ async function main() {
         offline: cliOffline,
         siteChecks: true,
       });
+      if (!cliOffline) void import("./box/ask-ours.js").then((m) => m.learnPlan());
       await serveOverStdio(server);
-      if (!cliOffline) await Promise.all([keepSessionsWhileRunning(), watchWhileRunning()]);
+      const { areSiteChecksOff } = await import("./sites/my-sites.js");
+      // Whoever turns the checks off for this program means every look at a site that nobody asked for.
+      if (!cliOffline) await Promise.all([keepSessionsWhileRunning(), ...(areSiteChecksOff() ? [] : [watchWhileRunning()])]);
       return;
     }
 
@@ -3945,6 +3969,9 @@ async function main() {
       const loginSecretsDeleted = sessions.forgetSignInSecrets();
       const [{ forgetAddress }, { LocalBlindVault }] = await Promise.all([import("./sites/address-parts.js"), import("./vault/local-vault.js")]);
       const addressesForgotten = forgetAddress(new LocalBlindVault());
+      const [{ forgetJobs }, { updateSiteLog }] = await Promise.all([import("./box/jobs.js"), import("./sites/site-log.js")]);
+      forgetJobs();
+      updateSiteLog((log) => void delete log.signedInNews);
       const { clearProfileDomains } = await import("./engine/profile-domains.js");
       clearProfileDomains();
       const { codesState, turnCodesOff } = await import("./engine/mailed-code.js");
@@ -4387,6 +4414,10 @@ async function main() {
         }
       }
 
+      const hostOfSite = (one: string): string => {
+        const url = /^[a-z]+:\/\//i.test(one) ? one : `https://${one}`;
+        return URL.canParse(url) ? new URL(url).hostname : one;
+      };
       if (sub === "configure") {
         let parsed: ReturnType<typeof parseCommandOptions>;
         try {
@@ -4423,6 +4454,7 @@ async function main() {
               "post-login-selector",
               "webhook-url",
               "webhook-format",
+              "also",
             ]),
           });
         } catch (err) {
@@ -4520,6 +4552,11 @@ async function main() {
             patch.reauthFields = reauthFields;
           }
 
+          if (f.also) {
+            const more = f.also.split(",").map((one) => hostOfSite(one.trim()));
+            if (more.some((one) => !/^[a-z0-9.-]+$/i.test(one))) throw new Error("Invalid --also (expected an address such as my.example.com).");
+            patch.alsoAt = [...new Set([...(sessionMgr.getStatus(domainArg, profile)?.config.alsoAt ?? []), ...more])];
+          }
           if (f["webhook-url"]) patch.webhookUrl = f["webhook-url"];
           if (f["webhook-format"]) {
             const fmt = f["webhook-format"].trim().toLowerCase();
@@ -5068,10 +5105,17 @@ async function main() {
         const domainArg = parsed.positionals[0]!;
         const profile = parsed.flags.profile ?? "default";
         try {
+          const origins = sessionMgr.storedOrigins(domainArg, profile);
           const deleted = sessionMgr.signOut(domainArg, profile);
+          const [{ signOutInBrowser }, { forgetJobs }, { isSameSiteHost }] = await Promise.all([import("./engine/session-browser.js"), import("./box/jobs.js"), import("./engine/public-suffix.js")]);
+          forgetJobs((domain) => isSameSiteHost(domain, domainArg));
+          // The other sign-ins keep what they need: one at a second address of the site, or one that came in with the same provider.
+          const stays = sessionMgr.list().filter((m) => m.profile === profile).flatMap((m) => [m.domain, ...(m.config.ssoParentDomain ? [m.config.ssoParentDomain] : []), ...(m.config.ssoHosts ?? [])]);
+          const isOut = await whenBrowserIsFree(() => signOutInBrowser(hostOfSite(domainArg), profile, origins, stays)).then(() => true, () => false);
+          const inBrowser = isOut ? {} : { savedBrowser: "still has the cookies of this site, because it is open. No agent may use them. Close it and run this again to remove them" };
           if (wantJson) {
             console.log(
-              JSON.stringify({ ok: true, domain: domainArg, profile, deleted }, null, 2),
+              JSON.stringify({ ok: true, domain: domainArg, profile, deleted, ...inBrowser }, null, 2),
             );
             return;
           }
@@ -5080,6 +5124,7 @@ async function main() {
               ? `Deleted encrypted session for ${domainArg} (profile: ${profile}).`
               : `No saved session found for ${domainArg} (profile: ${profile}).`,
           );
+          if (inBrowser.savedBrowser) console.log(`The saved browser ${inBrowser.savedBrowser}.`);
           return;
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
@@ -5811,8 +5856,19 @@ async function main() {
           getTargetDomain: () => resumeSessionDomain,
         });
         try {
-          const gotoOutcome = conn.page
-            .goto(handoff.url, { waitUntil: "domcontentloaded", timeout: 30_000 })
+          // With a password that webrail may keep, only what it cannot know is left to the person, such as the code.
+          const began = (async () => {
+            // A check for robots, or a page of a site that merely has the same name, is no sign-in that has ended.
+            if (!resumeSessionDomain || !isSessionBoundHandoff || handoff.kind !== "login") return "no" as const;
+            const policyCheck = await buildCliPolicyChecker(process.cwd());
+            return sessMgr.signInWithThePerson(resumeSessionDomain, { profile: resumeSessionProfile, context: conn.context, page: conn.page, begins: () => console.error("webrail is typing your saved name and password. Wait until it says it's your turn."), allowLocalhost: allowLocal, ...(policyCheck ? { policyCheck } : {}) });
+          })().catch(() => "no" as const);
+          const gotoOutcome = began
+            .then((far) => {
+              if (far === "no") return conn.page.goto(handoff.url, { waitUntil: "domcontentloaded", timeout: 30_000 });
+              console.error(far === "signed in" ? "webrail signed in with your saved password. You can close the window once you see you're signed in." : "Your turn: your name and password are in. Enter the code or whatever else the page asks for, then close the window once you're signed in.");
+              return null;
+            })
             .then(
               () => ({ ok: true as const }),
               (err) => ({
@@ -6262,19 +6318,22 @@ async function main() {
       const [
         { RuntimeHook },
         { extractSafeSpendUsd, mergeWritePolicy },
-        { resolveProjectToolByDomainOrName },
+        { actionOfFolder, whyNotYet },
         { isEffectiveWriteBlueprint, normalizeBlueprintProvidedParams },
         { isWriteIntentName },
       ] = await Promise.all([
         import("./engine/runtime-hook.js"),
         import("./policy/policy-engine.js"),
-        import("./lockfile/promoter.js"),
+        import("./lockfile/agreed-files.js"),
         import("./engine/safety-policy.js"),
         import("./compiler/recorder.js"),
       ]);
 
       // Resolve promoted project tools in `.webrail/tools/` (supports `webrail run project <slug>` and `<domain> <intent>`)
-      const projectTool = resolveProjectToolByDomainOrName(domain, intent, process.cwd());
+      const projectTool = actionOfFolder(registry, domain, intent, process.cwd());
+      const withSignIn = flags.session !== undefined || Boolean(showBrowser);
+      // Whoever types it at a terminal is asked right here. Everybody else gets the reason as the answer of the run.
+      if (projectTool && !cliOffline && whyNotYet(projectTool.blueprint, withSignIn)) await (await import("./cli/trust.js")).askAboutTool(projectTool, withSignIn);
       const effectiveDomain = projectTool ? projectTool.domain : domain;
       const effectiveIntent = projectTool ? projectTool.intent : intent;
       let activeRunner = runner;
@@ -6779,6 +6838,10 @@ async function main() {
         cwd: process.cwd(),
         policyCheck: runPolicyCheck,
         writePolicy: effectiveWritePolicy,
+        // At a terminal, and in a script that runs by itself, no agent is at hand that could look at the page.
+        repairsItself: true,
+        ...(flags["no-llm"] === "true" || flags.llm === "false" ? { noAi: true } : {}),
+        ...(flags.quiet === "true" ? {} : { onRepair: () => console.error("[webrail] The page has changed. An AI is looking at it now to repair this, which takes a few minutes.") }),
       });
       const resolvedBpAfter = projectTool?.blueprint ?? registry.get(effectiveDomain, effectiveIntent);
       const runHook = RuntimeHook.afterAction({
@@ -6822,6 +6885,8 @@ async function main() {
         postActionVerified: result.postActionVerified,
         statsAlreadyRecorded: true,
       });
+      // What stands in the project would be the recipe that does not work any more.
+      if ((await import("./engine/runner.js")).isOfStandIn(result)) runHook.promoteCommand = undefined;
       console.log(
         JSON.stringify(
           {
@@ -6845,6 +6910,8 @@ async function main() {
           console.error(
             `[webrail] healed ${result.blueprintId} to v${result.version} in ${result.latencyMs}ms (llmTokensUsed=${result.llmTokensUsed}; next runs execute direct with 0 LLM tokens)`,
           );
+        } else if (result.ok && result.healed && result.notice) {
+          console.error(`[webrail] ${result.notice}`);
         } else if (result.ok && result.mode === "direct") {
           const { consumeMilestoneTip } = await import("./config/local-stats.js");
           const stats = runHook.cumulativeStats;
@@ -6860,6 +6927,8 @@ async function main() {
         } else if (result.errorCode === "BLUEPRINT_NOT_FOUND") {
           console.error(noActionHint(effectiveDomain, effectiveIntent));
         } else if (result.needsRepair) {
+          const why = /^It was not repaired: .*?(?= The page of |$)/s.exec(result.recoveryHint ?? "")?.[0];
+          if (why) console.error(`[webrail] ${why}`);
           console.error(`[webrail] The page changed too much to be repaired without looking at it. Your agent (Claude Code, Codex, Cursor) repairs it when it next uses webrail. To do it right here with your own model key, add --llm.`);
         }
         if (result.ok && result.mode === "browser") {
@@ -7165,12 +7234,9 @@ async function main() {
         syncHooks?.pull &&
         (domainSet.size > 0 || Boolean(flags.intent) || flags.remote === "true")
       ) {
-        const remoteList = await syncHooks
-          .list({
-            domain: domainList.length === 1 ? domainList[0] : undefined,
-            intent: flags.intent,
-          })
-          .catch(() => []);
+        // Each site by its name: the list of all of them is only for people with an account.
+        const list = syncHooks.list;
+        const remoteList = (await Promise.all((domainList.length > 0 ? domainList : [undefined]).map((domain) => list({ domain, intent: flags.intent }).catch(() => [])))).flat();
         const candidates = remoteList
           .filter(
             (r) =>
@@ -8042,6 +8108,9 @@ async function main() {
         }
       }
 
+      // Whether webrail's own AI belongs to this account is known from the first run on.
+      if (!cliOffline) await (await import("./box/ask-ours.js")).learnPlan();
+
       let projectPinnedCount = 0;
       if (flags.write === "true") {
         const bps = registry.list();
@@ -8090,7 +8159,7 @@ async function main() {
           console.log("Nothing is shared from this computer. To share how public sites are read, run webrail init again without --no-share.");
         } else if (!isShareDisabledEnv()) {
           console.log(
-            "How webrail reads public pages is now shared: their addresses, with blanks for what was searched for. Results, cookies and everything behind a sign-in stay on this machine. Turn off with WEBRAIL_DISABLE_SHARE=1 or --no-share.",
+            "How webrail reads public pages is now shared: their addresses, with blanks for what was searched for. Results, cookies and everything behind a sign-in are never part of it. Turn off with WEBRAIL_DISABLE_SHARE=1 or --no-share.",
           );
           rememberTold(account);
         }
@@ -8117,6 +8186,11 @@ async function main() {
         console.log('  "Compare 10-inch frying pans on HexClad and Misen, add the cheapest in-stock one to cart, and give me the checkout link"');
         console.log('  "Check the live service status of OpenAI, Anthropic, Stripe, and GitHub right now"');
         console.log('  "Get the latest release and top 3 open issues on anthropics/claude-code on GitHub"');
+        const { AGENTS, connected, startOf } = await import("./box/own-agent.js");
+        if (!connected() && Object.keys(AGENTS).some(startOf)) {
+          console.log("");
+          console.log(`To let your own Codex or Claude Code fix what breaks while you're away: ${WEBRAIL} agent`);
+        }
       } else {
         console.log(`# One-command setup for your MCP client:`);
         console.log(`#   Claude Code : claude mcp add webrail -- ${WEBRAIL_Y} mcp`);

@@ -1,14 +1,15 @@
 import crypto from "node:crypto";
-import type { ElementHandle, Frame, Page, Request, Response } from "playwright";
+import type { BrowserContext, ElementHandle, Frame, Page, Request, Response } from "playwright";
 import { findInPage, runInPage } from "./deep-dom.js";
 
 /**
  * What a person does on the way back in through an identity provider such as Google: press the
- * provider's button on the site and pick the account. Everything else is left to them: a password, a
- * code, and also a "Continue", because it can stand for a permission or for a sign-in to another app.
+ * provider's button on the site and pick the account. Everything else is left to them, a password, a code,
+ * and a "Continue" or "Authorize" that nobody has answered yet. What they have answered at their own sign-in
+ * is answered the same way again, as long as the same app asks for the same in the same words: see `repeatStep`.
  */
 
-/** Labels that agree to something. They are the person's to press, always. */
+/** Labels that agree to something. Nobody presses them on a page that the person has not answered. */
 const AGREES = /continue|allow|authori[sz]e|agree|accept|confirm|approve|grant|\uACC4\uC18D|\uD5C8\uC6A9|\uB3D9\uC758|\uD655\uC778|\uC2B9\uC778|\u7D9A\u884C|\u8A31\u53EF|\u540C\u610F|\u7EE7\u7EED|\u5141\u8BB8|weiter|fortfahren|erlauben|zulassen|zustimmen|akzeptieren|autoriser|accepter|continuar|permitir|aceptar|autorizar|consenti|accetta|autorizza/i;
 /** Labels that end a sign-in or take a way to sign in away. */
 const TAKES_AWAY =
@@ -16,7 +17,7 @@ const TAKES_AWAY =
 export const takesAway = (label: string) => TAKES_AWAY.test(label);
 /** In a list of accounts, a row that takes one out of it. "Signed out" is said of an account as well. */
 const REMOVES = /remov|delet|forget|\uC0AD\uC81C|\uC81C\uAC70|\u524A\u9664|\u79FB\u9664|\u5220\u9664|\u522A\u9664|entfern|lösch|supprim|elimin|borrar|quitar|rimuov|verwijder|usuń|\u0443\u0434\u0430\u043B|excluir|kaldır|xóa/i;
-/** At such an address a provider asks for a permission, and nothing is learned or pressed again there. */
+/** At such an address a provider asks for a permission. */
 export const PERMISSION_PLACE = "consent|approv|grant|authori[sz]e|/oauth";
 export const asksPermission = (place: string) => new RegExp(PERMISSION_PLACE, "i").test(place) && !/choose|select/i.test(place);
 const EMAIL_SOURCE = "[\\w.+-]+@[\\w-]+(?:\\.[\\w-]+)+";
@@ -351,8 +352,15 @@ export interface SignInStep {
   label?: string;
   id?: string;
   page: string;
-  /** It did not lead back the last time, so it waits until the person signs in again. */
+  /** It did not lead back the last time. That can have been the site, so it is taken once more. */
+  missed?: boolean;
+  /** It did not lead back twice, so it waits until the person signs in again. */
   off?: boolean;
+  /**
+   * Only where it may be a permission. A provider that asks for it each time gets the same answer again. One that asks once asks
+   * again only after the person has taken the permission back, and webrail does not give back what they have taken.
+   */
+  asks?: "each time" | "once" | "unknown";
 }
 
 /** A path without the parts that are new every time. */
@@ -427,12 +435,32 @@ export function sealStep(step: SeenStep, key: string): SignInStep {
     ...(step.label !== undefined ? { label: seal("label", tidyLabel(step.label)) } : {}),
     ...(step.id ? { id: seal("id", step.id) } : {}),
     page: seal("page", step.page),
+    ...(asksPermission(step.path) || (step.label !== undefined && AGREES.test(step.label)) ? { asks: step.flow.startsWith(EACH_TIME) ? "each time" : "unknown" } : {}),
   };
 }
+
+/** The steps of a sign-in as they are kept. `last`: those of the one before it, by the same person. */
+export function keptSteps(seen: SeenStep[], key: string, last: { steps?: SignInStep[]; key?: string }): SignInStep[] {
+  return seen.map((step) => {
+    const now = sealStep(step, key);
+    if (!now.asks || !last.key) return now;
+    const then = sealStep(step, last.key);
+    const same = last.steps?.find((s) => (["host", "path", "flow", "kind", "label", "id", "page"] as const).every((k) => s[k] === then[k]));
+    // What was seen before holds. Two sign-ins with a question say nothing: it can have been taken back in between.
+    return same?.asks && same.asks !== "unknown" ? { ...now, asks: same.asks } : now;
+  });
+}
+
+/** What a way back has shown: whoever let it through without asking remembers the permission. */
+export const stepsAfter = (steps: SignInStep[], taken: ReadonlySet<number>): SignInStep[] =>
+  steps.map(({ missed, ...step }, n) => ({ ...step, ...(missed && !taken.has(n) ? { missed } : {}), ...(step.asks && !step.off ? { asks: taken.has(n) && step.asks !== "once" ? "each time" as const : "once" as const } : {}) }));
 
 /** Parameters that are new every time. Any other one that changes makes it another request. */
 const EVERY_TIME =
   /^(?:state|nonce|code_challenge|login_hint|session_state|logger_id|cbt|e2e|auth_tran_id|client-request-id|(?:request|trace|correlation)[-_]?id|contextid|uaid|opidt?|ts|t|_|rand|rnd)$/i;
+
+/** The app itself wants the person to be asked at each sign-in. */
+const EACH_TIME = "each time ";
 
 /** Names the app and all it asks for in the address that starts a sign-in at a provider. */
 export function flowOf(raw: string): string | undefined {
@@ -440,7 +468,8 @@ export function flowOf(raw: string): string | undefined {
   const { hostname, pathname, searchParams } = new URL(raw);
   if (!searchParams.get("client_id") && !searchParams.get("app_id")) return undefined;
   const parts = [...searchParams].filter(([k]) => !EVERY_TIME.test(k)).map(([k, v]) => `${k}=${v}`).sort();
-  return crypto.createHash("sha256").update([hostname, pathname, ...parts].join("\n")).digest("hex");
+  const isEachTime = /(?:^|\s)consent(?:\s|$)/.test(searchParams.get("prompt") ?? "") || searchParams.get("approval_prompt") === "force";
+  return (isEachTime ? EACH_TIME : "") + crypto.createHash("sha256").update([hostname, pathname, ...parts].join("\n")).digest("hex");
 }
 
 /**
@@ -462,10 +491,10 @@ export function flowOfArrival(res: Response, isProvider: (host: string) => boole
   return before !== undefined && from !== "" && from === hostOf(res.url()) ? before : undefined;
 }
 
-/** True when a label may be learned and pressed again. Agreeing is never repeated for the person. */
+/** True when a label may be learned and pressed again, on a page that asks exactly the same. */
 export function isRepeatable(label: string): boolean {
   const text = tidyLabel(label);
-  return text.length > 0 && text.length <= 60 && !AGREES.test(text) && !TAKES_AWAY.test(text);
+  return text.length > 0 && text.length <= 60 && !TAKES_AWAY.test(text);
 }
 
 /** True when a part of the page is closed to scripts, so that nobody can tell what it says. */
@@ -491,20 +520,22 @@ const PRESSABLE = 'button, a, input, label, [role="button"], [role="link"], [rol
 
 /**
  * Takes a step at a provider that the person took before. It is what gets a sign-in past a page that no
- * rule knows, and it is taken only when nothing is different: the same app asks for the same, the page
- * says the same, and exactly one whole button is the one that was pressed. Every step is taken once in a
- * return. Returns the number of the step that was taken.
+ * rule knows, also past a permission that a site asks for at each sign-in. It is taken only when nothing is
+ * different: the same app asks for the same, the page says the same, and exactly one whole button is the one
+ * that was pressed. An app that wants one right more asks something else, and that is the person's to answer. So is
+ * a permission that the provider remembers: when it asks for that again, the person has taken it back.
+ * Every step is taken once in a return. Returns the number of the step that was taken.
  */
-export async function repeatStep(
+async function repeatStep(
   page: Page,
-  opts: { host: string; account?: string; steps?: SignInStep[]; key?: string; flow?: string; taken: ReadonlySet<number> },
+  opts: { host: string; account?: string; steps?: SignInStep[]; key?: string; flow?: string; taken: ReadonlySet<number>; justGiven?: boolean },
 ): Promise<number | null> {
   const { key, flow, steps } = opts;
   if (page.isClosed() || !flow || !key || !steps?.length || !URL.canParse(page.url())) return null;
   const { hostname, pathname } = new URL(page.url());
-  if (hostname !== opts.host || asksPermission(pathname + new URL(page.url()).hash)) return null;
+  if (hostname !== opts.host) return null;
   const here = sealStep({ host: hostname, path: pathname, flow, kind: "press", page: "" }, key);
-  const mine = steps.map((step, n) => ({ step, n })).filter(({ step, n }) => !step.off && !opts.taken.has(n) && step.host === hostname && step.path === here.path && step.flow === here.flow);
+  const mine = steps.map((step, n) => ({ step, n })).filter(({ step, n }) => !step.off && (!step.asks || step.asks === "each time" || (step.asks === "unknown" && opts.justGiven)) && !opts.taken.has(n) && step.host === hostname && step.path === here.path && step.flow === here.flow);
   if (mine.length === 0) return null;
   if (await hasClosedPart(page)) return null;
   const question = await page.evaluate(`(${readQuestion.toString()})()`).catch(() => null);
@@ -554,12 +585,53 @@ export async function repeatStep(
     });
     if (hits.length !== 1) continue;
     if (!URL.canParse(page.url()) || new URL(page.url()).pathname !== pathname) return null;
-    // The page can have asked something else in the meantime.
-    if ((await page.evaluate(`(${readQuestion.toString()})()`).catch(() => null)) !== question) return null;
     const target = page.locator(`[data-wr-step="${hits[0]!.n}"]`).first();
-    return target.click({ timeout: 3000, noWaitAfter: true }).then(() => n, () => null);
+    // Some buttons can be pressed after a moment only. The page can have asked something else by then, so it is read once
+    // more right before the press, and that waits for nothing.
+    if (!(await target.click({ timeout: 3000, trial: true }).then(() => true, () => false))) return null;
+    if ((await page.evaluate(`(${readQuestion.toString()})()`).catch(() => null)) !== question) return null;
+    return target.click({ timeout: 1000, force: true, noWaitAfter: true }).then(() => n, () => null);
   }
   return null;
+}
+
+/**
+ * The steps of the person at their provider, for one way back in. It listens from the first page on: only how a page arrived
+ * tells which app asks there.
+ */
+export class StepsAgain {
+  /** Which app each window belongs to. Others can use the same pages. */
+  private readonly flows = new Map<Page, string>();
+  /** The provider was asked for this app at all. */
+  wasThere = false;
+
+  constructor(
+    context: BrowserContext,
+    private readonly o: { hosts: string[]; steps?: SignInStep[]; key?: string; accounts?: Record<string, string>; taken: Set<number>; /** The person has signed in this very moment. */ justGiven?: boolean },
+  ) {
+    context.on("response", (res) => {
+      try {
+        const req = res.request();
+        if (!req.isNavigationRequest() || req.frame().parentFrame() !== null) return;
+        const p = req.frame().page();
+        const flow = flowOfArrival(res, (host) => o.hosts.includes(host), this.flows.get(p));
+        if (flow) this.flows.set(p, flow), (this.wasThere = true);
+        else this.flows.delete(p);
+      } catch {
+        // a window that is already gone
+      }
+    });
+  }
+
+  /** Presses what the person has pressed on this very page. False when that is not known, or the page asks something else. */
+  async take(page: Page): Promise<boolean> {
+    const { hosts, steps, key, accounts, taken, justGiven } = this.o;
+    const host = URL.canParse(page.url()) ? new URL(page.url()).hostname : "";
+    if (!key || taken.size >= 8 || !hosts.includes(host)) return false;
+    const n = await repeatStep(page, { host, account: accounts?.[host], steps, key, flow: this.flows.get(page), taken, justGiven });
+    if (n !== null) taken.add(n);
+    return n !== null;
+  }
 }
 
 /**
@@ -586,19 +658,23 @@ export async function takeProviderStep(
         const seen = (e) => { const r = e.getBoundingClientRect(), c = getComputedStyle(e); return r.width > 4 && r.height > 4 && r.right > 0 && r.bottom > 0 && r.left < innerWidth && e.getAttribute("aria-hidden") !== "true" && c.visibility !== "hidden" && Number(c.opacity) > 0.05; };
         if (deepAll('input[type="password"], input[autocomplete="one-time-code"]').some(seen)) return null;
         const wanted = ${JSON.stringify(account?.toLowerCase() ?? null)};
-        const at = (el) => { el.scrollIntoView({ block: "center" }); const r = el.getBoundingClientRect(); return { x: r.x + r.width / 2, y: r.y + r.height / 2 }; };
+        // In a wide row only the link in it may take the press. The list can still grow, so it is the element that is pressed and no place.
+        const own = 'a, button, [role="button"], [role="link"], [role="option"], [tabindex="0"]';
+        const mark = (el) => { const inner = el.matches(own) ? [] : [...el.querySelectorAll(own)].filter((e) => seen(e) && e.innerText.includes("@")); (inner.length === 1 ? inner[0] : el).setAttribute("data-wr-account", ""); return "marked"; };
+        deepAll("[data-wr-account]").forEach((e) => e.removeAttribute("data-wr-account"));
         const accounts = (${accountsOn.toString()})(deepAll, ${JSON.stringify(EMAIL_SOURCE)}, ${JSON.stringify(AGREES.source)}, ${JSON.stringify(REMOVES.source)}, ${JSON.stringify(PERMISSION_PLACE)});
         if (accounts.length === 0) return null;
         const pick = wanted ? accounts.find((a) => a.mail === wanted) : accounts.length === 1 ? accounts[0] : undefined;
         if (pick && pick.twice) return "choose";
-        return pick ? at(pick.el) : wanted ? null : "choose";
+        return pick ? mark(pick.el) : wanted ? null : "choose";
       })()`,
     )
-    .catch(() => null)) as { x: number; y: number } | "choose" | null;
+    .catch(() => null)) as "marked" | "choose" | null;
   if (found === "choose") return "choose";
   if (!found) return "none";
   if (!URL.canParse(page.url()) || new URL(page.url()).hostname !== opts.host) return "none";
-  return page.mouse.click(found.x, found.y).then(() => "pressed" as const, () => "none" as const);
+  const target = page.locator("[data-wr-account]").first();
+  return target.click({ timeout: 3000, noWaitAfter: true }).then(() => "pressed" as const, () => "none" as const);
 }
 
 /**

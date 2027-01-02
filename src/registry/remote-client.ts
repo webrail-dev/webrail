@@ -1,3 +1,5 @@
+import { isWebrailItself } from "../config/own-command.js";
+import { plainText } from "../engine/plain-text.js";
 import { WEBRAIL } from "../config/own-command.js";
 import { withoutRest } from "../engine/rest-of-page.js";
 import net from "node:net";
@@ -192,6 +194,30 @@ export function syncHooksFor(
   return createRemoteSyncHooks(conn.registryUrl, conn.apiKey, orgId, { everybody, team, isOff: isShareDisabledEnv });
 }
 
+/** What the server says to somebody who gets nothing from it for now. Without it an empty answer looks as if there were nothing. */
+let serverSaid: string | null = null;
+/** What it says about a list of which only a part came. */
+let listSaid: string | null = null;
+let willSay = false;
+export const whatServerSaid = (): string | null => serverSaid ?? listSaid;
+/** A command says it when it ends, whatever it was. An agent hears it in the answer. */
+function sayAtTheEnd(): void {
+  if (isWebrailItself() && !willSay) process.once("exit", () => {
+    if (whatServerSaid()) console.error(`webrail: ${whatServerSaid()}`);
+  });
+  willSay = true;
+}
+async function heard(res: Response): Promise<Response> {
+  if (res.ok) serverSaid = null;
+  else if (res.status === 403 || res.status === 429) {
+    const { code, error } = ((await res.clone().json().catch(() => null)) ?? {}) as { code?: unknown; error?: unknown };
+    if ((code !== "STOPPED" && code !== "ENOUGH_TODAY") || typeof error !== "string") return res;
+    serverSaid = plainText(error).slice(0, 300);
+    sayAtTheEnd();
+  }
+  return res;
+}
+
 export function createRemoteSyncHooks(
   registryUrl: string,
   apiKey?: string,
@@ -245,6 +271,7 @@ export function createRemoteSyncHooks(
       redirect: "manual",
       signal: AbortSignal.timeout(8000),
     }).catch(() => null);
+    if (res) await heard(res);
     if (res) unreached = res.ok ? null : `HTTP ${res.status}`;
     const payload = res?.ok ? ((await res.json().catch(() => ({}))) as { actions?: RemoteActionSummary[] }) : {};
     return Array.isArray(payload.actions) ? payload.actions.map((action) => action.intent) : [];
@@ -269,13 +296,14 @@ export function createRemoteSyncHooks(
             redirect: "manual",
             signal: AbortSignal.timeout(12_000),
           });
+          await heard(res);
           if (res.status === 404) return null;
           if (res.status >= 500 && attempt === 0) {
             lastErr = new Error(`Registry HTTP ${res.status}`);
             continue;
           }
           if (!res.ok) {
-            throw new Error(`Registry returned HTTP ${res.status}`);
+            throw new Error(serverSaid ?? `Registry returned HTTP ${res.status}`);
           }
           const payload = (await res.json()) as { blueprint?: unknown };
           if (!payload.blueprint) return null;
@@ -311,14 +339,22 @@ export function createRemoteSyncHooks(
       if (filter?.includeInputs) qs.set("includeInputs", "1");
       const qStr = qs.toString();
       const url = `${base}/v1/actions${qStr ? `?${qStr}` : ""}`;
-      const res = await fetch(url, {
+      const res = await heard(await fetch(url, {
         headers: { accept: "application/json", ...lookupHeaders },
         redirect: "manual",
         signal: AbortSignal.timeout(8000),
-      });
+      }));
       if (!res.ok) return [];
-      const payload = (await res.json()) as { actions?: RemoteActionSummary[] };
+      const payload = (await res.json()) as { actions?: RemoteActionSummary[]; note?: unknown };
+      listSaid = typeof payload.note === "string" ? plainText(payload.note).slice(0, 300) : null;
+      if (listSaid) sayAtTheEnd();
       return Array.isArray(payload.actions) ? payload.actions.map(asOwnTeams) : [];
+    },
+
+    async near(site: string): Promise<string[]> {
+      const res = await fetch(`${base}/v1/actions/near?${new URLSearchParams({ site: normalizeDomain(site) })}`, { headers: { accept: "application/json", ...lookupHeaders }, redirect: "manual", signal: AbortSignal.timeout(8000) });
+      const { sites } = res.ok ? ((await res.json()) as { sites?: unknown }) : {};
+      return Array.isArray(sites) ? sites.filter((one): one is string => typeof one === "string") : [];
     },
 
     async notReached(): Promise<string | null> {

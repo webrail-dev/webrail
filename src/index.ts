@@ -103,6 +103,8 @@ export * from "./compiler/recorder.js";
 export * from "./compiler/shopify-template.js";
 export * from "./adapter/playwright-dropin.js";
 export * from "./server/local-sidecar.js";
+export { allTold, talkToOurAi, type OurAiTalk } from "./box/ask-ours.js";
+export type { Repair } from "./box/fixed-for-us.js";
 export { createWebRailMcpServer } from "./mcp/server.js";
 export {
   createPlaywrightDropInMcpServer,

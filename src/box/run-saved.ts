@@ -20,7 +20,7 @@ export function learnFrom(saved: SavedCode, run: CodeRun, params: CodeParams, pr
   if (run.neededAMoment) putBack((saved = { ...saved, isPatient: true }));
   // The person has the answer. While the function is new, somebody looks at the site once more on their own.
   if (run.ok && isNew(saved)) {
-    if (run.sent && saved.check && compilerAgent()) lookLater({ domain: saved.domain, intent: saved.intent, params, answer: run.items, ...(profile ? { profile } : {}), ...(run.carried ? { carried: run.carried } : {}) });
+    if (run.sent && saved.check && compilerAgent(saved.domain)) lookLater({ domain: saved.domain, intent: saved.intent, params, answer: run.items, ...(profile ? { profile } : {}), ...(run.carried ? { carried: run.carried } : {}) });
     saved = hasDone(saved, run, params);
   }
   return saved;

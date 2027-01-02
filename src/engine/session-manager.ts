@@ -6,12 +6,13 @@ import { SIGN_IN_QUESTION, clearWayToForm, goPastNotices, pressPlace, tickAsBefo
 import { WEBRAIL } from "../config/own-command.js";
 import { loadPage } from "./bounded-dom.js";
 import { carriedInAddress, carriedInHeaders, carries, isFieldInAddress, isPartInAddress, standsInPath, unreadableValues } from "./secret-in-flight.js";
-import type { Browser, BrowserContext, ElementHandle, Frame, Page } from "playwright";
+import type { Browser, BrowserContext, Dialog, ElementHandle, Frame, Page } from "playwright";
 import { normalizeDomain } from "../registry/store.js";
 import { isPidAliveForLock, withExclusiveFileLock } from "../config/user-config.js";
 import { isPublicSuffix } from "./public-suffix.js";
 import {
   isLikelyPaymentCard,
+  isOpaqueTokenValue,
   LocalBlindVault,
   redactSecrets,
   SIGN_IN_REF_PREFIX,
@@ -48,6 +49,7 @@ import {
   loginFieldSelector,
   acceptStaySignedIn,
   asksForName,
+  asksPasswordOf,
   choosePasswordWay,
   isNoSignInStart,
   isSignUpAddress,
@@ -70,11 +72,15 @@ import {
   hasLiveStoredAuth,
   observeAuthHeaders,
   observedAuthHeaders,
+  readEachTab,
   readWebStorage,
   putWebStorage,
+  seededTab,
+  seedsOf,
   seedWebStorage,
   type StoredAuthHeader,
   type WebStorage,
+  WrittenForVisit,
 } from "./session-storage.js";
 import {
   detectLoginRejection,
@@ -92,9 +98,9 @@ import {
   renewAt,
   type SessionLifetime,
 } from "./session-lifetime.js";
-import { tidyLabel, sealStep, type SignInStep, type WayIn } from "./provider-steps.js";
+import { StepsAgain, keptSteps, stepsAfter, tidyLabel, type SignInStep, type WayIn } from "./provider-steps.js";
 import { startAddress, reusableUrl, scoreKeepaliveCandidate, startsSignIn, type LoginObservation } from "./login-observer.js";
-import { forgetProfileDomain } from "./profile-domains.js";
+import { forgetProfileDomain, leaveInProfile } from "./profile-domains.js";
 import { isHeldBack, offersSignIn, pressSignInOffer, showsLoginForm, showsPuzzle } from "./live-login-capture.js";
 import { clearSignIn, hasSavedBrowserFor, setSignInAside, visitorIsTurnedAway, visitSignedIn, type SignedInVisit } from "./session-browser.js";
 import {
@@ -209,6 +215,8 @@ export interface PortalSessionConfig {
   ssoSteps?: SignInStep[];
   /** The fields the person typed the name and the password into, to find them again. Never what they typed. */
   signInFields?: SignInFields;
+  /** Other addresses that belong to the same service, as the person has said. A function of this site may use the sign-in there too. */
+  alsoAt?: string[];
   /** Exact hosts the sign-in went through. Nothing is pressed on any other. */
   ssoHosts?: string[];
   /** Account the person chose, by the exact host that offered it. */
@@ -376,6 +384,11 @@ export interface KeepaliveDaemonHandle {
   effectiveIntervalsMs: Record<string, number>;
 }
 
+/** A window that the person looks at and goes on in. */
+interface PersonsWindow {
+  context: BrowserContext;
+  page: Page;
+}
 export interface SessionNetworkOptions {
   profile?: string;
   timeoutMs?: number;
@@ -398,6 +411,8 @@ export interface SessionNetworkOptions {
   proactive?: boolean;
   /** Renew in the browser the person signed in with, where the provider knows them. */
   ownBrowser?: boolean;
+  /** The person has signed in this very moment, so what they have given there they have not taken back. */
+  justGiven?: boolean;
   /** `createdAt` of the session this work began with. Nothing is saved once that session was deleted. */
   sessionBorn?: string;
   /** No one is waiting, so a request to sign in stays valid for a day and is sent only once. */
@@ -1259,6 +1274,12 @@ function validateConfigNoPlaintextSecrets(config: PortalSessionConfig): void {
   }
 }
 
+/** So long after the press a permission counts as given just now. People look around in the window for a moment before they close it. */
+const JUST_GIVEN_MS = 5 * 60_000;
+
+/** Takes the lent sign-in home when the browser is about to close. `onTheWay`: before its pages close, for some of it goes with them. */
+export type LentSignIn = (() => Promise<void>) & { onTheWay: () => Promise<void>; /** What a tab has to run at its first page of each address, so that it has the newest sign-in as well. */ newTab: () => Promise<Record<string, string> | undefined> };
+
 /**
  * Webrail 4-Layer Session Persistence Engine:
  * - Layer 1: Encrypted per-portal cookie store (AES-256-GCM with domain:profile AAD, 0600) with
@@ -1530,6 +1551,34 @@ export class SessionManager {
       }
     }
     return results.sort((a, b) => a.domain.localeCompare(b.domain));
+  }
+
+  /** What signs this person in, out of all saved sign-ins: to hide it in what others get to see, and for nothing else. */
+  signInValues(): string[] {
+    const values = new Set<string>();
+    const collect = (v: unknown): void => {
+      if (v !== null && typeof v === "object") return Object.values(v).forEach(collect);
+      if (typeof v !== "string") return;
+      if (/^\s*[[{]/.test(v)) {
+        try { return collect(JSON.parse(v)); } catch { /* It only looks like it. */ }
+      }
+      for (const part of v.split(/\s+/)) {
+        // Nobody is signed in by an address, and whoever repairs something has to see it. What stands in it can be a secret.
+        if (/^https?:\/\//i.test(part) && URL.canParse(part)) {
+          const { username, password, pathname, searchParams, hash } = new URL(part);
+          collect([...pathname.split("/"), ...searchParams.keys(), ...searchParams.values(), ...hash.split(/[#?&=/]/)]);
+          // Behind the address and before it a short one can be a secret as well. It is hidden there, and not wherever it stands.
+          for (const [name, one] of searchParams) if (one.length >= 4 && !isOpaqueTokenValue(one)) values.add(`${name}=${one}`);
+          if (password) values.add(`${username}:${password}@`);
+        } else if (isOpaqueTokenValue(part)) values.add(part);
+      }
+    };
+    for (const { domain, profile } of this.list()) {
+      const file = this.readRawFile(domain, profile);
+      const payload = file && this.decryptPayload(file, domain, profile);
+      if (payload) collect([payload.cookies.map((c) => c.value), payload.webStorage, payload.authHeaders?.map((h) => h.value)]);
+    }
+    return [...values];
   }
 
   /**
@@ -2597,6 +2646,80 @@ export class SessionManager {
   }
 
   /**
+   * What a page keeps for one visit is forgotten with the window too, and some sites keep the whole sign-in there. It is lent
+   * as those cookies are (see below), and the answer takes home what the site has given in its place. That the page has taken
+   * something away is not taken home: a page does so as well when one of its requests was held back here, and then the site
+   * still knows the sign-in. When it does not, the site says so itself the next time.
+   */
+  private async lendVisit(context: BrowserContext, domain: string, profile: string, sessionBorn: string): Promise<{ home: () => Promise<void>; lent: Record<string, Record<string, string>> } | null> {
+    const stored = (): WebStorage => {
+      const file = this.readRawFile(domain, profile);
+      return (file && this.decryptPayload(file, domain, profile).webStorage) || {};
+    };
+    const lent: Record<string, Record<string, string>> = {};
+    const first = this.readRawFile(domain, profile);
+    const isSignedInByCookie = Boolean(first && this.decryptPayload(first, domain, profile).cookies.some((c) => !isNonAuthCookieName(c.name)));
+    for (const [origin, { local, session }] of Object.entries(stored())) {
+      if (!session || Object.keys(session).length === 0) continue;
+      const { present } = hasLiveStoredAuth({ webStorage: { [origin]: { session } } });
+      // Where the sign-in stands elsewhere, this holds what somebody has looked for and filtered, and the next visit begins
+      // without it. One that has run out stands beside what the page renews it with.
+      if (present || (!isSignedInByCookie && !hasLiveStoredAuth({ webStorage: { [origin]: { local: local ?? {} } } }).live)) lent[origin] = { ...session };
+    }
+    if (Object.keys(lent).length === 0 || typeof context.addInitScript !== "function") return null;
+    observeAuthHeaders(context);
+    const hosts = new Set(Object.keys(lent).map((origin) => new URL(origin).hostname));
+    // Where nobody has heard the pages write, a tab that still has one of these has an old one: another tab was given something newer.
+    const old = new Set<string>();
+    const named = (...of: string[]): string => JSON.stringify(of);
+    for (const [origin, session] of Object.entries(lent)) for (const [k, v] of Object.entries(session)) old.add(named(origin, k, v));
+    const { writtenForVisit } = context as { writtenForVisit?: () => [string, Record<string, string>][] };
+    const written = !writtenForVisit && typeof context.newCDPSession === "function" ? new WrittenForVisit((origin) => Object.hasOwn(lent, origin)) : null;
+    if (written) {
+      const hear = (page: Page): Promise<void> => context.newCDPSession(page).then((cdp) => written.hear(cdp)).catch(() => {});
+      context.on("page", (page) => void hear(page));
+      await Promise.all(context.pages().map(hear));
+    }
+    /** What the pages have written last, or what the tabs have that is not old. */
+    const newest = async (): Promise<Record<string, Record<string, string>>> => {
+      const now: Record<string, Record<string, string>> = {};
+      await written?.settle();
+      const heard = writtenForVisit?.() ?? written?.list();
+      if (heard) for (const [origin, one] of heard) now[origin] = { ...now[origin], ...one };
+      else {
+        const tabs = await readEachTab(context.pages(), (host) => hosts.has(host));
+        for (const [origin, { session }] of tabs) now[origin] = { ...now[origin], ...Object.fromEntries(Object.entries(session).filter(([k, v]) => !old.has(named(origin, k, v)))) };
+        old.clear();
+        for (const [origin, { session }] of tabs) for (const [k, v] of Object.entries(session)) old.add(named(origin, k, v));
+      }
+      return now;
+    };
+    const home = async (): Promise<void> => {
+      const now = await newest();
+      const before = stored();
+      // Only what was lent, and only what the site has changed of it here. Whatever somebody else has stored meanwhile stays, and
+      // what is no longer stored was taken away by a sign-out.
+      const changed = Object.entries(lent).flatMap(([origin, was]) => {
+        const mine = Object.entries(now[origin] ?? {}).filter(([k, v]) => was[k] !== undefined && was[k] !== v && before[origin]?.session?.[k] !== undefined);
+        return mine.length === 0 ? [] : [[origin, Object.fromEntries(mine)] as const];
+      });
+      if (changed.length === 0) return;
+      const authHeaders = observedAuthHeaders(context).filter((h) => h.origin in lent);
+      const { metadata } = this.upsertCookies(domain, [], {
+        profile,
+        allowCreate: false,
+        sessionBorn,
+        reconcileDeletions: false,
+        webStorage: Object.fromEntries(changed.map(([origin, mine]) => [origin, { ...before[origin], session: { ...before[origin]?.session, ...mine } }])),
+        ...(authHeaders.length > 0 ? { authHeaders } : {}),
+      });
+      if (!metadata) return;
+      for (const [origin, mine] of changed) Object.assign(lent[origin]!, mine);
+    };
+    return { home, lent };
+  }
+
+  /**
    * There is one sign-in, and the browser that the person signed in with is not the only one who uses it. It gets the newest
    * of it here. On closing it forgets what is meant for one visit, and for many sites that is the sign-in: those cookies are
    * lent to it until it closes. And what a request outside of it was given since then is newer than what it has. Everything
@@ -2607,7 +2730,7 @@ export class SessionManager {
    * one can end the sign-in at a site that gives a new one each time. So they are only lent again after the stored ones
    * have proven themselves since.
    */
-  async lendForgotten(context: BrowserContext, url: string, profile = "default"): Promise<(() => Promise<void>) | null> {
+  async lendForgotten(context: BrowserContext, url: string, profile = "default"): Promise<LentSignIn | null> {
     const domain = this.resolveSessionDomain(new URL(url).hostname, profile);
     const status = domain ? this.getStatus(domain, profile) : null;
     if (!domain || !status) return null;
@@ -2618,6 +2741,7 @@ export class SessionManager {
       // Nor is anything taken home then: what this browser has can be older than what is stored, and the site may take that away.
       if (last.born === status.createdAt && provenAt <= (last.at ?? Number.MAX_SAFE_INTEGER)) return null;
     }
+    const visit = await this.lendVisit(context, domain, profile, status.createdAt);
     const file = this.sessionFilePath(domain, profile);
     const changedAt = (): number => fs.statSync(file, { throwIfNoEntry: false })?.mtimeMs ?? 0;
     let seenAt = changedAt();
@@ -2657,13 +2781,14 @@ export class SessionManager {
       return value !== c.value && isNewer && !status.config.deviceBound;
     });
     if ([...agreed.keys()].every((key) => has.has(key))) fs.rmSync(note, { force: true });
-    if (agreed.size === 0) return null;
+    if (agreed.size === 0 && !visit) return null;
     let isHome = false;
     let last: Promise<void> = Promise.resolve();
     const bring = (isEnd: boolean) =>
       (last = last.catch(() => {}).then(async () => {
         if (isHome) return;
-        revision = (await this.takeHome(context, domain, profile, agreed, { sessionBorn: status.createdAt, revision, isEnd: isEnd && !isUndecided })) ?? revision;
+        await visit?.home().catch(() => {});
+        if (agreed.size > 0) revision = (await this.takeHome(context, domain, profile, agreed, { sessionBorn: status.createdAt, revision, isEnd: isEnd && !isUndecided })) ?? revision;
         if (!isEnd) return;
         isHome = true;
         fs.rmSync(note, { force: true });
@@ -2701,11 +2826,37 @@ export class SessionManager {
       timer = setTimeout(() => void bring(false).catch(() => {}), 200); // and what the page itself has set
       timer.unref();
     });
-    return () => {
+    const takeHome = (): Promise<void> => {
       clearInterval(follow);
       clearTimeout(timer);
       return bring(true);
     };
+    const newTab = async (): Promise<Record<string, string> | undefined> => {
+      if (!visit || isHome) return undefined;
+      await bring(false).catch(() => {});
+      return seedsOf(Object.fromEntries(Object.entries(visit.lent).map(([origin, session]) => [origin, { session }])));
+    };
+    // To the tabs that are open and to those that are opened here, and to none that the site itself opens: such a tab has from
+    // its browser what it has, and with a sign-in from the beginning it could end the one that the site has given since.
+    if (visit && typeof context.newCDPSession === "function") {
+      const lendTo = async (page: Page): Promise<void> => {
+        const tab = await seededTab(await context.newCDPSession(page), page.url());
+        await tab.give((await newTab()) ?? {});
+        const go = page.goto.bind(page);
+        page.goto = async (...to) => {
+          if (tab.isNew()) await tab.give((await newTab()) ?? {}).catch(() => {});
+          return go(...to);
+        };
+      };
+      for (const page of context.pages()) if (!page.isClosed()) await lendTo(page);
+      const open = context.newPage.bind(context);
+      context.newPage = async () => {
+        const page = await open();
+        if (!isHome) await lendTo(page).catch(() => {});
+        return page;
+      };
+    }
+    return Object.assign(takeHome, { onTheWay: () => bring(false), newTab });
   }
 
   /**
@@ -5068,6 +5219,8 @@ export class SessionManager {
         const signedOut = alive === false;
         if (ingested.receivedLiveCount > 0 && ingested.liveCookieCount > 0 && !signedOut) {
           this.markVerified(childDomain, childProfile, { reauthed: true });
+          // The old sign-in was left out, so the provider was asked, and let it through without a page.
+          if (opts.proactive) this.noteAsked(childDomain, childProfile, config, new Set());
           return {
             ok: true,
             rotatedCookies: Math.max(ingested.rotatedCount, ingested.receivedLiveCount),
@@ -5158,6 +5311,7 @@ export class SessionManager {
     };
     let accountUnknown = false;
     let stuckAt: string | undefined;
+    let letGo = false;
     /** The site did not let the browser in. That can pass, so the person is asked only when it lasts. */
     let refused = false;
 
@@ -5174,6 +5328,7 @@ export class SessionManager {
         const visit = await this.visitSite(childDomain, childProfile, config, opts, allowLocal, browser, start, others.length > 0 ? others : [start!], presses, taken);
         if (visit?.accountUnknown) accountUnknown = true;
         if (visit?.stuckAt) stuckAt = visit.stuckAt;
+        if (visit?.letGo) letGo = true;
         // A new browser is known to the provider even less.
         if (stuckAt && browser === "saved") break;
         refused = visit?.refused === true;
@@ -5188,6 +5343,7 @@ export class SessionManager {
         if (alive === null && !(changed && (visit.viaProvider || config.browserTellsSignIn))) continue;
         this.markVerified(childDomain, childProfile, { reauthed: true });
         this.rememberWay(childDomain, childProfile, config, visit.way);
+        if (visit.viaProvider) this.noteAsked(childDomain, childProfile, config, taken);
         return {
           ok: true,
           domain: childDomain,
@@ -5197,10 +5353,7 @@ export class SessionManager {
           latencyMs: 0,
         };
       }
-      if (taken.size > 0) {
-        // They did not lead back. Pressing them at every check could ask somebody for something each time.
-        this.configure(childDomain, { ssoSteps: config.ssoSteps?.map((step, n) => (taken.has(n) ? { ...step, off: true } : step)) }, childProfile);
-      }
+      this.leaveOut(childDomain, childProfile, config, taken, !letGo);
       return null;
     };
 
@@ -5387,11 +5540,11 @@ export class SessionManager {
     cleanDomain: string,
     cleanProfile: string,
     config: PortalSessionConfig,
-    opts: SessionNetworkOptions & { deadlineMs: number },
+    opts: SessionNetworkOptions & { deadlineMs: number; inWindow?: PersonsWindow },
     allowLocal: boolean,
   ): Promise<SessionRecoveryResult> {
     const reauthUrl = config.reauthUrl!;
-    const mode = config.reauthMode ?? "http_form";
+    const mode = opts.inWindow ? "browser_form" : (config.reauthMode ?? "http_form");
     const fields = config.reauthFields ?? {};
     const refs = config.vaultRefs ?? {};
     const redactions: string[] = [];
@@ -5911,7 +6064,8 @@ export class SessionManager {
       if (patch.ssoParentDomain) learn("ssoButton", seen.identity.button);
       learn("ssoPress", seen.identity.press);
       const stepKey = crypto.randomBytes(32).toString("hex");
-      learn("ssoSteps", (seen.identity.steps ?? []).map((step) => sealStep(step, stepKey)));
+      const old = before.config.ssoSteps?.length ? this.readRawFile(cleanDomain, cleanProfile) : null;
+      learn("ssoSteps", keptSteps(seen.identity.steps ?? [], stepKey, { steps: before.config.ssoSteps, key: old ? this.decryptPayload(old, cleanDomain, cleanProfile).stepKey : undefined }));
       this.patchMetadata(cleanDomain, cleanProfile, (m, payload) => {
         payload.stepKey = stepKey;
         return m;
@@ -5962,7 +6116,28 @@ export class SessionManager {
       });
       this.configure(cleanDomain, { browserTellsSignIn: tells }, cleanProfile, born);
     }
+    // Only what the person has pressed just now, and not when nobody has signed in at all.
+    if (Date.now() - (seen.identity?.steppedAt ?? 0) < JUST_GIVEN_MS) await this.comeAgainAtOnce(cleanDomain, cleanProfile, opts);
     return this.getStatus(cleanDomain, cleanProfile);
+  }
+
+  /**
+   * Whether a provider asks for a permission each time shows only when somebody comes again. So webrail does, quietly and right
+   * after the person: nobody has taken back yet what was given a moment ago. When it does not work out, all stays as it is.
+   */
+  private async comeAgainAtOnce(domain: string, profile: string, opts: SessionNetworkOptions): Promise<void> {
+    const meta = this.getStatus(domain, profile);
+    if (!meta?.config.ssoRefreshUrl || !meta.config.ssoParentDomain || !meta.config.ssoSteps?.some((s) => s.asks === "unknown") || !hasSavedBrowserFor(domain, profile)) return;
+    const deadlineMs = Date.now() + 40_000;
+    const release = await this.acquireRecoveryLease(domain, profile, deadlineMs).catch(() => null);
+    if (!release) return;
+    try {
+      await this.trySsoRejump(domain, profile, meta.config, { ...opts, profile, proactive: true, ownBrowser: true, justGiven: true, sessionBorn: meta.createdAt, deadlineMs, _visited: new Set<string>() }, opts.allowLocalhost ?? isLocalhostAllowedByEnv());
+    } catch {
+      // then it stays unknown, and the person is asked
+    } finally {
+      release();
+    }
   }
 
   /**
@@ -6024,6 +6199,17 @@ export class SessionManager {
     );
   }
 
+  /** Where its pages keep something, as addresses with their ports. */
+  storedOrigins(domain: string, profile = "default"): string[] {
+    const [cleanDomain, cleanProfile] = [normalizePortalDomain(domain), sanitizeProfileName(profile)];
+    try {
+      const file = this.readRawFile(cleanDomain, cleanProfile);
+      return file ? Object.keys(this.decryptPayload(file, cleanDomain, cleanProfile).webStorage ?? {}) : [];
+    } catch {
+      return [];
+    }
+  }
+
   /** The hosts at which the saved password may be used: the site, or the provider where it was typed. */
   passwordPlaces(config: PortalSessionConfig): string[] {
     return config.vaultRefs?.passwordRef ? this.vault.getAllowedHosts(config.vaultRefs.passwordRef) : [];
@@ -6064,8 +6250,11 @@ export class SessionManager {
     const cleanDomain = normalizePortalDomain(domain);
     const cleanProfile = sanitizeProfileName(profile);
     let parent: string | undefined;
+    let through: string[] = [];
     try {
-      parent = this.getStatus(cleanDomain, cleanProfile)?.config.ssoParentDomain;
+      const config = this.getStatus(cleanDomain, cleanProfile)?.config;
+      parent = config?.ssoParentDomain;
+      through = [...(config?.ssoHosts ?? []), ...(parent ? [parent] : [])];
     } catch {
       // A session that cannot be read is still deleted.
     }
@@ -6078,6 +6267,9 @@ export class SessionManager {
         this.delete(identity.domain, identity.profile);
       }
     }
+    // The browser still knows the account at the provider. Where no other site needs it, it is not there to be used either.
+    const needed = this.list().filter((m) => m.profile === cleanProfile).flatMap((m) => [m.domain, m.config.ssoParentDomain ?? m.domain, ...(m.config.ssoHosts ?? [])]);
+    if (deleted) leaveInProfile(through.filter((host) => !isSameSite(host, cleanDomain) && !needed.some((n) => isSameSite(n, host))), cleanProfile);
     // The browser profile still holds the cookies. It may be used for this site no longer.
     if (!this.list().some((m) => m.profile === cleanProfile && isSameSite(m.domain, cleanDomain))) {
       forgetProfileDomain(cleanDomain, cleanProfile);
@@ -6294,9 +6486,7 @@ export class SessionManager {
     presses?: Map<string, number>,
     taken?: Set<number>,
   ): Promise<SignedInVisit | null> {
-    // A planned renewal has no person near it, so nothing that was learned from one is pressed there.
-    const file = config.ssoSteps?.length && taken && (!opts.proactive || opts.ownBrowser) ? this.readRawFile(cleanDomain, cleanProfile) : null;
-    const stepKey = file ? this.decryptPayload(file, cleanDomain, cleanProfile).stepKey : undefined;
+    const stepKey = taken && this.stepsOf(cleanDomain, cleanProfile, config, opts).key;
     return visitSignedIn(this, {
       domain: cleanDomain,
       profile: cleanProfile,
@@ -6329,7 +6519,7 @@ export class SessionManager {
       signInAgain: signInPages.length > 0 || opts.proactive === true,
       providerHosts: config.ssoHosts ?? (config.ssoParentDomain ? [config.ssoParentDomain] : []),
       ...(presses ? { presses } : {}),
-      ...(stepKey ? { stepKey, taken } : {}),
+      ...(stepKey ? { stepKey, taken, justGiven: opts.justGiven } : {}),
       signInPages,
     });
   }
@@ -6523,13 +6713,48 @@ export class SessionManager {
     }
   }
 
+  /**
+   * In a window that stands before the person webrail does of the sign-in what it can do with the password that it may
+   * keep, and the person does the rest, such as a code. "no": nothing was done, or the site did not take it.
+   */
+  async signInWithThePerson(domain: string, opts: PersonsWindow & { profile?: string; allowLocalhost?: boolean; policyCheck?: SessionNetworkOptions["policyCheck"]; timeoutMs?: number; /** Called when webrail is about to type. */ begins?: () => void }): Promise<"signed in" | "asks the person" | "no"> {
+    const cleanDomain = normalizePortalDomain(domain);
+    const cleanProfile = sanitizeProfileName(opts.profile);
+    const config = this.getStatus(cleanDomain, cleanProfile)?.config;
+    if (!config?.reauthUrl || !config.vaultRefs?.passwordRef) return "no";
+    opts.begins?.();
+    const allowLocal = opts.allowLocalhost ?? isLocalhostAllowedByEnv();
+    const r = await this.tryVaultReauth(cleanDomain, cleanProfile, config, { ...(opts.policyCheck ? { policyCheck: opts.policyCheck } : {}), deadlineMs: Date.now() + (opts.timeoutMs ?? 60_000), inWindow: { context: opts.context, page: opts.page } }, allowLocal);
+    return r.ok ? "signed in" : r.needsMfa ? "asks the person" : "no";
+  }
+
+  /** What the person pressed at their provider. A planned renewal in another browser has no person near it, so nothing of it is pressed there. */
+  private stepsOf(domain: string, profile: string, config: PortalSessionConfig, opts: { proactive?: boolean; ownBrowser?: boolean }): { steps?: SignInStep[]; key?: string } {
+    const file = config.ssoSteps?.length && (!opts.proactive || opts.ownBrowser) ? this.readRawFile(domain, profile) : null;
+    const key = file ? this.decryptPayload(file, domain, profile).stepKey : undefined;
+    return key ? { steps: config.ssoSteps, key } : {};
+  }
+
+  /** What this way back has shown about the permissions that the provider asks for. */
+  private noteAsked(domain: string, profile: string, config: PortalSessionConfig, taken: ReadonlySet<number>): void {
+    if (config.ssoSteps?.some((s) => s.asks || s.missed)) this.configure(domain, { ssoSteps: stepsAfter(config.ssoSteps, taken) }, profile);
+  }
+
+  /**
+   * These steps did not lead back. Pressing them at every check could ask somebody for something each time. When the provider
+   * has let go and the site has not taken it, such as for an error of a moment, they are taken once more.
+   */
+  private leaveOut(domain: string, profile: string, config: PortalSessionConfig, taken: ReadonlySet<number>, isStillThere: boolean): void {
+    if (taken.size > 0) this.configure(domain, { ssoSteps: config.ssoSteps?.map((step, n) => (taken.has(n) ? { ...step, ...(isStillThere || step.missed ? { off: true } : { missed: true }) } : step)) }, profile);
+  }
+
   private async tryBrowserFormReauth(
     cleanDomain: string,
     cleanProfile: string,
     config: PortalSessionConfig,
     creds: { username?: string; password?: string; totpSecret?: string; passkeys?: StoredPasskey[] },
     redactions: string[],
-    opts: SessionNetworkOptions & { deadlineMs: number },
+    opts: SessionNetworkOptions & { deadlineMs: number; inWindow?: PersonsWindow },
     allowLocal: boolean,
   ): Promise<SessionRecoveryResult> {
     const reauthUrl = config.reauthUrl!;
@@ -6540,8 +6765,9 @@ export class SessionManager {
     // The browser the person signed in with is the one the site knows. A new one is asked for a code, or
     // taken for a robot.
     const saved = await import("./cdp-fallback.js");
-    const own =
-      hasSavedBrowserFor(cleanDomain, cleanProfile) && (!opts.proactive || opts.ownBrowser)
+    const own = opts.inWindow
+      ? { ...opts.inWindow, release: async () => {} }
+      : hasSavedBrowserFor(cleanDomain, cleanProfile) && (!opts.proactive || opts.ownBrowser)
         ? await saved
             .launchPersistentProfilePage({ headless: true, requireExisting: true, brief: true, site: cleanDomain, profileDir: saved.chromeProfileDirFor(cleanProfile) })
             .catch(() => null)
@@ -6552,7 +6778,16 @@ export class SessionManager {
     /** What happens to the person's own browser at the end, and whether there is a new sign-in in it. */
     let leaveBehind: (() => Promise<void>) | undefined;
     let madeSignIn = false;
+    /** Puts the cookies back that were taken out of it. */
+    const putBack: Array<() => Promise<void>> = [];
     let ssrfGuard: { dispose: () => void } | null = null;
+    /** The person goes on in the same window. What listens there for the time of this sign-in goes before that. */
+    const leaveWindow: Array<() => unknown> = [];
+    let isWithPerson = false;
+    const toThePerson = async (o: Parameters<SessionManager["triggerMfaHandoff"]>[1]): Promise<SessionRecoveryResult> =>
+      opts.inWindow && (isWithPerson = true)
+        ? { ok: false, domain: cleanDomain, profile: cleanProfile, rotatedCookies: 0, needsMfa: true, latencyMs: 0, errorCode: "MFA_REQUIRED", error: o.reason }
+        : this.triggerMfaHandoff(cleanDomain, o);
     try {
       assertWithinDeadline(opts.deadlineMs, "browser_form context creation");
       context ??= await browser!.newContext({
@@ -6563,16 +6798,18 @@ export class SessionManager {
       });
       const pages = [reauthUrl, ...(config.appUrl ? [config.appUrl] : []), `${new URL(reauthUrl).origin}/`];
       const present = own && config.deviceBound ? new Set((await context.cookies().catch(() => [])).map((c) => `${c.name}\0${c.domain.replace(/^\./, "")}\0${c.path}`)) : null;
-      if (own) {
+      if (own && !opts.inWindow) {
         const inUse = context;
         // A sign-in that is tied to this browser can only be renewed here, so it is never taken out.
-        const putBack = config.deviceBound ? undefined : await setSignInAside(inUse, pages, (name) => isSessionCookie(name) || namesUser(name));
+        if (!config.deviceBound) putBack.push(await setSignInAside(inUse, pages, (name) => isSessionCookie(name) || namesUser(name)));
         leaveBehind = async () => {
           const signedOut = opts.sessionBorn !== undefined && this.getStatus(cleanDomain, cleanProfile)?.createdAt !== opts.sessionBorn;
           if (signedOut) await clearSignIn(inUse, pages);
-          else if (!madeSignIn) await putBack?.();
+          else if (!madeSignIn) for (const back of putBack.reverse()) await back();
         };
       }
+      // In the window of the person nothing was taken out yet. What is taken out on the way goes back when it led nowhere.
+      if (opts.inWindow) leaveWindow.push(async () => { if (!madeSignIn && !isWithPerson) for (const back of putBack.reverse()) await back(); });
       // Signing in again while still signed in would only land on the app, so the old sign-in stays out.
       // Cookies that mark this device as known are kept, or the site would ask for a code.
       const injected = await this.injectIntoPlaywrightContext(context, cleanDomain, cleanProfile, {
@@ -6608,6 +6845,10 @@ export class SessionManager {
         preSnapshot.set(key, `${c.value}\0${c.expires}`);
       }
 
+      // What the person pressed at the provider after the password, such as a permission that it asks for each time.
+      const taken = new Set<number>();
+      const steps = this.stepsOf(cleanDomain, cleanProfile, config, { ...opts, ownBrowser: Boolean(own) });
+      const again = new StepsAgain(context, { hosts: config.ssoHosts ?? [], ...steps, accounts: config.ssoAccounts, taken, justGiven: opts.justGiven });
       const page = own?.page ?? (await context.newPage());
       let lastMainStatus: number | null = null;
       let trackingSubmitStatus = false;
@@ -6659,12 +6900,14 @@ export class SessionManager {
       let isLeaving = false;
       /** Some sites say in a small window that the password is wrong, and nowhere on the page. */
       let refusal = false;
-      page.on("dialog", (d) => {
+      const onDialog = (d: Dialog): void => {
         // A page can ask whether to leave it while its form is full. The sign-in leads away from it.
         if (d.type() === "beforeunload") return void d.accept().catch(() => {});
         refusal ||= given && saysWrongPassword(d.message());
         void d.dismiss().catch(() => {});
-      });
+      };
+      page.on("dialog", onDialog);
+      if (opts.inWindow) leaveWindow.push(() => page.off("dialog", onDialog));
       /**
        * Some pages tell their server every letter that is typed, and sign in only at the button. Such a page
        * has sent the name before, to the same place, without the password. There the button is still pressed once.
@@ -6700,8 +6943,10 @@ export class SessionManager {
         }),
       );
       if (creds.password && !ownFields) {
+        const inAddress = (url: URL): boolean => stops(url.href);
+        if (opts.inWindow) leaveWindow.push(() => page.unroute(inAddress));
         await page.route(
-          (url) => stops(url.href),
+          inAddress,
           (route) => {
             if (!route.request().isNavigationRequest()) return route.fallback();
             stoppedPlain = true;
@@ -6885,7 +7130,7 @@ export class SessionManager {
         const at = creds.totpSecret || ownFields ? null : await findField("totp");
         const onlyCode = at && !(await findField("username")) && !(await findField("password")) && (await wantsOnlyCode(at));
         if (!onlyCode) return missingField("username");
-        return await this.triggerMfaHandoff(cleanDomain, {
+        return await toThePerson({
           proactive: opts.proactive,
           profile: cleanProfile,
           url: reauthUrl,
@@ -6944,6 +7189,13 @@ export class SessionManager {
         if (open || this.signInQuestion(cleanDomain, cleanProfile)) this.setSignInQuestion(cleanDomain, cleanProfile, open);
         return led !== undefined;
       };
+      /** The page leads to its form when its own "Log in" or "Sign in with email" is pressed. */
+      const offered = async () => {
+        const fresh = !(await either(1));
+        const press = (await isCoveredNow()) ? "reached" : undefined;
+        const byName = async () => Boolean(creds.password) && (await choosePasswordWay(page, "name", creds.username, press)) && (await ready(5000, fresh));
+        return (await byName()) || ((await pressSignInOffer(page, press)) && ((await ready(5000, fresh)) || (await byName())));
+      };
       const isKnownPlace = () => {
         const { host, path } = pressPlace(page.url());
         return known.some((p) => p.isBefore && p.host === host && p.path === path);
@@ -6966,14 +7218,7 @@ export class SessionManager {
             await letThrough();
             if (await ready(2500)) foundAt = start;
           } else if (misplaced) continue;
-          const fresh = !(await either(1));
-          const press = foundAt === null && ((await isCovered("username")) || (await isCovered("password"))) ? "reached" : undefined;
-          const opened =
-            foundAt !== null ||
-            (creds.password && (await choosePasswordWay(page, "name", creds.username, press)) && (await ready(5000, fresh))) ||
-            ((await pressSignInOffer(page, press)) &&
-              ((await ready(5000, fresh)) || (creds.password && (await choosePasswordWay(page, "name", creds.username, press)) && (await ready(5000, fresh)))));
-          if (!opened) continue;
+          if (foundAt === null && !(await offered())) continue;
           foundAt = start;
           coveredAt = "";
           break;
@@ -7037,7 +7282,39 @@ export class SessionManager {
 
       // Tracks which field was filled last, because that field's form is the one to submit.
       let lastField: { kind: LoginFieldKind; frame: Frame } | null = null;
-      if (creds.username && !passkeyUsed && !mailed) {
+      /**
+       * A site that signs people in can remember who was there last, and asks only for the password then. It gets that
+       * when it says that it is for the saved account. Otherwise the password could go to another one, so the site is
+       * asked anew without what it knows the person by: first as after a sign-out, then as a stranger.
+       */
+      const isNamedThere = async (): Promise<boolean | SessionRecoveryResult> => {
+        const forgets = config.deviceBound ? [] : [(name: string) => isSessionCookie(name) || namesUser(name), () => true];
+        for (;;) {
+          const at = await findField("password");
+          if (!at || (await findField("username"))) return false;
+          if (await asksPasswordOf(at, creds.username!)) return true;
+          // The field for the name can be drawn a moment later, or something lies over it.
+          if ((await isCovered("username")) || (await waitForField(["username"], stepBudget("login form", 1500)))) return false;
+          const isForgotten = forgets.shift();
+          if (!isForgotten) break;
+          putBack.push(await setSignInAside(context!, [frameDocumentUrl(at)], isForgotten));
+          if (!(await page.goto(foundAt ?? reauthUrl, { waitUntil: "domcontentloaded", timeout: stepBudget("sign-in page", 12_000) }).catch(() => null))) return false;
+          await letThrough();
+          if (!(await opens(5000))) await offered();
+        }
+        return {
+          ok: false,
+          domain: cleanDomain,
+          profile: cleanProfile,
+          rotatedCookies: 0,
+          latencyMs: 0,
+          errorCode: "LOGIN_FIELD_NOT_FOUND",
+          error: `${redactUrlForLog(page.url())} asks only for a password and does not say that it is for the saved account, so the password was not sent. Sign in yourself with: ${WEBRAIL} login ${redactUrlForLog(reauthUrl)}`,
+        };
+      };
+      const isNamed = creds.username && creds.password && !passkeyUsed && !mailed && !ownFields ? await isNamedThere() : false;
+      if (typeof isNamed === "object") return isNamed;
+      if (creds.username && !passkeyUsed && !mailed && !isNamed) {
         const frame = await fillField("username", creds.username, fields.usernameSelector);
         const stop = frame ? null : await noNameAsked();
         if (stop) return stop;
@@ -7237,7 +7514,7 @@ export class SessionManager {
 
       if (newAccount || changedByPage) return missingField("password");
       if (puzzle) {
-        return await this.triggerMfaHandoff(cleanDomain, {
+        return await toThePerson({
           proactive: opts.proactive,
           profile: cleanProfile,
           url: reauthUrl,
@@ -7297,6 +7574,9 @@ export class SessionManager {
       // A sign-in on another site ends with a redirect back to this one.
       const landedHost = URL.canParse(page.url()) ? new URL(page.url()).hostname : "";
       if (landedHost && !isSameSite(landedHost, cleanDomain) && !(await findField("password"))) {
+        const isAway = () => URL.canParse(page.url()) && !isSameSite(new URL(page.url()).hostname, cleanDomain);
+        for (const until = Date.now() + stepBudget("steps at the provider", 8000); steps.key && isAway() && Date.now() < until; ) await page.waitForTimeout((await again.take(page)) ? 700 : 300);
+        if (isAway()) this.leaveOut(cleanDomain, cleanProfile, config, taken, true);
         await page
           .waitForURL((u) => isSameSite(u.hostname, cleanDomain), {
             waitUntil: "domcontentloaded",
@@ -7316,7 +7596,7 @@ export class SessionManager {
         finalUrl: landedUrl,
       });
       if (mfa.detected) {
-        return await this.triggerMfaHandoff(cleanDomain, {
+        return await toThePerson({
           proactive: opts.proactive,
           profile: cleanProfile,
           url: landedUrl || reauthUrl,
@@ -7505,6 +7785,8 @@ export class SessionManager {
       }
       madeSignIn = true;
       this.markVerified(cleanDomain, cleanProfile, { reauthed: true });
+      // In the window of the person they may have answered there themselves.
+      if (again.wasThere && !opts.inWindow) this.noteAsked(cleanDomain, cleanProfile, config, taken);
       if (foundAt && foundAt !== reauthUrl && config.learned?.includes("reauthUrl")) {
         // The next return starts where this one worked.
         this.configure(cleanDomain, { reauthUrl: foundAt }, cleanProfile);
@@ -7535,6 +7817,7 @@ export class SessionManager {
         error: msg,
       };
     } finally {
+      for (const leave of leaveWindow) await Promise.resolve(leave()).catch(() => {});
       ssrfGuard?.dispose();
       if (own) {
         await leaveBehind?.().catch(() => {});

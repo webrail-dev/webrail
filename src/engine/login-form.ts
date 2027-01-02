@@ -454,6 +454,19 @@ export async function asksForName(page: Page): Promise<boolean> {
   ).catch(() => false);
 }
 
+/** Whether a page that asks only for a password says itself that it is for this account, and for no other one. */
+export async function asksPasswordOf(frame: Frame, name: string): Promise<boolean> {
+  return runInPage(
+    frame,
+    (deepAll, { selector, name }) => {
+      const field = deepAll(selector)[0];
+      const named = field ? deepAll.accountsBeside(field, name) : [];
+      return named.length === 1 && named[0] === name.trim().toLowerCase();
+    },
+    { selector: loginFieldSelector("password"), name },
+  ).catch(() => false);
+}
+
 export async function waitForLoginField(
   page: Page,
   kinds: LoginFieldKind[],
@@ -475,12 +488,14 @@ export async function waitForLoginField(
 export const loginFieldSelector = (kind: LoginFieldKind | "submit"): string =>
   `[data-wr-login="${kind}"]`;
 
-/** Submits the step the field belongs to: its own button when there is one, otherwise Enter. */
+/** Submits the step the field belongs to: its own button when a click reaches one, otherwise Enter. */
 export async function submitLoginStep(frame: Frame, kind: LoginFieldKind, timeoutMs: number): Promise<void> {
   const hasButton = await runInPage(frame, markSubmitFor, kind).catch(() => false);
-  if (hasButton) {
+  const button = loginFieldSelector("submit");
+  // Something can lie over it, for a moment or for good. This only looks, it does not press.
+  if (hasButton && (await frame.click(button, { trial: true, timeout: Math.min(timeoutMs, 3000) }).then(() => true, () => false))) {
     // The next page can take longer than the click may. Whoever calls this waits for it.
-    await frame.click(loginFieldSelector("submit"), { timeout: timeoutMs, noWaitAfter: true });
+    await frame.click(button, { timeout: timeoutMs, noWaitAfter: true });
   } else {
     await frame.press(loginFieldSelector(kind), "Enter", { timeout: timeoutMs });
   }

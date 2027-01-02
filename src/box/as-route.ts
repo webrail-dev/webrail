@@ -174,8 +174,9 @@ function blanker(name: string, given: string[], answers: Heard[]): (address: str
       origin,
       path: path.map((p) => (BLANK.test(p) || isTyped(p) || isValue(p) || isNamed(p) || !isMadeOfWords(decoded(p)) ? `{{value${++n > 1 ? `_${n}` : ""}}}` : p)),
       // What a setting is called is the site's own. What stood in it says what somebody wanted, or can be guessed by whoever comes next.
-      // One whose name is no word, such as `genre[27]`, says it by its name and is left out.
-      settings: settings.filter(([k]) => isMadeOfWords(decoded(k))).map(([k]) => [k, `{{${decoded(k).replace(/[^\w.-]+/g, "_").replace(/^_+|_+$/g, "")}}}`]),
+      // One whose name is no word, such as `genre[27]`, says it by its name and is left out. So is one that has a name in its name
+      // (`tag[jazz]`, `filter.jazz`), or that stands there without a value.
+      settings: settings.filter(([k, v]) => v !== "" && isMadeOfWords(decoded(k)) && !/[[.]/.test(decoded(k))).map(([k]) => [k, `{{${decoded(k).replace(/[^\w.-]+/g, "_").replace(/^_+|_+$/g, "")}}}`]),
     });
     return BLANK.test(blanked) ? blanked : `${origin}/`;
   };

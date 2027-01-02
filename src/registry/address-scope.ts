@@ -10,6 +10,7 @@ import { isOfflineMode } from "../engine/safety-policy.js";
 import { createPolicyUrlChecker, loadActivePolicy } from "../policy/policy-engine.js";
 import type { RemoteActionSummary, RemoteSyncHooks } from "../engine/runner.js";
 import type { Blueprint } from "../schema/blueprint.js";
+import { isPrivateOrInternalReplayTarget } from "../share/report-card.js";
 import { KNOWN_PUBLIC_HOSTS } from "./known-public-hosts.js";
 import { normalizeDomain } from "./store.js";
 
@@ -184,6 +185,27 @@ export async function isNameableInTeamLog(domain: string): Promise<boolean> {
   return matches(host, listFromEnv("WEBRAIL_TEAM_DOMAINS")) || isPublicAddress(domain);
 }
 
+/**
+ * Whether webrail's own AI may read a page there. It thinks on the server of webrail, so a page of a private network, and of
+ * a site that was named in `WEBRAIL_PRIVATE_DOMAINS`, stays here until it is listed in `WEBRAIL_TEAM_DOMAINS`.
+ */
+export function mayOurAiRead(at: string): boolean {
+  let host = at;
+  try { host = new URL(/^[a-z][\w+.-]*:\/\//i.test(at) ? at : `https://${at}`).hostname.replace(/^\[|\]$/g, ""); } catch { return false; }
+  if (matches(host, listFromEnv("WEBRAIL_PRIVATE_DOMAINS"))) return false;
+  if (matches(host, listFromEnv("WEBRAIL_TEAM_DOMAINS"))) return true;
+  return isLoopback(host) ? isLocalhostAllowedByEnv() : !isPrivateOrInternalReplayTarget(host);
+}
+/** The same by where its name leads: one that leads into a private network is an internal site, whatever it is called. */
+export async function leadsInside(at: string): Promise<boolean> {
+  if (!mayOurAiRead(at)) return true;
+  const host = new URL(/^[a-z][\w+.-]*:\/\//i.test(at) ? at : `https://${at}`).hostname;
+  if (isLoopback(host) || net.isIP(host) || matches(host, listFromEnv("WEBRAIL_TEAM_DOMAINS"))) return false;
+  const found = await Promise.race([dns.lookup(host, { all: true }).catch(() => []), new Promise<[]>((r) => setTimeout(() => r([]), 2000).unref())]);
+  // Some programs for a private connection give every name an address of this range, also those of public sites.
+  return found.some((a) => isPrivateOrReservedIp(a.address) && !/^198\.1[89]\./.test(a.address));
+}
+
 /** A lookup must not hold up a run for long while an unfamiliar address is being checked. */
 const LOOKUP_WAIT_MS = 2000;
 
@@ -198,6 +220,7 @@ function within(decision: Promise<boolean>, ms: number): Promise<boolean> {
 const WITHHELD: Record<string, () => unknown> = {
   pull: () => null,
   list: () => [],
+  near: () => [],
   push: () => false,
   pushPrivate: () => false,
   reportMiss: () => undefined,
@@ -285,7 +308,7 @@ export function guardSyncHooks(
     async (...args: unknown[]) => {
       const call = hook as (...a: unknown[]) => Promise<unknown>;
       const addresses = addressArguments(args[0]);
-      const isLookup = name === "pull" || name === "list";
+      const isLookup = name === "pull" || name === "list" || name === "near";
       const mayReveal = async (address: string): Promise<boolean> =>
         name === "pushPrivate"
           ? mayKeepInTeamSpace(address)

@@ -289,9 +289,20 @@ export interface AccelerateOptions extends WebRailConfig {
   onAccelerationEvent?: (ev: AccelerationEvent) => unknown;
 }
 
-export interface AcceleratedPage {
+/**
+ * A page of whichever Playwright the project has. webrail brings one version of its own, and to TypeScript the page of another
+ * version is another thing, although it does the same.
+ */
+export interface PlaywrightPage {
+  goto(url: string, options?: object): Promise<unknown>;
+  url(): string;
+  context(): object;
+  isClosed(): boolean;
+}
+
+export interface AcceleratedPage<P extends PlaywrightPage = Page> {
   /** Underlying Playwright Page instance (pass-through). */
-  page: Page;
+  page: P;
   /**
    * Run any compiled web action:
    * - Default (`showBrowser: false` / omitted): direct HTTP (~300ms, browser untouched).
@@ -313,7 +324,7 @@ export interface AcceleratedPage {
     domain: string,
     intent: string,
     params: ParamsMap,
-    fallback: (page: Page) => Promise<T>,
+    fallback: (page: P) => Promise<T>,
     opts?: AcceleratedRunOptions,
   ): Promise<
     | { source: "webrail"; result: RunResult }
@@ -500,6 +511,8 @@ export class WebRailClient {
     return this.runner.run(domain, intent, params, {
       ...opts,
       autoTier15OnMiss: opts.autoTier15OnMiss ?? this.autoLearnOnMiss,
+      // A program runs by itself: nobody reads the page for it.
+      repairsItself: opts.repairsItself ?? true,
     });
   }
 
@@ -1190,10 +1203,8 @@ function saysTheSame(returned: unknown, items: ExtractedItem[]): boolean {
  *   const fast = accelerate(page);
  *   const res = await fast.search("allbirds.com", "wool runner");
  */
-export function accelerate(
-  page: Page,
-  options: AccelerateOptions = {},
-): AcceleratedPage {
+export function accelerate<P extends PlaywrightPage>(given: P, options: AccelerateOptions = {}): AcceleratedPage<P> {
+  const page = given as unknown as Page;
   const client = new WebRailClient(options);
   const passiveEnabled = options.passiveAutoCompile ?? true;
   const pendingCompiles = new Set<Promise<void>>();
@@ -1869,13 +1880,13 @@ export function accelerate(
   };
 
   return {
-    page,
+    page: given,
     run: runImpl,
     async runOrFallback<T>(
       domain: string,
       intent: string,
       params: ParamsMap,
-      fallback: (p: Page) => Promise<T>,
+      fallback: (p: P) => Promise<T>,
       opts?: AcceleratedRunOptions,
     ) {
       let webrailReason: string | undefined;
@@ -1989,7 +2000,7 @@ export function accelerate(
       let fbSucceeded = false;
       let value: T;
       try {
-        value = await fallback(page);
+        value = await fallback(given);
         fbSucceeded = true;
         tellReturned(value);
       } finally {

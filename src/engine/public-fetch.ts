@@ -15,6 +15,8 @@ import {
   hasRawUrlUserinfo,
   isPrivateOrReservedIp,
   requireTlsForPublicUrl,
+  noteClosed,
+  onceMoreWhenClosed,
   pinnedLookup,
 } from "./net-guard.js";
 import { getRegistrableDomain } from "./public-suffix.js";
@@ -1007,7 +1009,13 @@ export interface HopCookieJar {
   store(setCookie: string[], url: string): unknown;
 }
 
-async function executePinnedNativeHop(opts: {
+async function executePinnedNativeHop(opts: Parameters<typeof sendOnce>[0]): ReturnType<typeof sendOnce> {
+  return onceMoreWhenClosed(opts.method ?? "GET", (isFresh) => sendOnce({ ...opts, isFresh }));
+}
+
+async function sendOnce(opts: {
+  /** On a connection that nobody has used before. */
+  isFresh?: boolean;
   url: URL;
   resolvedIps: Array<{ address: string; family: 4 | 6 }>;
   method?: string;
@@ -1069,6 +1077,7 @@ async function executePinnedNativeHop(opts: {
     const lookup = pinnedLookup(resolvedIps);
 
     const mod = isHttps ? https : http;
+    let hasAnswer = false;
     let settled = false;
     let adHocRes: ByteBudgetReservation | null = null;
     let activeAbortStreams: (() => void) | null = null;
@@ -1098,8 +1107,10 @@ async function executePinnedNativeHop(opts: {
         headers: reqHeaders,
         lookup,
         ...(isHttps ? { servername: url.hostname } : {}),
+        ...(opts.isFresh ? { agent: false } : {}),
       },
       (res) => {
+        hasAnswer = true;
         const status = res.statusCode ?? 0;
         const outHeaders: Record<string, string> = Object.create(null);
         for (const [k, v] of Object.entries(res.headers)) {
@@ -1315,7 +1326,7 @@ async function executePinnedNativeHop(opts: {
       req.destroy(err);
       finishErr(err);
     });
-    req.on("error", finishErr);
+    req.on("error", (err) => finishErr(noteClosed(req, err, hasAnswer)));
     req.end();
   });
 }

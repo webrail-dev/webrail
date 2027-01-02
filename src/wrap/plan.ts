@@ -12,6 +12,12 @@ export interface HookPlan {
   hold: boolean;
   /** Where to write down what was read. Without it nobody listens. */
   heard?: string;
+  /** Other sites that the script names and where the person is signed in as well. */
+  also?: string[];
+  /** How long to wait for that browser. */
+  waitsMs: number;
+  /** What to say when somebody else has the browser in which the person is signed in. */
+  inUse?: string;
   /** For a script in Python: the command that lends it the browser of the person. */
   lend?: string[];
   /** What `PYTHONPATH` was before `wrap` has put its own file there. */
@@ -43,6 +49,8 @@ export interface HookReport {
   /** Not everything could be seen of the script, so nobody knows what it has sent. */
   isUnseen?: true;
   page?: { url: string; title: string; shows: string };
+  /** The words with which the script has found its way: addresses, names and places on the page. Never what it has typed. */
+  places?: string[];
 }
 
 /** The Playwright that the script itself would load, whatever its version. */

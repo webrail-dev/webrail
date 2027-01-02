@@ -1,7 +1,7 @@
 {
   "name": "webrail",
   "mcpName": "dev.webrail/webrail",
-  "version": "1.5.1",
+  "version": "1.5.2",
   "description": "Stop paying AI to click buttons. Once your agent knows a page, webrail runs it for $0 in about a second. When a site logs it out, webrail signs it back in.",
   "license": "MIT",
   "homepage": "https://webrail.dev",
@@ -53,12 +53,12 @@
     "prepublishOnly": "node -e \"console.error('Publish the .tgz made by the release script, not this folder.');process.exit(1)\""
   },
   "dependencies": {
-    "@modelcontextprotocol/sdk": "^1.27.1",
-    "cheerio": "^1.0.0",
-    "impit": "^0.7.0",
-    "playwright": "^1.52.0",
-    "typescript": "^5.8.2",
-    "zod": "^4.6.7"
+    "@modelcontextprotocol/sdk": "1.32.2",
+    "cheerio": "1.2.0",
+    "impit": "0.7.6",
+    "playwright": "1.66.1",
+    "typescript": "5.9.3",
+    "zod": "4.6.7"
   },
   "overrides": {
     "css-what": "^8.1.0",

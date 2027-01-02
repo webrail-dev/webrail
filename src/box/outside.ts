@@ -44,7 +44,8 @@ export interface BoxOptions {
   pressed?: ElementHandle | null;
   timeoutMs?: number;
   /** Refuses an address that the code itself asks for. Where the page goes by itself is not its business. */
-  checkAddress?: (url: string) => string | null | Promise<string | null>;
+  /** `isLed`: a site has led there, and the code has not asked for it. */
+  checkAddress?: (url: string, isLed?: boolean) => string | null | Promise<string | null>;
   /** Refuses to read or use a page that stands at this address, however it came there. */
   checkPlace?: (url: string) => string | null;
   /** Called before anything is pressed, typed or chosen. An error stops the run there. */
@@ -321,9 +322,9 @@ export async function runInBox(code: string, opts: BoxOptions): Promise<BoxResul
     const one = (x: Data): boolean => x !== null && typeof x === "object" && !Array.isArray(x) && (x.$ === "g" || (x.$ === undefined && "buffer" in x));
     if (!(Array.isArray(raw) ? raw.every(one) : one(raw))) throw new Error("only files.given(input) or { name, mimeType, buffer } can be attached, not a path on this computer");
   };
-  const mayAsk = async (url: string): Promise<void> => {
+  const mayAsk = async (url: string, isLed = false): Promise<void> => {
     if (!/^https?:\/\//i.test(url)) throw new Error(`only web addresses can be opened, not ${url.slice(0, 80)}`);
-    const no = await opts.checkAddress?.(url);
+    const no = await opts.checkAddress?.(url, isLed);
     if (no) throw new Error(no);
   };
   type Sent = NonNullable<Parameters<APIRequestContext["fetch"]>[1]>;
@@ -340,7 +341,7 @@ export async function runInBox(code: string, opts: BoxOptions): Promise<BoxResul
       }
       if (hops >= (first.maxRedirects ?? opts.mostRedirects ?? MOST_REDIRECTS)) throw new Error(`${url.slice(0, 200)} leads on too often`);
       const next = new URL(to, at);
-      await mayAsk(next.href);
+      await mayAsk(next.href, true);
       const { params: _p, ...rest } = sent;
       const method = (sent.method ?? "GET").toUpperCase();
       const isAskedAnew = (r.status() === 303 && method !== "HEAD") || (r.status() < 303 && method === "POST");
@@ -618,7 +619,8 @@ export async function runInBox(code: string, opts: BoxOptions): Promise<BoxResul
     // What a page answers at once, such as its address, is known from the first line of the code on.
     if (typeof opts.page !== "function") ids.set(opts.page, 1);
     const atFirst: Data = typeof opts.page === "function" ? { "1": { url: "about:blank", isClosed: false, frames: [] } } : { "1": now(opts.page, "Page") };
-    const about = { s: JSON.stringify(atFirst), ...(opts.request ? { request: JSON.stringify(opts.request) } : {}) };
+    // It ends by itself a little after webrail would have ended it.
+    const about = { ms: timeoutMs + 1000, s: JSON.stringify(atFirst), ...(opts.request ? { request: JSON.stringify(opts.request) } : {}) };
     if (opts.pressed) void openPage().then(() => line({ code: ready, input: JSON.stringify(opts.input), pressed: encode(opts.pressed), ...about }), (e: Error) => over({ ok: false, error: e.message }));
     else line({ code: ready, input: JSON.stringify(opts.input), ...about });
   });

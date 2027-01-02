@@ -774,11 +774,12 @@ export function resolveSafeDownloadDestination(
   }
 
   // Default isolated per-user temporary download directory
-  const uidTag = typeof process.getuid === "function" ? String(process.getuid()) : "user";
-  const baseTmp = ensureSafeDirectory(
-    path.join(os.tmpdir(), `webrail-downloads-${uidTag}`),
-    opts.allowedDownloadRoots,
-  );
+  const uid = typeof process.getuid === "function" ? process.getuid() : undefined;
+  const shared = path.join(os.tmpdir(), `webrail-downloads-${uid ?? "user"}`);
+  const there = fs.lstatSync(shared, { throwIfNoEntry: false });
+  // Everybody on a computer may put something into its folder for temporary files, also under this name.
+  const isOurs = uid === undefined || !there || (there.isDirectory() && there.uid === uid && (there.mode & 0o022) === 0);
+  const baseTmp = ensureSafeDirectory(isOurs ? shared : path.join(os.homedir(), ".webrail", "downloads"), opts.allowedDownloadRoots);
   const uniqueName = `${crypto.randomUUID().slice(0, 8)}-${safeHint}`;
   const finalPath = path.join(baseTmp, uniqueName);
   opts.usedPaths?.add(finalPath);

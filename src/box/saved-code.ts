@@ -1,13 +1,16 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type { APIRequestContext, Browser, BrowserContext, ElementHandle, Locator, Page, Request, Response, Route } from "playwright";
+import { WEBRAIL } from "../config/own-command.js";
 import { fileToAttach } from "../engine/attach-file.js";
 import { getEgressProxy, startEgressProxy, type EgressProxy } from "../engine/egress-proxy.js";
 import { chromeProfileDirFor, hasSavedChromeProfile } from "../engine/cdp-fallback.js";
-import { isProfileDomain, listProfileDomains, profileDomainRefusal } from "../engine/profile-domains.js";
+import { isProfileDomain, listLeftDomains, listProfileDomains, profileDomainRefusal } from "../engine/profile-domains.js";
 import { HONEST_BOT_UA } from "../engine/public-fetch.js";
 import { isSameSiteHost } from "../engine/public-suffix.js";
+import { SessionManager } from "../engine/session-manager.js";
 import { normalizeDomain } from "../registry/store.js";
 import { namesPassword } from "../schema/blueprint.js";
 import { readyToRun, runInBox, type Asking, type BoxOptions, type BoxResult, type BoxStep } from "./outside.js";
@@ -64,6 +67,8 @@ export interface SavedCode {
   heldBack?: string[];
   needsBrowser: boolean;
   signedIn: boolean;
+  /** A list that can have no entries, such as the orders of a day. Then an empty one is a right answer. */
+  mayBeEmpty?: true;
   tries: { params: CodeParams; answer: unknown }[];
   /** The page that asked for a sign-in the last time. Forgotten when a run goes well again. */
   signedOutAt?: string;
@@ -137,19 +142,25 @@ export interface CodeRun {
 }
 
 const NAME = /^[a-z0-9][a-z0-9_.-]{0,119}$/i;
-const dir = (): string => path.join(os.homedir(), ".webrail", "code");
+const elsewhere = new AsyncLocalStorage<string>();
+const dir = (): string => elsewhere.getStore() ?? path.join(os.homedir(), ".webrail", "code");
+/** Everything that `work` finds, changes and keeps here lies in another folder than what the person's agent has saved (`stand-in.ts`). */
+export const keptAt = <T>(at: string, work: () => Promise<T>): Promise<T> => elsewhere.run(at, work);
 /** The site by its name. A port belongs to the addresses inside the code. */
 export const siteOf = (domain: string): string => normalizeDomain(domain).replace(/:\d+$/, "");
-const fileOf = (domain: string, intent: string): string => {
+/** Where an AI of webrail puts what it writes anew: beside the others, until it has proven itself. Nobody runs it from there. */
+const trialDir = (): string | undefined => process.env.WEBRAIL_CODE_TRIAL?.trim() || undefined;
+const fileOf = (domain: string, intent: string, at = dir()): string => {
   const d = siteOf(domain);
   if (!d || !NAME.test(d) || !NAME.test(intent)) throw new Error(`Invalid name "${intent}" for ${domain}. Use letters, digits, "_", "-" or ".".`);
-  return path.join(dir(), `${d}__${intent}.json`);
+  return path.join(at, `${d}__${intent}.json`);
 };
 
-export function findCode(domain: string, intent: string): SavedCode | null {
+/** `at`: another folder than that of the person. */
+export function findCode(domain: string, intent: string, at = dir()): SavedCode | null {
   try {
-    const c = JSON.parse(fs.readFileSync(fileOf(domain, intent), "utf8")) as SavedCode;
-    return c.schemaVersion === 1 && typeof c.code === "string" ? c : null;
+    const c = JSON.parse(fs.readFileSync(fileOf(domain, intent, at), "utf8")) as SavedCode;
+    return c.schemaVersion === 1 && typeof c.code === "string" ? store(c) : null;
   } catch {
     return null;
   }
@@ -172,14 +183,14 @@ export function listCode(domain?: string): SavedCode[] {
     });
 }
 
-/** A password is asked for each time. It stands in no file and in no example. */
-const keepable = (params: CodeParams): CodeParams => Object.fromEntries(Object.entries(params).filter(([k]) => !namesPassword(k) && !/(?:^|[_-])(?:secret|token|otp|cvv|cvc)$/i.test(k)));
+/** A password or a key is asked for each time. It stands in no file and in no example. */
+const keepable = (params: CodeParams): CodeParams => Object.fromEntries(Object.entries(params).filter(([k]) => !namesPassword(k) && !/(?:^|[_-])(?:secret|token|otp|cvv|cvc|(?:api|access|private|secret)[_-]?key)$/i.test(k)));
 /** Whether everything that has to be given is still known of an earlier job. */
 export const isWhole = (t: { params: CodeParams }, inputs: SavedCode["inputs"]): boolean => Object.entries(inputs).every(([k, v]) => v.optional || t.params[k] !== undefined);
 const store = (saved: SavedCode): SavedCode => ({ ...saved, tries: saved.tries.map((t) => ({ ...t, params: keepable(t.params) })) });
 
 export function saveCode(draft: CodeDraft & { intent: string; needsBrowser: boolean; tries: SavedCode["tries"]; sure?: string; by?: string; heldBack?: string[] }, why = "saved again"): SavedCode {
-  const file = fileOf(draft.domain, draft.intent);
+  const file = fileOf(draft.domain, draft.intent, trialDir());
   const before = findCode(draft.domain, draft.intent);
   const now = new Date().toISOString();
   const saved: SavedCode = {
@@ -207,7 +218,7 @@ export function saveCode(draft: CodeDraft & { intent: string; needsBrowser: bool
     savedAt: now,
     history: before ? [{ version: before.version, until: now, why, code: before.code, ...(before.browserCode ? { browserCode: before.browserCode } : {}) }, ...before.history].slice(0, 5) : [],
   };
-  fs.mkdirSync(dir(), { recursive: true, mode: 0o700 });
+  fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
   const tmp = `${file}.${process.pid}.tmp`;
   fs.writeFileSync(tmp, `${JSON.stringify(store(saved), null, 1)}\n`, { mode: 0o600 });
   fs.renameSync(tmp, file);
@@ -220,7 +231,10 @@ export function removeCode(domain: string, intent: string): void {
 
 /** The code as it was before a repair that could not be proven. */
 export function putBack(saved: SavedCode): void {
-  fs.writeFileSync(fileOf(saved.domain, saved.intent), `${JSON.stringify(store(saved), null, 1)}\n`, { mode: 0o600 });
+  const file = fileOf(saved.domain, saved.intent, trialDir());
+  fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+  fs.writeFileSync(`${file}.${process.pid}.tmp`, `${JSON.stringify(store(saved), null, 1)}\n`, { mode: 0o600 });
+  fs.renameSync(`${file}.${process.pid}.tmp`, file);
 }
 
 /** One browser stays open for a while, so that the next run does not wait for it. */
@@ -251,7 +265,12 @@ async function warmBrowser(): Promise<Browser> {
   warm = { browser: launchChromiumWithFallback({ headless: true, prefer: "chrome" }) };
   return warm.browser;
 }
+/** How many runs are in it at this moment. Somebody else may be at work when one is through. */
+let guests = 0;
+let isToEnd = false;
 const rest = (): void => {
+  guests--;
+  if (isToEnd && guests === 0) return void closeWarmBrowser();
   if (!warm) return;
   clearTimeout(warm.timer);
   warm.usedAt = Date.now();
@@ -259,6 +278,8 @@ const rest = (): void => {
   warm.timer.unref();
 };
 export async function closeWarmBrowser(): Promise<void> {
+  isToEnd = guests > 0;
+  if (isToEnd) return;
   const b = warm;
   warm = null;
   clearTimeout(b?.timer);
@@ -289,18 +310,32 @@ export function checkParams(inputs: SavedCode["inputs"], params: CodeParams): { 
   return { files };
 }
 
+const SIGNED_OUT = "AUTH_REQUIRED";
+/** What is said beside an answer for which webrail had to sign in again. */
+export const signedInAgainSays = (run: Pick<CodeRun, "ok" | "signedInAgain">): { signedInAgain?: string } =>
+  run.signedInAgain ? { signedInAgain: run.ok ? "The site had signed the user out. webrail signed in again and then did it." : "The site had signed the user out. webrail signed in again, and then it failed for another reason or the site led to its sign-in page once more." } : {};
+/** The site has led to its own sign-in and not back. */
+export const wasLedToSignIn = (run: Pick<CodeRun, "error">): boolean => run.error?.includes(`${SIGNED_OUT}: `) === true;
 /**
  * The browser in which the person is signed in has the sign-ins of all their sites. A function uses the one of its own site.
  * Where a page leads by itself, such as to the company's sign-in and back, is not its business; it only cannot work there.
  */
-function otherSignIn(action: Pick<CodeDraft, "domain" | "signedIn">, profile?: string): (url: string) => string | null {
+function otherSignIn(action: Pick<CodeDraft, "domain" | "signedIn">, profile?: string): (url: string, isLed?: boolean) => string | null {
   if (!action.signedIn) return () => null;
   const own = siteOf(action.domain);
-  const others = listProfileDomains(profile).filter((d) => !isSameSiteHost(d, own));
-  return (url) => {
+  // Also the one with which they came into a site, such as the account at a provider, and a site that they have signed out of.
+  const signIns = new SessionManager().list().filter((m) => m.profile === (profile ?? "default"));
+  // Some services have a second address, and only the person can say that it is one of theirs.
+  const ofOwn = signIns.filter((m) => isSameSiteHost(m.domain, own)).map((m) => m.config);
+  const also = ofOwn.flatMap((c) => c.alsoAt ?? []);
+  /** Where the person signs in to this site, by its exact name: the other addresses of Google are no sign-in page. Whoever is led there and not back is most likely signed out. */
+  const waysIn = ofOwn.flatMap((c) => [...(c.ssoHosts ?? []), c.ssoParentDomain, ...[c.ssoRefreshUrl, c.reauthUrl].map((url) => (url && URL.canParse(url) ? new URL(url).hostname : undefined))]).filter((d) => d !== undefined);
+  const others = [...new Set([...listProfileDomains(profile), ...listLeftDomains(profile), ...signIns.flatMap((m) => [m.domain, ...(m.config.ssoHosts ?? [])])])].filter((d) => ![own, ...also].some((mine) => isSameSiteHost(d, mine)));
+  return (url, isLed = false) => {
     const host = URL.canParse(url) ? new URL(url).hostname : "";
     const other = host && !isSameSiteHost(host, own) ? others.find((d) => isSameSiteHost(d, host)) : undefined;
-    return other ? `OTHER_SIGN_IN: this function is for ${own} and uses the person's sign-in there. They are signed in to ${other} as well, and that is another site. Write a function of its own for it` : null;
+    if (other && isLed && waysIn.includes(host)) return `${SIGNED_OUT}: ${own} has led to ${host}, where the user signs in to it, and not back. So the user is most likely signed out. They sign in again with: ${WEBRAIL} login https://${own}${profile && profile !== "default" ? ` --profile ${profile}` : ""}`;
+    return other ? `OTHER_SIGN_IN: this function is for ${own} and uses the person's sign-in there. They are signed in to ${other} as well, and that is another site. Write a function of its own for it. When it is a second address of the same service, the user can allow it once: ${WEBRAIL} session configure ${own} --also ${host}` : null;
   };
 }
 
@@ -339,9 +374,9 @@ async function leavePayingToThePerson({ page, locator, method, values }: BoxStep
 const isEmpty = (v: unknown): boolean => v === undefined || v === null || v === "" || (typeof v === "number" && !Number.isFinite(v)) || (typeof v === "string" && v.trim() === "") || (Array.isArray(v) && v.length === 0);
 
 /** The answer as a list of entries, or why it is none. An answer without what was promised is a failure, never a success. */
-export function readAnswer(value: unknown, returns: string[], params: CodeParams = {}): { items: Record<string, unknown>[] } | { error: string } {
+export function readAnswer(value: unknown, returns: string[], params: CodeParams = {}, mayBeEmpty = false): { items: Record<string, unknown>[] } | { error: string } {
   const list = Array.isArray(value) ? value : [value];
-  if (list.length === 0) return { error: "the answer is an empty list" };
+  if (list.length === 0) return mayBeEmpty ? { items: [] } : { error: "the answer is an empty list" };
   const needed = returns.filter((r) => !r.endsWith("?"));
   const items: Record<string, unknown>[] = [];
   for (const [i, one] of list.entries()) {
@@ -506,9 +541,9 @@ async function once(action: CodeDraft, code: string, params: CodeParams, files: 
       return (err as Error).message;
     }
   };
-  const mayAsk = (url: string): string | null => ruled(url) ?? other(url);
+  const mayAsk = (url: string, isLed?: boolean): string | null => ruled(url) ?? other(url, isLed);
   /** A page that came there by itself is not read or used either. Nothing stands on an empty one. */
-  const farFrom = (url: string): string | null => (/^https?:/i.test(url) ? mayAsk(url) : null);
+  const farFrom = (url: string): string | null => (/^https?:/i.test(url) ? mayAsk(url, true) : null);
   const signed = new Set<string>();
   /** Reads the page and the control without being told which record was meant. */
   const whose = async (on: Page, pressed: ElementHandle | null, request?: Asking, isQuick = false): Promise<{ said: Record<string, unknown> | null } | { error: string }> => {
@@ -658,17 +693,19 @@ async function once(action: CodeDraft, code: string, params: CodeParams, files: 
         // nobody sees, so only a change that was meant and has left leaves anything behind.
         // A read that is done every day leaves what the site keeps for itself, unless something was kept back.
         if (guard ? guard.sent() === 0 || guard.stopped() : isTouched && (opts.checkOnly || opts.lookOnly || heldBack.length > 0)) conn.takeBack();
+        await conn.beforePagesClose?.();
         await goQuiet();
         await conn.release();
       };
     } else {
       context = await (await warmBrowser()).newContext({ viewport: { width: 1280, height: 900 }, acceptDownloads: true });
-      page = await context.newPage();
+      guests++;
       release = async () => {
         await goQuiet();
         await context!.close().catch(() => {});
         rest();
       };
+      page = await context.newPage();
     }
     if (opts.teaching) context.on("response", note);
     context.on("request", (r) => void (signed.size < 50 && signedWith(r.headers()).forEach((v) => signed.add(v))));
@@ -785,7 +822,7 @@ async function once(action: CodeDraft, code: string, params: CodeParams, files: 
     }
     const secrets = await secretsOf(context, signed);
     if (r.ok && notOpened && !action.changes) Object.assign(r, { ok: false, error: `KEPT_BACK: ${notOpened} was to open the next page and was kept back, so nothing of it could be read. When it only reads, name it in reads. When it changes something, save that as a change of its own.` });
-    const read = !r.ok ? { error: r.error ?? "no answer" } : opts.checkOnly && (r.value == null || (Array.isArray(r.value) && r.value.length === 0)) ? { error: "it is not so there" } : readAnswer(r.value, action.returns, params);
+    const read = !r.ok ? { error: r.error ?? "no answer" } : opts.checkOnly && (r.value == null || (Array.isArray(r.value) && r.value.length === 0)) ? { error: "it is not so there" } : readAnswer(r.value, action.returns, params, (action as Partial<SavedCode>).mayBeEmpty === true);
     const run: CodeRun = {
       ok: "items" in read,
       items: "items" in read ? read.items : [],

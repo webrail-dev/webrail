@@ -10,8 +10,8 @@ import {
 } from "./cdp-fallback.js";
 import { asksToSignIn, isAtProvider, isHeldBack, isLoginAddress, isSecondStep, offersSignIn, pressSignInOffer, showsLoginForm } from "./live-login-capture.js";
 import { observeLogin, readFingerprint, startsSignIn, type LoginObservation } from "./login-observer.js";
-import { isProfileDomain } from "./profile-domains.js";
-import { asksPerson, flowOfArrival, pressProviderButton, providerNames, repeatStep, takeProviderStep, type WayIn } from "./provider-steps.js";
+import { forgetProfileDomain, isProfileDomain, listLeftDomains } from "./profile-domains.js";
+import { StepsAgain, asksPerson, pressProviderButton, providerNames, takeProviderStep, type WayIn } from "./provider-steps.js";
 import { isSameSiteHost } from "./public-suffix.js";
 import type { PortalSessionConfig, SessionManager } from "./session-manager.js";
 
@@ -26,6 +26,8 @@ export interface SignedInVisit {
   signedInAgain?: boolean;
   /** The provider whose page waited for the person when the visit ended. */
   stuckAt?: string;
+  /** The provider had let go after what was pressed there, and the site did not take it. */
+  letGo?: true;
   /** The answer behind `refused`. */
   status?: number;
   /** The button that led to the provider and back, to start with it the next time. */
@@ -42,6 +44,37 @@ export interface SignedInVisit {
 export function hasSavedBrowserFor(domain: string, profile: string): boolean {
   const dir = chromeProfileDirFor(profile);
   return hasSavedChromeProfile(dir) && isProfileDomain(domain, profile) && chromeProfileOwner(dir) === profile;
+}
+
+/**
+ * Takes what a site has left in the saved browser out of it: cookies, and what its pages keep, also at `origins` that have no
+ * cookie. With it goes whatever else the person has signed out of and that could not be taken out before.
+ * `stays`: where the person is still signed in, and the providers that they came in with. What these need stays. Where one of
+ * them is another address of the same site, only what belongs to this one address goes.
+ */
+export async function signOutInBrowser(domain: string, profile: string, origins: string[] = [], stays: string[] = []): Promise<void> {
+  const profileDir = chromeProfileDirFor(profile);
+  if (hasSavedChromeProfile(profileDir)) {
+    const { context, page, release } = await launchPersistentProfilePage({ headless: true, profileDir, requireExisting: true, brief: true, site: domain });
+    try {
+      const out = [domain, ...listLeftDomains(profile)].filter((d) => !stays.some((s) => isSameSiteHost(s, d)));
+      const goes = (host: string): boolean => host === domain || out.some((d) => isSameSiteHost(host, d));
+      const hosts = new Set([domain, ...out]);
+      for (const { domain: at } of await context.cookies()) {
+        const host = at.replace(/^\./, "");
+        // A cookie for everything below this address is one of those as well.
+        if (!goes(host) || (at.startsWith(".") && stays.some((s) => s.endsWith(at)))) continue;
+        hosts.add(host);
+        await context.clearCookies({ domain: at });
+      }
+      const cdp = await context.newCDPSession(page);
+      const all = new Set([...[...hosts].flatMap((host) => [`https://${host}`, `http://${host}`]), ...origins.filter((o) => URL.canParse(o) && goes(new URL(o).hostname))]);
+      for (const origin of all) await cdp.send("Storage.clearDataForOrigin", { origin, storageTypes: "all" }).catch(() => {});
+      for (const d of out) forgetProfileDomain(d, profile, true);
+    } finally {
+      await release();
+    }
+  } else if (!stays.some((s) => isSameSiteHost(s, domain))) forgetProfileDomain(domain, profile, true);
 }
 
 /**
@@ -125,6 +158,7 @@ export async function openSavedBrowser(url: string, opts: { headless?: boolean; 
   if (!takeHome) return conn;
   return {
     ...conn,
+    beforePagesClose: () => takeHome.onTheWay().catch(() => {}),
     release: async () => {
       // When it fails the note about them stays, and they are not lent again before they have proven themselves.
       await takeHome().catch(() => {});
@@ -231,6 +265,8 @@ export async function visitSignedIn(
     /** Key of the learned steps, and the ones already taken in this return. Without it none is taken. */
     stepKey?: string;
     taken?: Set<number>;
+    /** See `SessionNetworkOptions`. */
+    justGiven?: boolean;
     /** Other pages of the site to start the sign-in from, when `url` shows no button for the provider. */
     signInPages?: string[];
     /** Which stored cookies to load (default: all). */
@@ -348,20 +384,7 @@ export async function visitSignedIn(
       const popups = context.pages().filter((p) => p !== page && !p.isClosed());
       for (const old of popups.slice(0, -2)) void old.close().catch(() => {});
     });
-    /** Which app each window belongs to, from how its page arrived. Others can use the same pages. */
-    const flows = new Map<Page, string>();
-    context.on("response", (res) => {
-      try {
-        const req = res.request();
-        if (!req.isNavigationRequest() || req.frame().parentFrame() !== null) return;
-        const p = req.frame().page();
-        const flow = flowOfArrival(res, (host) => (opts.providerHosts ?? []).includes(host), flows.get(p));
-        if (flow) flows.set(p, flow);
-        else flows.delete(p);
-      } catch {
-        // a window that is already gone
-      }
-    });
+    const again = new StepsAgain(context, { hosts: opts.providerHosts ?? [], steps: opts.config.ssoSteps, key: opts.stepKey, accounts: opts.config.ssoAccounts, taken: opts.taken ?? new Set(), justGiven: opts.justGiven });
     page.on("request", (req) => {
       if (!opts.parent || !req.isNavigationRequest() || !URL.canParse(req.url())) return;
       if (isSameSiteHost(new URL(req.url()).hostname, opts.parent.domain)) viaProvider = true;
@@ -404,9 +427,10 @@ export async function visitSignedIn(
       copyUnclear = failed >= 5 && failed > all.length * 0.6;
       return false;
     };
-    const taken = opts.taken ?? new Set<number>();
     let accountUnknown = false;
     let stuckAt: string | undefined;
+    /** A button of the person was pressed at the provider, and right after that it has let go. What went wrong then went wrong at the site. */
+    let [hasPressed, letGo] = [false, false];
     let signedInAgain = false;
     const atProvider = opts.parent
       ? async () => {
@@ -416,7 +440,10 @@ export async function visitSignedIn(
             .pages()
             .filter((p) => !p.isClosed() && (isAtProvider(p.url(), opts.domain) || (opts.providerHosts?.includes(hostOf(p)) ?? false)));
           stuckAt = undefined;
-          if (there.length === 0) return "away" as const;
+          if (there.length === 0) {
+            if (hasPressed) letGo = true;
+            return "away" as const;
+          }
           viaProvider = true;
           for (const p of there) {
             const { hostname, pathname } = new URL(p.url());
@@ -428,12 +455,9 @@ export async function visitSignedIn(
             const account = opts.config.ssoAccounts?.[hostname];
             let step = await takeProviderStep(p, { host: hostname, account });
             // No rule knows this page. What the person pressed here before does.
-            if (step === "none" && opts.stepKey && taken.size < 8) {
-              const n = await repeatStep(p, { host: hostname, account, steps: opts.config.ssoSteps, key: opts.stepKey, flow: flows.get(p), taken });
-              if (n !== null) {
-                taken.add(n);
-                step = "pressed";
-              }
+            if (step === "none" && (await again.take(p))) {
+              step = "pressed";
+              hasPressed = true;
             }
             if (step === "pressed") presses.set(key, count + 1);
             accountUnknown = step === "choose";
@@ -475,6 +499,7 @@ export async function visitSignedIn(
         for (const p of context.pages()) if (p !== page) await p.close().catch(() => {});
       }
       passedLogin = false;
+      hasPressed = false;
       asked = url;
       const answer = await page.goto(url, { waitUntil: "domcontentloaded", timeout: Math.min(budget(), 15_000) }).catch((err: unknown) => {
         // An answer without a page, such as an empty 400, is an answer too.
@@ -543,7 +568,7 @@ export async function visitSignedIn(
       return { signedIn: null, capturedCount: 0, finalUrl: page.url(), viaProvider, refused: true, status: lastStatus };
     }
     const finalUrl = page.url();
-    if (!back) return { signedIn: false, capturedCount: 0, finalUrl, viaProvider, ...(accountUnknown ? { accountUnknown } : {}), ...(stuckAt ? { stuckAt } : {}) };
+    if (!back) return { signedIn: false, capturedCount: 0, finalUrl, viaProvider, ...(accountUnknown ? { accountUnknown } : {}), ...(stuckAt ? { stuckAt } : {}), ...(letGo ? { letGo } : {}) };
     const cap = await sessions.captureFromPlaywrightContext(context, opts.domain, {
       profile: opts.profile,
       verify: false,

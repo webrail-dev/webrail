@@ -550,6 +550,8 @@ export function withSiteNotices<T extends ToolServer>(
   server: T,
   repairs?: () => string | undefined,
 ): T {
+  // webrail's own AI works on one page of this person. Which other sites they use is nothing that it needs to know.
+  if (process.env.WEBRAIL_COMPILER === "1") return server;
   const register = (server.tool as (...args: unknown[]) => unknown).bind(server);
   server.tool = ((...args: unknown[]) => {
     const handler = args.pop() as (...a: unknown[]) => Promise<{ content?: Array<{ type: string; text?: string }> }>;

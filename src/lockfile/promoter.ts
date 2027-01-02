@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { z } from "zod";
+import { WEBRAIL } from "../config/own-command.js";
 import { withExclusiveFileLock } from "../config/user-config.js";
 import {
   resolveParams,
@@ -41,6 +42,7 @@ import {
   type ShareBlueprintPublicResult,
 } from "../registry/remote-client.js";
 import { normalizeDomain, type BlueprintRegistry } from "../registry/store.js";
+import { agreeTo, doesTheSame } from "./agreed-files.js";
 import {
   BlueprintSchema,
   FORBIDDEN_HEADERS,
@@ -97,9 +99,16 @@ export const ProjectToolSchema = z
     blueprint: BlueprintSchema,
     sdkSnippet: z.string().max(1200).optional(),
   })
-  .strict();
+  .strict()
+  // Who reads the list goes by the names outside, and what runs is the action inside. They are the same, or it is no tool.
+  .refine((t) => normalizeDomain(t.domain) === normalizeDomain(t.blueprint.domain) && t.intent === t.blueprint.intent && t.blueprintId === t.blueprint.id, { message: "The names of the file are not those of its action." });
 
 export type ProjectToolDefinition = z.infer<typeof ProjectToolSchema>;
+
+/** Actions that were read from a file of a folder. Wherever they are handed on to, it stays known where they come from. */
+const fromFolder = new WeakSet<Blueprint>();
+const ofFolder = (tool: ProjectToolDefinition): ProjectToolDefinition => (fromFolder.add(tool.blueprint), tool);
+export const isFromFolder = (bp: Blueprint): boolean => fromFolder.has(bp);
 
 export interface ProjectToolSummary {
   slug: string;
@@ -128,6 +137,8 @@ export interface PromoteToProjectOptions {
   url?: string;
   title?: string;
   sampleItems?: ExtractedItem[];
+  /** The person has typed it at a terminal, and that is their word. */
+  isByPerson?: boolean;
   /** Custom tool slug (validated strictly against SAFE_TOOL_SLUG_RE). */
   name?: string;
   /** Explicitly allow replacing an existing tool slug owned by a different blueprintId (default false). */
@@ -688,7 +699,7 @@ export function loadProjectTool(
     assertPathWithinRoot(fp, resolvedCwd);
     const raw = JSON.parse(fs.readFileSync(fp, "utf-8"));
     const parsed = ProjectToolSchema.safeParse(raw);
-    return parsed.success ? parsed.data : null;
+    return parsed.success ? ofFolder(parsed.data) : null;
   } catch (err) {
     if (err instanceof Error && err.message.startsWith("SYMLINK_ESCAPE_BLOCKED:")) {
       throw err;
@@ -717,7 +728,7 @@ function loadProjectToolsRaw(cwd = process.cwd()): ProjectToolDefinition[] {
       const raw = JSON.parse(fs.readFileSync(fullPath, "utf-8"));
       const parsed = ProjectToolSchema.safeParse(raw);
       if (parsed.success && parsed.data.slug === stem) {
-        tools.push(parsed.data);
+        tools.push(ofFolder(parsed.data));
       }
     } catch {
       // skip corrupt or escaped tool files
@@ -1128,6 +1139,8 @@ export async function promoteToProject(
   let trace: FlightTraceRecord | null = null;
   let bp: Blueprint | null = opts.blueprint ?? null;
   let sourceTraceId: string | undefined;
+  /** It came from webrail's list just now. */
+  let isPulled = false;
 
   const target = (opts.traceId ?? opts.target ?? "").trim();
   if (!bp && target) {
@@ -1184,10 +1197,13 @@ export async function promoteToProject(
       }
       if (!bp && !opts.offline && opts.syncHooks?.pull) {
         bp = await opts.syncHooks.pull(domain, intent).catch(() => null);
+        isPulled = bp !== null;
       }
       if (!bp) {
         throw new Error(
-          `BLUEPRINT_NOT_FOUND: Action "${domain}/${intent}" was not found in local registry.`,
+          (await import("../box/saved-code.js")).findCode(domain, intent)
+            ? `FUNCTION_STAYS_HERE: ${domain}/${intent} is a function that your agent has written, and functions stay on this computer. A project can carry what was saved with ${WEBRAIL} learn.`
+            : `BLUEPRINT_NOT_FOUND: Action "${domain}/${intent}" was not found in local registry.`,
         );
       }
     } else {
@@ -1203,6 +1219,7 @@ export async function promoteToProject(
     }
     if (!bp && !opts.offline && opts.syncHooks?.pull) {
       bp = await opts.syncHooks.pull(domain, intent).catch(() => null);
+      isPulled = bp !== null;
     }
     if (!bp) {
       throw new Error(
@@ -1225,6 +1242,14 @@ export async function promoteToProject(
       "INVALID_PROMOTE_TARGET: Provide a traceId, blueprint, <domain>/<intent>, or url to promote.",
     );
   }
+  if ((await import("../box/stand-in.js")).hasStandIn(bp)) {
+    throw new Error(
+      `PAGE_HAS_CHANGED: The page of ${bp.id} has changed since this was saved, and a function reads it now on this computer. Functions stay here, and the saved action alone would fail for your team. Learn it again with ${WEBRAIL} learn, then promote it.`,
+    );
+  }
+
+  const own = opts.registry?.saved(bp.domain, bp.intent);
+  const isKnownHere = isPulled || (own !== undefined && doesTheSame(own, bp));
 
   // Mandatory privacy scrub gate BEFORE touching disk
   let scrubbedBp: Blueprint;
@@ -1517,6 +1542,11 @@ export async function promoteToProject(
       lockedFallbacks[id] = entry;
     }
     writeCodegenTypes(typesPath, codegenBlueprints, lockedFallbacks);
+
+    // Whoever puts something of their own into the project has agreed to it, as it can be read from there. What came with the
+    // folder, or from somebody's trace of a run, is asked about like every other file, unless the person types this themself.
+    const kept = loadProjectTool(slug, cwd);
+    if (kept && (opts.isByPerson || isKnownHere)) agreeTo(kept.blueprint);
 
     // 4. Keep promotion strictly project-local unless explicit `saveToRegistry: true` is passed
     if (opts.saveToRegistry === true && opts.registry) {

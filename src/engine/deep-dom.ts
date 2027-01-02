@@ -114,7 +114,35 @@ function asSeen() {
     return Array.from(document.body.querySelectorAll<HTMLElement>("*")).some((o) => !box.contains(o) && !o.contains(box) && o.childElementCount === 0 && Boolean(o.innerText?.trim() || o.matches("input, button")) && isShown(o) && isUnder(o));
   };
 
-  return { isShown, isReached, isMasked, passwordsAmong, labelOf, pressLabel, isOver };
+  /**
+   * The accounts that a page which asks only for a password names beside it: an address, or `name` standing by itself.
+   * They can stand in its text or in a field. The smallest box around the password that names any counts, and none
+   * beyond `last`, so that an address at the foot of the page does not.
+   */
+  const accountsBeside = (password: HTMLElement, name = "", last?: Element): string[] => {
+    const wanted = name.trim().toLowerCase();
+    const namedIn = (at: Node): string[] => {
+      if (at instanceof HTMLInputElement) return /^(?:text|email|tel|hidden)$/.test(at.type) ? read(at.value) : [];
+      if (at.nodeType === Node.TEXT_NODE) {
+        const named = read(at.nodeValue ?? "");
+        return named.length > 0 && at.parentElement && isShown(at.parentElement) ? named : [];
+      }
+      if (at instanceof Element && at.matches('a[href^="mailto:"]')) return [];
+      return [...Array.from(at.childNodes), ...((at as Element).shadowRoot ? [(at as Element).shadowRoot!] : [])].flatMap(namedIn);
+    };
+    const read = (text: string) => {
+      const said = text.trim().toLowerCase();
+      return wanted && said === wanted ? [wanted] : (said.match(/[^\s@<>()"',;:]+@[^\s@<>()"',;:]+\.[^\s@<>()"',;:.]+/g) ?? []);
+    };
+    for (let at = up(password); at; at = up(at)) {
+      const named = namedIn(at);
+      if (named.length > 0) return [...new Set(named)];
+      if (at === last) break;
+    }
+    return [];
+  };
+
+  return { isShown, isReached, isMasked, passwordsAmong, labelOf, pressLabel, isOver, accountsBeside };
 }
 
 /** The same as source, for scripts that are put into a page in another way. */
